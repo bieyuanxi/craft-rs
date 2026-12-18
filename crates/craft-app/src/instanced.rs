@@ -33,12 +33,10 @@ use bevy::render::view::{
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::shader::Shader;
 
-use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitSnapshot, UnitState};
+use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitKind, UnitSnapshot, UnitState};
 
 use crate::game::GameState;
-use crate::render::{
-    kind_half_height, kind_index, projectile_index, team_linear_color, unit_shape,
-};
+use crate::render::{projectile_index, team_linear_color};
 
 /// 单实例字节数：4 × vec4<f32>（位置、四元数、颜色、尺寸）。
 pub const INSTANCE_STRIDE: usize = 64;
@@ -118,6 +116,307 @@ fn linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// 模型部件配色类别（按阵营套用调色板，保证敌我识别与兵种细节区分）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartColor {
+    Team,
+    TeamDark,
+    TeamLight,
+    Skin,
+    Metal,
+    MetalDark,
+    Wood,
+    Leather,
+    Horse,
+    Gold,
+}
+
+/// 单位模型部件：偏移/尺寸均为局部空间（原点在脚底、+Z 朝向正面），
+/// `rot` 为 XYZ 欧拉角（弧度），可组合出倾斜武器、炮管等细节。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModelPart {
+    pub offset: Vec3,
+    pub size: Vec3,
+    pub rot: Vec3,
+    pub color: PartColor,
+}
+
+const ZERO_ROT: Vec3 = Vec3::ZERO;
+
+const SWORDSMAN_PARTS: [ModelPart; 8] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.24, 0.0),
+        size: Vec3::new(0.36, 0.48, 0.28),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.72, 0.0),
+        size: Vec3::new(0.52, 0.50, 0.36),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.08, 0.01),
+        size: Vec3::new(0.26, 0.26, 0.26),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.21, 0.0),
+        size: Vec3::new(0.32, 0.14, 0.32),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.34, 0.76, 0.08),
+        size: Vec3::new(0.10, 0.52, 0.42),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.40, 0.76, 0.08),
+        size: Vec3::new(0.06, 0.18, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.34, 0.88, 0.20),
+        size: Vec3::new(0.06, 0.66, 0.09),
+        rot: Vec3::new(0.35, 0.0, 0.10),
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.34, 0.57, 0.09),
+        size: Vec3::new(0.07, 0.12, 0.16),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+];
+
+const ARCHER_PARTS: [ModelPart; 7] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.22, 0.0),
+        size: Vec3::new(0.28, 0.44, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.66, 0.0),
+        size: Vec3::new(0.38, 0.46, 0.28),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.00, 0.01),
+        size: Vec3::new(0.24, 0.24, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.14, -0.01),
+        size: Vec3::new(0.34, 0.12, 0.34),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.27, 0.70, 0.16),
+        size: Vec3::new(0.05, 0.54, 0.06),
+        rot: Vec3::new(0.12, 0.0, -0.10),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.17, 0.84, -0.15),
+        size: Vec3::new(0.13, 0.44, 0.13),
+        rot: Vec3::new(0.22, 0.0, 0.22),
+        color: PartColor::Leather,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.22, 1.07, -0.10),
+        size: Vec3::new(0.10, 0.08, 0.10),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+];
+
+const CAVALRY_PARTS: [ModelPart; 14] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.78, 0.0),
+        size: Vec3::new(0.48, 0.44, 0.98),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.02, 0.46),
+        size: Vec3::new(0.24, 0.46, 0.30),
+        rot: Vec3::new(0.35, 0.0, 0.0),
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.21, 0.68),
+        size: Vec3::new(0.22, 0.24, 0.38),
+        rot: Vec3::new(0.10, 0.0, 0.0),
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.86, -0.53),
+        size: Vec3::new(0.10, 0.34, 0.12),
+        rot: Vec3::new(-0.45, 0.0, 0.0),
+        color: PartColor::Leather,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.17, 0.30, 0.34),
+        size: Vec3::new(0.13, 0.60, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.17, 0.30, 0.34),
+        size: Vec3::new(0.13, 0.60, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.17, 0.30, -0.34),
+        size: Vec3::new(0.13, 0.60, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.17, 0.30, -0.34),
+        size: Vec3::new(0.13, 0.60, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.99, 0.0),
+        size: Vec3::new(0.58, 0.14, 0.52),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.22, -0.02),
+        size: Vec3::new(0.38, 0.42, 0.28),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.55, -0.02),
+        size: Vec3::new(0.24, 0.24, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.68, -0.02),
+        size: Vec3::new(0.30, 0.12, 0.30),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 1.20, 0.06),
+        size: Vec3::new(0.05, 0.95, 0.05),
+        rot: Vec3::new(0.30, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 1.66, 0.20),
+        size: Vec3::new(0.07, 0.16, 0.07),
+        rot: Vec3::new(0.30, 0.0, 0.0),
+        color: PartColor::Gold,
+    },
+];
+
+const CANNON_PARTS: [ModelPart; 8] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.40, 0.0),
+        size: Vec3::new(0.62, 0.26, 1.00),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.39, 0.26, -0.10),
+        size: Vec3::new(0.12, 0.46, 0.46),
+        rot: ZERO_ROT,
+        color: PartColor::MetalDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.39, 0.26, -0.10),
+        size: Vec3::new(0.12, 0.46, 0.46),
+        rot: ZERO_ROT,
+        color: PartColor::MetalDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.72, 0.16),
+        size: Vec3::new(0.24, 0.24, 1.08),
+        rot: Vec3::new(-0.20, 0.0, 0.0),
+        color: PartColor::MetalDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.83, 0.69),
+        size: Vec3::new(0.30, 0.30, 0.14),
+        rot: Vec3::new(-0.20, 0.0, 0.0),
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.63, -0.31),
+        size: Vec3::new(0.28, 0.28, 0.22),
+        rot: Vec3::new(-0.20, 0.0, 0.0),
+        color: PartColor::MetalDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.48, 0.43),
+        size: Vec3::new(0.66, 0.24, 0.10),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.30, -0.62),
+        size: Vec3::new(0.10, 0.10, 0.32),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
+];
+
+/// 按兵种返回模型部件表（GPU 实例化与 CPU 回退共用同一数据源）。
+pub(crate) fn unit_parts(kind: UnitKind) -> &'static [ModelPart] {
+    match kind {
+        UnitKind::Swordsman => &SWORDSMAN_PARTS,
+        UnitKind::Archer => &ARCHER_PARTS,
+        UnitKind::Cavalry => &CAVALRY_PARTS,
+        UnitKind::Cannon => &CANNON_PARTS,
+    }
+}
+
+/// 解析部件线性颜色：阵营色由场景蓝/红基色派生深浅，其余为材质固定色。
+pub(crate) fn part_color_linear(team: usize, color: PartColor) -> [f32; 3] {
+    let base = linear_rgb(team_linear_color(team.min(1)));
+    match color {
+        PartColor::Team => base,
+        PartColor::TeamDark => [base[0] * 0.55, base[1] * 0.55, base[2] * 0.62],
+        PartColor::TeamLight => [
+            (base[0] * 1.25 + 0.04).min(1.0),
+            (base[1] * 1.25 + 0.04).min(1.0),
+            (base[2] * 1.25 + 0.04).min(1.0),
+        ],
+        PartColor::Skin => linear_rgb([0.93, 0.76, 0.60]),
+        PartColor::Metal => linear_rgb([0.82, 0.84, 0.88]),
+        PartColor::MetalDark => linear_rgb([0.28, 0.30, 0.34]),
+        PartColor::Wood => linear_rgb([0.48, 0.32, 0.18]),
+        PartColor::Leather => linear_rgb([0.30, 0.21, 0.13]),
+        PartColor::Horse => linear_rgb([0.38, 0.26, 0.17]),
+        PartColor::Gold => linear_rgb([0.88, 0.70, 0.28]),
+    }
+}
+
+/// 部件局部欧拉角转四元数。
+pub(crate) fn part_rotation(euler: Vec3) -> Quat {
+    if euler == Vec3::ZERO {
+        Quat::IDENTITY
+    } else {
+        Quat::from_euler(EulerRot::XYZ, euler.x, euler.y, euler.z)
+    }
+}
+
 fn projectile_color(kind: ProjectileKind) -> [f32; 4] {
     let srgb = match kind {
         ProjectileKind::Arrow => [0.98, 0.82, 0.32],
@@ -167,29 +466,33 @@ pub fn pack_instances_into(
     bytes: &mut Vec<u8>,
 ) -> u32 {
     bytes.clear();
-    bytes.reserve((units.len() + projectiles.len()) * INSTANCE_STRIDE);
+    let total_instances = units
+        .iter()
+        .filter(|s| s.state != UnitState::Dead)
+        .map(|s| unit_parts(s.kind).len())
+        .sum::<usize>()
+        + projectiles.len();
+    bytes.reserve(total_instances * INSTANCE_STRIDE);
     let mut count = 0u32;
-    let team_colors = [
-        linear_rgb(team_linear_color(0)),
-        linear_rgb(team_linear_color(1)),
-    ];
     for s in units {
         if s.state == UnitState::Dead {
             continue;
         }
-        let half_h = kind_half_height(s.kind);
         let bob = if s.state == UnitState::Moving {
             (elapsed * 9.0 + s.id.0 as f32 * 0.37).sin() * 0.06
         } else {
             0.0
         };
-        let pos = s.pos + Vec3::new(0.0, half_h + bob, 0.0);
-        let rot = Quat::from_rotation_y(s.yaw);
-        let color_idx = (s.team.0 as usize).min(team_colors.len() - 1);
-        let c = team_colors[color_idx];
-        let shape = unit_shape(kind_index(s.kind));
-        push_instance(bytes, pos, rot, [c[0], c[1], c[2], 0.0], shape);
-        count += 1;
+        let base = s.pos + Vec3::new(0.0, bob, 0.0);
+        let yaw_q = Quat::from_rotation_y(s.yaw);
+        let team = s.team.0 as usize;
+        for part in unit_parts(s.kind) {
+            let pos = base + yaw_q * part.offset;
+            let rot = yaw_q * part_rotation(part.rot);
+            let c = part_color_linear(team, part.color);
+            push_instance(bytes, pos, rot, [c[0], c[1], c[2], 0.0], part.size);
+            count += 1;
+        }
     }
     for p in projectiles {
         let dir = p.velocity.normalize_or_zero();
@@ -622,35 +925,59 @@ mod tests {
         let mut bytes = Vec::new();
         let elapsed = 0.5;
         let count = pack_instances_into(&units, &projectiles, elapsed, &mut bytes);
-        assert_eq!(count, 3);
+        let sword_parts = unit_parts(UnitKind::Swordsman).len();
+        let archer_parts = unit_parts(UnitKind::Archer).len();
+        assert_eq!(count as usize, sword_parts + archer_parts + 1);
         assert_eq!(bytes.len(), count as usize * INSTANCE_STRIDE);
 
-        // 实例 0：剑士，y=脚底高度 + 半高 + 行走浮动。
+        // 剑士：第一个部件（腿部），脚底原点 + 行走浮动。
         let bob = (elapsed * 9.0).sin() * 0.06;
+        let legs = unit_parts(UnitKind::Swordsman)[0];
         assert!((f32_at(&bytes, 0, 0) - 1.0).abs() < 1e-6);
-        assert!((f32_at(&bytes, 0, 1) - (2.0 + 0.625 + bob)).abs() < 1e-5);
+        assert!((f32_at(&bytes, 0, 1) - (2.0 + bob + legs.offset.y)).abs() < 1e-5);
         assert!((f32_at(&bytes, 0, 2) - 3.0).abs() < 1e-6);
         assert!((f32_at(&bytes, 0, 7) - 1.0).abs() < 1e-6, "yaw=0 四元数 w 应为 1");
-        let blue = linear_rgb(team_linear_color(0));
-        assert!((f32_at(&bytes, 0, 8) - blue[0]).abs() < 1e-6);
+        let dark = part_color_linear(0, PartColor::TeamDark);
+        assert!((f32_at(&bytes, 0, 8) - dark[0]).abs() < 1e-6);
         assert!((f32_at(&bytes, 0, 11)).abs() < 1e-6, "单位应为受光照材质");
-        assert!((f32_at(&bytes, 0, 12) - 0.55).abs() < 1e-6);
-        assert!((f32_at(&bytes, 0, 13) - 1.25).abs() < 1e-6);
-        assert!((f32_at(&bytes, 0, 14) - 0.45).abs() < 1e-6);
+        assert!((f32_at(&bytes, 0, 12) - legs.size.x).abs() < 1e-6);
+        assert!((f32_at(&bytes, 0, 13) - legs.size.y).abs() < 1e-6);
+        assert!((f32_at(&bytes, 0, 14) - legs.size.z).abs() < 1e-6);
+        // 剑士模型由多部件组成且配色不单一（盾/盔/皮肤等可区分）。
+        let mut sword_colors: Vec<[u8; 12]> = Vec::new();
+        for i in 0..sword_parts {
+            assert!(f32_at(&bytes, i, 11).abs() < 1e-6);
+            let mut key = [0u8; 12];
+            for lane in 0..3 {
+                key[lane * 4..lane * 4 + 4]
+                    .copy_from_slice(&f32_at(&bytes, i, 8 + lane).to_le_bytes());
+            }
+            if !sword_colors.contains(&key) {
+                sword_colors.push(key);
+            }
+        }
+        assert!(sword_colors.len() >= 4, "剑士应包含多种部件配色");
 
-        // 实例 1：红方弓手，yaw=90°。
-        assert!((f32_at(&bytes, 1, 1) - (5.0 + 0.575)).abs() < 1e-6);
+        // 弓手：红方、yaw=90°，头部部件局部 +Z 偏移旋转到世界 +X。
+        let a0 = sword_parts;
+        let archer_head = unit_parts(UnitKind::Archer)[2];
+        let head_idx = a0 + 2;
+        assert!((f32_at(&bytes, a0, 1) - (5.0 + unit_parts(UnitKind::Archer)[0].offset.y)).abs() < 1e-6);
         let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-        assert!((f32_at(&bytes, 1, 5) - inv_sqrt2).abs() < 1e-6);
-        assert!((f32_at(&bytes, 1, 7) - inv_sqrt2).abs() < 1e-6);
-        let red = linear_rgb(team_linear_color(1));
-        assert!((f32_at(&bytes, 1, 8) - red[0]).abs() < 1e-6);
+        assert!((f32_at(&bytes, head_idx, 0) - (4.0 + archer_head.offset.z)).abs() < 1e-5);
+        assert!((f32_at(&bytes, head_idx, 1) - (5.0 + archer_head.offset.y)).abs() < 1e-5);
+        assert!((f32_at(&bytes, head_idx, 2) - 6.0).abs() < 1e-5);
+        assert!((f32_at(&bytes, a0, 5) - inv_sqrt2).abs() < 1e-6);
+        assert!((f32_at(&bytes, a0, 7) - inv_sqrt2).abs() < 1e-6);
+        let red_dark = part_color_linear(1, PartColor::TeamDark);
+        assert!((f32_at(&bytes, a0, 8) - red_dark[0]).abs() < 1e-6);
 
-        // 实例 2：箭矢（沿 +X 飞行，自发光）。
-        assert!((f32_at(&bytes, 2, 0) - 10.0).abs() < 1e-6);
-        assert!((f32_at(&bytes, 2, 11) - 1.0).abs() < 1e-6, "投射物应自发光");
-        assert!((f32_at(&bytes, 2, 14) - 0.9).abs() < 1e-6);
-        assert!((f32_at(&bytes, 2, 5) - inv_sqrt2).abs() < 1e-6);
+        // 最后一个实例：箭矢（沿 +X 飞行，自发光）。
+        let arrow = count as usize - 1;
+        assert!((f32_at(&bytes, arrow, 0) - 10.0).abs() < 1e-6);
+        assert!((f32_at(&bytes, arrow, 11) - 1.0).abs() < 1e-6, "投射物应自发光");
+        assert!((f32_at(&bytes, arrow, 14) - 0.9).abs() < 1e-6);
+        assert!((f32_at(&bytes, arrow, 5) - inv_sqrt2).abs() < 1e-6);
 
         // 同输入重复打包字节完全一致（确定性），并复用缓冲容量。
         let cap = bytes.capacity();
@@ -662,6 +989,47 @@ mod tests {
         assert_eq!(count3, count);
         assert!(bytes.capacity() >= cap);
         assert_eq!(bytes.len(), count as usize * INSTANCE_STRIDE);
+    }
+
+    #[test]
+    fn unit_models_are_distinct_and_complete() {
+        let kinds = [
+            UnitKind::Swordsman,
+            UnitKind::Archer,
+            UnitKind::Cavalry,
+            UnitKind::Cannon,
+        ];
+        let mut signatures = Vec::new();
+        for kind in kinds {
+            let parts = unit_parts(kind);
+            assert!(parts.len() >= 7, "{kind:?} 模型部件过少");
+            for part in parts {
+                assert!(part.size.x > 0.0 && part.size.y > 0.0 && part.size.z > 0.0);
+                // 模型整体应位于合理尺寸范围（脚底原点向上）。
+                assert!(part.offset.y + part.size.y * 0.5 <= 2.2);
+            }
+            let height = parts
+                .iter()
+                .map(|p| p.offset.y + p.size.y * 0.5)
+                .fold(0.0f32, f32::max);
+            let length = parts
+                .iter()
+                .map(|p| p.offset.z.abs() + p.size.z * 0.5)
+                .fold(0.0f32, f32::max);
+            signatures.push((parts.len(), (height * 10.0) as i32, (length * 10.0) as i32));
+        }
+        signatures.sort_unstable();
+        signatures.dedup();
+        assert_eq!(signatures.len(), 4, "各兵种模型轮廓应互不相同: {signatures:?}");
+        // 部件配色解析对两个阵营均有效且不产生非法值。
+        for team in 0..2 {
+            for kind in kinds {
+                for part in unit_parts(kind) {
+                    let c = part_color_linear(team, part.color);
+                    assert!(c.iter().all(|v| v.is_finite() && *v >= 0.0));
+                }
+            }
+        }
     }
 
     #[test]

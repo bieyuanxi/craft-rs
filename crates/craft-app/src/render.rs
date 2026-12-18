@@ -17,8 +17,9 @@ use crate::game::{GameState, WORLD_HEIGHT};
 #[derive(Resource)]
 pub struct VisualAssets {
     pub voxel_material: Handle<StandardMaterial>,
-    pub unit_meshes: [Handle<Mesh>; 4],
-    pub unit_materials: [Handle<StandardMaterial>; 2],
+    /// CPU 回退路径的单位网格：`[阵营][兵种]`，顶点色已烘焙阵营配色。
+    pub unit_meshes: [[Handle<Mesh>; 4]; 2],
+    pub unit_material: Handle<StandardMaterial>,
     pub projectile_meshes: [Handle<Mesh>; 4],
     pub projectile_materials: [Handle<StandardMaterial>; 4],
 }
@@ -57,24 +58,22 @@ pub fn setup_visuals(
         ..default()
     });
 
+    let kinds = [
+        UnitKind::Swordsman,
+        UnitKind::Archer,
+        UnitKind::Cavalry,
+        UnitKind::Cannon,
+    ];
     let unit_meshes = [
-        meshes.add(Cuboid::new(0.55, 1.25, 0.45)),
-        meshes.add(Cuboid::new(0.45, 1.15, 0.40)),
-        meshes.add(Cuboid::new(0.85, 1.55, 1.25)),
-        meshes.add(Cuboid::new(0.75, 0.85, 1.35)),
+        kinds.map(|kind| meshes.add(build_unit_mesh(0, kind))),
+        kinds.map(|kind| meshes.add(build_unit_mesh(1, kind))),
     ];
-    let unit_materials = [
-        materials.add(StandardMaterial {
-            base_color: Color::srgb(0.20, 0.42, 0.92),
-            perceptual_roughness: 0.82,
-            ..default()
-        }),
-        materials.add(StandardMaterial {
-            base_color: Color::srgb(0.90, 0.22, 0.18),
-            perceptual_roughness: 0.82,
-            ..default()
-        }),
-    ];
+    let unit_material = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.82,
+        metallic: 0.0,
+        ..default()
+    });
 
     let projectile_meshes = [
         meshes.add(Cuboid::new(0.08, 0.08, 0.9)),
@@ -99,13 +98,63 @@ pub fn setup_visuals(
     commands.insert_resource(VisualAssets {
         voxel_material,
         unit_meshes,
-        unit_materials,
+        unit_material,
         projectile_meshes,
         projectile_materials,
     });
     commands.insert_resource(VoxelRenderState::default());
     commands.insert_resource(UnitRenderState::default());
     commands.insert_resource(ProjectileRenderState::default());
+}
+
+/// 单位立方体六个面（外法线 + 逆时针 4 顶点，单位立方体 [-0.5, 0.5]^3）。
+const BOX_FACES: [([f32; 3], [[f32; 3]; 4]); 6] = [
+    ([0.0, 0.0, 1.0], [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]]),
+    ([0.0, 0.0, -1.0], [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]]),
+    ([1.0, 0.0, 0.0], [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]]),
+    ([-1.0, 0.0, 0.0], [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]]),
+    ([0.0, 1.0, 0.0], [[-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5]]),
+    ([0.0, -1.0, 0.0], [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5]]),
+];
+
+/// 由模型部件合并生成 CPU 回退路径的带顶点色单位网格（与 GPU 实例化同源）。
+fn build_unit_mesh(team: usize, kind: UnitKind) -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    for part in crate::instanced::unit_parts(kind) {
+        let rot = crate::instanced::part_rotation(part.rot);
+        let color = crate::instanced::part_color_linear(team, part.color);
+        let part_base = positions.len() as u32;
+        for (face_index, (normal, corners)) in BOX_FACES.iter().enumerate() {
+            let face_base = part_base + face_index as u32 * 4;
+            let n = rot * Vec3::from_array(*normal);
+            for corner in *corners {
+                let local = Vec3::from_array(corner) * part.size;
+                let p = part.offset + rot * local;
+                positions.push(p.to_array());
+                normals.push(n.to_array());
+                colors.push([color[0], color[1], color[2], 1.0]);
+            }
+            indices.extend_from_slice(&[
+                face_base,
+                face_base + 1,
+                face_base + 2,
+                face_base,
+                face_base + 2,
+                face_base + 3,
+            ]);
+        }
+    }
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    .with_inserted_indices(Indices::U32(indices))
 }
 
 fn build_mesh(data: MeshData) -> Mesh {
@@ -169,26 +218,7 @@ pub(crate) fn kind_index(kind: UnitKind) -> usize {
     }
 }
 
-pub(crate) fn kind_half_height(kind: UnitKind) -> f32 {
-    match kind {
-        UnitKind::Swordsman => 0.625,
-        UnitKind::Archer => 0.575,
-        UnitKind::Cavalry => 0.775,
-        UnitKind::Cannon => 0.425,
-    }
-}
-
-/// 单位/投射物实例尺寸（宽、高、深），与逐实体网格尺寸一致。
-pub(crate) fn unit_shape(index: usize) -> Vec3 {
-    match index {
-        0 => Vec3::new(0.55, 1.25, 0.45),
-        1 => Vec3::new(0.45, 1.15, 0.40),
-        2 => Vec3::new(0.85, 1.55, 1.25),
-        _ => Vec3::new(0.75, 0.85, 1.35),
-    }
-}
-
-/// 阵营 sRGB 基础配色（与 `unit_materials` 保持一致，GPU 实例化路径做线性转换）。
+/// 阵营 sRGB 基础配色（GPU 实例化与 CPU 顶点色网格共用，按线性空间参与光照）。
 pub(crate) fn team_linear_color(team: usize) -> [f32; 3] {
     match team {
         0 => [0.20, 0.42, 0.92],
@@ -218,10 +248,8 @@ pub fn sync_units(
         return;
     }
     if state.generation != game.generation {
-        for slot in state.by_id.drain(..) {
-            if let Some(entity) = slot {
-                commands.entity(entity).despawn();
-            }
+        for entity in state.by_id.drain(..).flatten() {
+            commands.entity(entity).despawn();
         }
         state.generation = game.generation;
     }
@@ -239,24 +267,21 @@ pub fn sync_units(
         if active {
             let s = &snaps[ptr];
             ptr += 1;
-            let half_h = kind_half_height(s.kind);
             let bob = if s.state == UnitState::Moving {
                 (elapsed * 9.0 + s.id.0 as f32 * 0.37).sin() * 0.06
             } else {
                 0.0
             };
-            let transform = Transform::from_translation(
-                s.pos + Vec3::new(0.0, half_h + bob, 0.0),
-            )
-            .with_rotation(Quat::from_rotation_y(s.yaw));
+            // 模型以脚底为局部原点（与 GPU 实例化部件坐标一致）。
+            let transform = Transform::from_translation(s.pos + Vec3::new(0.0, bob, 0.0))
+                .with_rotation(Quat::from_rotation_y(s.yaw));
 
             if let Some(entity) = state.by_id[i] {
                 commands.entity(entity).insert(transform);
             } else {
-                let mat = assets.unit_materials
-                    [(s.team.0 as usize).min(assets.unit_materials.len() - 1)]
-                .clone();
-                let mesh = assets.unit_meshes[kind_index(s.kind)].clone();
+                let mat = assets.unit_material.clone();
+                let team = (s.team.0 as usize).min(assets.unit_meshes.len() - 1);
+                let mesh = assets.unit_meshes[team][kind_index(s.kind)].clone();
                 let entity = commands
                     .spawn((
                         Mesh3d(mesh),

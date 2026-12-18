@@ -1381,13 +1381,11 @@ impl SimWorld {
                 errors.push(format!("单位 {idx} 状态非有限值: pos={:?} yaw={}", u.pos, u.yaw));
             }
         }
-        if alive_units != self.alive_unit_count {
-            if errors.len() < MAX_ERRORS {
-                errors.push(format!(
-                    "alive_unit_count 不一致: 字段 {} vs 实际 {}",
-                    self.alive_unit_count, alive_units
-                ));
-            }
+        if alive_units != self.alive_unit_count && errors.len() < MAX_ERRORS {
+            errors.push(format!(
+                "alive_unit_count 不一致: 字段 {} vs 实际 {}",
+                self.alive_unit_count, alive_units
+            ));
         }
         for (&team, stats) in &self.teams {
             let actual = team_alive.get(&team).copied().unwrap_or(0);
