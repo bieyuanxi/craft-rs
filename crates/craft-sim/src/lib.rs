@@ -7,10 +7,18 @@
 //! - 移动由 `craft-nav::{NavGrid, FlowField}` 引导，单位之间使用质量加权分离。
 //! - 地形交互通过 `craft_core::TerrainQuery`（地表高度、体素射线），不直接依赖体素 crate。
 
-pub use craft_core::{SquadId, TeamId, UnitId};
+mod ballistic;
+mod formation;
+
+use std::collections::BTreeMap;
+
 use craft_core::{Rng, TerrainQuery, Vec2, Vec3};
+pub use craft_core::{SquadId, TeamId, UnitId};
 use craft_nav::{FlowField, NavGrid};
 use craft_spatial::SpatialHash;
+
+use ballistic::{apply_spread, solve_launch_velocity};
+use formation::formation_offsets;
 
 /// 单位原型。M1 提供四类。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +52,7 @@ pub struct UnitStats {
     /// 弹丸重力系数（1.0 为正常重力）。
     pub projectile_gravity: f32,
     /// 发射散布角（弧度，全角或半角由实现约定并测试）。
+    /// 本实现约定为半角：水平瞄准方向偏航在 `[-spread, +spread]` 内均匀扰动。
     pub spread: f32,
     /// 溅射半径（m），0 表示单体伤害。
     pub splash_radius: f32,
@@ -53,7 +62,60 @@ pub struct UnitStats {
 
 impl UnitKind {
     pub fn default_stats(self) -> UnitStats {
-        todo!("implement UnitKind::default_stats")
+        match self {
+            UnitKind::Swordsman => UnitStats {
+                max_hp: 100.0,
+                speed: 3.2,
+                radius: 0.35,
+                attack_range: 1.6,
+                attack_damage: 14.0,
+                attack_interval: 0.9,
+                projectile_speed: 0.0,
+                projectile_gravity: 0.0,
+                spread: 0.0,
+                splash_radius: 0.0,
+                vision_range: 18.0,
+            },
+            UnitKind::Archer => UnitStats {
+                max_hp: 60.0,
+                speed: 2.8,
+                radius: 0.35,
+                attack_range: 28.0,
+                attack_damage: 12.0,
+                attack_interval: 2.2,
+                projectile_speed: 22.0,
+                projectile_gravity: 1.0,
+                spread: 0.03,
+                splash_radius: 0.0,
+                vision_range: 42.0,
+            },
+            UnitKind::Cavalry => UnitStats {
+                max_hp: 140.0,
+                speed: 6.0,
+                radius: 0.55,
+                attack_range: 1.9,
+                attack_damage: 20.0,
+                attack_interval: 0.8,
+                projectile_speed: 0.0,
+                projectile_gravity: 0.0,
+                spread: 0.0,
+                splash_radius: 0.0,
+                vision_range: 26.0,
+            },
+            UnitKind::Cannon => UnitStats {
+                max_hp: 80.0,
+                speed: 1.5,
+                radius: 0.6,
+                attack_range: 55.0,
+                attack_damage: 60.0,
+                attack_interval: 5.0,
+                projectile_speed: 35.0,
+                projectile_gravity: 1.0,
+                spread: 0.02,
+                splash_radius: 5.0,
+                vision_range: 60.0,
+            },
+        }
     }
 
     pub fn display_name(self) -> &'static str {
@@ -103,15 +165,25 @@ pub enum UnitState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {
     /// 保持阵型移动到目标点（默认忽略途中敌人，但被攻击时按姿态反应）。
-    Move { target: Vec2 },
+    Move {
+        target: Vec2,
+    },
     /// 攻击移动：行军中遇敌则停下交战，击溃后继续向目标推进。
-    AttackMove { target: Vec2 },
+    AttackMove {
+        target: Vec2,
+    },
     /// 集中攻击指定单位；目标死亡后回到自动索敌。
-    AttackTarget { target: UnitId },
+    AttackTarget {
+        target: UnitId,
+    },
     /// 冲锋：忽略阵型向目标区域/最近敌人高速突击。
-    Charge { target: Vec2 },
+    Charge {
+        target: Vec2,
+    },
     /// 撤退：向目标点撤离，不主动接战。
-    Retreat { target: Vec2 },
+    Retreat {
+        target: Vec2,
+    },
     /// 原地坚守，不移动。
     Hold,
     /// 停止当前动作并清空指令。
@@ -190,108 +262,1499 @@ impl Default for SimConfig {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 内部常量
+// ---------------------------------------------------------------------------
+
+/// 眼位/弹丸发射高度（相对脚底，m）。
+const EYE_HEIGHT: f32 = 1.2;
+/// 单位受弹高度（脚底以上，m）。
+const UNIT_HIT_HEIGHT: f32 = 2.0;
+/// 朝向平滑转速（rad/s）。
+const TURN_RATE: f32 = 10.0;
+/// 默认确定性种子。
+const DEFAULT_SEED: u64 = 0x00C0_FFEE_5EED_1234;
+/// 空间哈希单元格尺寸。
+const HASH_CELL_SIZE: f32 = 4.0;
+/// 流场缓存上限（超出时整体清空，保持确定性）。
+const MAX_FLOW_CACHE: usize = 256;
+/// 分离冲量系数（避免过冲/抖动）。
+const SEPARATION_FACTOR: f32 = 0.5;
+/// 每 tick 分离位移上限对应的速度（m/s，即 `SEP_MAX_SPEED * dt`）。
+const SEP_MAX_SPEED: f32 = 4.0;
+/// 冲锋速度倍率。
+const CHARGE_SPEED_MULT: f32 = 1.4;
+/// 移动到达判定 epsilon。
+const ARRIVE_EPS: f32 = 1e-3;
+/// 距离目标点该范围内直接朝阵型槽位/终点收敛，不再采样流场。
+const DIRECT_NEAR: f32 = 2.0;
+/// 自动索敌刷新间隔（tick，按单位 id 错峰；结果仍确定）。
+const ACQUIRE_STRIDE: u64 = 4;
+/// 弹丸单子步最大位移（m）。
+const MAX_SUBSTEP_DIST: f32 = 0.5;
+/// 弹丸单 tick 最大子步数。
+const MAX_SUBSTEPS: usize = 32;
+/// 弹丸命中查询包围盒扩展量（覆盖最大单位半径）。
+const HIT_QUERY_MARGIN: f32 = 1.0;
+/// 地形视线起点/终点容差。
+const LOS_TOLERANCE: f32 = 1e-3;
+/// 视线命中点距目标小于该值视为到达目标而非遮挡。
+const LOS_TARGET_EPS: f32 = 0.05;
+
+// ---------------------------------------------------------------------------
+// 内部数据
+// ---------------------------------------------------------------------------
+
+struct Unit {
+    team: TeamId,
+    kind: UnitKind,
+    stats: UnitStats,
+    /// 脚底中心坐标；y 为地表高度。
+    pos: Vec3,
+    yaw: f32,
+    hp: f32,
+    state: UnitState,
+    alive: bool,
+    squad: Option<SquadId>,
+    /// 相对小队锚点/阵型中心的站位偏移。
+    slot_offset: Vec2,
+    /// 独立单位（不属于小队）的当前指令；小队单位使用 Squad.order。
+    order: Option<Order>,
+    /// 独立单位的姿态；小队单位使用 Squad.stance。
+    stance: Stance,
+    target: Option<UnitId>,
+    /// 攻击冷却剩余秒数。
+    attack_cooldown: f32,
+}
+
+struct Squad {
+    team: TeamId,
+    members: Vec<UnitId>,
+    order: Option<Order>,
+    formation: Formation,
+    stance: Stance,
+    /// 当前阵型站位最大半径（用于判定进入目标区域后收敛槽位）。
+    formation_radius: f32,
+    /// 成员碰撞半径（用于变阵重算间距）。
+    radius: f32,
+}
+
+struct Projectile {
+    kind: ProjectileKind,
+    team: TeamId,
+    pos: Vec3,
+    velocity: Vec3,
+    gravity_multiplier: f32,
+    damage: f32,
+    splash_radius: f32,
+    age: f32,
+    alive: bool,
+}
+
+/// 一次弹丸命中的结算参数。
+#[derive(Copy, Clone)]
+struct ImpactSpec {
+    pos: Vec3,
+    kind: ProjectileKind,
+    team: TeamId,
+    damage: f32,
+    splash_radius: f32,
+}
+
 /// 权威模拟世界。
 pub struct SimWorld {
-    _placeholder: (),
+    nav_grid: NavGrid,
+    config: SimConfig,
+    units: Vec<Unit>,
+    squads: Vec<Squad>,
+    teams: BTreeMap<TeamId, TeamStats>,
+    projectiles: Vec<Projectile>,
+    events: Vec<SimEvent>,
+    /// 按目标单元缓存流场；set_nav_grid 时清空。
+    flow_cache: BTreeMap<(i32, i32), FlowField>,
+    spatial: SpatialHash,
+    rng: Rng,
+    alive_unit_count: usize,
+    tick_index: u64,
+    /// 复用缓冲：分离位移。
+    sep_displacements: Vec<Vec2>,
+    /// 复用缓冲：空间查询结果。
+    scratch_ids: Vec<u32>,
 }
 
 impl SimWorld {
-    pub fn new(_nav_grid: NavGrid, _config: SimConfig) -> Self {
-        todo!("implement SimWorld::new")
+    pub fn new(nav_grid: NavGrid, config: SimConfig) -> Self {
+        Self::with_seed(nav_grid, config, DEFAULT_SEED)
+    }
+
+    /// 以指定随机种子构造世界（内部仅用于弹丸散布等模拟随机）。
+    pub fn with_seed(nav_grid: NavGrid, config: SimConfig, seed: u64) -> Self {
+        Self {
+            nav_grid,
+            config,
+            units: Vec::new(),
+            squads: Vec::new(),
+            teams: BTreeMap::new(),
+            projectiles: Vec::new(),
+            events: Vec::new(),
+            flow_cache: BTreeMap::new(),
+            spatial: SpatialHash::new(HASH_CELL_SIZE),
+            rng: Rng::from_seed(seed),
+            alive_unit_count: 0,
+            tick_index: 0,
+            sep_displacements: Vec::new(),
+            scratch_ids: Vec::new(),
+        }
     }
 
     pub fn config(&self) -> &SimConfig {
-        todo!("implement SimWorld::config")
+        &self.config
     }
 
     pub fn nav_grid(&self) -> &NavGrid {
-        todo!("implement SimWorld::nav_grid")
+        &self.nav_grid
     }
 
     /// 替换导航网格（体素地形变化后由应用层重建传入）；各小队流场缓存需失效。
-    pub fn set_nav_grid(&mut self, _grid: NavGrid) {
-        todo!("implement SimWorld::set_nav_grid")
+    pub fn set_nav_grid(&mut self, grid: NavGrid) {
+        self.nav_grid = grid;
+        self.flow_cache.clear();
+        self.spatial.clear();
+        let grid = &self.nav_grid;
+        for unit in self.units.iter_mut() {
+            if unit.alive {
+                let p = Vec2::new(unit.pos.x, unit.pos.z);
+                unit.pos.y = grid.surface_height_at_world(p).unwrap_or(0.0);
+            }
+        }
     }
 
     /// 推进一个固定模拟步；`dt = 1 / config.tick_hz`。
-    pub fn tick(&mut self, _terrain: &dyn TerrainQuery) {
-        todo!("implement SimWorld::tick")
+    pub fn tick(&mut self, terrain: &dyn TerrainQuery) {
+        let hz = self.config.tick_hz.max(1);
+        let dt = 1.0 / hz as f32;
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let tick_index = self.tick_index;
+        self.tick_index = self.tick_index.wrapping_add(1);
+
+        let mut scratch = std::mem::take(&mut self.scratch_ids);
+
+        // 1. 校正小队集火目标（无效/死亡/友军目标回到自动索敌）。
+        self.validate_targets();
+
+        // 2. 以当前存活单位位置重建空间哈希（供 AI 索敌）。
+        self.rebuild_spatial();
+
+        // 3. AI 决策与移动。
+        self.update_ai_and_movement(terrain, dt, tick_index, &mut scratch);
+
+        // 4. 移动后重建空间哈希，计算并应用质量加权分离。
+        self.rebuild_spatial();
+        self.apply_separation(dt, &mut scratch);
+
+        // 5. 分离后重建空间哈希，结算近战/远程攻击（生成弹丸）。
+        self.rebuild_spatial();
+        self.update_combat(terrain, dt);
+
+        // 6. 弹丸积分、碰撞与伤害结算。
+        self.update_projectiles(terrain, dt, &mut scratch);
+
+        self.scratch_ids = scratch;
     }
 
     /// 在地面生成单个单位；`pos` 为世界 XZ。
-    pub fn spawn_unit(&mut self, _kind: UnitKind, _team: TeamId, _pos: Vec2) -> UnitId {
-        todo!("implement SimWorld::spawn_unit")
+    pub fn spawn_unit(&mut self, kind: UnitKind, team: TeamId, pos: Vec2) -> UnitId {
+        self.spawn_unit_internal(kind, team, pos, None, Vec2::ZERO)
     }
 
     /// 按阵型生成一支小队；返回 SquadId。单位初始朝向 +Z。
     pub fn spawn_squad(
         &mut self,
-        _kind: UnitKind,
-        _team: TeamId,
-        _center: Vec2,
-        _count: usize,
-        _formation: Formation,
+        kind: UnitKind,
+        team: TeamId,
+        center: Vec2,
+        count: usize,
+        formation: Formation,
     ) -> SquadId {
-        todo!("implement SimWorld::spawn_squad")
+        let stats = kind.default_stats();
+        let spacing = stats.radius * 2.0 + 0.4;
+        let (offsets, formation_radius) = formation_offsets(formation, count, spacing);
+        let center = if center.is_finite() {
+            center
+        } else {
+            Vec2::ZERO
+        };
+        let squad_id = SquadId(self.squads.len() as u32);
+        self.squads.push(Squad {
+            team,
+            members: Vec::with_capacity(count),
+            order: None,
+            formation,
+            stance: Stance::Aggressive,
+            formation_radius,
+            radius: stats.radius,
+        });
+        for offset in offsets {
+            let pos = center + offset;
+            let id = self.spawn_unit_internal(kind, team, pos, Some(squad_id), offset);
+            self.squads[squad_id.0 as usize].members.push(id);
+        }
+        squad_id
     }
 
     /// 对一组单位下达指令（按小队聚合应用）。
-    pub fn issue_order(&mut self, _units: &[UnitId], _order: Order) {
-        todo!("implement SimWorld::issue_order")
+    pub fn issue_order(&mut self, units: &[UnitId], order: Order) {
+        let mut squad_ids: Vec<SquadId> = Vec::new();
+        let mut solo_ids: Vec<UnitId> = Vec::new();
+        for &uid in units {
+            let Some(unit) = self.units.get(uid.0 as usize) else {
+                continue;
+            };
+            if !unit.alive {
+                continue;
+            }
+            if let Some(sid) = unit.squad {
+                squad_ids.push(sid);
+            } else {
+                solo_ids.push(uid);
+            }
+        }
+        squad_ids.sort_unstable();
+        squad_ids.dedup();
+        solo_ids.sort_unstable();
+        solo_ids.dedup();
+        for sid in squad_ids {
+            self.apply_squad_order(sid, &order);
+        }
+        for uid in solo_ids {
+            self.apply_solo_order(uid, &order);
+        }
     }
 
     /// 直接对整支小队下达指令。
-    pub fn issue_squad_order(&mut self, _squad: SquadId, _order: Order) {
-        todo!("implement SimWorld::issue_squad_order")
+    pub fn issue_squad_order(&mut self, squad: SquadId, order: Order) {
+        self.apply_squad_order(squad, &order);
     }
 
-    pub fn squad_of(&self, _unit: UnitId) -> Option<SquadId> {
-        todo!("implement SimWorld::squad_of")
+    pub fn squad_of(&self, unit: UnitId) -> Option<SquadId> {
+        let u = self.units.get(unit.0 as usize)?;
+        if !u.alive {
+            return None;
+        }
+        u.squad
     }
 
     /// 返回该小队当前存活成员（按 UnitId 升序）。
-    pub fn squad_members(&self, _squad: SquadId) -> Vec<UnitId> {
-        todo!("implement SimWorld::squad_members")
+    pub fn squad_members(&self, squad: SquadId) -> Vec<UnitId> {
+        let Some(sq) = self.squads.get(squad.0 as usize) else {
+            return Vec::new();
+        };
+        sq.members
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.units
+                    .get(id.0 as usize)
+                    .map(|u| u.alive)
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 
     pub fn squad_count(&self) -> usize {
-        todo!("implement SimWorld::squad_count")
+        self.squads.len()
     }
 
+    /// 当前存活单位数（死亡槽位保持稳定但不计入）。
     pub fn unit_count(&self) -> usize {
-        todo!("implement SimWorld::unit_count")
+        self.alive_unit_count
     }
 
     /// 单位当前世界坐标（存活）；无效/已死亡返回 None。
-    pub fn unit_position(&self, _id: UnitId) -> Option<Vec3> {
-        todo!("implement SimWorld::unit_position")
+    pub fn unit_position(&self, id: UnitId) -> Option<Vec3> {
+        let u = self.units.get(id.0 as usize)?;
+        if !u.alive {
+            return None;
+        }
+        Some(u.pos)
     }
 
-    pub fn team_stats(&self, _team: TeamId) -> TeamStats {
-        todo!("implement SimWorld::team_stats")
+    pub fn team_stats(&self, team: TeamId) -> TeamStats {
+        self.teams.get(&team).copied().unwrap_or_default()
     }
 
     /// 已知所有阵营的统计（按 TeamId 升序）。
     pub fn all_team_stats(&self) -> Vec<(TeamId, TeamStats)> {
-        todo!("implement SimWorld::all_team_stats")
+        self.teams
+            .iter()
+            .map(|(team, stats)| (*team, *stats))
+            .collect()
     }
 
     /// 覆盖写入所有存活单位快照（`out` 先 clear，按 UnitId 升序）。
-    pub fn units_snapshot(&self, _out: &mut Vec<UnitSnapshot>) {
-        todo!("implement SimWorld::units_snapshot")
+    pub fn units_snapshot(&self, out: &mut Vec<UnitSnapshot>) {
+        out.clear();
+        out.reserve(self.alive_unit_count);
+        for (idx, u) in self.units.iter().enumerate() {
+            if !u.alive {
+                continue;
+            }
+            let hp_ratio = if u.stats.max_hp > 0.0 && u.stats.max_hp.is_finite() {
+                (u.hp / u.stats.max_hp).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            out.push(UnitSnapshot {
+                id: UnitId(idx as u32),
+                team: u.team,
+                kind: u.kind,
+                pos: u.pos,
+                yaw: u.yaw,
+                hp_ratio,
+                state: u.state,
+            });
+        }
     }
 
     /// 覆盖写入所有活跃投射物快照。
-    pub fn projectiles_snapshot(&self, _out: &mut Vec<ProjectileSnapshot>) {
-        todo!("implement SimWorld::projectiles_snapshot")
+    pub fn projectiles_snapshot(&self, out: &mut Vec<ProjectileSnapshot>) {
+        out.clear();
+        for p in &self.projectiles {
+            if !p.alive {
+                continue;
+            }
+            out.push(ProjectileSnapshot {
+                kind: p.kind,
+                team: p.team,
+                pos: p.pos,
+                velocity: p.velocity,
+            });
+        }
     }
 
     /// 取出自上次调用以来的事件并清空（`out` 先 clear）。
-    pub fn drain_events(&mut self, _out: &mut Vec<SimEvent>) {
-        todo!("implement SimWorld::drain_events")
+    pub fn drain_events(&mut self, out: &mut Vec<SimEvent>) {
+        out.clear();
+        out.append(&mut self.events);
     }
 
+    /// 当前活跃投射物数量。
     pub fn projectile_count(&self) -> usize {
-        todo!("implement SimWorld::projectile_count")
+        self.projectiles.iter().filter(|p| p.alive).count()
     }
+
+    // -----------------------------------------------------------------------
+    // 生成与指令内部实现
+    // -----------------------------------------------------------------------
+
+    fn spawn_unit_internal(
+        &mut self,
+        kind: UnitKind,
+        team: TeamId,
+        pos: Vec2,
+        squad: Option<SquadId>,
+        slot_offset: Vec2,
+    ) -> UnitId {
+        let stats = kind.default_stats();
+        let pos = if pos.is_finite() { pos } else { Vec2::ZERO };
+        let y = self.nav_grid.surface_height_at_world(pos).unwrap_or(0.0);
+        let id = UnitId(self.units.len() as u32);
+        self.units.push(Unit {
+            team,
+            kind,
+            stats,
+            pos: Vec3::new(pos.x, y, pos.y),
+            yaw: 0.0,
+            hp: stats.max_hp,
+            state: UnitState::Idle,
+            alive: true,
+            squad,
+            slot_offset,
+            order: None,
+            stance: Stance::Aggressive,
+            target: None,
+            attack_cooldown: 0.0,
+        });
+        self.alive_unit_count += 1;
+        let entry = self.teams.entry(team).or_default();
+        entry.initial += 1;
+        entry.alive += 1;
+        id
+    }
+
+    fn apply_squad_order(&mut self, squad: SquadId, order: &Order) {
+        let Some(idx) = self.squads.get(squad.0 as usize).map(|_| squad.0 as usize) else {
+            return;
+        };
+        match order {
+            Order::SetStance(stance) => {
+                self.squads[idx].stance = *stance;
+            }
+            Order::SetFormation(formation) => {
+                self.squads[idx].formation = *formation;
+                let radius = self.squads[idx].radius;
+                let spacing = radius * 2.0 + 0.4;
+                let alive_members: Vec<UnitId> = self.squads[idx]
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.units
+                            .get(id.0 as usize)
+                            .map(|u| u.alive)
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                let (offsets, formation_radius) =
+                    formation_offsets(*formation, alive_members.len(), spacing);
+                for (uid, offset) in alive_members.into_iter().zip(offsets) {
+                    if let Some(u) = self.units.get_mut(uid.0 as usize) {
+                        u.slot_offset = offset;
+                    }
+                }
+                self.squads[idx].formation_radius = formation_radius;
+            }
+            Order::Stop => {
+                self.squads[idx].order = None;
+                let members = self.squads[idx].members.clone();
+                for uid in members {
+                    if let Some(u) = self.units.get_mut(uid.0 as usize)
+                        && u.alive
+                    {
+                        u.target = None;
+                        u.state = UnitState::Idle;
+                    }
+                }
+            }
+            Order::Hold => {
+                self.squads[idx].order = Some(Order::Hold);
+                let members = self.squads[idx].members.clone();
+                for uid in members {
+                    if let Some(u) = self.units.get_mut(uid.0 as usize)
+                        && u.alive
+                    {
+                        u.target = None;
+                        u.state = UnitState::Idle;
+                    }
+                }
+            }
+            other => {
+                self.squads[idx].order = Some(other.clone());
+                let members = self.squads[idx].members.clone();
+                for uid in members {
+                    if let Some(u) = self.units.get_mut(uid.0 as usize) {
+                        u.target = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_solo_order(&mut self, uid: UnitId, order: &Order) {
+        let Some(unit) = self.units.get_mut(uid.0 as usize) else {
+            return;
+        };
+        if !unit.alive {
+            return;
+        }
+        match order {
+            Order::SetStance(stance) => unit.stance = *stance,
+            Order::SetFormation(_) => {}
+            Order::Stop => {
+                unit.order = None;
+                unit.target = None;
+                unit.state = UnitState::Idle;
+            }
+            Order::Hold => {
+                unit.order = Some(Order::Hold);
+                unit.target = None;
+                unit.state = UnitState::Idle;
+            }
+            other => {
+                unit.order = Some(other.clone());
+                unit.target = None;
+            }
+        }
+    }
+
+    fn validate_targets(&mut self) {
+        for idx in 0..self.squads.len() {
+            let invalid = match &self.squads[idx].order {
+                Some(Order::AttackTarget { target }) => {
+                    !is_valid_enemy_target(&self.units, self.squads[idx].team, *target)
+                }
+                _ => false,
+            };
+            if invalid {
+                self.squads[idx].order = None;
+            }
+        }
+        for idx in 0..self.units.len() {
+            if !self.units[idx].alive {
+                continue;
+            }
+            let team = self.units[idx].team;
+            let invalid = match &self.units[idx].order {
+                Some(Order::AttackTarget { target }) => {
+                    !is_valid_enemy_target(&self.units, team, *target)
+                }
+                _ => false,
+            };
+            if invalid {
+                self.units[idx].order = None;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 空间哈希、流场与地形约束移动
+    // -----------------------------------------------------------------------
+
+    fn rebuild_spatial(&mut self) {
+        self.spatial.clear();
+        for idx in 0..self.units.len() {
+            if !self.units[idx].alive {
+                continue;
+            }
+            let p = self.units[idx].pos;
+            self.spatial.insert(idx as u32, Vec2::new(p.x, p.z));
+        }
+    }
+
+    fn flow_dir_for(&mut self, target: Vec2, sample: Vec2) -> Vec2 {
+        if !target.is_finite() || !sample.is_finite() {
+            return Vec2::ZERO;
+        }
+        let Some(cell) = self.nav_grid.world_to_cell(target) else {
+            return Vec2::ZERO;
+        };
+        if !self.flow_cache.contains_key(&cell) {
+            if self.flow_cache.len() >= MAX_FLOW_CACHE {
+                self.flow_cache.clear();
+            }
+            let field = FlowField::compute(&self.nav_grid, cell);
+            self.flow_cache.insert(cell, field);
+        }
+        match self.flow_cache.get(&cell) {
+            Some(field) if field.is_reachable() => field.sample_world(sample),
+            _ => Vec2::ZERO,
+        }
+    }
+
+    /// 地形合法移动：目标位置必须在可通行单元，且与当前单元可 `can_step`；
+    /// 否则尝试仅 X / 仅 Z 滑动，仍不行则原地不动。
+    fn try_move_xz(&self, cur: Vec2, desired: Vec2) -> Vec2 {
+        if !cur.is_finite() || !desired.is_finite() {
+            return cur;
+        }
+        let Some(cur_cell) = self.nav_grid.world_to_cell(cur) else {
+            return cur;
+        };
+        if !self.nav_grid.is_walkable(cur_cell.0, cur_cell.1) {
+            return cur;
+        }
+        let legal = |cand: Vec2| -> bool {
+            match self.nav_grid.world_to_cell(cand) {
+                Some(cell) if cell == cur_cell => true,
+                Some(cell) => {
+                    self.nav_grid.is_walkable(cell.0, cell.1)
+                        && self.nav_grid.can_step(cur_cell, cell)
+                }
+                None => false,
+            }
+        };
+        if legal(desired) {
+            return desired;
+        }
+        let slide_x = Vec2::new(desired.x, cur.y);
+        if (slide_x.x - cur.x).abs() > 1e-6 && legal(slide_x) {
+            return slide_x;
+        }
+        let slide_z = Vec2::new(cur.x, desired.y);
+        if (slide_z.y - cur.y).abs() > 1e-6 && legal(slide_z) {
+            return slide_z;
+        }
+        cur
+    }
+
+    /// 朝 `dest` 移动一个 tick；`flow_target` 存在时远距离沿共享流场方向前进，
+    /// 接近目标区域（距离 `flow_target <= direct_radius` 或接近终点）后直接收敛。
+    /// 返回是否实际移动。
+    fn steer_unit(
+        &mut self,
+        idx: usize,
+        dest: Vec2,
+        flow_target: Option<Vec2>,
+        direct_radius: f32,
+        speed: f32,
+        dt: f32,
+    ) -> bool {
+        let (alive, cur, yaw) = {
+            let u = &self.units[idx];
+            (u.alive, Vec2::new(u.pos.x, u.pos.z), u.yaw)
+        };
+        if !alive || !dest.is_finite() || !cur.is_finite() {
+            return false;
+        }
+        if !speed.is_finite() || speed <= 0.0 || !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        let delta = dest - cur;
+        let dist = delta.length();
+        if !dist.is_finite() || dist <= ARRIVE_EPS {
+            return false;
+        }
+        let mut dir = delta / dist;
+        if let Some(ft) = flow_target {
+            let near_target = {
+                let d_ft = (ft - cur).length();
+                d_ft <= direct_radius.max(0.5) || dist <= DIRECT_NEAR
+            };
+            if !near_target {
+                let flow_dir = self.flow_dir_for(ft, cur);
+                if flow_dir.length_squared() > 1e-8 {
+                    dir = flow_dir.normalize();
+                }
+            }
+        }
+        let step = (speed * dt).min(dist);
+        if !step.is_finite() || step <= 0.0 {
+            return false;
+        }
+        let desired = cur + dir * step;
+        let new_xz = self.try_move_xz(cur, desired);
+        let moved_vec = new_xz - cur;
+        let moved_len = moved_vec.length();
+        if !moved_len.is_finite() || moved_len <= 1e-6 {
+            return false;
+        }
+        let new_y = self.nav_grid.surface_height_at_world(new_xz).unwrap_or(0.0);
+        let target_yaw = moved_vec.x.atan2(moved_vec.y);
+        let new_yaw = smooth_yaw(yaw, target_yaw, TURN_RATE * dt);
+        let u = &mut self.units[idx];
+        u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
+        u.yaw = new_yaw;
+        true
+    }
+
+    fn unit_xz(&self, id: UnitId) -> Vec2 {
+        match self.units.get(id.0 as usize) {
+            Some(u) if u.alive => Vec2::new(u.pos.x, u.pos.z),
+            _ => Vec2::ZERO,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // AI / 指令行为与移动
+    // -----------------------------------------------------------------------
+
+    fn update_ai_and_movement(
+        &mut self,
+        _terrain: &dyn TerrainQuery,
+        dt: f32,
+        tick_index: u64,
+        scratch: &mut Vec<u32>,
+    ) {
+        let unit_total = self.units.len();
+        for idx in 0..unit_total {
+            if !self.units[idx].alive {
+                continue;
+            }
+            self.units[idx].attack_cooldown = (self.units[idx].attack_cooldown - dt).max(0.0);
+
+            let (order, stance, formation_radius, slot, team, stats, pos2, cur_target) = {
+                let u = &self.units[idx];
+                let (order, stance, formation_radius) = match u.squad {
+                    Some(sid) => match self.squads.get(sid.0 as usize) {
+                        Some(sq) => (sq.order.clone(), sq.stance, sq.formation_radius),
+                        None => (u.order.clone(), u.stance, 0.0),
+                    },
+                    None => (u.order.clone(), u.stance, 0.0),
+                };
+                (
+                    order,
+                    stance,
+                    formation_radius,
+                    u.slot_offset,
+                    u.team,
+                    u.stats,
+                    Vec2::new(u.pos.x, u.pos.z),
+                    u.target,
+                )
+            };
+            let refresh = tick_index
+                .wrapping_add(idx as u64)
+                .is_multiple_of(ACQUIRE_STRIDE);
+            let auto_radius = match stance {
+                Stance::HoldFire => 0.0,
+                Stance::Defensive => stats.attack_range.max(4.0).min(stats.vision_range),
+                Stance::Aggressive => stats.vision_range,
+            };
+            let mut new_target: Option<UnitId> = None;
+            let mut moved = false;
+
+            match &order {
+                Some(Order::Hold) => {
+                    if stance != Stance::HoldFire {
+                        new_target = self.acquire_auto(
+                            team,
+                            pos2,
+                            auto_radius,
+                            cur_target,
+                            refresh,
+                            scratch,
+                        );
+                    }
+                }
+                Some(Order::Move { target: dest }) => {
+                    if stance != Stance::HoldFire {
+                        new_target = self.acquire_auto(
+                            team,
+                            pos2,
+                            auto_radius,
+                            cur_target,
+                            refresh,
+                            scratch,
+                        );
+                    }
+                    let dest_slot = *dest + slot;
+                    moved = self.steer_unit(
+                        idx,
+                        dest_slot,
+                        Some(*dest),
+                        formation_radius,
+                        stats.speed,
+                        dt,
+                    );
+                }
+                Some(Order::AttackMove { target: dest }) => {
+                    if stance == Stance::HoldFire {
+                        let dest_slot = *dest + slot;
+                        moved = self.steer_unit(
+                            idx,
+                            dest_slot,
+                            Some(*dest),
+                            formation_radius,
+                            stats.speed,
+                            dt,
+                        );
+                    } else {
+                        new_target = self.acquire_auto(
+                            team,
+                            pos2,
+                            auto_radius,
+                            cur_target,
+                            refresh,
+                            scratch,
+                        );
+                        if let Some(enemy) = new_target {
+                            if stance == Stance::Aggressive {
+                                let epos = self.unit_xz(enemy);
+                                let dist = (epos - pos2).length();
+                                if dist > stats.attack_range {
+                                    moved = self.steer_unit(idx, epos, None, 0.0, stats.speed, dt);
+                                }
+                            }
+                        } else {
+                            let dest_slot = *dest + slot;
+                            moved = self.steer_unit(
+                                idx,
+                                dest_slot,
+                                Some(*dest),
+                                formation_radius,
+                                stats.speed,
+                                dt,
+                            );
+                        }
+                    }
+                }
+                Some(Order::AttackTarget { target: tid }) => {
+                    if is_valid_enemy_target(&self.units, team, *tid) {
+                        new_target = Some(*tid);
+                        let tpos = self.unit_xz(*tid);
+                        let dist = (tpos - pos2).length();
+                        if dist > stats.attack_range {
+                            moved = self.steer_unit(idx, tpos, None, 0.0, stats.speed, dt);
+                        }
+                    } else if stance != Stance::HoldFire {
+                        new_target = self.acquire_auto(
+                            team,
+                            pos2,
+                            auto_radius,
+                            cur_target,
+                            refresh,
+                            scratch,
+                        );
+                        if let Some(enemy) = new_target
+                            && stance == Stance::Aggressive
+                        {
+                            let epos = self.unit_xz(enemy);
+                            if (epos - pos2).length() > stats.attack_range {
+                                moved = self.steer_unit(idx, epos, None, 0.0, stats.speed, dt);
+                            }
+                        }
+                    }
+                }
+                Some(Order::Charge { target: dest }) => {
+                    let charge_speed = stats.speed * CHARGE_SPEED_MULT;
+                    if stance == Stance::HoldFire {
+                        if (*dest - pos2).length() > 0.5 {
+                            moved = self.steer_unit(idx, *dest, Some(*dest), 0.0, charge_speed, dt);
+                        }
+                    } else {
+                        new_target = self.acquire_auto(
+                            team,
+                            pos2,
+                            stats.vision_range,
+                            cur_target,
+                            refresh,
+                            scratch,
+                        );
+                        if let Some(enemy) = new_target {
+                            let epos = self.unit_xz(enemy);
+                            if (epos - pos2).length() > stats.attack_range {
+                                moved = self.steer_unit(idx, epos, None, 0.0, charge_speed, dt);
+                            }
+                        } else if (*dest - pos2).length() > 0.5 {
+                            moved = self.steer_unit(idx, *dest, Some(*dest), 0.0, charge_speed, dt);
+                        }
+                    }
+                }
+                Some(Order::Retreat { target: dest }) => {
+                    new_target = None;
+                    let dest_slot = *dest + slot;
+                    moved = self.steer_unit(
+                        idx,
+                        dest_slot,
+                        Some(*dest),
+                        formation_radius,
+                        stats.speed,
+                        dt,
+                    );
+                }
+                // None 或防御性残留的 Stop/SetFormation/SetStance：按待命处理。
+                _ => {
+                    if stance != Stance::HoldFire {
+                        new_target = self.acquire_auto(
+                            team,
+                            pos2,
+                            auto_radius,
+                            cur_target,
+                            refresh,
+                            scratch,
+                        );
+                        if let Some(enemy) = new_target
+                            && stance == Stance::Aggressive
+                        {
+                            let epos = self.unit_xz(enemy);
+                            if (epos - pos2).length() > stats.attack_range {
+                                moved = self.steer_unit(idx, epos, None, 0.0, stats.speed, dt);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let u = &mut self.units[idx];
+            u.target = new_target;
+            u.state = if moved {
+                UnitState::Moving
+            } else {
+                UnitState::Idle
+            };
+        }
+    }
+
+    fn acquire_auto(
+        &self,
+        team: TeamId,
+        pos: Vec2,
+        radius: f32,
+        cur_target: Option<UnitId>,
+        refresh: bool,
+        scratch: &mut Vec<u32>,
+    ) -> Option<UnitId> {
+        if radius <= 0.0 || !radius.is_finite() || !pos.is_finite() {
+            return None;
+        }
+        if let Some(t) = cur_target
+            && is_valid_enemy_target(&self.units, team, t)
+        {
+            let p = self.units[t.0 as usize].pos;
+            let dx = p.x - pos.x;
+            let dz = p.z - pos.y;
+            if dx * dx + dz * dz <= radius * radius {
+                return Some(t);
+            }
+        }
+        if !refresh {
+            return None;
+        }
+        self.spatial.query_radius(pos, radius, scratch);
+        let mut best: Option<UnitId> = None;
+        let mut best_d2 = f32::INFINITY;
+        for &uid in scratch.iter() {
+            let Some(u) = self.units.get(uid as usize) else {
+                continue;
+            };
+            if !u.alive || u.team == team {
+                continue;
+            }
+            let dx = u.pos.x - pos.x;
+            let dz = u.pos.z - pos.y;
+            let d2 = dx * dx + dz * dz;
+            if d2 <= radius * radius && d2 < best_d2 {
+                best_d2 = d2;
+                best = Some(UnitId(uid));
+            }
+        }
+        best
+    }
+
+    // -----------------------------------------------------------------------
+    // 群体分离
+    // -----------------------------------------------------------------------
+
+    fn apply_separation(&mut self, dt: f32, scratch: &mut Vec<u32>) {
+        let strength = if self.config.separation_strength.is_finite() {
+            self.config.separation_strength.max(0.0)
+        } else {
+            0.0
+        };
+        if strength <= 0.0 || self.alive_unit_count == 0 {
+            return;
+        }
+        let total = self.units.len();
+        let mut max_radius = 0.0f32;
+        for u in &self.units {
+            if u.alive {
+                max_radius = max_radius.max(u.stats.radius.max(0.0));
+            }
+        }
+        self.sep_displacements.clear();
+        self.sep_displacements.resize(total, Vec2::ZERO);
+        let max_disp = SEP_MAX_SPEED * dt;
+
+        // 基于同一份位置快照计算每个单位所受推力（按 id 升序，结果确定）。
+        for idx in 0..total {
+            if !self.units[idx].alive {
+                continue;
+            }
+            let (pos, radius) = {
+                let u = &self.units[idx];
+                (Vec2::new(u.pos.x, u.pos.z), u.stats.radius.max(0.0))
+            };
+            if !pos.is_finite() {
+                continue;
+            }
+            let query_radius = radius + max_radius;
+            if query_radius <= 0.0 {
+                continue;
+            }
+            self.spatial.query_radius(pos, query_radius, scratch);
+            let mut disp = Vec2::ZERO;
+            for &nid in scratch.iter() {
+                let j = nid as usize;
+                if j == idx || j >= total {
+                    continue;
+                }
+                let nb = &self.units[j];
+                if !nb.alive {
+                    continue;
+                }
+                let np = Vec2::new(nb.pos.x, nb.pos.z);
+                if !np.is_finite() {
+                    continue;
+                }
+                let nr = nb.stats.radius.max(0.0);
+                let min_dist = radius + nr;
+                if min_dist <= 0.0 {
+                    continue;
+                }
+                let offset = pos - np;
+                let d2 = offset.length_squared();
+                if d2 >= min_dist * min_dist {
+                    continue;
+                }
+                let (dir, dist) = if d2 > 1e-12 {
+                    let d = d2.sqrt();
+                    (offset / d, d)
+                } else {
+                    (pair_push_dir(idx as u32, nid), 0.0)
+                };
+                let overlap = min_dist - dist;
+                // 质量按半径平方近似；重单位被推开的比例更小。
+                let m_self = (radius * radius).max(1e-4);
+                let m_nb = (nr * nr).max(1e-4);
+                let weight = m_nb / (m_self + m_nb);
+                disp += dir * (overlap * weight * SEPARATION_FACTOR * strength);
+            }
+            let len = disp.length();
+            if len.is_finite() && len > max_disp && len > 0.0 {
+                disp = disp / len * max_disp;
+            }
+            self.sep_displacements[idx] = disp;
+        }
+
+        // 按 id 升序应用位移，并做地形合法性校验。
+        for idx in 0..total {
+            if !self.units[idx].alive {
+                continue;
+            }
+            let disp = self.sep_displacements[idx];
+            if !disp.is_finite() || disp.length_squared() <= 1e-12 {
+                continue;
+            }
+            let cur = {
+                let u = &self.units[idx];
+                Vec2::new(u.pos.x, u.pos.z)
+            };
+            let desired = cur + disp;
+            let new_xz = self.try_move_xz(cur, desired);
+            let moved = new_xz - cur;
+            if !moved.length_squared().is_finite() || moved.length_squared() <= 1e-12 {
+                continue;
+            }
+            let new_y = self.nav_grid.surface_height_at_world(new_xz).unwrap_or(0.0);
+            let u = &mut self.units[idx];
+            u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 战斗结算
+    // -----------------------------------------------------------------------
+
+    fn update_combat(&mut self, terrain: &dyn TerrainQuery, dt: f32) {
+        let total = self.units.len();
+        for idx in 0..total {
+            if !self.units[idx].alive {
+                continue;
+            }
+            let (stance, team, kind, stats, pos, yaw, target, cooldown) = {
+                let u = &self.units[idx];
+                let stance = match u.squad {
+                    Some(sid) => self
+                        .squads
+                        .get(sid.0 as usize)
+                        .map(|sq| sq.stance)
+                        .unwrap_or(u.stance),
+                    None => u.stance,
+                };
+                (
+                    stance,
+                    u.team,
+                    u.kind,
+                    u.stats,
+                    u.pos,
+                    u.yaw,
+                    u.target,
+                    u.attack_cooldown,
+                )
+            };
+            if stance == Stance::HoldFire {
+                continue;
+            }
+            let Some(tid) = target else {
+                continue;
+            };
+            if !is_valid_enemy_target(&self.units, team, tid) {
+                continue;
+            }
+            let target_pos = self.units[tid.0 as usize].pos;
+            let dx = target_pos.x - pos.x;
+            let dz = target_pos.z - pos.z;
+            let dist = (dx * dx + dz * dz).sqrt();
+            if !dist.is_finite() || dist > stats.attack_range {
+                continue;
+            }
+            // 面向目标（平滑转向）。
+            let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
+            self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
+            if cooldown > 0.0 {
+                continue;
+            }
+            let interval = if stats.attack_interval.is_finite() {
+                stats.attack_interval.max(0.0)
+            } else {
+                0.0
+            };
+            let is_ranged = stats.projectile_speed.is_finite() && stats.projectile_speed > 0.0;
+            if !is_ranged {
+                // 近战：直接扣血。
+                self.units[idx].attack_cooldown = interval;
+                self.units[idx].state = UnitState::Attacking;
+                self.apply_damage_to_unit(tid.0, stats.attack_damage);
+            } else {
+                let origin = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
+                let aim = Vec3::new(target_pos.x, target_pos.y + EYE_HEIGHT, target_pos.z);
+                if !has_line_of_sight(terrain, origin, aim) {
+                    continue;
+                }
+                let gravity = self.config.gravity * stats.projectile_gravity;
+                let velocity = solve_launch_velocity(origin, aim, stats.projectile_speed, gravity);
+                let velocity = apply_spread(velocity, stats.spread, &mut self.rng);
+                let kind_proj = projectile_kind_for(kind, &stats);
+                self.projectiles.push(Projectile {
+                    kind: kind_proj,
+                    team,
+                    pos: origin,
+                    velocity,
+                    gravity_multiplier: stats.projectile_gravity,
+                    damage: stats.attack_damage,
+                    splash_radius: stats.splash_radius,
+                    age: 0.0,
+                    alive: true,
+                });
+                self.units[idx].attack_cooldown = interval;
+                self.units[idx].state = UnitState::Attacking;
+            }
+        }
+    }
+
+    /// 仅对敌方单位结算伤害（M1 约定无友军伤害）。
+    fn apply_damage_to_unit(&mut self, uid: u32, damage: f32) {
+        let idx = uid as usize;
+        let Some(u) = self.units.get(idx) else {
+            return;
+        };
+        if !u.alive {
+            return;
+        }
+        if !damage.is_finite() || damage <= 0.0 {
+            return;
+        }
+        let died = {
+            let u = &mut self.units[idx];
+            u.hp -= damage;
+            if u.hp > 0.0 {
+                false
+            } else {
+                u.hp = 0.0;
+                u.alive = false;
+                u.state = UnitState::Dead;
+                u.target = None;
+                true
+            }
+        };
+        if died {
+            let (team, kind, pos) = {
+                let u = &self.units[idx];
+                (u.team, u.kind, u.pos)
+            };
+            self.alive_unit_count = self.alive_unit_count.saturating_sub(1);
+            if let Some(stats) = self.teams.get_mut(&team) {
+                stats.alive = stats.alive.saturating_sub(1);
+                stats.casualties += 1;
+            }
+            self.events.push(SimEvent::UnitDied {
+                id: UnitId(uid),
+                team,
+                kind,
+                pos,
+            });
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 弹丸模拟
+    // -----------------------------------------------------------------------
+
+    fn update_projectiles(&mut self, terrain: &dyn TerrainQuery, dt: f32, scratch: &mut Vec<u32>) {
+        if self.projectiles.is_empty() {
+            return;
+        }
+        let mut projectiles = std::mem::take(&mut self.projectiles);
+        let gravity = self.config.gravity;
+        let max_time = self.config.max_projectile_time;
+        for proj in projectiles.iter_mut() {
+            if !proj.alive {
+                continue;
+            }
+            proj.age += dt;
+            if proj.age > max_time {
+                proj.alive = false;
+                continue;
+            }
+            let raw_g = gravity * proj.gravity_multiplier;
+            let g = if raw_g.is_finite() { raw_g } else { 0.0 };
+            let speed = proj.velocity.length();
+            if !speed.is_finite() {
+                proj.alive = false;
+                continue;
+            }
+            let total_step = speed * dt;
+            let sub_count = if total_step.is_finite() && total_step > 0.0 {
+                ((total_step / MAX_SUBSTEP_DIST).ceil() as i64).clamp(1, MAX_SUBSTEPS as i64)
+                    as usize
+            } else {
+                1
+            };
+            let sub_dt = dt / sub_count as f32;
+            let mut resolved = false;
+            for _ in 0..sub_count {
+                let prev = proj.pos;
+                let mut vel = proj.velocity;
+                vel.y -= g * sub_dt;
+                let next = prev + vel * sub_dt;
+                proj.velocity = vel;
+                if !prev.is_finite() || !next.is_finite() {
+                    proj.alive = false;
+                    resolved = true;
+                    break;
+                }
+                let delta = next - prev;
+                let len = delta.length();
+                // 地形扫掠：对每个子步线段做 raycast，防高速穿透。
+                if len > 1e-6 {
+                    let dir = delta / len;
+                    if let Some(hit) = terrain.raycast(prev, dir, len)
+                        && hit.distance >= -1e-4
+                        && hit.distance <= len + 1e-4
+                        && hit.point.is_finite()
+                    {
+                        let impact = ImpactSpec {
+                            pos: hit.point,
+                            kind: proj.kind,
+                            team: proj.team,
+                            damage: proj.damage,
+                            splash_radius: proj.splash_radius,
+                        };
+                        self.handle_impact(impact, None, scratch);
+                        proj.alive = false;
+                        resolved = true;
+                        break;
+                    }
+                }
+                // 单位命中：取线段上最近命中。
+                if let Some((hit_uid, hit_pos)) =
+                    self.find_projectile_unit_hit(prev, next, proj.team, scratch)
+                {
+                    let impact = ImpactSpec {
+                        pos: hit_pos,
+                        kind: proj.kind,
+                        team: proj.team,
+                        damage: proj.damage,
+                        splash_radius: proj.splash_radius,
+                    };
+                    self.handle_impact(impact, Some(hit_uid), scratch);
+                    proj.alive = false;
+                    resolved = true;
+                    break;
+                }
+                proj.pos = next;
+            }
+            if !resolved && proj.alive && self.projectile_out_of_bounds(proj.pos) {
+                proj.alive = false;
+            }
+        }
+        projectiles.retain(|p| p.alive);
+        self.projectiles = projectiles;
+    }
+
+    /// 查询弹丸子步线段附近单位并返回最近命中 (UnitId.0, 命中点)。
+    fn find_projectile_unit_hit(
+        &self,
+        prev: Vec3,
+        next: Vec3,
+        team: TeamId,
+        scratch: &mut Vec<u32>,
+    ) -> Option<(u32, Vec3)> {
+        let p0 = Vec2::new(prev.x, prev.z);
+        let p1 = Vec2::new(next.x, next.z);
+        if !p0.is_finite() || !p1.is_finite() || !prev.y.is_finite() || !next.y.is_finite() {
+            return None;
+        }
+        let min = Vec2::new(
+            p0.x.min(p1.x) - HIT_QUERY_MARGIN,
+            p0.y.min(p1.y) - HIT_QUERY_MARGIN,
+        );
+        let max = Vec2::new(
+            p0.x.max(p1.x) + HIT_QUERY_MARGIN,
+            p0.y.max(p1.y) + HIT_QUERY_MARGIN,
+        );
+        self.spatial.query_aabb(min, max, scratch);
+        let seg = p1 - p0;
+        let seg_len2 = seg.length_squared();
+        let mut best: Option<(u32, f32)> = None;
+        for &uid in scratch.iter() {
+            let Some(u) = self.units.get(uid as usize) else {
+                continue;
+            };
+            if !u.alive || u.team == team {
+                continue;
+            }
+            let center = Vec2::new(u.pos.x, u.pos.z);
+            let r = u.stats.radius.max(0.0);
+            let t = if seg_len2 > 1e-12 {
+                let f = p0 - center;
+                let b = 2.0 * f.dot(seg);
+                let c = f.length_squared() - r * r;
+                if c <= 0.0 {
+                    0.0
+                } else {
+                    let disc = b * b - 4.0 * seg_len2 * c;
+                    if disc < 0.0 {
+                        continue;
+                    }
+                    let sq = disc.sqrt();
+                    let t0 = (-b - sq) / (2.0 * seg_len2);
+                    let t1 = (-b + sq) / (2.0 * seg_len2);
+                    if (0.0..=1.0).contains(&t0) {
+                        t0
+                    } else if (0.0..=1.0).contains(&t1) {
+                        t1
+                    } else {
+                        continue;
+                    }
+                }
+            } else if (p0 - center).length_squared() <= r * r {
+                0.0
+            } else {
+                continue;
+            };
+            let y = prev.y + (next.y - prev.y) * t;
+            let base = u.pos.y;
+            if !y.is_finite() || y < base - 0.05 || y > base + UNIT_HIT_HEIGHT {
+                continue;
+            }
+            match best {
+                Some((_, bt)) if bt <= t => {}
+                _ => best = Some((uid, t)),
+            }
+        }
+        best.map(|(uid, t)| (uid, prev.lerp(next, t)))
+    }
+
+    fn handle_impact(&mut self, impact: ImpactSpec, hit_unit: Option<u32>, scratch: &mut Vec<u32>) {
+        self.events.push(SimEvent::Impact {
+            pos: impact.pos,
+            kind: impact.kind,
+        });
+        if impact.splash_radius.is_finite() && impact.splash_radius > 0.0 {
+            self.events.push(SimEvent::Explosion {
+                pos: impact.pos,
+                radius: impact.splash_radius,
+            });
+            self.apply_splash_damage(impact, scratch);
+        } else if let Some(uid) = hit_unit {
+            self.apply_damage_to_unit(uid, impact.damage);
+        }
+    }
+
+    fn apply_splash_damage(&mut self, impact: ImpactSpec, scratch: &mut Vec<u32>) {
+        if !impact.pos.is_finite() || !impact.damage.is_finite() {
+            return;
+        }
+        let center = Vec2::new(impact.pos.x, impact.pos.z);
+        let radius = impact.splash_radius;
+        self.spatial.query_radius(center, radius, scratch);
+        let radius2 = radius * radius;
+        for &uid in scratch.iter() {
+            let Some(u) = self.units.get(uid as usize) else {
+                continue;
+            };
+            if !u.alive || u.team == impact.team {
+                continue;
+            }
+            let dx = u.pos.x - center.x;
+            let dz = u.pos.z - center.y;
+            if dx * dx + dz * dz > radius2 + 1e-4 {
+                continue;
+            }
+            self.apply_damage_to_unit(uid, impact.damage);
+        }
+    }
+
+    fn projectile_out_of_bounds(&self, pos: Vec3) -> bool {
+        if !pos.is_finite() {
+            return true;
+        }
+        if pos.y < -64.0 {
+            return true;
+        }
+        let w = self.nav_grid.width();
+        let d = self.nav_grid.depth();
+        let cell = self.nav_grid.cell_size();
+        if w == 0 || d == 0 || !cell.is_finite() || cell <= 0.0 {
+            return false;
+        }
+        let origin = self.nav_grid.origin();
+        let margin = 32.0;
+        let max_x = origin.x + w as f32 * cell + margin;
+        let max_z = origin.y + d as f32 * cell + margin;
+        pos.x < origin.x - margin || pos.x > max_x || pos.z < origin.y - margin || pos.z > max_z
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 无状态辅助函数
+// ---------------------------------------------------------------------------
+
+fn is_valid_enemy_target(units: &[Unit], team: TeamId, target: UnitId) -> bool {
+    units
+        .get(target.0 as usize)
+        .map(|u| u.alive && u.team != team)
+        .unwrap_or(false)
+}
+
+fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> ProjectileKind {
+    match kind {
+        UnitKind::Archer => ProjectileKind::Arrow,
+        UnitKind::Cannon => ProjectileKind::Shell,
+        UnitKind::Swordsman | UnitKind::Cavalry => {
+            if stats.splash_radius > 0.0 {
+                ProjectileKind::Cannonball
+            } else {
+                ProjectileKind::Bullet
+            }
+        }
+    }
+}
+
+/// 视线检查：从 `from` 眼位到 `to` 眼位，地形起点/终点附近命中不视为遮挡。
+fn has_line_of_sight(terrain: &dyn TerrainQuery, from: Vec3, to: Vec3) -> bool {
+    let delta = to - from;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 1e-4 {
+        return true;
+    }
+    let dir = delta / dist;
+    match terrain.raycast(from, dir, dist) {
+        Some(hit) => {
+            // 忽略自身起点的极近命中，以及到达目标处的命中。
+            !(hit.distance > LOS_TOLERANCE && hit.distance < dist - LOS_TARGET_EPS)
+        }
+        None => true,
+    }
+}
+
+fn smooth_yaw(current: f32, target: f32, max_delta: f32) -> f32 {
+    let diff = wrap_angle(target - current);
+    if diff.abs() <= max_delta {
+        wrap_angle(target)
+    } else {
+        wrap_angle(current + diff.signum() * max_delta)
+    }
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let tau = std::f32::consts::TAU;
+    (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+}
+
+/// 两个 id 重合时的确定性推开方向（单位向量）。
+fn pair_push_dir(a: u32, b: u32) -> Vec2 {
+    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    let angle = (h % 6283) as f32 / 1000.0;
+    Vec2::new(angle.cos(), angle.sin())
 }
