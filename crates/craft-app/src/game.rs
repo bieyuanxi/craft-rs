@@ -54,6 +54,8 @@ pub struct GameState {
     pub world: VoxelWorld,
     pub sim: SimWorld,
     pub units: Vec<UnitSnapshot>,
+    /// 上一模拟 tick 的单位快照，用于相邻 tick 间渲染插值（消除 20Hz 步进卡顿）。
+    pub prev_units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
     pub selection: BTreeSet<UnitId>,
     pub accumulator: f32,
@@ -89,10 +91,12 @@ impl GameState {
         spawn_armies(&mut sim);
         let mut units = Vec::new();
         sim.units_snapshot(&mut units);
+        let prev_units = units.clone();
         Self {
             world,
             sim,
             units,
+            prev_units,
             projectiles: Vec::new(),
             selection: BTreeSet::new(),
             accumulator: 0.0,
@@ -186,6 +190,8 @@ impl GameState {
                 self.winner = Some(ENEMY_TEAM);
             }
         }
+        // 交换缓冲复用内存：prev_units 保存上一 tick，units 写入当前 tick。
+        std::mem::swap(&mut self.prev_units, &mut self.units);
         self.sim.units_snapshot(&mut self.units);
         self.sim.projectiles_snapshot(&mut self.projectiles);
         let sim = &self.sim;

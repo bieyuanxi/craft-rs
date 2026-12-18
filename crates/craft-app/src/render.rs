@@ -262,19 +262,39 @@ pub fn sync_units(
 
     let mut ptr = 0usize;
     let elapsed = time.elapsed_secs();
+    // 与 GPU 实例化路径一致的 tick 间插值，CPU 回退路径同样平滑。
+    let tick_dt = 1.0 / game.sim.config().tick_hz.max(1) as f32;
+    let alpha = (game.accumulator / tick_dt).clamp(0.0, 1.0);
+    let mut prev_ptr = 0usize;
     for i in 0..state.by_id.len() {
         let active = ptr < snaps.len() && snaps[ptr].id.0 as usize == i;
         if active {
             let s = &snaps[ptr];
             ptr += 1;
+            while prev_ptr < game.prev_units.len()
+                && game.prev_units[prev_ptr].id.0 < s.id.0
+            {
+                prev_ptr += 1;
+            }
+            let prev = game
+                .prev_units
+                .get(prev_ptr)
+                .filter(|p| p.id == s.id && p.state != UnitState::Dead);
+            let (pos, yaw) = match prev {
+                Some(p) => (
+                    p.pos.lerp(s.pos, alpha),
+                    crate::instanced::lerp_yaw(p.yaw, s.yaw, alpha),
+                ),
+                None => (s.pos, s.yaw),
+            };
             let bob = if s.state == UnitState::Moving {
                 (elapsed * 9.0 + s.id.0 as f32 * 0.37).sin() * 0.06
             } else {
                 0.0
             };
             // 模型以脚底为局部原点（与 GPU 实例化部件坐标一致）。
-            let transform = Transform::from_translation(s.pos + Vec3::new(0.0, bob, 0.0))
-                .with_rotation(Quat::from_rotation_y(s.yaw));
+            let transform = Transform::from_translation(pos + Vec3::new(0.0, bob, 0.0))
+                .with_rotation(Quat::from_rotation_y(yaw));
 
             if let Some(entity) = state.by_id[i] {
                 commands.entity(entity).insert(transform);

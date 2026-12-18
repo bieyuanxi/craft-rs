@@ -612,14 +612,33 @@ pub fn pack_explosion_instances(fx: &ExplosionFx, bytes: &mut Vec<u8>) -> u32 {
     pushed
 }
 
-/// 纯函数实例打包：可脱离 Bevy 资源进行单元测试。
-pub fn pack_instances_into(
+/// 最短路径角度插值（处理 -π/π 跨界）。
+pub(crate) fn lerp_yaw(a: f32, b: f32, t: f32) -> f32 {
+    let mut delta = b - a;
+    while delta > std::f32::consts::PI {
+        delta -= std::f32::consts::TAU;
+    }
+    while delta < -std::f32::consts::PI {
+        delta += std::f32::consts::TAU;
+    }
+    a + delta * t
+}
+
+/// 渲染插值打包核心：
+/// - 单位：在上一 tick 与当前 tick 快照间按 `alpha` 线性插值位置/朝向（固定步长到渲染帧平滑）；
+/// - 投射物：按当前速度向 `proj_advance` 秒外推，消除高速弹道 20Hz 阶跃；
+/// - 爆炸特效：沿用真实时间年龄动画。
+pub fn pack_scene_into(
     units: &[UnitSnapshot],
+    prev_units: &[UnitSnapshot],
+    alpha: f32,
     projectiles: &[ProjectileSnapshot],
+    proj_advance: f32,
     explosions: &[ExplosionFx],
     elapsed: f32,
     bytes: &mut Vec<u8>,
 ) -> u32 {
+    let alpha = alpha.clamp(0.0, 1.0);
     bytes.clear();
     let total_instances = units
         .iter()
@@ -630,23 +649,35 @@ pub fn pack_instances_into(
         + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
     bytes.reserve(total_instances * INSTANCE_STRIDE);
     let mut count = 0u32;
+    let mut prev_ptr = 0usize;
     for s in units {
         if s.state == UnitState::Dead {
             continue;
         }
+        // 快照按 id 升序，双指针匹配上一 tick 的同一单位。
+        while prev_ptr < prev_units.len() && prev_units[prev_ptr].id.0 < s.id.0 {
+            prev_ptr += 1;
+        }
+        let prev = prev_units
+            .get(prev_ptr)
+            .filter(|p| p.id == s.id && p.state != UnitState::Dead);
+        let (pos, yaw) = match prev {
+            Some(p) => (p.pos.lerp(s.pos, alpha), lerp_yaw(p.yaw, s.yaw, alpha)),
+            None => (s.pos, s.yaw),
+        };
         let bob = if s.state == UnitState::Moving {
             (elapsed * 9.0 + s.id.0 as f32 * 0.37).sin() * 0.06
         } else {
             0.0
         };
-        let base = s.pos + Vec3::new(0.0, bob, 0.0);
-        let yaw_q = Quat::from_rotation_y(s.yaw);
+        let base = pos + Vec3::new(0.0, bob, 0.0);
+        let yaw_q = Quat::from_rotation_y(yaw);
         let team = s.team.0 as usize;
         for part in unit_parts(s.kind) {
-            let pos = base + yaw_q * part.offset;
+            let p = base + yaw_q * part.offset;
             let rot = yaw_q * part_rotation(part.rot);
             let c = part_color_linear(team, part.color);
-            push_instance(bytes, pos, rot, [c[0], c[1], c[2], 0.0], part.size);
+            push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
             count += 1;
         }
     }
@@ -658,13 +689,34 @@ pub fn pack_instances_into(
             Quat::IDENTITY
         };
         let shape = projectile_shape(projectile_index(p.kind));
-        push_instance(bytes, p.pos, rot, projectile_color(p.kind), shape);
+        let pos = p.pos + p.velocity * proj_advance.max(0.0);
+        push_instance(bytes, pos, rot, projectile_color(p.kind), shape);
         count += 1;
     }
     for fx in explosions {
         count += pack_explosion_instances(fx, bytes);
     }
     count
+}
+
+/// 纯函数实例打包（无插值版本，保留给单元测试与静态快照工具）。
+pub fn pack_instances_into(
+    units: &[UnitSnapshot],
+    projectiles: &[ProjectileSnapshot],
+    explosions: &[ExplosionFx],
+    elapsed: f32,
+    bytes: &mut Vec<u8>,
+) -> u32 {
+    pack_scene_into(
+        units,
+        &[],
+        0.0,
+        projectiles,
+        0.0,
+        explosions,
+        elapsed,
+        bytes,
+    )
 }
 
 fn projectile_shape(idx: usize) -> Vec3 {
@@ -688,9 +740,16 @@ pub fn pack_instances(
         return;
     }
     let elapsed = time.elapsed_secs();
-    data.count = pack_instances_into(
+    let tick_dt = 1.0 / game.sim.config().tick_hz.max(1) as f32;
+    let alpha = (game.accumulator / tick_dt).clamp(0.0, 1.0);
+    // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在 20Hz 下跳动。
+    let proj_advance = game.accumulator.clamp(0.0, tick_dt);
+    data.count = pack_scene_into(
         &game.units,
+        &game.prev_units,
+        alpha,
         &game.projectiles,
+        proj_advance,
         &game.explosion_fx,
         elapsed,
         &mut data.bytes,
@@ -1248,6 +1307,56 @@ mod tests {
         let many_count = pack_instances_into(&[], &[], &many, 0.0, &mut many_bytes);
         assert!(many_count as usize <= many.len() * MAX_FX_INSTANCES_PER_EXPLOSION);
         assert_eq!(many_bytes.len(), many_count as usize * INSTANCE_STRIDE);
+    }
+
+    #[test]
+    fn interpolation_smooths_unit_motion_between_ticks() {
+        let prev = [UnitSnapshot {
+            id: UnitId(0),
+            team: TeamId(0),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::new(0.0, 10.0, 0.0),
+            yaw: std::f32::consts::PI - 0.1,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: UnitState::Moving,
+        }];
+        let cur = [UnitSnapshot {
+            pos: Vec3::new(4.0, 10.0, 0.0),
+            yaw: -std::f32::consts::PI + 0.1,
+            ..prev[0]
+        }];
+        let mut bytes = Vec::new();
+        let count = pack_scene_into(&cur, &prev, 0.25, &[], 0.0, &[], 1.234, &mut bytes);
+        assert_eq!(count as usize, unit_parts(UnitKind::Swordsman).len());
+        // 位置线性插值：x = 0 + 4 * 0.25 = 1；y 为基准高度 + 腿部件偏移 + 行走起伏。
+        let bob = (1.234_f32 * 9.0).sin() * 0.06;
+        let legs_y = unit_parts(UnitKind::Swordsman)[0].offset.y;
+        assert!((f32_at(&bytes, 0, 0) - 1.0).abs() < 1e-5);
+        assert!((f32_at(&bytes, 0, 1) - (10.0 + legs_y + bob)).abs() < 1e-5);
+        // 朝向跨 ±π 走短弧：中点应为 ±π（绕 Y 旋转四元数 y≈±1, w≈0）。
+        let mut half = Vec::new();
+        pack_scene_into(&cur, &prev, 0.5, &[], 0.0, &[], 1.234, &mut half);
+        assert!((f32_at(&half, 0, 5).abs() - 1.0).abs() < 1e-4);
+        assert!(f32_at(&half, 0, 7).abs() < 1e-4);
+        assert!((lerp_yaw(std::f32::consts::PI - 0.1, -std::f32::consts::PI + 0.1, 0.5).abs()
+            - std::f32::consts::PI)
+            .abs()
+            < 1e-4);
+    }
+
+    #[test]
+    fn projectile_extrapolation_advances_position() {
+        let proj = [ProjectileSnapshot {
+            kind: ProjectileKind::Arrow,
+            team: TeamId(0),
+            pos: Vec3::new(2.0, 10.0, 0.0),
+            velocity: Vec3::new(5.0, 0.0, 0.0),
+        }];
+        let mut bytes = Vec::new();
+        let count = pack_scene_into(&[], &[], 0.0, &proj, 0.025, &[], 0.0, &mut bytes);
+        assert_eq!(count, 1);
+        assert!((f32_at(&bytes, 0, 0) - 2.125).abs() < 1e-5, "x 应外推 5*0.025");
     }
 
     #[test]
