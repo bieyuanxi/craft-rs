@@ -155,6 +155,8 @@ pub struct HeadlessReport {
     pub alive_by_kind: [usize; 4],
     /// 存活单位状态统计 `[Idle, Moving, Attacking, Routing, Dead]`（仅统计存活单位，Dead 槽恒 0）。
     pub alive_by_state: [usize; 5],
+    /// 存活单位模拟 LOD 分布 `[L0 精细, L1 简化, L2 低频简化]`。
+    pub lod_counts: [usize; 3],
 }
 
 /// 运行无头模拟并生成报告。
@@ -215,6 +217,7 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         routing_units: session.sim().routing_unit_count(),
         alive_by_kind: session.sim().alive_kind_counts(),
         alive_by_state: session.sim().alive_state_counts(),
+        lod_counts: session.sim().sim_lod_counts(),
     };
     Ok(report)
 }

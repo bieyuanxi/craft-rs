@@ -1236,6 +1236,8 @@ fn edge_cases_are_safe_and_do_not_panic() {
         gravity: -1.0,
         separation_strength: 0.0,
         max_projectile_time: 0.0,
+        l0_quota: u32::MAX,
+        l1_quota: u32::MAX,
     };
     let mut w2 = SimWorld::new(flat_grid(), weird);
     w2.spawn_squad(
@@ -1339,7 +1341,7 @@ fn full_wall_grid() -> NavGrid {
     NavGrid::from_surface_heights(w_size, w_size, 1.0, Vec2::ZERO, 1.0, heights)
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 enum WallEncounter {
     AutoChase,
     AttackMove,
@@ -1415,7 +1417,7 @@ fn chase_orders_route_around_wall_gap() {
         let (max_z, damaged) = run_wall_encounter(kind);
         assert!(
             max_z > 23.0,
-            "unit should route around wall gap via z>=24, max_z={max_z}"
+            "{kind:?}: unit should route around wall gap via z>=24, max_z={max_z}"
         );
         assert!(damaged, "unit should reach and engage enemy after routing");
     }
@@ -2085,6 +2087,188 @@ fn player_order_interrupts_rout_and_restores_morale() {
         w.squad_morale(routed).unwrap() >= 0.5,
         "player order should restore base morale"
     );
+}
+
+#[test]
+fn simulation_lod_quotas_assign_deterministic_strides_and_preserve_speed() {
+    let grid = flat_grid();
+    let cfg = SimConfig {
+        l0_quota: 20,
+        l1_quota: 20,
+        separation_strength: 0.0,
+        ..SimConfig::default()
+    };
+    let mut w = SimWorld::new(grid, cfg);
+    let terrain = MockTerrain::flat();
+    for i in 0..4 {
+        let x = 10.0 + i as f32 * 10.0;
+        let sq = w.spawn_squad(
+            UnitKind::Swordsman,
+            TeamId(0),
+            Vec2::new(x, 15.0),
+            20,
+            Formation::Column,
+        );
+        w.issue_squad_order(sq, Order::AttackMove { target: Vec2::new(x, 35.0) });
+    }
+    assert_eq!(
+        w.sim_lod_counts(),
+        [80, 0, 0],
+        "default before assignment is L0"
+    );
+    w.assign_simulation_lod();
+    let counts = w.sim_lod_counts();
+    assert_eq!(counts, [20, 20, 40], "round-robin tiers: {counts:?}");
+    assert!(counts[0] <= 20, "L0 quota respected: {counts:?}");
+    assert!(counts[1] <= 20, "L1 quota respected: {counts:?}");
+    assert!(counts[2] > 0, "overflow units downgrade to L2: {counts:?}");
+    assert_eq!(counts.iter().sum::<usize>(), 80);
+
+    // L1/L2 错峰降频后仍以等价速度推进：运行 120 tick 后三层移动距离应接近。
+    let start: Vec<Vec3> = (0..w.unit_count())
+        .map(|i| w.unit_position(UnitId(i as u32)).unwrap())
+        .collect();
+    for _ in 0..120 {
+        w.tick(&terrain);
+    }
+    let mut moved = [0.0f32; 3];
+    let mut counts_seen = [0.0f32; 3];
+    let mut snap = Vec::new();
+    w.units_snapshot(&mut snap);
+    for s in &snap {
+        let start_pos = start[s.id.0 as usize];
+        let d = ((s.pos.x - start_pos.x).powi(2) + (s.pos.z - start_pos.z).powi(2)).sqrt();
+        let tier = match s.id.0 {
+            0..20 => 0,
+            20..40 => 1,
+            _ => 2,
+        };
+        moved[tier] += d;
+        counts_seen[tier] += 1.0;
+    }
+    let avg: Vec<f32> = (0..3)
+        .map(|t| moved[t] / counts_seen[t].max(1.0))
+        .collect();
+    for (tier, &d) in avg.iter().enumerate() {
+        let ratio = d / avg[0].max(0.001);
+        assert!(
+            ratio > 0.9 && ratio < 1.1,
+            "LOD tier {tier} movement should match L0 (avg={avg:?})"
+        );
+    }
+}
+
+#[test]
+fn l2_unit_routes_around_wall_gap() {
+    let cfg = SimConfig {
+        l0_quota: 0,
+        l1_quota: 0,
+        ..SimConfig::default()
+    };
+    let mut w = SimWorld::new(wall_gap_grid(), cfg);
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(8.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let blue = w.squad_members(sq)[0];
+    let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 10.0));
+    w.issue_order(&[enemy], Order::Hold);
+    w.assign_simulation_lod();
+    assert_eq!(w.sim_lod_counts(), [1, 0, 1], "squad member must be L2");
+    let mut max_z = 10.0f32;
+    let mut max_x = 8.0f32;
+    for _ in 0..1400 {
+        w.tick(&terrain);
+        if let Some(p) = w.unit_position(blue) {
+            max_z = max_z.max(p.z);
+            max_x = max_x.max(p.x);
+        }
+    }
+    assert!(
+        max_z > 23.0 && max_x > 15.5,
+        "L2 pursuit must route around wall gap: max_z={max_z}, max_x={max_x}"
+    );
+}
+
+#[test]
+fn l2_cavalry_large_step_moves_straight_without_cross_cell_drift() {
+    let cfg = SimConfig {
+        l0_quota: 0,
+        l1_quota: 0,
+        separation_strength: 0.0,
+        ..SimConfig::default()
+    };
+    let mut w = SimWorld::new(flat_grid(), cfg);
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Cavalry,
+        TeamId(0),
+        Vec2::new(32.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let cav = w.squad_members(sq)[0];
+    w.issue_squad_order(
+        sq,
+        Order::Move {
+            target: Vec2::new(32.0, 55.0),
+        },
+    );
+    w.assign_simulation_lod();
+    assert_eq!(w.sim_lod_counts(), [0, 0, 1], "cavalry squad must be L2");
+    let start = w.unit_position(cav).unwrap();
+    run_ticks(&mut w, &terrain, 40);
+    let end = w.unit_position(cav).unwrap();
+    assert!(
+        end.z - start.z > 8.0,
+        "L2 cavalry should keep most of its speed: start={start:?} end={end:?}"
+    );
+    assert!(
+        (end.x - start.x).abs() < 0.6,
+        "L2 cavalry must not drift sideways on cross-cell steps: start={start:?} end={end:?}"
+    );
+}
+
+#[test]
+fn parallel_separation_is_deterministic() {
+    let make_world = || {
+        let nav = NavGrid::from_surface_heights(
+            256,
+            256,
+            1.0,
+            Vec2::ZERO,
+            1.0,
+            vec![Some(0.0); 256 * 256],
+        );
+        let mut w = SimWorld::new(nav, SimConfig::default());
+        for i in 0..8 {
+            for j in 0..8 {
+                w.spawn_squad(
+                    UnitKind::Swordsman,
+                    TeamId(0),
+                    Vec2::new(20.0 + i as f32 * 12.0, 20.0 + j as f32 * 12.0),
+                    128,
+                    Formation::Square,
+                );
+            }
+        }
+        w
+    };
+    let terrain = MockTerrain::flat();
+    let mut w1 = make_world();
+    let mut w2 = make_world();
+    run_ticks(&mut w1, &terrain, 2);
+    run_ticks(&mut w2, &terrain, 2);
+    let mut s1 = Vec::new();
+    let mut s2 = Vec::new();
+    w1.units_snapshot(&mut s1);
+    w2.units_snapshot(&mut s2);
+    assert_eq!(s1.len(), 8192);
+    assert_eq!(s1, s2, "parallel separation must be deterministic");
 }
 
 #[test]

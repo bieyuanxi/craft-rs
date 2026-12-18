@@ -285,6 +285,10 @@ pub struct SimConfig {
     pub separation_strength: f32,
     /// 投射物最大存活时间（秒）。
     pub max_projectile_time: f32,
+    /// 模拟 LOD L0 精细更新单位配额（默认不限制，保持单测/小场景全量精细）。
+    pub l0_quota: u32,
+    /// 模拟 LOD L1 简化更新单位配额（在 L0 之外，按小队粒度分配）。
+    pub l1_quota: u32,
 }
 
 impl Default for SimConfig {
@@ -294,6 +298,8 @@ impl Default for SimConfig {
             gravity: 9.8,
             separation_strength: 1.0,
             max_projectile_time: 12.0,
+            l0_quota: u32::MAX,
+            l1_quota: u32::MAX,
         }
     }
 }
@@ -381,6 +387,16 @@ const CLEANUP_LEASH_RADIUS: f32 = CLEANUP_ENGAGE_RADIUS * 2.0;
 const PURSUIT_FLOW_BLOCK_CELLS: i32 = 8;
 /// 仅在距离超过该值时才使用量化流场目标（近距离直接转向/滑步足够）。
 const PURSUIT_FLOW_QUANTIZE_DISTANCE: f32 = 12.0;
+/// 模拟 LOD L1 简化更新步长（tick）：每 2 tick 更新一次，移动/冷却按 2×dt 补偿。
+const LOD_L1_STRIDE: u8 = 2;
+/// 模拟 LOD L2 低频更新步长（tick）：每 4 tick 更新一次，移动按 4×dt 补偿。
+const LOD_L2_STRIDE: u8 = 4;
+/// 模拟 LOD 配额随伤亡/增援周期重平衡间隔（tick）。
+const LOD_REBALANCE_TICKS: u64 = 100;
+/// 并行分离固定线程数（与机器核数无关，保证不同环境结果一致）。
+const SEP_PARALLEL_WORKERS: usize = 4;
+/// 并行分离触发的最小存活单位数（低于该值顺序计算更省）。
+const SEP_PARALLEL_MIN_ALIVE: usize = 8192;
 
 // ---------------------------------------------------------------------------
 // 内部数据
@@ -446,6 +462,8 @@ struct Squad {
     cleanup_target: Option<UnitId>,
     /// 附近无可达敌人时的集结点（地图中心），促成双方残兵重新接触。
     cleanup_sweep: Option<Vec2>,
+    /// 模拟 LOD 更新步长（1=L0 每 tick，2=L1 隔 tick，4=L2 隔 3 tick，按小队统一错峰）。
+    lod_stride: u8,
 }
 
 struct Projectile {
@@ -582,6 +600,8 @@ struct AcquireCtx<'a> {
     refresh: bool,
     radius: f32,
     tick_index: u64,
+    /// 该单位活跃更新序列号（LOD 降频时用于 LOS 刷新相位，stride=1 时等于 tick_index）。
+    active_tick: u64,
 }
 
 /// 一次弹丸命中的结算参数。
@@ -704,6 +724,8 @@ pub struct SimWorld {
     tick_index: u64,
     /// 复用缓冲：分离位移。
     sep_displacements: Vec<Vec2>,
+    /// 复用缓冲：并行分离各 worker 的本地位移累积。
+    sep_buffers: Vec<Vec<Vec2>>,
     /// 复用缓冲：分离稠密网格。
     sep_grid: SepGrid,
     /// 复用缓冲：空间查询结果。
@@ -739,6 +761,7 @@ impl SimWorld {
             alive_unit_count: 0,
             tick_index: 0,
             sep_displacements: Vec::new(),
+            sep_buffers: Vec::new(),
             sep_grid: SepGrid::new(),
             scratch_ids: Vec::new(),
             flow_budget: FLOW_COMPUTE_BUDGET_PER_TICK,
@@ -868,6 +891,77 @@ impl SimWorld {
         }
     }
 
+    /// 按配置配额为小队分配模拟 LOD 更新步长（L0=1 / L1=2 / L2=4）。
+    /// 配额按阵营均分（各阵营独立累计 L0/L1 名额）并整队分配，保证双方配额公平且结果确定；
+    /// 未设置配额（默认 u32::MAX）时全部保持 L0。部署完成后调用，并随伤亡周期重平衡。
+    pub fn assign_simulation_lod(&mut self) {
+        for sq in &mut self.squads {
+            sq.lod_stride = 1;
+        }
+        let l0_quota = self.config.l0_quota as usize;
+        let l1_quota = self.config.l1_quota as usize;
+        if self.config.l0_quota == u32::MAX && self.config.l1_quota == u32::MAX {
+            return;
+        }
+        let mut per_team: BTreeMap<TeamId, Vec<(usize, usize)>> = BTreeMap::new();
+        for (sid, sq) in self.squads.iter().enumerate() {
+            let alive = sq
+                .members
+                .iter()
+                .filter(|id| {
+                    self.units
+                        .get(id.0 as usize)
+                        .map(|u| u.alive)
+                        .unwrap_or(false)
+                })
+                .count();
+            if alive > 0 {
+                per_team.entry(sq.team).or_default().push((sid, alive));
+            }
+        }
+        let team_count = per_team.len().max(1);
+        let team_l0 = l0_quota / team_count;
+        let team_l1 = l1_quota / team_count;
+        for list in per_team.values() {
+            let mut used_l0 = 0usize;
+            let mut used_l1 = 0usize;
+            for &(sid, alive) in list {
+                let stride = if used_l0.saturating_add(alive) <= team_l0 {
+                    used_l0 += alive;
+                    1
+                } else if used_l1.saturating_add(alive) <= team_l1 {
+                    used_l1 += alive;
+                    LOD_L1_STRIDE
+                } else {
+                    LOD_L2_STRIDE
+                };
+                self.squads[sid].lod_stride = stride;
+            }
+        }
+    }
+
+    /// 当前存活单位的模拟 LOD 分布：`[L0, L1, L2]`。
+    pub fn sim_lod_counts(&self) -> [usize; 3] {
+        let mut counts = [0usize; 3];
+        for u in &self.units {
+            if !u.alive {
+                continue;
+            }
+            let stride = u
+                .squad
+                .and_then(|sid| self.squads.get(sid.0 as usize))
+                .map(|sq| sq.lod_stride)
+                .unwrap_or(1);
+            let idx = match stride {
+                1 => 0,
+                LOD_L1_STRIDE => 1,
+                _ => 2,
+            };
+            counts[idx] += 1;
+        }
+        counts
+    }
+
     /// 预计算目标点所在单元共享流场（场景加载后预热，避免首个模拟步集中计算尖峰）。
     pub fn precompute_flow_at(&mut self, point: Vec2) {
         if let Some(cell) = self.resolve_walkable_cell(point, 8)
@@ -891,6 +985,10 @@ impl SimWorld {
         let tick_index = self.tick_index;
         self.tick_index = self.tick_index.wrapping_add(1);
         self.flow_budget = FLOW_COMPUTE_BUDGET_PER_TICK;
+        // LOD 配额随伤亡/增援周期性重平衡：释放伤亡小队名额并纳入运行时新单位。
+        if tick_index > 0 && tick_index.is_multiple_of(LOD_REBALANCE_TICKS) {
+            self.assign_simulation_lod();
+        }
 
         let mut scratch = std::mem::take(&mut self.scratch_ids);
 
@@ -963,6 +1061,7 @@ impl SimWorld {
             calm_ticks: 0,
             cleanup_target: None,
             cleanup_sweep: None,
+            lod_stride: 1,
         });
         for offset in offsets {
             let pos = center + offset;
@@ -1615,12 +1714,47 @@ impl SimWorld {
         if !cur.is_finite() || !desired.is_finite() {
             return cur;
         }
-        let Some(cur_cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
+        let Some(mut cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
             return cur;
         };
-        if !self.nav_grid.is_walkable(cur_cell.0, cur_cell.1) {
+        if !self.nav_grid.is_walkable(cell.0, cell.1) {
             return cur;
         }
+        let delta = desired - cur;
+        let dist = delta.length();
+        if !dist.is_finite() || dist <= 1e-9 {
+            return cur;
+        }
+        // 大步长（如 LOD 倍乘 dt 或高速骑兵）拆分为不超过半格的子步，
+        // 避免终点跨两个导航格被 can_step 拒绝而侧滑/漂移。
+        let max_seg = (self.nav_grid.cell_size() * 0.5).max(0.25);
+        if dist <= max_seg {
+            return self.try_move_xz_segment(cur, cell, desired);
+        }
+        let dir = delta / dist;
+        let steps = ((dist / max_seg).ceil() as usize).clamp(2, 64);
+        let seg_len = dist / steps as f32;
+        let mut pos = cur;
+        for step in 0..steps {
+            let target = if step + 1 == steps {
+                desired
+            } else {
+                pos + dir * seg_len
+            };
+            let next = self.try_move_xz_segment(pos, cell, target);
+            if (next - pos).length() <= 1e-6 {
+                break;
+            }
+            pos = next;
+            let Some(next_cell) = self.nav_grid.world_to_cell(pos) else {
+                break;
+            };
+            cell = next_cell;
+        }
+        pos
+    }
+
+    fn try_move_xz_segment(&self, cur: Vec2, cur_cell: (i32, i32), desired: Vec2) -> Vec2 {
         let legal = |cand: Vec2| -> bool {
             match self.nav_grid.world_to_cell(cand) {
                 Some(cell) if cell == cur_cell => true,
@@ -1837,7 +1971,6 @@ impl SimWorld {
             }
             direct_candidate = Some(cand);
         }
-
         let mut flow_dir = Vec2::ZERO;
         if flow_target.is_some()
             && !near_target
@@ -2370,7 +2503,28 @@ impl SimWorld {
             if !self.units[idx].alive {
                 continue;
             }
-            self.units[idx].attack_cooldown = (self.units[idx].attack_cooldown - dt).max(0.0);
+            // 模拟 LOD：L1/L2 小队按 SquadId 哈希相位错峰降频更新，移动步长按 dt 倍乘补偿；
+            // 攻击冷却在 update_combat 中每 tick 统一递减，避免 LOD 量化攻击间隔。
+            let (stride, phase) = match self.units[idx].squad {
+                Some(sid) => {
+                    let s = self
+                        .squads
+                        .get(sid.0 as usize)
+                        .map(|sq| sq.lod_stride.max(1) as u64)
+                        .unwrap_or(1);
+                    let phase = if s > 1 {
+                        ((sid.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % s
+                    } else {
+                        0
+                    };
+                    (s, phase)
+                }
+                None => (1, 0),
+            };
+            if stride > 1 && tick_index % stride != phase {
+                continue;
+            }
+            let dt = dt * stride as f32;
             if self.escape_unwalkable(idx, dt) {
                 self.units[idx].state = UnitState::Moving;
                 continue;
@@ -2434,7 +2588,10 @@ impl SimWorld {
                 u.state = UnitState::Routing;
                 continue;
             }
-            let refresh = tick_index
+            // 以该单位的“活跃更新序号”计算索敌/LOS 刷新相位：stride=1 时等价于原 tick_index 节奏，
+            // stride>1 时按活跃 tick 轮转，避免与 tick 周期混叠导致部分单位永不刷新。
+            let active_tick = tick_index / stride;
+            let refresh = active_tick
                 .wrapping_add(idx as u64)
                 .is_multiple_of(ACQUIRE_STRIDE);
             let auto_radius = auto_acquire_radius(stats, stance);
@@ -2452,6 +2609,7 @@ impl SimWorld {
                                 refresh,
                                 radius: auto_radius,
                                 tick_index,
+                                active_tick,
                             },
                             scratch,
                         );
@@ -2467,6 +2625,7 @@ impl SimWorld {
                                 refresh,
                                 radius: auto_radius,
                                 tick_index,
+                                active_tick,
                             },
                             scratch,
                         );
@@ -2503,6 +2662,7 @@ impl SimWorld {
                                 refresh,
                                 radius: auto_radius,
                                 tick_index,
+                                active_tick,
                             },
                             scratch,
                         ) {
@@ -2624,6 +2784,7 @@ impl SimWorld {
                                 refresh,
                                 radius: auto_radius,
                                 tick_index,
+                                active_tick,
                             },
                             scratch,
                         );
@@ -2646,6 +2807,7 @@ impl SimWorld {
                                 refresh,
                                 radius: stats.vision_range,
                                 tick_index,
+                                active_tick,
                             },
                             scratch,
                         );
@@ -2717,6 +2879,7 @@ impl SimWorld {
                                 refresh,
                                 radius: auto_radius,
                                 tick_index,
+                                active_tick,
                             },
                             scratch,
                         );
@@ -3016,6 +3179,7 @@ impl SimWorld {
             refresh,
             radius,
             tick_index,
+            active_tick,
         } = ctx;
         if !(radius > 0.0 && radius.is_finite()) {
             return None;
@@ -3034,7 +3198,7 @@ impl SimWorld {
             // 小队成员优先复用共享目标，避免每单位重复索敌。
             if let Some(t) = squad.target {
                 if self.quick_target_usable(idx, t, radius, tick_index) {
-                    let los_due = tick_index
+                    let los_due = active_tick
                         .wrapping_add((idx as u64).wrapping_mul(7))
                         .is_multiple_of(MEMBER_LOS_CHECK_STRIDE);
                     let tp = self.units[t.0 as usize].pos;
@@ -3121,90 +3285,72 @@ impl SimWorld {
             self.sep_grid
                 .insert(idx as u32, Vec2::new(u.pos.x, u.pos.z));
         }
-        {
+        let cells_len = self.sep_grid.touched.len();
+        let worker_count = if self.alive_unit_count >= SEP_PARALLEL_MIN_ALIVE && cells_len >= 2 {
+            SEP_PARALLEL_WORKERS.min(cells_len)
+        } else {
+            1
+        };
+        if worker_count <= 1 {
             let Self {
                 units,
                 sep_displacements,
                 sep_grid,
                 ..
             } = self;
-            let cols = sep_grid.cols as i32;
-            for &cell_idx in &sep_grid.touched {
-                let cell_usize = cell_idx as usize;
-                let cx = (cell_idx as i32) % cols;
-                let cz = (cell_idx as i32) / cols;
-                let bucket = &sep_grid.cells[cell_usize];
-                for a in 0..bucket.len() {
-                    let i = bucket[a] as usize;
-                    if i >= total || !units[i].alive {
-                        continue;
-                    }
-                    let ui = &units[i];
-                    let pi = Vec2::new(ui.pos.x, ui.pos.z);
-                    if !pi.is_finite() {
-                        continue;
-                    }
-                    let ri = ui.stats.radius.max(0.0);
-                    for &j_raw in &bucket[a + 1..] {
-                        let j = j_raw as usize;
-                        if j >= total || !units[j].alive {
-                            continue;
-                        }
-                        let uj = &units[j];
-                        let pj = Vec2::new(uj.pos.x, uj.pos.z);
-                        if !pj.is_finite() {
-                            continue;
-                        }
-                        accumulate_sep_pair(
-                            sep_displacements,
-                            i,
-                            j,
-                            pi,
-                            ri,
-                            pj,
-                            uj.stats.radius.max(0.0),
+            accumulate_separation_chunk(
+                units,
+                sep_grid,
+                &sep_grid.touched,
+                total,
+                strength,
+                sep_displacements,
+            );
+        } else {
+            // 固定线程数并行：按 touched 单元列表的固定连续区间划分任务，每线程独立累积到
+            // 复用本地缓冲，最后按固定 worker 顺序归约，结果与机器核数/线程调度无关。
+            let Self {
+                units,
+                sep_grid,
+                sep_displacements,
+                sep_buffers,
+                ..
+            } = self;
+            let units_ref: &[Unit] = units;
+            let sep_grid_ref: &SepGrid = sep_grid;
+            sep_buffers.resize_with(worker_count, Vec::new);
+            for buf in sep_buffers.iter_mut().take(worker_count) {
+                buf.clear();
+                buf.resize(total, Vec2::ZERO);
+            }
+            let touched = &sep_grid_ref.touched;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for (w, local) in sep_buffers.iter_mut().take(worker_count).enumerate() {
+                    let start = cells_len * w / worker_count;
+                    let end = cells_len * (w + 1) / worker_count;
+                    let cells = &touched[start..end];
+                    handles.push(scope.spawn(move || {
+                        accumulate_separation_chunk(
+                            units_ref,
+                            sep_grid_ref,
+                            cells,
+                            total,
                             strength,
+                            local,
                         );
-                    }
+                    }));
                 }
-                for &(dx, dz) in &SEP_NEIGHBOR_DIRS {
-                    let Some(other) = sep_grid.bucket(cx + dx, cz + dz) else {
-                        continue;
-                    };
-                    for &i_raw in bucket {
-                        let i = i_raw as usize;
-                        if i >= total || !units[i].alive {
-                            continue;
-                        }
-                        let ui = &units[i];
-                        let pi = Vec2::new(ui.pos.x, ui.pos.z);
-                        if !pi.is_finite() {
-                            continue;
-                        }
-                        let ri = ui.stats.radius.max(0.0);
-                        for &j_raw in other {
-                            let j = j_raw as usize;
-                            if j >= total || !units[j].alive {
-                                continue;
-                            }
-                            let uj = &units[j];
-                            let pj = Vec2::new(uj.pos.x, uj.pos.z);
-                            if !pj.is_finite() {
-                                continue;
-                            }
-                            accumulate_sep_pair(
-                                sep_displacements,
-                                i,
-                                j,
-                                pi,
-                                ri,
-                                pj,
-                                uj.stats.radius.max(0.0),
-                                strength,
-                            );
-                        }
-                    }
+                for handle in handles {
+                    handle.join().expect("separation worker panicked");
                 }
+            });
+            for (idx, slot) in sep_displacements.iter_mut().enumerate().take(total) {
+                let mut sum = Vec2::ZERO;
+                for buf in sep_buffers.iter().take(worker_count) {
+                    sum += buf[idx];
+                }
+                *slot = sum;
             }
         }
 
@@ -3254,6 +3400,8 @@ impl SimWorld {
             if !self.units[idx].alive {
                 continue;
             }
+            // 攻击冷却对全部存活单位按真实 tick dt 递减（不随 LOD 降频），保证攻击频率准确。
+            self.units[idx].attack_cooldown = (self.units[idx].attack_cooldown - dt).max(0.0);
             let (stance, routing, team, kind, stats, pos, yaw, target, cooldown) = {
                 let u = &self.units[idx];
                 let (stance, routing) = match u.squad {
@@ -3700,6 +3848,95 @@ impl SimWorld {
         let max_x = origin.x + w as f32 * cell + margin;
         let max_z = origin.y + d as f32 * cell + margin;
         pos.x < origin.x - margin || pos.x > max_x || pos.z < origin.y - margin || pos.z > max_z
+    }
+}
+
+/// 在指定 touched 单元分片上累积单位分离位移（同时服务于单线程与并行分片路径）。
+fn accumulate_separation_chunk(
+    units: &[Unit],
+    sep_grid: &SepGrid,
+    cells: &[u32],
+    total: usize,
+    strength: f32,
+    out: &mut [Vec2],
+) {
+    let cols = sep_grid.cols as i32;
+    for &cell_idx in cells {
+        let cell_usize = cell_idx as usize;
+        let cx = (cell_idx as i32) % cols;
+        let cz = (cell_idx as i32) / cols;
+        let bucket = &sep_grid.cells[cell_usize];
+        for a in 0..bucket.len() {
+            let i = bucket[a] as usize;
+            if i >= total || !units[i].alive {
+                continue;
+            }
+            let ui = &units[i];
+            let pi = Vec2::new(ui.pos.x, ui.pos.z);
+            if !pi.is_finite() {
+                continue;
+            }
+            let ri = ui.stats.radius.max(0.0);
+            for &j_raw in &bucket[a + 1..] {
+                let j = j_raw as usize;
+                if j >= total || !units[j].alive {
+                    continue;
+                }
+                let uj = &units[j];
+                let pj = Vec2::new(uj.pos.x, uj.pos.z);
+                if !pj.is_finite() {
+                    continue;
+                }
+                accumulate_sep_pair(
+                    out,
+                    i,
+                    j,
+                    pi,
+                    ri,
+                    pj,
+                    uj.stats.radius.max(0.0),
+                    strength,
+                );
+            }
+        }
+        for &(dx, dz) in &SEP_NEIGHBOR_DIRS {
+            let Some(other) = sep_grid.bucket(cx + dx, cz + dz) else {
+                continue;
+            };
+            for &i_raw in bucket {
+                let i = i_raw as usize;
+                if i >= total || !units[i].alive {
+                    continue;
+                }
+                let ui = &units[i];
+                let pi = Vec2::new(ui.pos.x, ui.pos.z);
+                if !pi.is_finite() {
+                    continue;
+                }
+                let ri = ui.stats.radius.max(0.0);
+                for &j_raw in other {
+                    let j = j_raw as usize;
+                    if j >= total || !units[j].alive {
+                        continue;
+                    }
+                    let uj = &units[j];
+                    let pj = Vec2::new(uj.pos.x, uj.pos.z);
+                    if !pj.is_finite() {
+                        continue;
+                    }
+                    accumulate_sep_pair(
+                        out,
+                        i,
+                        j,
+                        pi,
+                        ri,
+                        pj,
+                        uj.stats.radius.max(0.0),
+                        strength,
+                    );
+                }
+            }
+        }
     }
 }
 

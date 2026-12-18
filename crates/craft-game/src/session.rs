@@ -59,6 +59,8 @@ impl GameSession {
         let nav = build_nav(&world, map.size_x, map.size_z, map.max_height);
         let sim_cfg = SimConfig {
             tick_hz: scene.tick_hz,
+            l0_quota: scene.lod.l0_quota,
+            l1_quota: scene.lod.l1_quota,
             ..SimConfig::default()
         };
         let mut sim = SimWorld::with_seed(nav, sim_cfg, scene.seed);
@@ -83,6 +85,7 @@ impl GameSession {
             }
         }
 
+        sim.assign_simulation_lod();
         // 预热初始指令目标的共享流场：把整图流场计算移出模拟步，避免首个 tick 尖峰。
         for dep in &scene.deployments {
             if let Some(target) = order_target(&dep.order) {
