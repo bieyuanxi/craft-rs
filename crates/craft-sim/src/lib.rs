@@ -8,8 +8,14 @@
 //! - 地形交互通过 `craft_core::TerrainQuery`（地表高度、体素射线），不直接依赖体素 crate。
 
 mod acquire;
+mod ai;
 mod ballistic;
 mod formation;
+
+use ai::{AiStats, BattleGroup, CampaignRuntime};
+pub use ai::{
+    BattleGroupId, CampaignOrders, GroupRole, default_group_role,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -498,6 +504,8 @@ struct Squad {
     cleanup_sweep: Option<Vec2>,
     /// 模拟 LOD 更新步长（1=L0 每 tick，2=L1 隔 tick，4=L2 隔 3 tick，按小队统一错峰）。
     lod_stride: u8,
+    /// 是否由玩家指令接管（true 时分层 AI 跳过该小队，避免覆盖玩家操作）。
+    manual_control: bool,
 }
 
 struct Projectile {
@@ -768,6 +776,12 @@ pub struct SimWorld {
     flow_budget: u32,
     /// 最近一次流场目标点 → 可通行目标单元缓存（同部署/同小队连续单位命中）。
     goal_cell_cache: Option<(u64, (i32, i32))>,
+    /// 战斗群列表（由分层 AI 管理；空表示未启用分层 AI）。
+    battle_groups: Vec<BattleGroup>,
+    /// 阵营战役目标运行时状态（按 TeamId 升序）。
+    campaigns: BTreeMap<TeamId, CampaignRuntime>,
+    /// 分层 AI 性能统计。
+    ai_stats: AiStats,
 }
 
 impl SimWorld {
@@ -800,6 +814,9 @@ impl SimWorld {
             scratch_ids: Vec::new(),
             flow_budget: FLOW_COMPUTE_BUDGET_PER_TICK,
             goal_cell_cache: None,
+            battle_groups: Vec::new(),
+            campaigns: BTreeMap::new(),
+            ai_stats: AiStats::default(),
         }
     }
 
@@ -1026,6 +1043,9 @@ impl SimWorld {
 
         let mut scratch = std::mem::take(&mut self.scratch_ids);
 
+        // 0. 分层 AI：阵营指挥官 → 战斗群 → 小队指令（错峰分帧）。
+        self.update_hierarchy_ai(tick_index);
+
         // 1. 校正小队集火目标（无效/死亡/友军目标回到自动索敌）。
         self.validate_targets();
 
@@ -1096,6 +1116,7 @@ impl SimWorld {
             cleanup_target: None,
             cleanup_sweep: None,
             lod_stride: 1,
+            manual_control: false,
         });
         for offset in offsets {
             let pos = center + offset;
@@ -1128,15 +1149,21 @@ impl SimWorld {
         solo_ids.dedup();
         for sid in squad_ids {
             self.apply_squad_order(sid, &order);
+            if let Some(sq) = self.squads.get_mut(sid.0 as usize) {
+                sq.manual_control = true;
+            }
         }
         for uid in solo_ids {
             self.apply_solo_order(uid, &order);
         }
     }
 
-    /// 直接对整支小队下达指令。
+    /// 直接对整支小队下达指令；玩家指令会接管该小队，分层 AI 不再覆盖。
     pub fn issue_squad_order(&mut self, squad: SquadId, order: Order) {
         self.apply_squad_order(squad, &order);
+        if let Some(sq) = self.squads.get_mut(squad.0 as usize) {
+            sq.manual_control = true;
+        }
     }
 
     pub fn squad_of(&self, unit: UnitId) -> Option<SquadId> {
@@ -1489,6 +1516,28 @@ impl SimWorld {
         }
         if errors.len() >= MAX_ERRORS {
             errors.push("…（更多不一致项已省略）".into());
+        }
+        for (gi, g) in self.battle_groups.iter().enumerate() {
+            if !(g.objective.x.is_finite() && g.objective.y.is_finite())
+                && errors.len() < MAX_ERRORS
+            {
+                errors.push(format!("战斗群 {gi} 目标点非有限值"));
+            }
+            for &sid in &g.squads {
+                match self.squads.get(sid.0 as usize) {
+                    Some(sq) if sq.team == g.team => {}
+                    Some(_) => {
+                        if errors.len() < MAX_ERRORS {
+                            errors.push(format!("战斗群 {gi} 引用阵营不一致的小队 {sid}"));
+                        }
+                    }
+                    None => {
+                        if errors.len() < MAX_ERRORS {
+                            errors.push(format!("战斗群 {gi} 引用不存在的小队 {sid}"));
+                        }
+                    }
+                }
+            }
         }
         errors
     }

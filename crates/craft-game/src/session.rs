@@ -3,8 +3,8 @@
 use craft_core::{TeamId, Vec2};
 use craft_nav::NavGrid;
 use craft_sim::{
-    Order, ProjectileKind, SimConfig, SimEvent, SimWorld, TeamStats, UnitKind, UnitSnapshot,
-    UnitState,
+    CampaignOrders, GroupRole, Order, ProjectileKind, SimConfig, SimEvent, SimWorld, SquadId,
+    TeamStats, UnitKind, UnitSnapshot, UnitState, default_group_role,
 };
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
@@ -67,11 +67,21 @@ impl GameSession {
         };
         let mut sim = SimWorld::with_seed(nav, sim_cfg, scene.seed);
 
+        // 每个部署块编为一个战斗群；按部署目标生成阵营战役推进目标。
+        struct PendingGroup {
+            team: TeamId,
+            role: GroupRole,
+            squads: Vec<SquadId>,
+        }
+        let mut pending_groups: Vec<PendingGroup> = Vec::new();
+        let mut order_weight: std::collections::BTreeMap<u8, (Vec2, f32)> =
+            std::collections::BTreeMap::new();
         for dep in &scene.deployments {
             let team = TeamId(dep.team);
             let kind = dep.kind.to_sim();
             let formation = dep.formation.to_sim();
             let order = dep.order.to_sim();
+            let mut squads = Vec::new();
             for iz in 0..dep.squads_z {
                 for ix in 0..dep.squads_x {
                     let center = Vec2::new(
@@ -83,8 +93,40 @@ impl GameSession {
                         sim.issue_squad_order(squad, Order::SetStance(dep.stance.to_sim()));
                     }
                     sim.issue_squad_order(squad, order.clone());
+                    squads.push(squad);
                 }
             }
+            // 场景显式坚守/停止/撤退指令保持人工接管语义，不编入进攻性 AI 战斗群。
+            let ai_managed = matches!(
+                dep.order,
+                OrderConfig::AttackMove(..) | OrderConfig::Charge(..) | OrderConfig::Move(..)
+            );
+            if ai_managed {
+                if let Some(target) = order_target(&dep.order) {
+                    let weight = squads.len() as f32;
+                    let entry = order_weight.entry(dep.team).or_insert((Vec2::ZERO, 0.0));
+                    entry.0 += target * weight;
+                    entry.1 += weight;
+                }
+                pending_groups.push(PendingGroup {
+                    team,
+                    role: default_group_role(kind),
+                    squads,
+                });
+            }
+        }
+        // 阵营指挥官：主推进目标取各部署目标按小队数加权平均；先设战役目标再编战斗群。
+        for team_cfg in &scene.teams {
+            let team = TeamId(team_cfg.id);
+            let advance = order_weight
+                .get(&team_cfg.id)
+                .filter(|(_, w)| *w > 0.0)
+                .map(|(sum, w)| *sum / *w)
+                .unwrap_or(Vec2::ZERO);
+            sim.set_campaign_orders(team, CampaignOrders::advance(advance));
+        }
+        for pg in pending_groups {
+            sim.create_battle_group(pg.team, pg.role, pg.squads);
         }
 
         sim.assign_simulation_lod();

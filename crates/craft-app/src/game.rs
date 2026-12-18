@@ -10,8 +10,8 @@ use craft_game::scene::MORALE_COLLAPSE_ALIVE_RATIO;
 use craft_game::{OrderConfig, SceneConfig, VictoryConfig, load_scene, validate_scene};
 use craft_nav::NavGrid;
 use craft_sim::{
-    Formation, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld, Stance, UnitKind,
-    UnitSnapshot,
+    CampaignOrders, Formation, GroupRole, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld,
+    SquadId, Stance, UnitKind, UnitSnapshot, default_group_role,
 };
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
@@ -182,11 +182,15 @@ impl GameState {
             ..SimConfig::default()
         };
         let mut sim = SimWorld::with_seed(nav, sim_cfg, scene.seed);
+        let mut pending_groups: Vec<(TeamId, GroupRole, Vec<SquadId>)> = Vec::new();
+        let mut order_weight: std::collections::BTreeMap<u8, (Vec2, f32)> =
+            std::collections::BTreeMap::new();
         for dep in &scene.deployments {
             let team = TeamId(dep.team);
             let kind = dep.kind.to_sim();
             let formation = dep.formation.to_sim();
             let order = dep.order.to_sim();
+            let mut squads = Vec::new();
             for iz in 0..dep.squads_z {
                 for ix in 0..dep.squads_x {
                     let center = Vec2::new(
@@ -202,8 +206,34 @@ impl GameState {
                         );
                     }
                     sim.issue_squad_order(squad, order.clone());
+                    squads.push(squad);
                 }
             }
+            let ai_managed = matches!(
+                dep.order,
+                OrderConfig::AttackMove(..) | OrderConfig::Charge(..) | OrderConfig::Move(..)
+            );
+            if ai_managed {
+                if let Some(target) = order_target(&dep.order) {
+                    let weight = squads.len() as f32;
+                    let entry = order_weight.entry(dep.team).or_insert((Vec2::ZERO, 0.0));
+                    entry.0 += target * weight;
+                    entry.1 += weight;
+                }
+                pending_groups.push((team, default_group_role(kind), squads));
+            }
+        }
+        for team_cfg in &scene.teams {
+            let team = TeamId(team_cfg.id);
+            let advance = order_weight
+                .get(&team_cfg.id)
+                .filter(|(_, w)| *w > 0.0)
+                .map(|(sum, w)| *sum / *w)
+                .unwrap_or(Vec2::ZERO);
+            sim.set_campaign_orders(team, CampaignOrders::advance(advance));
+        }
+        for (team, role, squads) in pending_groups {
+            sim.create_battle_group(team, role, squads);
         }
         sim.assign_simulation_lod();
         // 预热共享流场，避免首帧出现计算尖峰。
@@ -580,14 +610,80 @@ fn spawn_armies(sim: &mut SimWorld) {
         });
     }
 
+    // 按兵种/列与后排划分战斗群，保留各列推进车道并演示预备队：
+    // 剑士第 0 排（最后方）为预备队，其余按列为主攻群；弓手/抛射弓手/炮兵按列编为火力支援群；
+    // 骑兵按翼编为包抄群。
+    struct DemoUnit {
+        squad: SquadId,
+        kind: UnitKind,
+        team: TeamId,
+        x: f32,
+        reserve: bool,
+        goal: Vec2,
+    }
+    let mut spawned = Vec::with_capacity(specs.len());
     for spec in specs {
         let squad = sim.spawn_squad(spec.kind, spec.team, spec.center, spec.count, spec.formation);
+        // 保留既有初始目标；随后编组时由战斗群接管。
         sim.issue_squad_order(
             squad,
             Order::AttackMove {
                 target: spec.goal,
             },
         );
+        let back_row_z = if spec.team == PLAYER_TEAM { 58.0 } else { mirror_z(58.0) };
+        let reserve = spec.kind == UnitKind::Swordsman
+            && (spec.center.y - back_row_z).abs() < 0.5;
+        spawned.push(DemoUnit {
+            squad,
+            kind: spec.kind,
+            team: spec.team,
+            x: spec.center.x,
+            reserve,
+            goal: spec.goal,
+        });
+    }
+    // 阵营推进目标：各小队初始目标加权平均。
+    for (team_id, fallback) in [(0u8, Vec2::new(96.0, 108.0)), (1u8, Vec2::new(96.0, 84.0))] {
+        let team = TeamId(team_id);
+        let mut sum = Vec2::ZERO;
+        let mut count = 0.0f32;
+        for u in &spawned {
+            if u.team == team && !u.reserve {
+                sum += u.goal;
+                count += 1.0;
+            }
+        }
+        let advance = if count > 0.0 { sum / count } else { fallback };
+        sim.set_campaign_orders(team, CampaignOrders::advance(advance));
+    }
+    // 分组键：(阵营, 角色编号, 列坐标, 是否预备队)。
+    let kind_tag = |k: UnitKind| -> u8 {
+        match k {
+            UnitKind::Swordsman => 0,
+            UnitKind::Archer => 1,
+            UnitKind::Cavalry => 2,
+            UnitKind::Cannon => 3,
+            UnitKind::HighArcArcher => 4,
+        }
+    };
+    let mut groups: std::collections::BTreeMap<(u8, u8, i32, bool), (TeamId, GroupRole, Vec<SquadId>)> =
+        std::collections::BTreeMap::new();
+    for u in spawned {
+        let (role, x_key) = if u.reserve {
+            (GroupRole::Reserve, 0i32)
+        } else {
+            (default_group_role(u.kind), (u.x * 10.0).round() as i32)
+        };
+        let key = (u.team.0, kind_tag(u.kind), x_key, u.reserve);
+        groups
+            .entry(key)
+            .or_insert((u.team, role, Vec::new()))
+            .2
+            .push(u.squad);
+    }
+    for (_, (team, role, squads)) in groups {
+        sim.create_battle_group(team, role, squads);
     }
 }
 

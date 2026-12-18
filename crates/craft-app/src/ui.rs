@@ -72,6 +72,7 @@ pub fn update_hud(
         None => "",
     };
     let pause_line = if game.paused { " [PAUSED]" } else { "" };
+    let ai = game.sim.ai_stats();
     let text = format!(
         "CRAFT-RS  |  Voxel War Simulator  |  M2 Alpha  |  {scene}\n\
          {winner_line}\n\
@@ -79,6 +80,7 @@ pub fn update_hud(
          Tick: {tick}   Speed: {speed:.2}x{pause_line}   FPS: {fps:.0}   Sim step: {sim_ms:.2} ms\n\
          Units: {units}   Projectiles: {proj}   Selected: {sel}   Formation: {formation}   Stance: {stance}\n\
          Render LOD: full {l0} / mid {l1} / far {l2}   Instances: {inst}   Pack: {pack_ms:.2} ms\n\
+         AI: {ai_ms:.2} ms (max {ai_max:.2})   Decisions: {ai_dec}   AI Orders: {ai_ord}   Groups: {groups}\n\
          Explosions: {expl}   Deaths: {deaths}\n\
          \n\
          LEFT click / drag : select blue units (Shift add / box add)\n\
@@ -107,6 +109,11 @@ pub fn update_hud(
         l2 = render.lod_counts[2],
         inst = render.count,
         pack_ms = render.pack_ms,
+        ai_ms = f64::from(ai.last_us) / 1000.0,
+        ai_max = f64::from(ai.max_us) / 1000.0,
+        ai_dec = ai.decisions,
+        ai_ord = ai.orders_issued,
+        groups = game.sim.battle_groups().len(),
     );
     for mut t in &mut hud_q {
         t.0 = text.clone();

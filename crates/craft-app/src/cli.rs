@@ -299,6 +299,14 @@ pub struct HeadlessReport {
     pub alive_by_state: [usize; 5],
     /// 存活单位模拟 LOD 分布 `[L0 精细, L1 简化, L2 低频简化]`。
     pub lod_counts: [usize; 3],
+    /// 分层 AI 决策次数。
+    pub ai_decisions: u32,
+    /// 分层 AI 累计下发小队指令数。
+    pub ai_orders_issued: u32,
+    /// 分层 AI 最近决策批次耗时（毫秒）。
+    pub ai_last_ms: f64,
+    /// 分层 AI 最大决策批次耗时（毫秒，性能验收用）。
+    pub ai_max_ms: f64,
     /// 本次运行实际应用的回放指令条数。
     pub replay_applied: usize,
     /// 回放日志中未执行（tick 超出运行范围或已提前结束）的指令条数。
@@ -413,6 +421,7 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         .map(|log| log.entries.len().saturating_sub(replay_applied))
         .unwrap_or(0);
 
+    let ai_stats = session.sim().ai_stats();
     let report = HeadlessReport {
         scene: scene.name.clone(),
         seed: session.seed(),
@@ -436,6 +445,10 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         alive_by_kind: session.sim().alive_kind_counts(),
         alive_by_state: session.sim().alive_state_counts(),
         lod_counts: session.sim().sim_lod_counts(),
+        ai_decisions: ai_stats.decisions,
+        ai_orders_issued: ai_stats.orders_issued,
+        ai_last_ms: f64::from(ai_stats.last_us) / 1000.0,
+        ai_max_ms: f64::from(ai_stats.max_us) / 1000.0,
         replay_applied,
         replay_skipped,
         soak,

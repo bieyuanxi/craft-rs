@@ -3,8 +3,9 @@
 use craft_core::{RayHit, TerrainQuery, Vec2, Vec3};
 use craft_nav::NavGrid;
 use craft_sim::{
-    Formation, Order, ProjectileKind, ProjectileSnapshot, SimConfig, SimEvent, SimWorld, SquadId,
-    Stance, TeamId, TeamStats, UnitId, UnitKind, UnitSnapshot, UnitState,
+    CampaignOrders, Formation, GroupRole, Order, ProjectileKind, ProjectileSnapshot, SimConfig,
+    SimEvent, SimWorld, SquadId, Stance, TeamId, TeamStats, UnitId, UnitKind, UnitSnapshot,
+    UnitState,
 };
 
 const GRID: usize = 64;
@@ -2357,4 +2358,221 @@ fn stance_change_does_not_interrupt_rout() {
         Some(true),
         "non-movement order must not cancel rout"
     );
+}
+
+#[test]
+fn hierarchy_assault_group_follows_advance_then_focus_area() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(20.0, 10.0),
+        8,
+        Formation::Line,
+    );
+    let enemy = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(20.0, 46.0),
+        8,
+        Formation::Line,
+    );
+    w.issue_squad_order(enemy, Order::Hold);
+    w.set_campaign_orders(TeamId(0), CampaignOrders::advance(Vec2::new(20.0, 42.0)));
+    w.create_battle_group(TeamId(0), GroupRole::Assault, vec![sq]);
+    w.tick(&terrain);
+    let target = match w.squad_order(sq) {
+        Some(Order::AttackMove { target }) => *target,
+        other => panic!("expected AI AttackMove, got {other:?}"),
+    };
+    assert!((target - Vec2::new(20.0, 42.0)).length() < 1.0, "target={target:?}");
+
+    // 设置集火区域覆盖敌军位置：主攻目标应切换到集火区域。
+    let orders = CampaignOrders {
+        focus_area: Some(Vec2::new(20.0, 46.0)),
+        ..CampaignOrders::advance(Vec2::new(20.0, 42.0))
+    };
+    w.set_campaign_orders(TeamId(0), orders);
+    for _ in 0..70 {
+        w.tick(&terrain);
+    }
+    let (_, _, _, _, focus_active) = w.campaign_objectives(TeamId(0)).unwrap();
+    assert!(focus_active, "focus area with enemy nearby should activate");
+    let target = match w.squad_order(sq) {
+        Some(Order::AttackMove { target }) => *target,
+        other => panic!("expected AI AttackMove after focus, got {other:?}"),
+    };
+    assert!(
+        (target - Vec2::new(20.0, 46.0)).length() < 1.5,
+        "assault objective should switch to focus area: {target:?}"
+    );
+    assert!(w.ai_stats().orders_issued > 0);
+    assert!(w.ai_stats().max_us > 0 || w.ai_stats().decisions > 0);
+}
+
+#[test]
+fn hierarchy_roles_reserve_support_and_defend_behavior() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let reserve = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(10.0, 10.0),
+        8,
+        Formation::Line,
+    );
+    let assault = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(30.0, 20.0),
+        8,
+        Formation::Line,
+    );
+    let archer = w.spawn_squad(
+        UnitKind::Archer,
+        TeamId(0),
+        Vec2::new(20.0, 20.0),
+        8,
+        Formation::Line,
+    );
+    let defender = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(45.0, 45.0),
+        8,
+        Formation::Line,
+    );
+    let enemy = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(20.0, 55.0),
+        8,
+        Formation::Line,
+    );
+    w.issue_squad_order(enemy, Order::Hold);
+    let mut orders = CampaignOrders::advance(Vec2::new(20.0, 50.0));
+    orders.reserve_point = Some(Vec2::new(10.0, 10.0));
+    orders.defend_point = Some(Vec2::new(45.0, 45.0));
+    w.set_campaign_orders(TeamId(0), orders);
+    w.create_battle_group(TeamId(0), GroupRole::Reserve, vec![reserve]);
+    w.create_battle_group(TeamId(0), GroupRole::Assault, vec![assault]);
+    w.create_battle_group(TeamId(0), GroupRole::RangedSupport, vec![archer]);
+    w.create_battle_group(TeamId(0), GroupRole::Defend, vec![defender]);
+    for _ in 0..4 {
+        w.tick(&terrain);
+    }
+    assert!(matches!(w.squad_order(reserve), Some(Order::Hold)), "reserve must hold");
+    assert!(matches!(w.squad_order(defender), Some(Order::Hold)), "defender at point must hold");
+    let assault_target = match w.squad_order(assault) {
+        Some(Order::AttackMove { target }) => *target,
+        other => panic!("expected assault AttackMove, got {other:?}"),
+    };
+    let support_target = match w.squad_order(archer) {
+        Some(Order::AttackMove { target }) => *target,
+        other => panic!("expected support AttackMove, got {other:?}"),
+    };
+    assert!(
+        support_target.y < assault_target.y - 10.0,
+        "ranged support should trail assault: support={support_target:?}, assault={assault_target:?}"
+    );
+
+    // 预备队在保持期内继续待命，超过保持时间后投入主攻。
+    for _ in 0..100 {
+        w.tick(&terrain);
+    }
+    assert!(matches!(w.squad_order(reserve), Some(Order::Hold)), "reserve should still hold early");
+    for _ in 0..420 {
+        w.tick(&terrain);
+    }
+    match w.squad_order(reserve) {
+        Some(Order::AttackMove { target }) => {
+            assert!(target.y > 40.0, "committed reserve should advance: {target:?}");
+        }
+        other => panic!("reserve should commit after hold window, got {other:?}"),
+    }
+}
+
+#[test]
+fn hierarchy_flank_targets_weaker_enemy_wing() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Cavalry,
+        TeamId(0),
+        Vec2::new(30.0, 10.0),
+        8,
+        Formation::Wedge,
+    );
+    // 左侧（x=12）重兵，右侧（x=48）薄弱。
+    for _ in 0..4 {
+        let e = w.spawn_squad(
+            UnitKind::Swordsman,
+            TeamId(1),
+            Vec2::new(12.0, 45.0),
+            8,
+            Formation::Line,
+        );
+        w.issue_squad_order(e, Order::Hold);
+    }
+    let right = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(48.0, 45.0),
+        8,
+        Formation::Line,
+    );
+    w.issue_squad_order(right, Order::Hold);
+    w.set_campaign_orders(TeamId(0), CampaignOrders::advance(Vec2::new(30.0, 40.0)));
+    let (_, _, flank_obj, side, _) = w.campaign_objectives(TeamId(0)).unwrap();
+    assert_eq!(side, -1.0, "weaker wing is at +X (perp negative side)");
+    assert!(flank_obj.x > 50.0, "flank objective should aim at weaker wing: {flank_obj:?}");
+    w.create_battle_group(TeamId(0), GroupRole::Flank, vec![sq]);
+    w.tick(&terrain);
+    match w.squad_order(sq) {
+        Some(Order::AttackMove { target }) => {
+            assert!((*target - flank_obj).length() < 1.5, "flank group targets {target:?}");
+        }
+        other => panic!("expected flank AttackMove, got {other:?}"),
+    }
+}
+
+#[test]
+fn player_order_interrupts_hierarchy_ai_until_resumed() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(20.0, 10.0),
+        8,
+        Formation::Line,
+    );
+    w.set_campaign_orders(TeamId(0), CampaignOrders::advance(Vec2::new(20.0, 44.0)));
+    w.create_battle_group(TeamId(0), GroupRole::Assault, vec![sq]);
+    w.tick(&terrain);
+    assert!(matches!(w.squad_order(sq), Some(Order::AttackMove { .. })));
+    assert_eq!(w.squad_is_ai_controlled(sq), Some(true));
+
+    w.issue_squad_order(sq, Order::Move { target: Vec2::new(5.0, 5.0) });
+    assert_eq!(w.squad_is_ai_controlled(sq), Some(false));
+    for _ in 0..80 {
+        w.tick(&terrain);
+    }
+    match w.squad_order(sq) {
+        Some(Order::Move { target }) => assert!((*target - Vec2::new(5.0, 5.0)).length() < 0.1),
+        other => panic!("manual order must not be overwritten by AI, got {other:?}"),
+    }
+
+    w.resume_squad_ai(sq);
+    assert_eq!(w.squad_is_ai_controlled(sq), Some(true));
+    for _ in 0..40 {
+        w.tick(&terrain);
+    }
+    match w.squad_order(sq) {
+        Some(Order::AttackMove { target }) => {
+            assert!((*target - Vec2::new(20.0, 44.0)).length() < 1.5, "target={target:?}");
+        }
+        other => panic!("AI should resume after resume_squad_ai, got {other:?}"),
+    }
 }
