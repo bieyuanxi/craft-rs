@@ -39,6 +39,7 @@ pub struct UnitRenderState {
 pub struct ProjectileRenderState {
     pub generation: u32,
     pub entities: Vec<Entity>,
+    pub kinds: Vec<ProjectileKind>,
 }
 
 #[derive(Component)]
@@ -259,9 +260,16 @@ pub fn sync_projectiles(
         for entity in state.entities.drain(..) {
             commands.entity(entity).despawn();
         }
+        state.kinds.clear();
         state.generation = game.generation;
     }
     let snaps = &game.projectiles;
+    while state.entities.len() > snaps.len() {
+        if let Some(entity) = state.entities.pop() {
+            commands.entity(entity).despawn();
+        }
+        state.kinds.pop();
+    }
     for (i, p) in snaps.iter().enumerate() {
         let dir = p.velocity.normalize_or_zero();
         let rotation = if dir.length_squared() > 0.0 {
@@ -271,7 +279,21 @@ pub fn sync_projectiles(
         };
         let transform = Transform::from_translation(p.pos).with_rotation(rotation);
         if let Some(&entity) = state.entities.get(i) {
-            commands.entity(entity).insert(transform);
+            if state.kinds.get(i).copied() == Some(p.kind) {
+                commands.entity(entity).insert(transform);
+            } else {
+                commands.entity(entity).despawn();
+                let idx = projectile_index(p.kind);
+                let new_entity = commands
+                    .spawn((
+                        Mesh3d(assets.projectile_meshes[idx].clone()),
+                        MeshMaterial3d(assets.projectile_materials[idx].clone()),
+                        transform,
+                    ))
+                    .id();
+                state.entities[i] = new_entity;
+                state.kinds[i] = p.kind;
+            }
         } else {
             let idx = projectile_index(p.kind);
             let entity = commands
@@ -282,11 +304,7 @@ pub fn sync_projectiles(
                 ))
                 .id();
             state.entities.push(entity);
-        }
-    }
-    while state.entities.len() > snaps.len() {
-        if let Some(entity) = state.entities.pop() {
-            commands.entity(entity).despawn();
+            state.kinds.push(p.kind);
         }
     }
 }

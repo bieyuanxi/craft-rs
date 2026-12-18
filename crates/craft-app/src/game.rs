@@ -8,8 +8,8 @@ use bevy::prelude::*;
 use craft_core::{TeamId, UnitId, Vec2};
 use craft_nav::NavGrid;
 use craft_sim::{
-    Formation, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld, SquadId, Stance,
-    UnitKind, UnitSnapshot,
+    Formation, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld, Stance, UnitKind,
+    UnitSnapshot,
 };
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
@@ -68,11 +68,7 @@ impl GameState {
         world.mark_all_dirty();
         let nav = build_nav(&world);
         let mut sim = SimWorld::new(nav, SimConfig::default());
-        let red_squads = spawn_armies(&mut sim);
-        let red_goal = Vec2::new(96.0, 84.0);
-        for squad in red_squads {
-            sim.issue_squad_order(squad, Order::AttackMove { target: red_goal });
-        }
+        spawn_armies(&mut sim);
         let mut units = Vec::new();
         sim.units_snapshot(&mut units);
         Self {
@@ -110,6 +106,47 @@ impl GameState {
             });
         }
     }
+
+    /// 推进一个固定模拟步，并处理爆炸对体素/导航的影响及胜负判定。
+    pub fn step_tick(&mut self) {
+        self.sim.tick(&self.world);
+        self.tick_count += 1;
+        let mut events = Vec::new();
+        self.sim.drain_events(&mut events);
+        let mut terrain_changed = false;
+        for ev in &events {
+            match ev {
+                SimEvent::Explosion { pos, radius } => {
+                    self.explosion_count += 1;
+                    // 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板。
+                    let carve_radius = (radius * 0.25).clamp(0.6, 1.2);
+                    let removed = self.world.explode(*pos, carve_radius);
+                    if !removed.is_empty() {
+                        terrain_changed = true;
+                    }
+                }
+                SimEvent::UnitDied { .. } => {
+                    self.death_count += 1;
+                }
+                SimEvent::Impact { .. } => {}
+            }
+        }
+        if terrain_changed {
+            let nav = build_nav(&self.world);
+            self.sim.set_nav_grid(nav);
+        }
+        if self.winner.is_none() {
+            let blue_alive = self.sim.team_stats(PLAYER_TEAM).alive;
+            let red_alive = self.sim.team_stats(ENEMY_TEAM).alive;
+            if blue_alive == 0 && red_alive == 0 {
+                self.winner = Some(PLAYER_TEAM);
+            } else if red_alive == 0 {
+                self.winner = Some(PLAYER_TEAM);
+            } else if blue_alive == 0 {
+                self.winner = Some(ENEMY_TEAM);
+            }
+        }
+    }
 }
 
 fn build_nav(world: &VoxelWorld) -> NavGrid {
@@ -124,71 +161,104 @@ fn build_nav(world: &VoxelWorld) -> NavGrid {
     )
 }
 
-/// 在战场两侧生成蓝方（玩家）与红方（AI）军队，返回红方小队列表。
-fn spawn_armies(sim: &mut SimWorld) -> Vec<SquadId> {
-    let mut red = Vec::new();
+/// 在战场两侧生成蓝方（玩家）与红方（AI）军队，并下达分路进攻指令使演示对局自动进行。
+fn spawn_armies(sim: &mut SimWorld) {
+    struct SquadSpec {
+        kind: UnitKind,
+        team: TeamId,
+        center: Vec2,
+        count: usize,
+        formation: Formation,
+        goal: Vec2,
+    }
 
-    // 蓝方（南侧，z 较小），面向 +Z。
-    let blue_swords: &[(f32, f32, usize, Formation)] = &[
-        (40.0, 74.0, 32, Formation::Line),
-        (96.0, 74.0, 32, Formation::Line),
-        (152.0, 74.0, 32, Formation::Line),
-        (62.0, 64.0, 32, Formation::Line),
-        (130.0, 64.0, 32, Formation::Line),
+    let mut specs = Vec::new();
+    let blue_swords = [
+        (40.0, 74.0, 40.0, 118.0),
+        (96.0, 74.0, 96.0, 118.0),
+        (152.0, 74.0, 152.0, 118.0),
+        (62.0, 64.0, 62.0, 126.0),
+        (130.0, 64.0, 130.0, 126.0),
     ];
-    for &(x, z, n, f) in blue_swords {
-        sim.spawn_squad(UnitKind::Swordsman, PLAYER_TEAM, Vec2::new(x, z), n, f);
+    let red_swords = [
+        (40.0, 118.0, 40.0, 74.0),
+        (96.0, 118.0, 96.0, 74.0),
+        (152.0, 118.0, 152.0, 74.0),
+        (62.0, 128.0, 62.0, 64.0),
+        (130.0, 128.0, 130.0, 64.0),
+    ];
+    for &(x, z, gx, gz) in blue_swords.iter().chain(red_swords.iter()) {
+        let team = if z < 96.0 { PLAYER_TEAM } else { ENEMY_TEAM };
+        specs.push(SquadSpec {
+            kind: UnitKind::Swordsman,
+            team,
+            center: Vec2::new(x, z),
+            count: 32,
+            formation: Formation::Line,
+            goal: Vec2::new(gx, gz),
+        });
     }
     for x in [40.0, 96.0, 152.0] {
-        sim.spawn_squad(UnitKind::Archer, PLAYER_TEAM, Vec2::new(x, 52.0), 20, Formation::Loose);
+        specs.push(SquadSpec {
+            kind: UnitKind::Archer,
+            team: PLAYER_TEAM,
+            center: Vec2::new(x, 52.0),
+            count: 20,
+            formation: Formation::Loose,
+            goal: Vec2::new(x, 100.0),
+        });
+        specs.push(SquadSpec {
+            kind: UnitKind::Archer,
+            team: ENEMY_TEAM,
+            center: Vec2::new(x, 140.0),
+            count: 20,
+            formation: Formation::Loose,
+            goal: Vec2::new(x, 92.0),
+        });
     }
-    for (x, z) in [(18.0, 84.0), (174.0, 84.0)] {
-        sim.spawn_squad(UnitKind::Cavalry, PLAYER_TEAM, Vec2::new(x, z), 14, Formation::Wedge);
-    }
-    for x in [76.0, 116.0] {
-        sim.spawn_squad(UnitKind::Cannon, PLAYER_TEAM, Vec2::new(x, 44.0), 2, Formation::Column);
-    }
-
-    // 红方（北侧，z 较大），面向 -Z。
-    let red_swords: &[(f32, f32, usize, Formation)] = &[
-        (40.0, 118.0, 32, Formation::Line),
-        (96.0, 118.0, 32, Formation::Line),
-        (152.0, 118.0, 32, Formation::Line),
-        (62.0, 128.0, 32, Formation::Line),
-        (130.0, 128.0, 32, Formation::Line),
-    ];
-    for &(x, z, n, f) in red_swords {
-        red.push(sim.spawn_squad(UnitKind::Swordsman, ENEMY_TEAM, Vec2::new(x, z), n, f));
-    }
-    for x in [40.0, 96.0, 152.0] {
-        red.push(sim.spawn_squad(
-            UnitKind::Archer,
-            ENEMY_TEAM,
-            Vec2::new(x, 140.0),
-            20,
-            Formation::Loose,
-        ));
-    }
-    for (x, z) in [(18.0, 108.0), (174.0, 108.0)] {
-        red.push(sim.spawn_squad(
-            UnitKind::Cavalry,
-            ENEMY_TEAM,
-            Vec2::new(x, z),
-            14,
-            Formation::Wedge,
-        ));
+    for (team, x, z, gx, gz) in [
+        (PLAYER_TEAM, 18.0, 84.0, 26.0, 112.0),
+        (PLAYER_TEAM, 174.0, 84.0, 166.0, 112.0),
+        (ENEMY_TEAM, 18.0, 108.0, 26.0, 80.0),
+        (ENEMY_TEAM, 174.0, 108.0, 166.0, 80.0),
+    ] {
+        specs.push(SquadSpec {
+            kind: UnitKind::Cavalry,
+            team,
+            center: Vec2::new(x, z),
+            count: 14,
+            formation: Formation::Wedge,
+            goal: Vec2::new(gx, gz),
+        });
     }
     for x in [76.0, 116.0] {
-        red.push(sim.spawn_squad(
-            UnitKind::Cannon,
-            ENEMY_TEAM,
-            Vec2::new(x, 148.0),
-            2,
-            Formation::Column,
-        ));
+        specs.push(SquadSpec {
+            kind: UnitKind::Cannon,
+            team: PLAYER_TEAM,
+            center: Vec2::new(x, 44.0),
+            count: 2,
+            formation: Formation::Column,
+            goal: Vec2::new(x, 86.0),
+        });
+        specs.push(SquadSpec {
+            kind: UnitKind::Cannon,
+            team: ENEMY_TEAM,
+            center: Vec2::new(x, 148.0),
+            count: 2,
+            formation: Formation::Column,
+            goal: Vec2::new(x, 106.0),
+        });
     }
 
-    red
+    for spec in specs {
+        let squad = sim.spawn_squad(spec.kind, spec.team, spec.center, spec.count, spec.formation);
+        sim.issue_squad_order(
+            squad,
+            Order::AttackMove {
+                target: spec.goal,
+            },
+        );
+    }
 }
 
 pub fn setup_battle(mut commands: Commands) {
@@ -211,11 +281,9 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
         let max_steps = 12;
         let start = Instant::now();
         let mut steps = 0u32;
-        let mut events = Vec::new();
-        while state.accumulator >= tick_dt && steps < max_steps {
-            state.sim.tick(&state.world);
+        while state.accumulator >= tick_dt && steps < max_steps && state.winner.is_none() {
+            state.step_tick();
             state.accumulator -= tick_dt;
-            state.tick_count += 1;
             steps += 1;
         }
         if state.accumulator > tick_dt * 4.0 {
@@ -223,27 +291,6 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
         }
         if steps > 0 {
             state.last_sim_ms = start.elapsed().as_secs_f32() * 1000.0;
-            state.sim.drain_events(&mut events);
-            let mut terrain_changed = false;
-            for ev in &events {
-                match ev {
-                    SimEvent::Explosion { pos, radius } => {
-                        state.explosion_count += 1;
-                        let removed = state.world.explode(*pos, *radius);
-                        if !removed.is_empty() {
-                            terrain_changed = true;
-                        }
-                    }
-                    SimEvent::UnitDied { .. } => {
-                        state.death_count += 1;
-                    }
-                    SimEvent::Impact { .. } => {}
-                }
-            }
-            if terrain_changed {
-                let nav = build_nav(&state.world);
-                state.sim.set_nav_grid(nav);
-            }
         }
     }
 
@@ -254,18 +301,6 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
         let sim = &state.sim;
         state.selection.retain(|id| sim.unit_position(*id).is_some());
     }
-
-    if game.winner.is_none() && game.tick_count > 0 {
-        let blue_alive = game.sim.team_stats(PLAYER_TEAM).alive;
-        let red_alive = game.sim.team_stats(ENEMY_TEAM).alive;
-        if blue_alive == 0 && red_alive == 0 {
-            game.winner = Some(PLAYER_TEAM);
-        } else if red_alive == 0 {
-            game.winner = Some(PLAYER_TEAM);
-        } else if blue_alive == 0 {
-            game.winner = Some(ENEMY_TEAM);
-        }
-    }
 }
 
 pub fn restart_battle(game: &mut GameState) {
@@ -273,4 +308,47 @@ pub fn restart_battle(game: &mut GameState) {
     let mut fresh = GameState::build();
     fresh.generation = generation;
     *game = fresh;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 无头集成测试：真实体素 + 导航 + 模拟，验证演示对局能自行交战并分出胜负。
+    #[test]
+    fn headless_battle_engages_and_resolves() {
+        let mut game = GameState::build();
+        let mut max_projectiles = 0usize;
+        let mut max_deaths = 0usize;
+        let limit = 12_000u32;
+        while game.tick_count < limit && game.winner.is_none() {
+            game.step_tick();
+            max_projectiles = max_projectiles.max(game.projectiles.len());
+            max_deaths = max_deaths.max(game.death_count);
+        }
+        let blue = game.sim.team_stats(PLAYER_TEAM);
+        let red = game.sim.team_stats(ENEMY_TEAM);
+        eprintln!(
+            "battle resolved at tick {} ({}s): winner={:?}, blue={}/{} red={}/{}, deaths={}, max_projectiles={}, explosions={}",
+            game.tick_count,
+            game.tick_count / 20,
+            game.winner,
+            blue.alive,
+            blue.initial,
+            red.alive,
+            red.initial,
+            game.death_count,
+            max_projectiles,
+            game.explosion_count
+        );
+        assert!(max_projectiles > 0, "no projectiles were ever fired");
+        assert!(
+            game.winner.is_some(),
+            "battle did not resolve within {limit} ticks ({}s): blue={} red={}",
+            limit / 20,
+            blue.alive,
+            red.alive
+        );
+        assert!(max_deaths > 50, "too few casualties: {max_deaths}");
+    }
 }

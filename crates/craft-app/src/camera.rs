@@ -139,6 +139,16 @@ pub fn camera_controls(
     cam.focus.y = ground + 1.5;
 
     for mut transform in &mut cameras {
-        *transform = cam.transform();
+        let mut eye = cam.eye();
+        let ex = eye.x.floor() as i32;
+        let ez = eye.z.floor() as i32;
+        let eye_ground = game
+            .world
+            .surface_top(ex, ez, WORLD_HEIGHT as i32)
+            .unwrap_or(10.0);
+        if eye.y < eye_ground + 1.4 {
+            eye.y = eye_ground + 1.4;
+        }
+        *transform = Transform::from_translation(eye).looking_at(cam.focus, Vec3::Y);
     }
 }

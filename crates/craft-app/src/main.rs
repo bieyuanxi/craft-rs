@@ -7,6 +7,7 @@ mod render;
 mod ui;
 
 use bevy::prelude::*;
+use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
 use bevy::window::WindowResolution;
 
 use camera::{RtsCamera, camera_controls, setup_camera_and_light};
@@ -46,8 +47,43 @@ fn main() {
                 sync_projectiles,
                 draw_markers,
                 update_hud,
+                dev_screenshot,
             )
                 .chain(),
         )
         .run();
+}
+
+/// F12 手动截图；设置环境变量 `CRAFT_SCREENSHOT=<path>` 可在指定帧自动截图并退出（用于验收）。
+fn dev_screenshot(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut frame: Local<u32>,
+    mut requested: Local<bool>,
+    capturing: Query<(), With<Capturing>>,
+) {
+    *frame += 1;
+    if keys.just_pressed(KeyCode::F12) {
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(format!("screenshot-{}.png", *frame)));
+    }
+    let Ok(path) = std::env::var("CRAFT_SCREENSHOT") else {
+        return;
+    };
+    let target_frame: u32 = std::env::var("CRAFT_SCREENSHOT_FRAME")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(45);
+    if *frame >= target_frame && !*requested {
+        *requested = true;
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(path.clone()));
+    }
+    if *requested && *frame > target_frame + 8 && capturing.is_empty() {
+        if std::path::Path::new(&path).exists() {
+            std::process::exit(0);
+        }
+    }
 }

@@ -21,6 +21,10 @@ const SELECT_CLICK_RADIUS: f32 = 18.0;
 const ENEMY_CLICK_RADIUS: f32 = 18.0;
 const DRAG_THRESHOLD: f32 = 6.0;
 
+fn cursor_over_hud(cursor: Vec2) -> bool {
+    cursor.x <= 800.0 && cursor.y <= 250.0
+}
+
 pub fn handle_battle_input(
     windows: Query<&Window, With<PrimaryWindow>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -38,9 +42,10 @@ pub fn handle_battle_input(
     };
     let cursor = window.cursor_position();
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let ui_blocked = cursor.is_some_and(cursor_over_hud);
 
     // 左键拖拽框选 / 点选。
-    if mouse.just_pressed(MouseButton::Left) {
+    if mouse.just_pressed(MouseButton::Left) && !ui_blocked {
         if let Some(c) = cursor {
             input.drag_start = Some(c);
             input.drag_current = c;
@@ -62,7 +67,7 @@ pub fn handle_battle_input(
     }
 
     // 右键：攻击移动 / 移动 / 集火敌方单位。
-    if mouse.just_pressed(MouseButton::Right) && cursor.is_some() {
+    if mouse.just_pressed(MouseButton::Right) && !ui_blocked && cursor.is_some() {
         let c = cursor.unwrap();
         let enemy = enemy_at_screen(&game, camera, cam_gt, c);
         if let Some(enemy_id) = enemy {
