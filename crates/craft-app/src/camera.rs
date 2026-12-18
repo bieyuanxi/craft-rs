@@ -23,7 +23,7 @@ impl Default for RtsCamera {
             focus: Vec3::new(MAP_SIZE as f32 * 0.5, 12.0, MAP_SIZE as f32 * 0.5),
             yaw: std::f32::consts::PI,
             pitch: 0.95,
-            distance: 78.0,
+            distance: 108.0,
         }
     }
 }

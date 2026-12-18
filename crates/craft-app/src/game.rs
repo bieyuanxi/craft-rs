@@ -178,80 +178,91 @@ fn spawn_armies(sim: &mut SimWorld) {
     }
 
     let mut specs = Vec::new();
-    let blue_swords = [
-        (40.0, 74.0, 40.0, 118.0),
-        (96.0, 74.0, 96.0, 118.0),
-        (152.0, 74.0, 152.0, 118.0),
-        (62.0, 64.0, 62.0, 126.0),
-        (130.0, 64.0, 130.0, 126.0),
-    ];
-    let red_swords = [
-        (40.0, 118.0, 40.0, 74.0),
-        (96.0, 118.0, 96.0, 74.0),
-        (152.0, 118.0, 152.0, 74.0),
-        (62.0, 128.0, 62.0, 64.0),
-        (130.0, 128.0, 130.0, 64.0),
-    ];
-    for &(x, z, gx, gz) in blue_swords.iter().chain(red_swords.iter()) {
-        let team = if z < 96.0 { PLAYER_TEAM } else { ENEMY_TEAM };
-        specs.push(SquadSpec {
-            kind: UnitKind::Swordsman,
-            team,
-            center: Vec2::new(x, z),
-            count: 32,
-            formation: Formation::Line,
-            goal: Vec2::new(gx, gz),
-        });
+    // 以战场中线 z=96 镜像布阵：每方约 2240 人（双方合计约 4500 单位），
+    // 保留剑士主力方阵、弓手散兵线、两翼骑兵与后方炮兵的标准会战结构。
+    let mirror_z = |z: f32| MAP_SIZE as f32 - z;
+
+    // 剑士：10 列 × 4 排近战方阵，每队 48 人（每方 1920）。
+    for col in 0..10 {
+        let x = 24.0 + col as f32 * 16.0;
+        for row in 0..4 {
+            let z = 58.0 + row as f32 * 8.0;
+            specs.push(SquadSpec {
+                kind: UnitKind::Swordsman,
+                team: PLAYER_TEAM,
+                center: Vec2::new(x, z),
+                count: 48,
+                formation: Formation::Square,
+                goal: Vec2::new(x, mirror_z(z)),
+            });
+            specs.push(SquadSpec {
+                kind: UnitKind::Swordsman,
+                team: ENEMY_TEAM,
+                center: Vec2::new(x, mirror_z(z)),
+                count: 48,
+                formation: Formation::Square,
+                goal: Vec2::new(x, z),
+            });
+        }
     }
-    for x in [40.0, 96.0, 152.0] {
+
+    // 弓手：5 个纵深散兵队，每队 48 人（每方 240），位于步兵线后方提供火力。
+    for x in [32.0, 64.0, 96.0, 128.0, 160.0] {
         specs.push(SquadSpec {
             kind: UnitKind::Archer,
             team: PLAYER_TEAM,
-            center: Vec2::new(x, 52.0),
-            count: 20,
+            center: Vec2::new(x, 46.0),
+            count: 48,
             formation: Formation::Loose,
-            goal: Vec2::new(x, 100.0),
+            goal: Vec2::new(x, 108.0),
         });
         specs.push(SquadSpec {
             kind: UnitKind::Archer,
             team: ENEMY_TEAM,
-            center: Vec2::new(x, 140.0),
-            count: 20,
+            center: Vec2::new(x, mirror_z(46.0)),
+            count: 48,
             formation: Formation::Loose,
-            goal: Vec2::new(x, 92.0),
+            goal: Vec2::new(x, mirror_z(108.0)),
         });
     }
-    for (team, x, z, gx, gz) in [
-        (PLAYER_TEAM, 18.0, 84.0, 26.0, 112.0),
-        (PLAYER_TEAM, 174.0, 84.0, 166.0, 112.0),
-        (ENEMY_TEAM, 18.0, 108.0, 26.0, 80.0),
-        (ENEMY_TEAM, 174.0, 108.0, 166.0, 80.0),
-    ] {
+
+    // 骑兵：两翼各 32 骑（每方 64），负责侧翼包抄。
+    for (x, gx) in [(18.0, 26.0), (174.0, 166.0)] {
         specs.push(SquadSpec {
             kind: UnitKind::Cavalry,
-            team,
-            center: Vec2::new(x, z),
-            count: 14,
+            team: PLAYER_TEAM,
+            center: Vec2::new(x, 84.0),
+            count: 32,
             formation: Formation::Wedge,
-            goal: Vec2::new(gx, gz),
+            goal: Vec2::new(gx, 114.0),
+        });
+        specs.push(SquadSpec {
+            kind: UnitKind::Cavalry,
+            team: ENEMY_TEAM,
+            center: Vec2::new(x, mirror_z(84.0)),
+            count: 32,
+            formation: Formation::Wedge,
+            goal: Vec2::new(gx, mirror_z(114.0)),
         });
     }
-    for x in [76.0, 116.0] {
+
+    // 炮兵：4 个炮兵队，每队 4 门（每方 16），布置在最后方。
+    for x in [48.0, 80.0, 112.0, 144.0] {
         specs.push(SquadSpec {
             kind: UnitKind::Cannon,
             team: PLAYER_TEAM,
-            center: Vec2::new(x, 44.0),
-            count: 2,
+            center: Vec2::new(x, 36.0),
+            count: 4,
             formation: Formation::Column,
-            goal: Vec2::new(x, 86.0),
+            goal: Vec2::new(x, 94.0),
         });
         specs.push(SquadSpec {
             kind: UnitKind::Cannon,
             team: ENEMY_TEAM,
-            center: Vec2::new(x, 148.0),
-            count: 2,
+            center: Vec2::new(x, mirror_z(36.0)),
+            count: 4,
             formation: Formation::Column,
-            goal: Vec2::new(x, 106.0),
+            goal: Vec2::new(x, mirror_z(94.0)),
         });
     }
 
