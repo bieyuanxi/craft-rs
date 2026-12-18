@@ -2361,6 +2361,10 @@ name = "craft-app"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "craft-core",
+ "craft-nav",
+ "craft-sim",
+ "craft-voxel",
 ]
 
 [[package]]

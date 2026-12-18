@@ -5,3 +5,7 @@ edition.workspace = true
 
 [dependencies]
 bevy.workspace = true
+craft-core.workspace = true
+craft-voxel.workspace = true
+craft-nav.workspace = true
+craft-sim.workspace = true
