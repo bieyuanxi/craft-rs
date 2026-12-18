@@ -18,10 +18,10 @@ use crate::game::{GameState, WORLD_HEIGHT};
 pub struct VisualAssets {
     pub voxel_material: Handle<StandardMaterial>,
     /// CPU 回退路径的单位网格：`[阵营][兵种]`，顶点色已烘焙阵营配色。
-    pub unit_meshes: [[Handle<Mesh>; 4]; 2],
+    pub unit_meshes: [[Handle<Mesh>; 5]; 2],
     pub unit_material: Handle<StandardMaterial>,
-    pub projectile_meshes: [Handle<Mesh>; 4],
-    pub projectile_materials: [Handle<StandardMaterial>; 4],
+    pub projectile_meshes: [Handle<Mesh>; 5],
+    pub projectile_materials: [Handle<StandardMaterial>; 5],
 }
 
 #[derive(Resource, Default)]
@@ -63,6 +63,7 @@ pub fn setup_visuals(
         UnitKind::Archer,
         UnitKind::Cavalry,
         UnitKind::Cannon,
+        UnitKind::HighArcArcher,
     ];
     let unit_meshes = [
         kinds.map(|kind| meshes.add(build_unit_mesh(0, kind))),
@@ -80,12 +81,14 @@ pub fn setup_visuals(
         meshes.add(Cuboid::new(0.05, 0.05, 0.55)),
         meshes.add(Cuboid::new(0.30, 0.30, 0.30)),
         meshes.add(Cuboid::new(0.42, 0.42, 0.42)),
+        meshes.add(Cuboid::new(0.07, 0.07, 1.05)),
     ];
     let proj_colors = [
         Color::srgb(0.98, 0.82, 0.32),
         Color::srgb(1.0, 0.95, 0.7),
         Color::srgb(0.12, 0.12, 0.14),
         Color::srgb(1.0, 0.42, 0.1),
+        Color::srgb(0.72, 0.95, 0.42),
     ];
     let projectile_materials = proj_colors.map(|c| {
         materials.add(StandardMaterial {
@@ -215,6 +218,7 @@ pub(crate) fn kind_index(kind: UnitKind) -> usize {
         UnitKind::Archer => 1,
         UnitKind::Cavalry => 2,
         UnitKind::Cannon => 3,
+        UnitKind::HighArcArcher => 4,
     }
 }
 
@@ -232,6 +236,7 @@ pub(crate) fn projectile_index(kind: ProjectileKind) -> usize {
         ProjectileKind::Bullet => 1,
         ProjectileKind::Cannonball => 2,
         ProjectileKind::Shell => 3,
+        ProjectileKind::LongArrow => 4,
     }
 }
 

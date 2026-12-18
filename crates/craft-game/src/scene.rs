@@ -134,6 +134,7 @@ pub enum UnitKindConfig {
     Archer,
     Cavalry,
     Cannon,
+    HighArcArcher,
 }
 
 impl UnitKindConfig {
@@ -143,6 +144,7 @@ impl UnitKindConfig {
             Self::Archer => UnitKind::Archer,
             Self::Cavalry => UnitKind::Cavalry,
             Self::Cannon => UnitKind::Cannon,
+            Self::HighArcArcher => UnitKind::HighArcArcher,
         }
     }
 }
@@ -616,6 +618,16 @@ SceneConfig(
         assert_eq!(scene.victory, VictoryConfig::Annihilation);
         assert_eq!(scene.deployments[1].stance, StanceConfig::Defensive);
         assert_eq!(scene.deployments[1].order.to_sim(), Order::Hold);
+    }
+
+    #[test]
+    fn high_arc_archer_config_maps_to_sim_kind() {
+        let ron = VALID_SCENE.replacen("kind: Swordsman", "kind: HighArcArcher", 1);
+        let scene = parse_scene(&ron).expect("high arc archer scene parses");
+        assert_eq!(
+            scene.deployments[0].kind.to_sim(),
+            UnitKind::HighArcArcher
+        );
     }
 
     #[test]

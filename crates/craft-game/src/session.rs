@@ -484,6 +484,7 @@ fn kind_tag(kind: UnitKind) -> u8 {
         UnitKind::Archer => 1,
         UnitKind::Cavalry => 2,
         UnitKind::Cannon => 3,
+        UnitKind::HighArcArcher => 4,
     }
 }
 
@@ -503,6 +504,7 @@ fn projectile_tag(kind: ProjectileKind) -> u8 {
         ProjectileKind::Bullet => 1,
         ProjectileKind::Cannonball => 2,
         ProjectileKind::Shell => 3,
+        ProjectileKind::LongArrow => 4,
     }
 }
 

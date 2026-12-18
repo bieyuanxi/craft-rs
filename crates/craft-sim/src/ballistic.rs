@@ -12,6 +12,18 @@ use craft_core::{Rng, Vec3};
 /// - g > 0：解 `dy = d*tanθ - g*d²/(2*v²*cos²θ)`，取较小仰角（低伸弹道）；
 /// - 无解（目标超出最大射程）：取 45°。
 pub(crate) fn solve_launch_velocity(origin: Vec3, target: Vec3, speed: f32, gravity: f32) -> Vec3 {
+    solve_launch_velocity_arc(origin, target, speed, gravity, false)
+}
+
+/// 弹道求解（可选高抛）：`high_arc = true` 时取二次方程较大仰角根，
+/// 形成高抛物线吊射（用于抛射弓手，可越过前线/障碍覆盖更远目标）。
+pub(crate) fn solve_launch_velocity_arc(
+    origin: Vec3,
+    target: Vec3,
+    speed: f32,
+    gravity: f32,
+    high_arc: bool,
+) -> Vec3 {
     if !speed.is_finite() || speed <= 0.0 || !origin.is_finite() || !target.is_finite() {
         return Vec3::ZERO;
     }
@@ -41,7 +53,9 @@ pub(crate) fn solve_launch_velocity(origin: Vec3, target: Vec3, speed: f32, grav
         let c = dy + a;
         let disc = d * d - 4.0 * a * c;
         if disc >= 0.0 {
-            let t = (d - disc.sqrt()) / (2.0 * a);
+            let root = disc.sqrt();
+            let numer = if high_arc { d + root } else { d - root };
+            let t = numer / (2.0 * a);
             t.atan()
         } else {
             std::f32::consts::FRAC_PI_4
@@ -100,6 +114,23 @@ mod tests {
         let far = Vec3::new(0.0, 0.0, 1000.0);
         let v = solve_launch_velocity(origin, far, 10.0, 9.8);
         assert!((v.y - v.z).abs() < 1e-2, "45 deg fallback: {v:?}");
+    }
+
+    #[test]
+    fn high_arc_uses_upper_root_and_lands_on_target() {
+        let origin = Vec3::new(0.0, 1.2, 0.0);
+        let target = Vec3::new(0.0, 1.2, 25.0);
+        let low = solve_launch_velocity(origin, target, 22.0, 9.8);
+        let high = solve_launch_velocity_arc(origin, target, 22.0, 9.8, true);
+        assert!(high.y > low.y * 2.0 && high.y > 12.0, "high={high:?}, low={low:?}");
+        assert!((high.length() - 22.0).abs() < 1e-3);
+        let vh = high.z;
+        let t = 25.0 / vh;
+        let y = origin.y + high.y * t - 0.5 * 9.8 * t * t;
+        assert!((y - target.y).abs() < 0.1, "high arc should land on target: y={y}, t={t}");
+        // 抛物线最高点显著高于目标（高抛吊射）。
+        let apex = origin.y + high.y * high.y / (2.0 * 9.8);
+        assert!(apex > 15.0, "apex={apex}");
     }
 
     #[test]

@@ -239,6 +239,64 @@ const ARCHER_PARTS: [ModelPart; 7] = [
     },
 ];
 
+/// 抛射弓手：宽檐软帽 + 长弓 + 高箭袋，轮廓明显区别于普通弓手。
+const HIGH_ARC_ARCHER_PARTS: [ModelPart; 9] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.22, 0.0),
+        size: Vec3::new(0.28, 0.44, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.66, 0.0),
+        size: Vec3::new(0.38, 0.46, 0.28),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.00, 0.01),
+        size: Vec3::new(0.24, 0.24, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.125, 0.0),
+        size: Vec3::new(0.46, 0.06, 0.46),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.20, 0.0),
+        size: Vec3::new(0.26, 0.14, 0.26),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.29, 0.76, 0.22),
+        size: Vec3::new(0.05, 0.86, 0.06),
+        rot: Vec3::new(0.28, 0.0, -0.08),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.29, 0.70, 0.18),
+        size: Vec3::new(0.07, 0.18, 0.08),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.17, 0.86, -0.16),
+        size: Vec3::new(0.14, 0.56, 0.14),
+        rot: Vec3::new(0.22, 0.0, 0.22),
+        color: PartColor::Leather,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.23, 1.14, -0.09),
+        size: Vec3::new(0.12, 0.10, 0.12),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+];
+
 const CAVALRY_PARTS: [ModelPart; 14] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.78, 0.0),
@@ -384,6 +442,7 @@ pub(crate) fn unit_parts(kind: UnitKind) -> &'static [ModelPart] {
         UnitKind::Archer => &ARCHER_PARTS,
         UnitKind::Cavalry => &CAVALRY_PARTS,
         UnitKind::Cannon => &CANNON_PARTS,
+        UnitKind::HighArcArcher => &HIGH_ARC_ARCHER_PARTS,
     }
 }
 
@@ -423,6 +482,7 @@ fn projectile_color(kind: ProjectileKind) -> [f32; 4] {
         ProjectileKind::Bullet => [1.0, 0.95, 0.7],
         ProjectileKind::Cannonball => [0.12, 0.12, 0.14],
         ProjectileKind::Shell => [1.0, 0.42, 0.1],
+        ProjectileKind::LongArrow => [0.72, 0.95, 0.42],
     };
     let c = linear_rgb(srgb);
     [c[0], c[1], c[2], 1.0]
@@ -700,6 +760,7 @@ pub fn pack_scene_into(
 }
 
 /// 纯函数实例打包（无插值版本，保留给单元测试与静态快照工具）。
+#[cfg(test)]
 pub fn pack_instances_into(
     units: &[UnitSnapshot],
     projectiles: &[ProjectileSnapshot],
@@ -724,7 +785,8 @@ fn projectile_shape(idx: usize) -> Vec3 {
         0 => Vec3::new(0.08, 0.08, 0.9),
         1 => Vec3::new(0.05, 0.05, 0.55),
         2 => Vec3::new(0.30, 0.30, 0.30),
-        _ => Vec3::new(0.42, 0.42, 0.42),
+        3 => Vec3::new(0.42, 0.42, 0.42),
+        _ => Vec3::new(0.07, 0.07, 1.05),
     }
 }
 
@@ -1222,6 +1284,7 @@ mod tests {
             UnitKind::Archer,
             UnitKind::Cavalry,
             UnitKind::Cannon,
+            UnitKind::HighArcArcher,
         ];
         let mut signatures = Vec::new();
         for kind in kinds {
@@ -1244,7 +1307,7 @@ mod tests {
         }
         signatures.sort_unstable();
         signatures.dedup();
-        assert_eq!(signatures.len(), 4, "各兵种模型轮廓应互不相同: {signatures:?}");
+        assert_eq!(signatures.len(), 5, "各兵种模型轮廓应互不相同: {signatures:?}");
         // 部件配色解析对两个阵营均有效且不产生非法值。
         for team in 0..2 {
             for kind in kinds {

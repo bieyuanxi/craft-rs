@@ -20,7 +20,7 @@ pub use craft_core::{SquadId, TeamId, UnitId};
 use craft_nav::{FlowField, NavGrid};
 use craft_spatial::SpatialHash;
 
-use ballistic::{apply_spread, solve_launch_velocity};
+use ballistic::{apply_spread, solve_launch_velocity, solve_launch_velocity_arc};
 use formation::formation_offsets;
 
 /// 确定性快速整数哈希器（流场缓存热路径查找）。
@@ -54,17 +54,19 @@ impl Hasher for FastKeyHasher {
 
 type FlowCacheMap = HashMap<(i32, i32), FlowField, BuildHasherDefault<FastKeyHasher>>;
 
-/// 单位原型。M1 提供四类。
+/// 单位原型。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UnitKind {
     /// 近战步兵（剑盾）。
     Swordsman,
-    /// 远程步兵（弓）。
+    /// 远程步兵（低伸速射弓）。
     Archer,
     /// 骑兵（高机动近战）。
     Cavalry,
     /// 炮兵（抛射爆炸弹）。
     Cannon,
+    /// 高抛弓手（高抛物线吊射，射程更远、初速较慢、飞行时间长）。
+    HighArcArcher,
 }
 
 /// 单位数值配置。默认值由 `UnitKind::default_stats` 提供。
@@ -92,6 +94,8 @@ pub struct UnitStats {
     pub splash_radius: f32,
     /// 索敌/交战视野（m）。
     pub vision_range: f32,
+    /// 是否采用高抛物线索解（true 时取大仰角弹道，主打越顶吊射）。
+    pub high_arc: bool,
 }
 
 impl UnitKind {
@@ -109,6 +113,7 @@ impl UnitKind {
                 spread: 0.0,
                 splash_radius: 0.0,
                 vision_range: 18.0,
+                high_arc: false,
             },
             UnitKind::Archer => UnitStats {
                 max_hp: 60.0,
@@ -122,6 +127,7 @@ impl UnitKind {
                 spread: 0.03,
                 splash_radius: 0.0,
                 vision_range: 42.0,
+                high_arc: false,
             },
             UnitKind::Cavalry => UnitStats {
                 max_hp: 140.0,
@@ -135,6 +141,7 @@ impl UnitKind {
                 spread: 0.0,
                 splash_radius: 0.0,
                 vision_range: 26.0,
+                high_arc: false,
             },
             UnitKind::Cannon => UnitStats {
                 max_hp: 80.0,
@@ -148,6 +155,21 @@ impl UnitKind {
                 spread: 0.02,
                 splash_radius: 5.0,
                 vision_range: 60.0,
+                high_arc: false,
+            },
+            UnitKind::HighArcArcher => UnitStats {
+                max_hp: 60.0,
+                speed: 2.6,
+                radius: 0.35,
+                attack_range: 34.0,
+                attack_damage: 15.0,
+                attack_interval: 2.5,
+                projectile_speed: 20.0,
+                projectile_gravity: 1.0,
+                spread: 0.04,
+                splash_radius: 0.0,
+                vision_range: 46.0,
+                high_arc: true,
             },
         }
     }
@@ -158,6 +180,7 @@ impl UnitKind {
             UnitKind::Archer => "弓手",
             UnitKind::Cavalry => "骑兵",
             UnitKind::Cannon => "火炮",
+            UnitKind::HighArcArcher => "抛射弓手",
         }
     }
 }
@@ -168,6 +191,8 @@ pub enum ProjectileKind {
     Bullet,
     Cannonball,
     Shell,
+    /// 高抛长箭（抛射弓手）。
+    LongArrow,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -1148,9 +1173,9 @@ impl SimWorld {
             .count()
     }
 
-    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵]`。
-    pub fn alive_kind_counts(&self) -> [usize; 4] {
-        let mut counts = [0usize; 4];
+    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手]`。
+    pub fn alive_kind_counts(&self) -> [usize; 5] {
+        let mut counts = [0usize; 5];
         for u in &self.units {
             if !u.alive {
                 continue;
@@ -1160,6 +1185,7 @@ impl SimWorld {
                 UnitKind::Archer => 1,
                 UnitKind::Cavalry => 2,
                 UnitKind::Cannon => 3,
+                UnitKind::HighArcArcher => 4,
             };
             counts[idx] += 1;
         }
@@ -3610,8 +3636,9 @@ impl SimWorld {
             // 面向目标（平滑转向）。
             let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
             self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
-            // 地形阻挡检查（近战用低视线高度，禁止隔 1m 实心墙对砍）。
-            if !attack_line_clear(terrain, &stats, pos, target_pos) {
+            // 地形阻挡检查（近战用低视线高度，禁止隔 1m 实心墙对砍）；
+            // 高抛弓手走抛物线越顶弹道，不做直线视线拦截。
+            if !stats.high_arc && !attack_line_clear(terrain, &stats, pos, target_pos) {
                 continue;
             }
             if cooldown > 0.0 {
@@ -3645,7 +3672,11 @@ impl SimWorld {
                 let origin = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
                 let aim = Vec3::new(target_pos.x, target_pos.y + EYE_HEIGHT, target_pos.z);
                 let gravity = self.config.gravity * stats.projectile_gravity;
-                let velocity = solve_launch_velocity(origin, aim, stats.projectile_speed, gravity);
+                let velocity = if stats.high_arc {
+                    solve_launch_velocity_arc(origin, aim, stats.projectile_speed, gravity, true)
+                } else {
+                    solve_launch_velocity(origin, aim, stats.projectile_speed, gravity)
+                };
                 let velocity = {
                     let u = &mut self.units[idx];
                     apply_spread(velocity, stats.spread, &mut u.rng)
@@ -4183,6 +4214,7 @@ fn is_valid_enemy_target(units: &[Unit], team: TeamId, target: UnitId) -> bool {
 fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> ProjectileKind {
     match kind {
         UnitKind::Archer => ProjectileKind::Arrow,
+        UnitKind::HighArcArcher => ProjectileKind::LongArrow,
         UnitKind::Cannon => ProjectileKind::Shell,
         UnitKind::Swordsman | UnitKind::Cavalry => {
             if stats.splash_radius > 0.0 {
@@ -4201,6 +4233,7 @@ fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {
         UnitKind::Archer => 1u64,
         UnitKind::Cavalry => 2u64,
         UnitKind::Cannon => 3u64,
+        UnitKind::HighArcArcher => 4u64,
     };
     let base = Rng::from_seed(seed);
     let stream = ((unit_id as u64) << 8) ^ kind_salt.wrapping_mul(0xD1B5_4A32_D192_ED03);

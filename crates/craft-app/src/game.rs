@@ -224,8 +224,8 @@ fn spawn_armies(sim: &mut SimWorld) {
     }
 
     let mut specs = Vec::new();
-    // 以战场中线 z=96 镜像布阵：每方约 2240 人（双方合计约 4500 单位），
-    // 保留剑士主力方阵、弓手散兵线、两翼骑兵与后方炮兵的标准会战结构。
+    // 以战场中线 z=96 镜像布阵：每方约 2368 人（双方合计约 4700 单位），
+    // 保留剑士主力方阵、弓手/抛射弓手散兵线、两翼骑兵与后方炮兵的标准会战结构。
     let mirror_z = |z: f32| MAP_SIZE as f32 - z;
 
     // 剑士：10 列 × 4 排近战方阵，每队 48 人（每方 1920）。
@@ -257,7 +257,7 @@ fn spawn_armies(sim: &mut SimWorld) {
         specs.push(SquadSpec {
             kind: UnitKind::Archer,
             team: PLAYER_TEAM,
-            center: Vec2::new(x, 46.0),
+            center: Vec2::new(x, 47.0),
             count: 48,
             formation: Formation::Loose,
             goal: Vec2::new(x, 108.0),
@@ -265,10 +265,30 @@ fn spawn_armies(sim: &mut SimWorld) {
         specs.push(SquadSpec {
             kind: UnitKind::Archer,
             team: ENEMY_TEAM,
-            center: Vec2::new(x, mirror_z(46.0)),
+            center: Vec2::new(x, mirror_z(47.0)),
             count: 48,
             formation: Formation::Loose,
             goal: Vec2::new(x, mirror_z(108.0)),
+        });
+    }
+
+    // 抛射弓手：4 个高抛吊射队，每队 32 人（每方 128），部署在弓手后方越顶支援。
+    for x in [44.0, 78.0, 114.0, 148.0] {
+        specs.push(SquadSpec {
+            kind: UnitKind::HighArcArcher,
+            team: PLAYER_TEAM,
+            center: Vec2::new(x, 40.0),
+            count: 32,
+            formation: Formation::Loose,
+            goal: Vec2::new(x, 104.0),
+        });
+        specs.push(SquadSpec {
+            kind: UnitKind::HighArcArcher,
+            team: ENEMY_TEAM,
+            center: Vec2::new(x, mirror_z(40.0)),
+            count: 32,
+            formation: Formation::Loose,
+            goal: Vec2::new(x, mirror_z(104.0)),
         });
     }
 
@@ -297,7 +317,7 @@ fn spawn_armies(sim: &mut SimWorld) {
         specs.push(SquadSpec {
             kind: UnitKind::Cannon,
             team: PLAYER_TEAM,
-            center: Vec2::new(x, 36.0),
+            center: Vec2::new(x, 32.0),
             count: 4,
             formation: Formation::Column,
             goal: Vec2::new(x, 94.0),
@@ -305,7 +325,7 @@ fn spawn_armies(sim: &mut SimWorld) {
         specs.push(SquadSpec {
             kind: UnitKind::Cannon,
             team: ENEMY_TEAM,
-            center: Vec2::new(x, mirror_z(36.0)),
+            center: Vec2::new(x, mirror_z(32.0)),
             count: 4,
             formation: Formation::Column,
             goal: Vec2::new(x, mirror_z(94.0)),

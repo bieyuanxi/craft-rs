@@ -2234,6 +2234,51 @@ fn l2_cavalry_large_step_moves_straight_without_cross_cell_drift() {
 }
 
 #[test]
+fn high_arc_archer_lobs_long_arrows_with_high_trajectory() {
+    assert!(UnitKind::HighArcArcher.default_stats().high_arc);
+    assert!(!UnitKind::Archer.default_stats().high_arc);
+
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let archers = w.spawn_squad(
+        UnitKind::HighArcArcher,
+        TeamId(0),
+        Vec2::new(20.0, 10.0),
+        8,
+        Formation::Line,
+    );
+    let target = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(20.0, 38.0),
+        32,
+        Formation::Square,
+    );
+    w.issue_squad_order(archers, Order::Hold);
+    w.issue_squad_order(target, Order::Hold);
+
+    let mut max_y = 0.0f32;
+    let mut saw_long_arrow = false;
+    let mut snap = Vec::new();
+    for _ in 0..900 {
+        w.tick(&terrain);
+        w.projectiles_snapshot(&mut snap);
+        for p in &snap {
+            if p.kind == ProjectileKind::LongArrow {
+                saw_long_arrow = true;
+                max_y = max_y.max(p.pos.y);
+            }
+        }
+    }
+    assert!(saw_long_arrow, "抛射弓手应发射 LongArrow");
+    assert!(max_y > 8.0, "高抛箭应形成明显抛物线高度: max_y={max_y}");
+    assert!(
+        w.team_stats(TeamId(1)).casualties > 0,
+        "高抛箭应能命中静止目标方阵"
+    );
+}
+
+#[test]
 fn parallel_separation_is_deterministic() {
     let make_world = || {
         let nav = NavGrid::from_surface_heights(
