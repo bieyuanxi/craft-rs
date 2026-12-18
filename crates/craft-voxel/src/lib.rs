@@ -285,10 +285,12 @@ pub struct VoxelWorld {
     chunks: ChunkMap,
     dirty: DirtySet,
     solid_count: usize,
-    /// 已知列的缓存：值为该列最高实心方块顶面 Y（block_y + 1）。
+    /// 已知列的缓存：值为该列最高实心方块顶面 Y（block_y + 1，仅统计 y >= 0）。
     column_tops: HashMap<(i32, i32), Option<i32>>,
-    min_y: i32,
+    /// 已知实心方块的最大世界 Y（仅统计 y >= 0；删除后不回缩，仅作为扫描上界）。
     max_y: i32,
+    /// 所有已存在 Chunk 的包围盒（按 Chunk 坐标），用于射线快速剔除。
+    chunk_bounds: Option<(IVec3, IVec3)>,
 }
 
 impl VoxelWorld {
@@ -299,8 +301,8 @@ impl VoxelWorld {
             dirty: BTreeSet::new(),
             solid_count: 0,
             column_tops: HashMap::new(),
-            min_y: 0,
             max_y: -1,
+            chunk_bounds: None,
         }
     }
 
@@ -330,17 +332,16 @@ impl VoxelWorld {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                let n = noise::fbm(
-                    cfg.seed,
-                    x as f32 * noise_scale,
-                    z as f32 * noise_scale,
-                );
+                let n = noise::fbm(cfg.seed, x as f32 * noise_scale, z as f32 * noise_scale);
                 let hf = base + (n * 2.0 - 1.0) * amp;
                 let h = (hf.round() as i32).clamp(lower_h, max_h_idx);
                 let surface = if (h as f32) < base - 2.0 { sand } else { grass };
                 let mut column_blocks = 0usize;
                 for y in 0..=h {
-                    let id = if y == h {
+                    // 世界底层不变量：每列 y = 0 始终为不可破坏的实心石头底板。
+                    let id = if y == 0 {
+                        stone
+                    } else if y == h {
                         surface
                     } else if y >= h - 3 {
                         dirt
@@ -367,8 +368,8 @@ impl VoxelWorld {
                     .insert((x_i, z_i), Some(h.saturating_add(1)));
             }
         }
-        world.min_y = 0;
         world.max_y = max_h_idx;
+        world.recompute_chunk_bounds();
         world
     }
 
@@ -407,7 +408,11 @@ impl VoxelWorld {
     }
 
     /// 写入方块；值变化返回 true，并将所在 Chunk（及边界相邻 Chunk）标脏。
+    /// 未注册的非 AIR 方块编号会被拒绝并返回 false（不写入）。
     pub fn set_block(&mut self, pos: IVec3, block: BlockId) -> bool {
+        if !block.is_air() && self.registry.get(block).is_none() {
+            return false;
+        }
         let old = self.get_block(pos);
         if old == block {
             return false;
@@ -416,6 +421,7 @@ impl VoxelWorld {
         let lx = pos.x.rem_euclid(CHUNK_SIZE);
         let ly = pos.y.rem_euclid(CHUNK_SIZE);
         let lz = pos.z.rem_euclid(CHUNK_SIZE);
+        let mut removed_chunk = false;
         if block.is_air() {
             let Some(chunk) = self.chunks.get_mut(&cpos) else {
                 return false;
@@ -423,14 +429,22 @@ impl VoxelWorld {
             if !chunk.set(lx, ly, lz, block) {
                 return false;
             }
-            if chunk.is_empty() {
-                self.chunks.remove(&cpos);
-            }
+            removed_chunk = chunk.is_empty();
         } else {
-            let chunk = self.chunks.entry(cpos).or_default();
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.chunks.entry(cpos) {
+                entry.insert(Chunk::new());
+                self.note_chunk_inserted(cpos);
+            }
+            let Some(chunk) = self.chunks.get_mut(&cpos) else {
+                return false;
+            };
             if !chunk.set(lx, ly, lz, block) {
                 return false;
             }
+        }
+        if removed_chunk {
+            self.chunks.remove(&cpos);
+            self.note_chunk_removed(cpos);
         }
 
         let old_solid = self.is_solid_id(old);
@@ -440,27 +454,29 @@ impl VoxelWorld {
             (false, true) => self.solid_count += 1,
             _ => {}
         }
-        if new_solid {
-            self.min_y = self.min_y.min(pos.y);
+        if new_solid && pos.y >= 0 {
             self.max_y = self.max_y.max(pos.y);
         }
 
-        let key = (pos.x, pos.z);
-        if new_solid && !old_solid {
-            let top = pos.y.saturating_add(1);
-            let entry = self.column_tops.entry(key).or_insert(None);
-            if entry.is_none_or(|cur| top > cur) {
-                *entry = Some(top);
-            }
-        } else if old_solid && !new_solid {
-            let removed_top = pos.y.saturating_add(1);
-            let needs_recompute = match self.column_tops.get(&key) {
-                Some(Some(cur)) => *cur == removed_top,
-                _ => true,
-            };
-            if needs_recompute {
-                let top = self.compute_column_top(pos.x, pos.z);
-                self.column_tops.insert(key, top);
+        // 地表语义统一只考虑 y >= 0：负 y 写入安全但不参与地表高度与列高缓存。
+        if pos.y >= 0 {
+            let key = (pos.x, pos.z);
+            if new_solid && !old_solid {
+                let top = pos.y.saturating_add(1);
+                let entry = self.column_tops.entry(key).or_insert(None);
+                if entry.is_none_or(|cur| top > cur) {
+                    *entry = Some(top);
+                }
+            } else if old_solid && !new_solid {
+                let removed_top = pos.y.saturating_add(1);
+                let needs_recompute = match self.column_tops.get(&key) {
+                    Some(Some(cur)) => *cur == removed_top,
+                    _ => true,
+                };
+                if needs_recompute {
+                    let top = self.compute_column_top(pos.x, pos.z);
+                    self.column_tops.insert(key, top);
+                }
             }
         }
 
@@ -487,8 +503,48 @@ impl VoxelWorld {
         self.dirty.insert((npos.x, npos.y, npos.z));
     }
 
+    fn note_chunk_inserted(&mut self, cpos: IVec3) {
+        self.chunk_bounds = Some(match self.chunk_bounds {
+            None => (cpos, cpos),
+            Some((lo, hi)) => (
+                IVec3::new(lo.x.min(cpos.x), lo.y.min(cpos.y), lo.z.min(cpos.z)),
+                IVec3::new(hi.x.max(cpos.x), hi.y.max(cpos.y), hi.z.max(cpos.z)),
+            ),
+        });
+    }
+
+    fn recompute_chunk_bounds(&mut self) {
+        let mut bounds: Option<(IVec3, IVec3)> = None;
+        for &p in self.chunks.keys() {
+            bounds = Some(match bounds {
+                None => (p, p),
+                Some((lo, hi)) => (
+                    IVec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)),
+                    IVec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)),
+                ),
+            });
+        }
+        self.chunk_bounds = bounds;
+    }
+
+    fn note_chunk_removed(&mut self, cpos: IVec3) {
+        let Some((lo, hi)) = self.chunk_bounds else {
+            return;
+        };
+        let touches_bound = cpos.x == lo.x
+            || cpos.x == hi.x
+            || cpos.y == lo.y
+            || cpos.y == hi.y
+            || cpos.z == lo.z
+            || cpos.z == hi.z;
+        if touches_bound {
+            self.recompute_chunk_bounds();
+        }
+    }
+
+    /// 计算列的最高实心方块顶面（仅统计 y >= 0）。
     fn compute_column_top(&self, x: i32, z: i32) -> Option<i32> {
-        if self.max_y < self.min_y {
+        if self.max_y < 0 {
             return None;
         }
         let mut y = self.max_y;
@@ -496,7 +552,7 @@ impl VoxelWorld {
             if self.is_solid_id(self.get_block(IVec3::new(x, y, z))) {
                 return Some(y.saturating_add(1));
             }
-            if y == self.min_y {
+            if y == 0 {
                 break;
             }
             y -= 1;
@@ -513,22 +569,19 @@ impl VoxelWorld {
     }
 
     pub fn mark_all_dirty(&mut self) {
-        self.dirty.extend(
-            self.chunks
-                .keys()
-                .map(|p| (p.x, p.y, p.z)),
-        );
+        self.dirty
+            .extend(self.chunks.keys().map(|p| (p.x, p.y, p.z)));
     }
 
     /// 指定列最高实心方块顶面的世界 Y（约定顶部 y = 方块 y + 1）。
+    /// 仅统计 `0 <= 方块 y <= max_y` 的实心方块；负 y 方块不参与地表语义。
     pub fn surface_top(&self, x: i32, z: i32, max_y: i32) -> Option<f32> {
         if max_y < 0 {
             return None;
         }
         if let Some(cached) = self.column_tops.get(&(x, z)) {
             let top = (*cached)?;
-            let block_y = top - 1;
-            if block_y >= 0 && block_y <= max_y {
+            if top >= 1 && top - 1 <= max_y {
                 return Some(top as f32);
             }
         }
@@ -596,10 +649,12 @@ impl VoxelWorld {
         }
         let min_x = (center.x - radius).floor() as i32 - 1;
         let max_x = (center.x + radius).floor() as i32 + 1;
-        let min_y = (center.y - radius).floor() as i32 - 1;
         let max_y = (center.y + radius).floor() as i32 + 1;
         let min_z = (center.z - radius).floor() as i32 - 1;
         let max_z = (center.z + radius).floor() as i32 + 1;
+        // 世界底层不变量：y <= 0 是不可破坏底板（生成世界每列 y = 0 为实心石头），
+        // 爆炸永远不移除 y <= 0 的方块，保证列地表不会缺失。
+        let min_y = ((center.y - radius).floor() as i32 - 1).max(1);
         let r2 = radius * radius;
         let mut removed = Vec::new();
         for y in min_y..=max_y {
@@ -613,9 +668,8 @@ impl VoxelWorld {
                     let Some(def) = self.registry.get(id) else {
                         continue;
                     };
-                    if !def.solid
-                        || def.blast_resistance.is_nan()
-                        || def.blast_resistance >= radius
+                    // 抗爆契约：blast_resistance <= radius（等效强度）时移除。
+                    if !def.solid || def.blast_resistance.is_nan() || def.blast_resistance > radius
                     {
                         continue;
                     }
@@ -648,10 +702,7 @@ impl TerrainQuery for VoxelWorld {
     }
 
     fn surface_height(&self, x: i32, z: i32) -> Option<f32> {
-        if let Some(cached) = self.column_tops.get(&(x, z)) {
-            return cached.map(|top| top as f32);
-        }
-        self.compute_column_top(x, z).map(|top| top as f32)
+        self.surface_top(x, z, i32::MAX)
     }
 
     fn raycast(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<RayHit> {

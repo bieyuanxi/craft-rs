@@ -121,17 +121,16 @@ fn generation_is_deterministic_and_structured() {
     let mut top_blocks = 0;
     for z in 0..cfg.size_z as i32 {
         for x in 0..cfg.size_x as i32 {
-            let top = a.surface_top(x, z, 31).expect("generated column has surface");
+            let top = a
+                .surface_top(x, z, 31)
+                .expect("generated column has surface");
             let top_y = top as i32 - 1;
             assert!((1..=31).contains(&top_y));
             let id = a.get_block(IVec3::new(x, top_y, z));
             assert!(id.0 == block_ids::GRASS || id.0 == block_ids::SAND);
             let below = a.get_block(IVec3::new(x, top_y - 1, z));
             assert_eq!(below.0, block_ids::DIRT);
-            assert_eq!(
-                a.get_block(IVec3::new(x, 0, z)).0,
-                block_ids::STONE
-            );
+            assert_eq!(a.get_block(IVec3::new(x, 0, z)).0, block_ids::STONE);
             top_blocks += 1;
         }
     }
@@ -177,10 +176,7 @@ fn generation_is_deterministic_and_structured() {
     assert!(tiny.solid_count() > 0);
     for z in 0..4 {
         for x in 0..4 {
-            assert_eq!(
-                tiny.get_block(IVec3::new(x, 1, z)),
-                BlockId::AIR
-            );
+            assert_eq!(tiny.get_block(IVec3::new(x, 1, z)), BlockId::AIR);
         }
     }
 }
@@ -199,9 +195,11 @@ fn negative_coordinates_and_dirty_tracking() {
     assert!(dirty.contains(&IVec3::new(-1, -1, -2)));
     assert!(dirty.contains(&IVec3::new(0, -1, -2)));
     assert!(dirty.contains(&IVec3::new(-1, -1, -1)));
-    assert!(dirty.windows(2).all(|p| {
-        (p[0].x, p[0].y, p[0].z) <= (p[1].x, p[1].y, p[1].z)
-    }));
+    assert!(
+        dirty
+            .windows(2)
+            .all(|p| { (p[0].x, p[0].y, p[0].z) <= (p[1].x, p[1].y, p[1].z) })
+    );
     assert!(w.take_dirty_chunks().is_empty());
 
     assert!(w.set_block(p, BlockId::AIR));
@@ -215,22 +213,13 @@ fn negative_coordinates_and_dirty_tracking() {
     assert!(w.set_block(IVec3::new(31, 5, 5), block(block_ids::STONE)));
     assert!(w.set_block(IVec3::new(32, 5, 5), block(block_ids::STONE)));
     let dirty = w.take_dirty_chunks();
-    assert_eq!(
-        dirty,
-        vec![IVec3::new(0, 0, 0), IVec3::new(1, 0, 0)]
-    );
+    assert_eq!(dirty, vec![IVec3::new(0, 0, 0), IVec3::new(1, 0, 0)]);
     assert!(w.set_block(IVec3::new(32, 7, 7), block(block_ids::STONE)));
     let dirty = w.take_dirty_chunks();
-    assert_eq!(
-        dirty,
-        vec![IVec3::new(0, 0, 0), IVec3::new(1, 0, 0)]
-    );
+    assert_eq!(dirty, vec![IVec3::new(0, 0, 0), IVec3::new(1, 0, 0)]);
     w.mark_all_dirty();
     let dirty = w.take_dirty_chunks();
-    assert_eq!(
-        dirty,
-        vec![IVec3::new(0, 0, 0), IVec3::new(1, 0, 0)]
-    );
+    assert_eq!(dirty, vec![IVec3::new(0, 0, 0), IVec3::new(1, 0, 0)]);
 }
 
 #[test]
@@ -320,7 +309,10 @@ fn explosion_removes_weak_blocks_inside_radius_and_keeps_resistant() {
     assert!(w.explode(center, f32::INFINITY).is_empty());
 
     let removed = w.explode(Vec3::new(16.5, 30.5, 16.5), 3.0);
-    assert!(removed.is_empty(), "stone(4.0) and brick(5.0) resist radius 3");
+    assert!(
+        removed.is_empty(),
+        "stone(4.0) and brick(5.0) resist radius 3"
+    );
     assert_eq!(w.get_block(IVec3::new(16, 30, 16)).0, block_ids::STONE);
     assert_eq!(w.get_block(IVec3::new(17, 30, 16)).0, block_ids::BRICK);
 
@@ -411,14 +403,27 @@ fn dda_raycast_hits_expected_blocks_and_faces() {
     assert_eq!(boundary.distance, 0.0);
 
     assert!(w.raycast(Vec3::new(0.5, 5.5, 5.5), Vec3::X, 4.0).is_none());
-    assert!(w.raycast(Vec3::new(0.5, 20.0, 5.5), Vec3::Y, 100.0).is_none());
-    assert!(w.raycast(Vec3::new(0.5, 5.5, 5.5), Vec3::ZERO, 10.0).is_none());
     assert!(
-        w.raycast(Vec3::new(0.5, 5.5, 5.5), Vec3::new(f32::NAN, 0.0, 0.0), 10.0)
+        w.raycast(Vec3::new(0.5, 20.0, 5.5), Vec3::Y, 100.0)
             .is_none()
     );
+    assert!(
+        w.raycast(Vec3::new(0.5, 5.5, 5.5), Vec3::ZERO, 10.0)
+            .is_none()
+    );
+    assert!(
+        w.raycast(
+            Vec3::new(0.5, 5.5, 5.5),
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            10.0
+        )
+        .is_none()
+    );
     assert!(w.raycast(Vec3::new(0.5, 5.5, 5.5), Vec3::X, -1.0).is_none());
-    assert!(w.raycast(Vec3::new(0.5, 5.5, 5.5), Vec3::X, f32::NAN).is_none());
+    assert!(
+        w.raycast(Vec3::new(0.5, 5.5, 5.5), Vec3::X, f32::NAN)
+            .is_none()
+    );
 }
 
 fn triangle_normal(mesh: &MeshData, tri: usize) -> [f32; 3] {
@@ -465,14 +470,15 @@ fn mesh_greedy_merges_flat_layer_and_culls_cross_chunk_faces() {
     let mut w = VoxelWorld::new(test_registry());
     for z in 0..32 {
         for x in 0..32 {
-            assert!(w.set_block(
-                IVec3::new(x, 0, z),
-                block(block_ids::STONE)
-            ));
+            assert!(w.set_block(IVec3::new(x, 0, z), block(block_ids::STONE)));
         }
     }
     let mesh = mesh_chunk(&w, IVec3::ZERO);
-    assert_eq!(mesh.positions.len(), 24, "32x32 flat layer should merge to 6 quads");
+    assert_eq!(
+        mesh.positions.len(),
+        24,
+        "32x32 flat layer should merge to 6 quads"
+    );
     assert_eq!(mesh.indices.len(), 36);
     for t in 0..12 {
         let n = Vec3::from(triangle_normal(&mesh, t));
@@ -515,6 +521,266 @@ fn empty_world_is_safe() {
     w.mark_all_dirty();
     assert!(w.take_dirty_chunks().is_empty());
     assert_eq!(w.registry().blocks().len(), 7);
+}
+
+#[test]
+fn explosion_preserves_world_floor_and_surface() {
+    let cfg = WorldGenConfig {
+        seed: 11,
+        size_x: 24,
+        size_z: 24,
+        max_height: 32,
+        base_height: 8.0,
+        hill_amplitude: 0.0,
+    };
+    let mut w = VoxelWorld::generate(test_registry(), &cfg);
+    let initial = w.solid_count();
+    let mut total_removed = 0usize;
+    for cy in [8.5_f32, 5.5, 2.5] {
+        let before = w.solid_count();
+        let removed = w.explode(Vec3::new(12.5, cy, 12.5), 5.0);
+        assert!(!removed.is_empty());
+        assert!(removed.iter().all(|p| p.y > 0));
+        assert_eq!(before - w.solid_count(), removed.len());
+        total_removed += removed.len();
+    }
+    assert_eq!(initial - w.solid_count(), total_removed);
+    assert_eq!(w.get_block(IVec3::new(12, 0, 12)).0, block_ids::STONE);
+    assert_eq!(w.get_block(IVec3::new(12, -1, 12)), BlockId::AIR);
+    assert_eq!(w.surface_top(12, 12, 63), Some(1.0));
+    assert_eq!(TerrainQuery::surface_height(&w, 12, 12), Some(1.0));
+
+    let nav = w.nav_heights(0, 0, 24, 24, 1, 63);
+    assert_eq!(nav.len(), 24 * 24);
+    assert!(nav.iter().all(|h| h.is_some()));
+    assert_eq!(w.nav_heights(12, 12, 1, 1, 1, 63), vec![Some(1.0)]);
+}
+
+#[test]
+fn explosion_blast_resistance_boundary_uses_le_semantics() {
+    let mut w = VoxelWorld::new(test_registry());
+    let brick_pos = IVec3::new(0, 10, 0);
+    let stone_pos = IVec3::new(100, 10, 0);
+    let wood_pos = IVec3::new(-100, 10, 0);
+    let grass_pos = IVec3::new(0, 10, 100);
+    assert!(w.set_block(brick_pos, block(block_ids::BRICK)));
+    assert!(w.set_block(stone_pos, block(block_ids::STONE)));
+    assert!(w.set_block(wood_pos, block(block_ids::WOOD)));
+    assert!(w.set_block(grass_pos, block(block_ids::GRASS)));
+
+    let center = |p: IVec3| Vec3::new(p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5);
+
+    // brick resistance = 5.0
+    let r = w.explode(center(brick_pos), 4.9);
+    assert!(!r.contains(&brick_pos));
+    assert_eq!(w.get_block(brick_pos).0, block_ids::BRICK);
+    let r = w.explode(center(brick_pos), 5.0);
+    assert!(r.contains(&brick_pos));
+    assert_eq!(w.get_block(brick_pos), BlockId::AIR);
+
+    // stone resistance = 4.0
+    let r = w.explode(center(stone_pos), 3.9);
+    assert!(!r.contains(&stone_pos));
+    assert_eq!(w.get_block(stone_pos).0, block_ids::STONE);
+    let r = w.explode(center(stone_pos), 4.0);
+    assert!(r.contains(&stone_pos));
+    assert_eq!(w.get_block(stone_pos), BlockId::AIR);
+
+    // wood resistance = 2.0
+    let r = w.explode(center(wood_pos), 1.9);
+    assert!(!r.contains(&wood_pos));
+    let r = w.explode(center(wood_pos), 2.0);
+    assert!(r.contains(&wood_pos));
+
+    // grass resistance = 1.0
+    let r = w.explode(center(grass_pos), 0.9);
+    assert!(!r.contains(&grass_pos));
+    assert_eq!(w.get_block(grass_pos).0, block_ids::GRASS);
+    let r = w.explode(center(grass_pos), 1.0);
+    assert!(r.contains(&grass_pos));
+    assert_eq!(w.get_block(grass_pos), BlockId::AIR);
+
+    let reg = test_registry();
+    assert_eq!(
+        reg.get(block(block_ids::BRICK)).unwrap().blast_resistance,
+        5.0
+    );
+    assert_eq!(
+        reg.get(block(block_ids::STONE)).unwrap().blast_resistance,
+        4.0
+    );
+    assert_eq!(
+        reg.get(block(block_ids::WOOD)).unwrap().blast_resistance,
+        2.0
+    );
+    assert_eq!(
+        reg.get(block(block_ids::GRASS)).unwrap().blast_resistance,
+        1.0
+    );
+}
+
+#[test]
+fn raycast_robustness_and_distance_boundaries() {
+    let mut w = VoxelWorld::new(test_registry());
+    let stone_pos = IVec3::new(5, 5, 5);
+    assert!(w.set_block(stone_pos, block(block_ids::STONE)));
+    let origin = Vec3::new(0.5, 5.5, 5.5);
+
+    // Huge / invalid inputs must reject quickly rather than spin.
+    assert!(
+        w.raycast(Vec3::new(1.0e30, 5.5, 5.5), Vec3::NEG_X, 1.0e30)
+            .is_none()
+    );
+    assert!(
+        w.raycast(Vec3::new(1.0e9, 5.5, 5.5), Vec3::NEG_X, 1.0)
+            .is_none()
+    );
+    assert!(
+        w.raycast(Vec3::new(1.0e20, 1.0e20, 1.0e20), Vec3::X, 10.0)
+            .is_none()
+    );
+    assert!(w.raycast(origin, Vec3::X, f32::INFINITY).is_none());
+    assert!(
+        w.raycast(origin, Vec3::new(f32::INFINITY, 0.0, 0.0), 10.0)
+            .is_none()
+    );
+    // Huge max_distance with a miss still exits at the world AABB.
+    assert!(
+        w.raycast(Vec3::new(0.5, 5.5, 5.5), Vec3::NEG_Y, f32::MAX)
+            .is_none()
+    );
+
+    // max_distance = 0: only a start inside solid is a hit.
+    assert!(w.raycast(origin, Vec3::X, 0.0).is_none());
+    let inside0 = w
+        .raycast(Vec3::new(5.5, 5.5, 5.5), Vec3::X, 0.0)
+        .expect("inside solid at distance 0");
+    assert_eq!(inside0.distance, 0.0);
+
+    // Hit distance exactly equal vs slightly exceeding max_distance.
+    let hit = w.raycast(origin, Vec3::X, 10.0).expect("+X hit");
+    assert!((hit.distance - 4.5).abs() < 1e-4);
+    assert!(w.raycast(origin, Vec3::X, hit.distance - 1e-6).is_none());
+    assert!(w.raycast(origin, Vec3::X, hit.distance - 1e-3).is_none());
+    let equal = w
+        .raycast(origin, Vec3::X, hit.distance)
+        .expect("distance equal to max_distance hits");
+    assert_eq!(equal.distance, hit.distance);
+    assert_eq!(equal.point, hit.point);
+    assert_eq!(equal.normal, hit.normal);
+    assert_eq!(equal.block, hit.block);
+    let more = w
+        .raycast(origin, Vec3::X, hit.distance + 1e-3)
+        .expect("max_distance above hit distance hits");
+    assert_eq!(more.distance, hit.distance);
+    assert_eq!(more.point, hit.point);
+
+    // Negative direction with tight max_distance boundary.
+    let neg_origin = Vec3::new(10.5, 5.5, 5.5);
+    let neg_hit = w
+        .raycast(neg_origin, Vec3::NEG_X, 4.5)
+        .expect("-X boundary hit");
+    assert!((neg_hit.distance - 4.5).abs() < 1e-4);
+    assert_eq!(neg_hit.normal, Vec3::new(1.0, 0.0, 0.0));
+    assert!(w.raycast(neg_origin, Vec3::NEG_X, 4.4999).is_none());
+
+    // Starting exactly on the block boundary moving into the block.
+    let boundary_hit = w
+        .raycast(Vec3::new(6.0, 5.5, 5.5), Vec3::NEG_X, 1.0)
+        .expect("boundary hit at distance 0");
+    assert_eq!(boundary_hit.distance, 0.0);
+    assert_eq!(boundary_hit.normal, Vec3::new(1.0, 0.0, 0.0));
+    assert_eq!(boundary_hit.block, block_ids::STONE);
+}
+
+#[test]
+fn surface_top_and_surface_height_stay_consistent() {
+    let cfg = WorldGenConfig {
+        seed: 5,
+        size_x: 8,
+        size_z: 8,
+        max_height: 32,
+        base_height: 8.0,
+        hill_amplitude: 0.0,
+    };
+    let mut w = VoxelWorld::generate(test_registry(), &cfg);
+    let x = 3;
+    let z = 4;
+    assert_eq!(w.surface_top(x, z, 31), Some(9.0));
+    assert_eq!(w.surface_top(x, z, 7), Some(8.0));
+    assert_eq!(TerrainQuery::surface_height(&w, x, z), Some(9.0));
+
+    // Add above the existing column.
+    assert!(w.set_block(IVec3::new(x, 20, z), block(block_ids::STONE)));
+    assert_eq!(w.surface_top(x, z, 63), Some(21.0));
+    assert_eq!(w.surface_top(x, z, 19), Some(9.0));
+    assert_eq!(TerrainQuery::surface_height(&w, x, z), Some(21.0));
+    // Remove the added top.
+    assert!(w.set_block(IVec3::new(x, 20, z), BlockId::AIR));
+    assert_eq!(w.surface_top(x, z, 63), Some(9.0));
+    assert_eq!(TerrainQuery::surface_height(&w, x, z), Some(9.0));
+    // Remove the surface block.
+    assert!(w.set_block(IVec3::new(x, 8, z), BlockId::AIR));
+    assert_eq!(w.surface_top(x, z, 63), Some(8.0));
+    assert_eq!(TerrainQuery::surface_height(&w, x, z), Some(8.0));
+
+    // Negative-y writes on an existing column do not change the surface.
+    assert!(w.set_block(IVec3::new(x, -2, z), block(block_ids::STONE)));
+    assert_eq!(w.surface_top(x, z, 63), Some(8.0));
+    assert_eq!(TerrainQuery::surface_height(&w, x, z), Some(8.0));
+
+    // A brand-new column with only negative-y blocks has no surface.
+    let nx = -5;
+    let nz = -7;
+    assert_eq!(w.surface_top(nx, nz, 63), None);
+    assert_eq!(TerrainQuery::surface_height(&w, nx, nz), None);
+    assert!(w.set_block(IVec3::new(nx, -3, nz), block(block_ids::WOOD)));
+    assert_eq!(w.get_block(IVec3::new(nx, -3, nz)).0, block_ids::WOOD);
+    assert_eq!(w.surface_top(nx, nz, 63), None);
+    assert_eq!(TerrainQuery::surface_height(&w, nx, nz), None);
+
+    assert!(w.set_block(IVec3::new(nx, 2, nz), block(block_ids::STONE)));
+    assert_eq!(w.surface_top(nx, nz, 63), Some(3.0));
+    assert_eq!(TerrainQuery::surface_height(&w, nx, nz), Some(3.0));
+    assert!(w.set_block(IVec3::new(nx, -1, nz), block(block_ids::DIRT)));
+    assert_eq!(w.surface_top(nx, nz, 63), Some(3.0));
+    assert_eq!(TerrainQuery::surface_height(&w, nx, nz), Some(3.0));
+    assert!(w.set_block(IVec3::new(nx, 5, nz), block(block_ids::STONE)));
+    assert_eq!(w.surface_top(nx, nz, 63), Some(6.0));
+    assert_eq!(TerrainQuery::surface_height(&w, nx, nz), Some(6.0));
+    assert!(w.set_block(IVec3::new(nx, 5, nz), BlockId::AIR));
+    assert_eq!(w.surface_top(nx, nz, 63), Some(3.0));
+    assert_eq!(TerrainQuery::surface_height(&w, nx, nz), Some(3.0));
+    // Removing the only non-negative block leaves only negative-y blocks.
+    assert!(w.set_block(IVec3::new(nx, 2, nz), BlockId::AIR));
+    assert_eq!(w.surface_top(nx, nz, 63), None);
+    assert_eq!(TerrainQuery::surface_height(&w, nx, nz), None);
+
+    // Fully removing a generated column down through y = 0 also yields None.
+    for y in 0..=8 {
+        w.set_block(IVec3::new(x, y, z), BlockId::AIR);
+    }
+    assert_eq!(w.surface_top(x, z, 63), None);
+    assert_eq!(TerrainQuery::surface_height(&w, x, z), None);
+}
+
+#[test]
+fn set_block_rejects_unregistered_ids() {
+    let mut w = VoxelWorld::new(test_registry());
+    let bad = BlockId(999);
+    assert!(!w.set_block(IVec3::new(0, 0, 0), bad));
+    assert_eq!(w.get_block(IVec3::new(0, 0, 0)), BlockId::AIR);
+    assert_eq!(w.solid_count(), 0);
+    assert_eq!(w.chunk_count(), 0);
+    assert!(w.take_dirty_chunks().is_empty());
+
+    let pos = IVec3::new(1, 1, 1);
+    assert!(w.set_block(pos, block(block_ids::STONE)));
+    w.take_dirty_chunks();
+    assert!(!w.set_block(pos, bad));
+    assert_eq!(w.get_block(pos).0, block_ids::STONE);
+    assert_eq!(w.solid_count(), 1);
+    assert!(w.take_dirty_chunks().is_empty());
 }
 
 #[test]

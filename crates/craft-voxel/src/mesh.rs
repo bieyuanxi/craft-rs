@@ -122,21 +122,13 @@ pub(crate) fn mesh_chunk(world: &VoxelWorld, chunk_pos: IVec3) -> MeshData {
                     if id.is_air() {
                         continue;
                     }
-                    let nb_local = [
-                        local[0] + n[0],
-                        local[1] + n[1],
-                        local[2] + n[2],
-                    ];
+                    let nb_local = [local[0] + n[0], local[1] + n[1], local[2] + n[2]];
                     let nb_world = [
                         origin[0] + nb_local[0],
                         origin[1] + nb_local[1],
                         origin[2] + nb_local[2],
                     ];
-                    let nb_id = world.get_block(IVec3::new(
-                        nb_world[0],
-                        nb_world[1],
-                        nb_world[2],
-                    ));
+                    let nb_id = world.get_block(IVec3::new(nb_world[0], nb_world[1], nb_world[2]));
                     if world.is_opaque_id(nb_id) {
                         continue;
                     }
@@ -222,8 +214,8 @@ pub(crate) fn mesh_chunk(world: &VoxelWorld, chunk_pos: IVec3) -> MeshData {
                         .get(cell.id)
                         .map_or([1.0, 1.0, 1.0], |d| d.color);
                     let mut base = [0.0f32; 3];
-                    base[spec.axis] = (origin[spec.axis] + slice) as f32
-                        + if spec.positive { 1.0 } else { 0.0 };
+                    base[spec.axis] =
+                        (origin[spec.axis] + slice) as f32 + if spec.positive { 1.0 } else { 0.0 };
                     base[spec.u_axis] = (origin[spec.u_axis] + u as i32) as f32;
                     base[spec.v_axis] = (origin[spec.v_axis] + v as i32) as f32;
 
