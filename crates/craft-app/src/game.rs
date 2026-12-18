@@ -146,6 +146,10 @@ impl GameState {
                 self.winner = Some(ENEMY_TEAM);
             }
         }
+        self.sim.units_snapshot(&mut self.units);
+        self.sim.projectiles_snapshot(&mut self.projectiles);
+        let sim = &self.sim;
+        self.selection.retain(|id| sim.unit_position(*id).is_some());
     }
 }
 
@@ -293,14 +297,6 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
             state.last_sim_ms = start.elapsed().as_secs_f32() * 1000.0;
         }
     }
-
-    {
-        let state = &mut *game;
-        state.sim.units_snapshot(&mut state.units);
-        state.sim.projectiles_snapshot(&mut state.projectiles);
-        let sim = &state.sim;
-        state.selection.retain(|id| sim.unit_position(*id).is_some());
-    }
 }
 
 pub fn restart_battle(game: &mut GameState) {
@@ -320,11 +316,11 @@ mod tests {
         let mut game = GameState::build();
         let mut max_projectiles = 0usize;
         let mut max_deaths = 0usize;
-        let limit = 12_000u32;
+        let limit = 12_000u64;
         while game.tick_count < limit && game.winner.is_none() {
             game.step_tick();
             max_projectiles = max_projectiles.max(game.projectiles.len());
-            max_deaths = max_deaths.max(game.death_count);
+            max_deaths = max_deaths.max(game.death_count as usize);
         }
         let blue = game.sim.team_stats(PLAYER_TEAM);
         let red = game.sim.team_stats(ENEMY_TEAM);
