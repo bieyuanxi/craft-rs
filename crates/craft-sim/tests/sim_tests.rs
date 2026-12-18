@@ -1312,3 +1312,509 @@ fn edge_cases_are_safe_and_do_not_panic() {
     w4.units_snapshot(&mut s4b);
     assert_eq!(s4, s4b);
 }
+
+// ---------------------------------------------------------------------------
+// 回归测试：导航绕路、LOS/不可达、不可行走恢复、近战隔墙、Stop、溅射高度、RNG 独立流
+// ---------------------------------------------------------------------------
+
+fn wall_gap_grid() -> NavGrid {
+    let w_size = 32usize;
+    let mut heights = vec![Some(0.0); w_size * w_size];
+    for cz in 0..24usize {
+        for cx in 14..=15usize {
+            heights[cz * w_size + cx] = None;
+        }
+    }
+    NavGrid::from_surface_heights(w_size, w_size, 1.0, Vec2::ZERO, 1.0, heights)
+}
+
+fn full_wall_grid() -> NavGrid {
+    let w_size = 32usize;
+    let mut heights = vec![Some(0.0); w_size * w_size];
+    for cz in 0..w_size {
+        for cx in 14..=15usize {
+            heights[cz * w_size + cx] = None;
+        }
+    }
+    NavGrid::from_surface_heights(w_size, w_size, 1.0, Vec2::ZERO, 1.0, heights)
+}
+
+#[derive(Copy, Clone)]
+enum WallEncounter {
+    AutoChase,
+    AttackMove,
+    AttackTarget,
+    Charge,
+}
+
+fn run_wall_encounter(kind: WallEncounter) -> (f32, bool) {
+    let mut w = SimWorld::new(wall_gap_grid(), SimConfig::default());
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(8.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let blue = w.squad_members(sq)[0];
+    let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 10.0));
+    w.issue_order(&[enemy], Order::Hold);
+    match kind {
+        WallEncounter::AutoChase => {}
+        WallEncounter::AttackMove => {
+            w.issue_squad_order(
+                sq,
+                Order::AttackMove {
+                    target: Vec2::new(20.0, 10.0),
+                },
+            );
+        }
+        WallEncounter::AttackTarget => {
+            w.issue_squad_order(sq, Order::AttackTarget { target: enemy });
+        }
+        WallEncounter::Charge => {
+            w.issue_squad_order(
+                sq,
+                Order::Charge {
+                    target: Vec2::new(20.0, 10.0),
+                },
+            );
+        }
+    }
+    let mut max_z = f32::NEG_INFINITY;
+    let mut damaged = false;
+    let mut snap = Vec::new();
+    for _ in 0..1400 {
+        w.tick(&terrain);
+        w.units_snapshot(&mut snap);
+        if let Some(s) = snap.iter().find(|s| s.id == blue) {
+            max_z = max_z.max(s.pos.z);
+        }
+        if let Some(e) = snap.iter().find(|s| s.id == enemy) {
+            if e.hp_ratio < 1.0 {
+                damaged = true;
+                break;
+            }
+        } else {
+            damaged = true;
+            break;
+        }
+    }
+    (max_z, damaged)
+}
+
+#[test]
+fn chase_orders_route_around_wall_gap() {
+    for kind in [
+        WallEncounter::AutoChase,
+        WallEncounter::AttackMove,
+        WallEncounter::AttackTarget,
+        WallEncounter::Charge,
+    ] {
+        let (max_z, damaged) = run_wall_encounter(kind);
+        assert!(
+            max_z > 23.0,
+            "unit should route around wall gap via z>=24, max_z={max_z}"
+        );
+        assert!(damaged, "unit should reach and engage enemy after routing");
+    }
+}
+
+#[test]
+fn unreachable_targets_do_not_lock_units() {
+    let terrain = MockTerrain::flat();
+
+    // Idle 自动追击不可达目标：不直线撞墙、不冻结，保持原地/不互伤。
+    {
+        let mut w = SimWorld::new(full_wall_grid(), SimConfig::default());
+        let solo = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(8.0, 10.0));
+        let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 10.0));
+        w.issue_order(&[enemy], Order::Hold);
+        run_ticks(&mut w, &terrain, 240);
+        let p = w.unit_position(solo).unwrap();
+        assert!(
+            p.x < 9.0,
+            "unreachable auto-chase must not grind into wall: {p:?}"
+        );
+        let mut snap = Vec::new();
+        w.units_snapshot(&mut snap);
+        let e = snap.iter().find(|s| s.id == enemy).unwrap();
+        assert_eq!(e.hp_ratio, 1.0);
+    }
+
+    // AttackTarget 不可达：停止并记录状态，不穿墙/不移动。
+    {
+        let mut w = SimWorld::new(full_wall_grid(), SimConfig::default());
+        let sq = w.spawn_squad(
+            UnitKind::Swordsman,
+            TeamId(0),
+            Vec2::new(8.0, 10.0),
+            1,
+            Formation::Line,
+        );
+        let solo = w.squad_members(sq)[0];
+        let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 10.0));
+        w.issue_order(&[enemy], Order::Hold);
+        w.issue_squad_order(sq, Order::AttackTarget { target: enemy });
+        run_ticks(&mut w, &terrain, 240);
+        let p = w.unit_position(solo).unwrap();
+        assert!(
+            p.x < 9.0,
+            "unreachable AttackTarget should stop safely: {p:?}"
+        );
+        let mut snap = Vec::new();
+        w.units_snapshot(&mut snap);
+        let s = snap.iter().find(|s| s.id == solo).unwrap();
+        assert_eq!(s.state, UnitState::Idle);
+        let e = snap.iter().find(|s| s.id == enemy).unwrap();
+        assert_eq!(e.hp_ratio, 1.0);
+    }
+
+    // AttackMove 遇不可达敌人：释放该目标并恢复向原 dest 推进。
+    {
+        let mut w = SimWorld::new(full_wall_grid(), SimConfig::default());
+        let sq = w.spawn_squad(
+            UnitKind::Swordsman,
+            TeamId(0),
+            Vec2::new(8.0, 10.0),
+            1,
+            Formation::Line,
+        );
+        let solo = w.squad_members(sq)[0];
+        let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 10.0));
+        w.issue_order(&[enemy], Order::Hold);
+        let dest = Vec2::new(10.0, 20.0);
+        w.issue_squad_order(sq, Order::AttackMove { target: dest });
+        run_ticks(&mut w, &terrain, 300);
+        let p = w.unit_position(solo).unwrap();
+        assert!(
+            (p.x - dest.x).abs() < 1.2 && (p.z - dest.y).abs() < 1.2,
+            "AttackMove should resume original dest after abandoning unreachable enemy: {p:?}"
+        );
+    }
+
+    // 最近敌人不可达时应改选另一个可达敌人。
+    {
+        let mut w = SimWorld::new(full_wall_grid(), SimConfig::default());
+        let attacker = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(8.0, 10.0));
+        let unreachable = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 10.0));
+        let reachable = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(8.0, 25.0));
+        for e in [unreachable, reachable] {
+            w.issue_order(&[e], Order::SetStance(Stance::HoldFire));
+            w.issue_order(&[e], Order::Hold);
+        }
+        run_ticks(&mut w, &terrain, 500);
+        let mut snap = Vec::new();
+        w.units_snapshot(&mut snap);
+        let unreachable_snap = snap.iter().find(|s| s.id == unreachable).unwrap();
+        assert_eq!(unreachable_snap.hp_ratio, 1.0);
+        assert!(
+            snap.iter().all(|s| s.id != reachable),
+            "attacker should abandon unreachable nearest enemy and kill reachable one"
+        );
+        let p = w.unit_position(attacker).unwrap();
+        assert!(
+            p.z > 20.0,
+            "attacker should have chased reachable enemy, at {p:?}"
+        );
+    }
+}
+
+#[test]
+fn defensive_attack_move_keeps_marching_when_enemy_out_of_range() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(10.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(13.0, 10.0));
+    w.issue_order(&[enemy], Order::SetStance(Stance::HoldFire));
+    w.issue_order(&[enemy], Order::Hold);
+    w.issue_squad_order(sq, Order::SetStance(Stance::Defensive));
+    let dest = Vec2::new(30.0, 10.0);
+    w.issue_squad_order(sq, Order::AttackMove { target: dest });
+
+    run_ticks(&mut w, &terrain, 700);
+    let member = w.squad_members(sq)[0];
+    let p = w.unit_position(member).unwrap();
+    assert!(
+        (p.x - dest.x).abs() < 1.5 && (p.z - dest.y).abs() < 1.5,
+        "Defensive AttackMove must not freeze; should defeat/advance to dest, at {p:?}, enemy={:?}",
+        w.team_stats(TeamId(1))
+    );
+    assert_eq!(w.team_stats(TeamId(1)).alive, 0);
+}
+
+#[test]
+fn attack_move_does_not_freeze_behind_los_wall() {
+    let terrain = MockTerrain::with_wall(14.0, 16.0, 0.0, 24.0, 6.0);
+    let mut w = SimWorld::new(wall_gap_grid(), SimConfig::default());
+    let sq = w.spawn_squad(
+        UnitKind::Archer,
+        TeamId(0),
+        Vec2::new(8.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let archer = w.squad_members(sq)[0];
+    let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 10.0));
+    w.issue_order(&[enemy], Order::SetStance(Stance::HoldFire));
+    w.issue_order(&[enemy], Order::Hold);
+    let start = w.unit_position(archer).unwrap();
+    let dest = Vec2::new(20.0, 10.0);
+    w.issue_squad_order(sq, Order::AttackMove { target: dest });
+
+    let mut moved_far = false;
+    let mut snap = Vec::new();
+    for _ in 0..900 {
+        w.tick(&terrain);
+        w.units_snapshot(&mut snap);
+        if let Some(s) = snap.iter().find(|s| s.id == archer)
+            && xz_distance(s.pos, start) > 8.0
+        {
+            moved_far = true;
+        }
+        if w.team_stats(TeamId(1)).alive == 0 {
+            break;
+        }
+    }
+    assert!(
+        moved_far,
+        "archer with LOS-blocked target must continue marching/reposition, not freeze"
+    );
+}
+
+#[test]
+fn melee_cannot_attack_through_solid_wall() {
+    let w_size = 32usize;
+    let mut heights = vec![Some(0.0); w_size * w_size];
+    for cz in 0..w_size {
+        heights[cz * w_size + 14] = None;
+    }
+    let grid = NavGrid::from_surface_heights(w_size, w_size, 1.0, Vec2::ZERO, 1.0, heights);
+    let mut w = SimWorld::new(grid, SimConfig::default());
+    let terrain = MockTerrain::with_wall(14.0, 15.0, 0.0, 32.0, 1.0);
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(13.8, 10.0),
+        1,
+        Formation::Line,
+    );
+    let attacker = w.squad_members(sq)[0];
+    let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(15.2, 10.0));
+    w.issue_order(&[enemy], Order::Hold);
+    w.issue_squad_order(sq, Order::AttackTarget { target: enemy });
+    run_ticks(&mut w, &terrain, 120);
+    let mut snap = Vec::new();
+    w.units_snapshot(&mut snap);
+    let a = snap.iter().find(|s| s.id == attacker).unwrap();
+    let e = snap.iter().find(|s| s.id == enemy).unwrap();
+    assert_eq!(a.hp_ratio, 1.0, "no damage through 1m wall");
+    assert_eq!(e.hp_ratio, 1.0, "no melee damage through 1m wall");
+    assert_eq!(w.team_stats(TeamId(0)).casualties, 0);
+    assert_eq!(w.team_stats(TeamId(1)).casualties, 0);
+}
+
+#[test]
+fn stop_does_not_auto_chase_enemies_in_vision() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(10.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let unit = w.squad_members(sq)[0];
+    let enemy = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(16.0, 10.0));
+    w.issue_order(&[enemy], Order::SetStance(Stance::HoldFire));
+    w.issue_order(&[enemy], Order::Hold);
+    w.issue_squad_order(sq, Order::Stop);
+    let start = w.unit_position(unit).unwrap();
+    run_ticks(&mut w, &terrain, 120);
+    let end = w.unit_position(unit).unwrap();
+    assert!(
+        xz_distance(start, end) < 0.05,
+        "Stop must keep unit stationary even with enemy in vision: start={start:?} end={end:?}"
+    );
+    let mut snap = Vec::new();
+    w.units_snapshot(&mut snap);
+    let e = snap.iter().find(|s| s.id == enemy).unwrap();
+    assert_eq!(e.hp_ratio, 1.0);
+}
+
+#[test]
+fn unwalkable_unit_preserves_height_and_recovers_movement() {
+    let terrain = MockTerrain::flat();
+    let old_grid =
+        NavGrid::from_surface_heights(32, 32, 1.0, Vec2::ZERO, 1.0, vec![Some(3.0); 32 * 32]);
+    let mut w = SimWorld::new(old_grid, SimConfig::default());
+    let id = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(5.5, 5.5));
+    assert!((w.unit_position(id).unwrap().y - 3.0).abs() < 1e-4);
+
+    let mut heights = vec![Some(5.0); 32 * 32];
+    heights[5 * 32 + 5] = None;
+    let new_grid = NavGrid::from_surface_heights(32, 32, 1.0, Vec2::ZERO, 1.0, heights);
+    w.set_nav_grid(new_grid);
+    let p = w.unit_position(id).unwrap();
+    assert!(
+        (p.y - 3.0).abs() < 1e-4,
+        "set_nav_grid must preserve old y on unwalkable cell, got {}",
+        p.y
+    );
+
+    w.issue_order(
+        &[id],
+        Order::Move {
+            target: Vec2::new(12.0, 12.0),
+        },
+    );
+    run_ticks(&mut w, &terrain, 450);
+    let end = w.unit_position(id).unwrap();
+    assert!(
+        (end.x - 12.0).abs() < 0.3 && (end.z - 12.0).abs() < 0.3,
+        "unwalkable unit should escape and move to target: {end:?}"
+    );
+    assert!(
+        (end.y - 5.0).abs() < 1e-3,
+        "y should update to new walkable surface height: {}",
+        end.y
+    );
+
+    // spawn 落在不可行走格时移动到最近可行走格。
+    let mut spawn_heights = vec![Some(5.0); 32 * 32];
+    spawn_heights[10 * 32 + 10] = None;
+    let spawn_grid = NavGrid::from_surface_heights(32, 32, 1.0, Vec2::ZERO, 1.0, spawn_heights);
+    let mut w2 = SimWorld::new(spawn_grid, SimConfig::default());
+    let s = w2.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(10.5, 10.5));
+    let sp = w2.unit_position(s).unwrap();
+    assert!(sp.is_finite());
+    assert!(
+        !(sp.x >= 10.0 && sp.x < 11.0 && sp.z >= 10.0 && sp.z < 11.0),
+        "spawn should resolve out of unwalkable cell: {sp:?}"
+    );
+    assert!((sp.y - 5.0).abs() < 1e-3);
+}
+
+#[test]
+fn cannon_splash_respects_height_difference() {
+    let mut heights = vec![Some(0.0); GRID * GRID];
+    heights[10 * GRID + 32] = Some(4.0); // 高台单元 (32,10)
+    let grid = NavGrid::from_surface_heights(GRID, GRID, 1.0, Vec2::ZERO, 1.0, heights);
+    let mut w = SimWorld::new(grid, SimConfig::default());
+    let terrain = MockTerrain::flat();
+    let _cannon = w.spawn_squad(
+        UnitKind::Cannon,
+        TeamId(0),
+        Vec2::new(10.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let low1 = w.spawn_unit(UnitKind::Archer, TeamId(1), Vec2::new(30.5, 10.5));
+    let low2 = w.spawn_unit(UnitKind::Archer, TeamId(1), Vec2::new(30.5, 11.5));
+    let high = w.spawn_unit(UnitKind::Archer, TeamId(1), Vec2::new(32.5, 10.5));
+    assert!((w.unit_position(high).unwrap().y - 4.0).abs() < 1e-4);
+    for id in [low1, low2, high] {
+        w.issue_order(&[id], Order::SetStance(Stance::HoldFire));
+        w.issue_order(&[id], Order::Hold);
+    }
+    // 只跑到第一发炮弹爆炸（避免火炮在 5s 冷却后换目标补刀高台单位）。
+    for _ in 0..300 {
+        w.tick(&terrain);
+        if w.team_stats(TeamId(1)).casualties >= 2 {
+            break;
+        }
+    }
+    let mut snap = Vec::new();
+    w.units_snapshot(&mut snap);
+    let high_snap = snap
+        .iter()
+        .find(|s| s.id == high)
+        .expect("high platform unit should survive");
+    assert_eq!(
+        high_snap.hp_ratio, 1.0,
+        "splash must not hit unit on 4m high platform"
+    );
+    let stats = w.team_stats(TeamId(1));
+    assert_eq!(
+        stats.alive, 1,
+        "low units should be killed by splash: {stats:?}"
+    );
+    assert_eq!(stats.casualties, 2);
+    assert!(snap.iter().all(|s| s.id != low1 && s.id != low2));
+}
+
+fn collect_main_archer_volleys(with_extra: bool) -> Vec<Vec<ProjectileSnapshot>> {
+    let mut w = SimWorld::with_seed(flat_grid(), SimConfig::default(), 0xABCDEF);
+    let terrain = MockTerrain::flat();
+    let _main = w.spawn_squad(
+        UnitKind::Archer,
+        TeamId(0),
+        Vec2::new(10.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let main_target = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(20.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    w.issue_squad_order(main_target, Order::SetStance(Stance::HoldFire));
+    w.issue_squad_order(main_target, Order::Hold);
+    if with_extra {
+        let _extra = w.spawn_squad(
+            UnitKind::Archer,
+            TeamId(0),
+            Vec2::new(50.0, 50.0),
+            1,
+            Formation::Line,
+        );
+        let extra_target = w.spawn_squad(
+            UnitKind::Swordsman,
+            TeamId(1),
+            Vec2::new(40.0, 50.0),
+            1,
+            Formation::Line,
+        );
+        w.issue_squad_order(extra_target, Order::SetStance(Stance::HoldFire));
+        w.issue_squad_order(extra_target, Order::Hold);
+    }
+    let mut out = Vec::new();
+    let mut psnap = Vec::new();
+    for _ in 0..200 {
+        w.tick(&terrain);
+        w.projectiles_snapshot(&mut psnap);
+        // 主射手朝 +X，额外射手朝 -X；只比较主射手的弹丸快照序列。
+        out.push(
+            psnap
+                .iter()
+                .copied()
+                .filter(|p| p.team == TeamId(0) && p.velocity.x > 0.0)
+                .collect(),
+        );
+    }
+    out
+}
+
+#[test]
+fn weapon_spread_streams_are_per_unit_independent() {
+    let a = collect_main_archer_volleys(false);
+    let b = collect_main_archer_volleys(true);
+    assert_eq!(
+        a, b,
+        "adding another firing unit must not change this unit's spread/shots"
+    );
+    assert!(
+        a.iter().any(|v| !v.is_empty()),
+        "main archer should fire at least one arrow"
+    );
+}
