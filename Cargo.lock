@@ -2362,9 +2362,12 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "craft-core",
+ "craft-game",
  "craft-nav",
  "craft-sim",
  "craft-voxel",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2372,6 +2375,18 @@ name = "craft-core"
 version = "0.1.0"
 dependencies = [
  "glam",
+]
+
+[[package]]
+name = "craft-game"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
+ "craft-nav",
+ "craft-sim",
+ "craft-voxel",
+ "ron",
+ "serde",
 ]
 
 [[package]]

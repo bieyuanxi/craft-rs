@@ -101,6 +101,12 @@ impl NavGrid {
         self.max_step
     }
 
+    /// 供同 crate 流场计算直接访问高度表，避免热循环反复边界检查。
+    #[inline]
+    pub(crate) fn heights_raw(&self) -> &[Option<f32>] {
+        &self.heights
+    }
+
     #[inline]
     pub(crate) fn index_of(&self, cx: i32, cz: i32) -> Option<usize> {
         if cx < 0 || cz < 0 {

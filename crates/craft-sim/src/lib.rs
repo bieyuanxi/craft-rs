@@ -11,7 +11,8 @@ mod acquire;
 mod ballistic;
 mod formation;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use acquire::AcquireGrid;
 use craft_core::{Rng, TerrainQuery, Vec2, Vec3};
@@ -21,6 +22,37 @@ use craft_spatial::SpatialHash;
 
 use ballistic::{apply_spread, solve_launch_velocity};
 use formation::formation_offsets;
+
+/// 确定性快速整数哈希器（流场缓存热路径查找）。
+#[derive(Default)]
+struct FastKeyHasher(u64);
+
+impl Hasher for FastKeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0 ^ 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ u64::from(v))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29);
+    }
+
+    fn write_i32(&mut self, v: i32) {
+        self.write_u32(v as u32);
+    }
+}
+
+type FlowCacheMap = HashMap<(i32, i32), FlowField, BuildHasherDefault<FastKeyHasher>>;
 
 /// 单位原型。M1 提供四类。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -280,6 +312,8 @@ const DEFAULT_SEED: u64 = 0x00C0_FFEE_5EED_1234;
 const HASH_CELL_SIZE: f32 = 4.0;
 /// 流场缓存上限（超出时整体清空，保持确定性）。
 const MAX_FLOW_CACHE: usize = 256;
+/// 每步最多同步计算的流场数量（防止大量受阻单位同帧触发整图流场重算尖峰）。
+const FLOW_COMPUTE_BUDGET_PER_TICK: u32 = 1;
 /// 分离冲量系数（避免过冲/抖动）。
 const SEPARATION_FACTOR: f32 = 0.5;
 /// 每 tick 分离位移上限对应的速度（m/s，即 `SEP_MAX_SPEED * dt`）。
@@ -391,6 +425,107 @@ enum SteerOutcome {
 struct SteerResolution {
     moved: bool,
     abandoned: bool,
+}
+
+/// 群体分离专用稠密网格（按单元顺序确定性遍历，避免逐单位哈希查询与排序）。
+///
+/// 单元边长 ≥ 2×最大单位半径，因此可能发生重叠的两个单位必位于同格或相邻（8 邻域）格；
+/// 采用同格无序对 + 4 个正向邻格的组合，使每个无序对恰好计算一次。
+struct SepGrid {
+    cell_size: f32,
+    origin: Vec2,
+    cols: usize,
+    rows: usize,
+    cells: Vec<Vec<u32>>,
+    /// 按插入顺序记录本步占用过的单元下标（确定性，受单位 id 升序驱动）。
+    touched: Vec<u32>,
+}
+
+impl SepGrid {
+    fn new() -> Self {
+        Self {
+            cell_size: 0.0,
+            origin: Vec2::ZERO,
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, nav: &NavGrid, max_radius: f32) {
+        let nav_cs = if nav.cell_size().is_finite() && nav.cell_size() > 0.0 {
+            nav.cell_size()
+        } else {
+            1.0
+        };
+        let width_m = nav.width() as f32 * nav_cs;
+        let depth_m = nav.depth() as f32 * nav_cs;
+        let origin = if nav.origin().is_finite() {
+            nav.origin()
+        } else {
+            Vec2::ZERO
+        };
+        let mut cs = (max_radius * 2.0 + 0.05).max(1.0);
+        let max_cells = 262_144usize;
+        let mut cols = 1usize;
+        let mut rows = 1usize;
+        if width_m.is_finite() && depth_m.is_finite() && width_m > 0.0 && depth_m > 0.0 {
+            loop {
+                cols = ((width_m / cs).ceil() as usize).max(1);
+                rows = ((depth_m / cs).ceil() as usize).max(1);
+                if cols.saturating_mul(rows) <= max_cells || cs > 1e9 {
+                    break;
+                }
+                cs *= 2.0;
+            }
+        }
+        if self.cols != cols || self.rows != rows || (self.cell_size - cs).abs() > 1e-6 || self.origin != origin {
+            self.cell_size = cs;
+            self.origin = origin;
+            self.cols = cols;
+            self.rows = rows;
+            self.cells = vec![Vec::new(); cols.saturating_mul(rows)];
+            self.touched.clear();
+        } else {
+            for &idx in &self.touched {
+                if let Some(cell) = self.cells.get_mut(idx as usize) {
+                    cell.clear();
+                }
+            }
+            self.touched.clear();
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32, pos: Vec2) {
+        if self.cols == 0 || self.rows == 0 || !pos.is_finite() {
+            return;
+        }
+        let inv = 1.0 / self.cell_size;
+        let fx = ((pos.x - self.origin.x) * inv).floor();
+        let fz = ((pos.y - self.origin.y) * inv).floor();
+        if !fx.is_finite() || !fz.is_finite() {
+            return;
+        }
+        let cx = fx.clamp(0.0, (self.cols - 1) as f32) as usize;
+        let cz = fz.clamp(0.0, (self.rows - 1) as f32) as usize;
+        let cell_idx = cz * self.cols + cx;
+        let cell = &mut self.cells[cell_idx];
+        if cell.is_empty() {
+            self.touched.push(cell_idx as u32);
+        }
+        cell.push(id);
+    }
+
+    #[inline]
+    fn bucket(&self, cx: i32, cz: i32) -> Option<&[u32]> {
+        if cx < 0 || cz < 0 || cx as usize >= self.cols || cz as usize >= self.rows {
+            return None;
+        }
+        let bucket = &self.cells[cz as usize * self.cols + cx as usize];
+        if bucket.is_empty() { None } else { Some(bucket.as_slice()) }
+    }
 }
 
 struct AcquireCtx<'a> {
@@ -513,7 +648,7 @@ pub struct SimWorld {
     projectiles: Vec<Projectile>,
     events: Vec<SimEvent>,
     /// 按目标单元缓存流场；set_nav_grid 时清空。
-    flow_cache: BTreeMap<(i32, i32), FlowField>,
+    flow_cache: FlowCacheMap,
     spatial: SpatialHash,
     /// 粗粒度索敌分区索引（与细粒度碰撞哈希分离）。
     acquire_grid: AcquireGrid,
@@ -522,8 +657,14 @@ pub struct SimWorld {
     tick_index: u64,
     /// 复用缓冲：分离位移。
     sep_displacements: Vec<Vec2>,
+    /// 复用缓冲：分离稠密网格。
+    sep_grid: SepGrid,
     /// 复用缓冲：空间查询结果。
     scratch_ids: Vec<u32>,
+    /// 本步剩余可同步计算的流场预算。
+    flow_budget: u32,
+    /// 最近一次流场目标点 → 可通行目标单元缓存（同部署/同小队连续单位命中）。
+    goal_cell_cache: Option<(u64, (i32, i32))>,
 }
 
 impl SimWorld {
@@ -544,14 +685,17 @@ impl SimWorld {
             teams: BTreeMap::new(),
             projectiles: Vec::new(),
             events: Vec::new(),
-            flow_cache: BTreeMap::new(),
+            flow_cache: FlowCacheMap::default(),
             spatial: SpatialHash::new(HASH_CELL_SIZE),
             acquire_grid,
             seed,
             alive_unit_count: 0,
             tick_index: 0,
             sep_displacements: Vec::new(),
+            sep_grid: SepGrid::new(),
             scratch_ids: Vec::new(),
+            flow_budget: FLOW_COMPUTE_BUDGET_PER_TICK,
+            goal_cell_cache: None,
         }
     }
 
@@ -567,6 +711,7 @@ impl SimWorld {
     pub fn set_nav_grid(&mut self, grid: NavGrid) {
         self.nav_grid = grid;
         self.flow_cache.clear();
+        self.goal_cell_cache = None;
         self.spatial.clear();
         self.acquire_grid = AcquireGrid::from_nav_grid(&self.nav_grid);
         self.reach = NavReach::new(&self.nav_grid);
@@ -586,6 +731,109 @@ impl SimWorld {
         }
     }
 
+    /// 增量更新导航单元（体素破坏/搭建后的局部地形变化）。
+    ///
+    /// 仅当 `topology_changed` 为真（相邻单元可通行关系发生变化）时清空流场缓存并重算连通分量；
+    /// 若只是浅坑等未改变通行关系的高度变化，既有流场路径仍可通过，可直接复用。
+    pub fn patch_nav_cells(&mut self, updates: &[(i32, i32, Option<f32>)], topology_changed: bool) {
+        if updates.is_empty() {
+            return;
+        }
+        // 记录受影响区域（变化格 3×3 膨胀）内全部有向边的旧可通行性，用于精确判断
+        // 哪些缓存流场依赖了失效边（包含变化格作为对角拐角参与的邻格对角边）。
+        let mut old_edges: Vec<NavEdgeCheck> = Vec::new();
+        if topology_changed {
+            let mut region: Vec<(i32, i32)> = Vec::with_capacity(updates.len() * 9);
+            for &(cx, cz, _) in updates {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        region.push((cx + dx, cz + dz));
+                    }
+                }
+            }
+            region.sort_unstable();
+            region.dedup();
+            old_edges.reserve(region.len() * 8);
+            for &(ax, az) in &region {
+                for &(dx, dz) in &NAV_EDGE_NEIGHBORS {
+                    let from = (ax, az);
+                    let to = (ax + dx, az + dz);
+                    old_edges.push((from, to, self.nav_grid.can_step(from, to)));
+                }
+            }
+        }
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_z = i32::MAX;
+        let mut max_z = i32::MIN;
+        for &(cx, cz, height) in updates {
+            self.nav_grid.set_surface(cx, cz, height);
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+            min_z = min_z.min(cz);
+            max_z = max_z.max(cz);
+        }
+        if topology_changed {
+            self.goal_cell_cache = None;
+            let mut changed_edges: Vec<((i32, i32), (i32, i32))> = Vec::new();
+            for &(a, b, old) in &old_edges {
+                if old != self.nav_grid.can_step(a, b) {
+                    changed_edges.push((a, b));
+                }
+            }
+            self.reach = NavReach::new(&self.nav_grid);
+            self.acquire_grid = AcquireGrid::from_nav_grid(&self.nav_grid);
+            // 选择性失效：仅删除方向树使用了失效边的流场，未受影响的流场保持有效。
+            // 新开通的边不会出现在旧方向树中：旧树路径仍然合法，只是可能非最优，
+            // 需要按新拓扑产生最短路径时会在流场自然失效/重算后生效。
+            self.flow_cache.retain(|_, field| {
+                for &(a, b) in &changed_edges {
+                    if flow_points_along_edge(field, a, b) || flow_points_along_edge(field, b, a) {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        self.spatial.clear();
+        let cs = self.nav_grid.cell_size().max(1e-4);
+        let origin = self.nav_grid.origin();
+        let wx0 = origin.x + (min_x as f32 - 1.0) * cs;
+        let wx1 = origin.x + (max_x as f32 + 2.0) * cs;
+        let wz0 = origin.y + (min_z as f32 - 1.0) * cs;
+        let wz1 = origin.y + (max_z as f32 + 2.0) * cs;
+        let grid = &self.nav_grid;
+        for unit in self.units.iter_mut() {
+            if !unit.alive {
+                continue;
+            }
+            if unit.pos.x < wx0 || unit.pos.x > wx1 || unit.pos.z < wz0 || unit.pos.z > wz1 {
+                continue;
+            }
+            let p = Vec2::new(unit.pos.x, unit.pos.z);
+            if let Some(h) = grid.surface_height_at_world(p)
+                && h.is_finite()
+            {
+                unit.pos.y = h;
+            }
+            unit.stuck_ticks = 0;
+            unit.avoid_targets.clear();
+        }
+    }
+
+    /// 预计算目标点所在单元共享流场（场景加载后预热，避免首个模拟步集中计算尖峰）。
+    pub fn precompute_flow_at(&mut self, point: Vec2) {
+        if let Some(cell) = self.resolve_walkable_cell(point, 8)
+            && !self.flow_cache.contains_key(&cell)
+        {
+            if self.flow_cache.len() >= MAX_FLOW_CACHE {
+                self.flow_cache.clear();
+            }
+            let field = FlowField::compute(&self.nav_grid, cell);
+            self.flow_cache.insert(cell, field);
+        }
+    }
+
     /// 推进一个固定模拟步；`dt = 1 / config.tick_hz`。
     pub fn tick(&mut self, terrain: &dyn TerrainQuery) {
         let hz = self.config.tick_hz.max(1);
@@ -595,6 +843,7 @@ impl SimWorld {
         }
         let tick_index = self.tick_index;
         self.tick_index = self.tick_index.wrapping_add(1);
+        self.flow_budget = FLOW_COMPUTE_BUDGET_PER_TICK;
 
         let mut scratch = std::mem::take(&mut self.scratch_ids);
 
@@ -608,24 +857,17 @@ impl SimWorld {
         // 3. AI 决策与移动（不再增量维护碰撞空间哈希）。
         self.update_ai_and_movement(terrain, dt, tick_index, &mut scratch);
 
-        // 4. 分离需要移动后的位置快照：按需重建一次空间哈希并计算位移。
-        let mut spatial_valid = false;
+        // 4. 群体分离：使用稠密网格按无序对计算，不再依赖空间哈希。
         if self.separation_active() {
-            self.rebuild_spatial();
-            spatial_valid = true;
-            if self.apply_separation(dt, &mut scratch) {
-                spatial_valid = false;
-            }
+            self.apply_separation(dt);
         }
 
         // 5. 结算近战/远程攻击（生成弹丸）。
         self.update_combat(terrain, dt);
 
-        // 6. 弹丸积分、碰撞与伤害结算：仅存在弹丸时确保空间哈希为最新位置。
+        // 6. 弹丸积分、碰撞与伤害结算：仅存在弹丸时按最新位置重建空间哈希。
         if !self.projectiles.is_empty() {
-            if !spatial_valid {
-                self.rebuild_spatial();
-            }
+            self.rebuild_spatial();
             self.update_projectiles(terrain, dt, &mut scratch);
         }
 
@@ -1011,14 +1253,16 @@ impl SimWorld {
     // -----------------------------------------------------------------------
 
     fn rebuild_spatial(&mut self) {
-        self.spatial.clear();
-        for idx in 0..self.units.len() {
-            if !self.units[idx].alive {
-                continue;
+        let Self {
+            spatial, units, ..
+        } = self;
+        spatial.rebuild(units.iter().enumerate().filter_map(|(idx, u)| {
+            if u.alive {
+                Some((idx as u32, Vec2::new(u.pos.x, u.pos.z)))
+            } else {
+                None
             }
-            let p = self.units[idx].pos;
-            self.spatial.insert(idx as u32, Vec2::new(p.x, p.z));
-        }
+        }));
     }
 
     /// O(N) 重建索敌粗网格（仅存活单位）。
@@ -1130,36 +1374,34 @@ impl SimWorld {
         (pos, 0.0)
     }
 
-    fn ensure_flow_cell_at(&mut self, cell: (i32, i32)) {
-        if !self.flow_cache.contains_key(&cell) {
-            if self.flow_cache.len() >= MAX_FLOW_CACHE {
-                self.flow_cache.clear();
-            }
-            let field = FlowField::compute(&self.nav_grid, cell);
-            self.flow_cache.insert(cell, field);
-        }
-    }
-
     /// 返回 (目标是否从当前位置可达, 流场方向单位向量)。
-    fn flow_info_for(&self, cell: (i32, i32), sample: Vec2) -> (bool, Vec2) {
-        let Some(field) = self.flow_cache.get(&cell) else {
-            return (false, Vec2::ZERO);
-        };
-        if !field.is_reachable() {
-            return (false, Vec2::ZERO);
+    /// 取得（必要时受预算约束计算）目标单元共享流场，并查询所在单元方向。
+    /// 返回 `None` 表示本步预算耗尽、暂无法用流场（调用方退回直线/滑动）。
+    fn flow_step_at(
+        &mut self,
+        cell: (i32, i32),
+        cur_cell: (i32, i32),
+    ) -> Option<(bool, Vec2)> {
+        let Self {
+            flow_cache,
+            nav_grid,
+            flow_budget,
+            ..
+        } = self;
+        if let Some(field) = flow_cache.get(&cell) {
+            return Some(flow_step_from_field(field, cur_cell));
         }
-        let Some(cur_cell) = self.nav_grid.world_to_cell(sample) else {
-            return (false, Vec2::ZERO);
-        };
-        if !field.distance_at_cell(cur_cell.0, cur_cell.1).is_finite() {
-            return (false, Vec2::ZERO);
+        if *flow_budget == 0 {
+            return None;
         }
-        let dir = field.sample_world(sample);
-        if dir.is_finite() && dir.length_squared() > 1e-8 {
-            (true, dir.normalize())
-        } else {
-            (true, Vec2::ZERO)
+        *flow_budget -= 1;
+        if flow_cache.len() >= MAX_FLOW_CACHE {
+            flow_cache.clear();
         }
+        let field = FlowField::compute(nav_grid, cell);
+        let result = flow_step_from_field(&field, cur_cell);
+        flow_cache.insert(cell, field);
+        Some(result)
     }
 
     fn replan_flow_target(&mut self, point: Vec2) {
@@ -1168,13 +1410,35 @@ impl SimWorld {
         }
     }
 
+    /// 解析流场目标点所在可通行单元；相同目标点（同队/同部署连续单位）走单条目缓存。
+    fn resolve_flow_target_cell(&mut self, point: Vec2) -> Option<(i32, i32)> {
+        let key = ((point.x.to_bits() as u64) << 32) | point.y.to_bits() as u64;
+        if let Some((cached_key, cell)) = self.goal_cell_cache
+            && cached_key == key
+        {
+            return Some(cell);
+        }
+        let cell = self.resolve_walkable_cell(point, 8)?;
+        self.goal_cell_cache = Some((key, cell));
+        Some(cell)
+    }
+
     /// 地形合法移动：目标位置必须在可通行单元，且与当前单元可 `can_step`；
     /// 否则尝试仅 X / 仅 Z 滑动，仍不行则原地不动。
     fn try_move_xz(&self, cur: Vec2, desired: Vec2) -> Vec2 {
+        self.try_move_xz_cached(cur, None, desired)
+    }
+
+    fn try_move_xz_cached(
+        &self,
+        cur: Vec2,
+        cur_cell: Option<(i32, i32)>,
+        desired: Vec2,
+    ) -> Vec2 {
         if !cur.is_finite() || !desired.is_finite() {
             return cur;
         }
-        let Some(cur_cell) = self.nav_grid.world_to_cell(cur) else {
+        let Some(cur_cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
             return cur;
         };
         if !self.nav_grid.is_walkable(cur_cell.0, cur_cell.1) {
@@ -1298,6 +1562,29 @@ impl SimWorld {
         self.steer_unit_internal(idx, dest, flow_target, direct_radius, speed, dt, true)
     }
 
+    /// 应用一次合法位移并更新贴地高度、朝向与卡死计数。
+    fn apply_steer_move(
+        &mut self,
+        idx: usize,
+        new_xz: Vec2,
+        moved_vec: Vec2,
+        old_y: f32,
+        yaw: f32,
+        dt: f32,
+    ) -> SteerOutcome {
+        let new_y = match self.nav_grid.surface_height_at_world(new_xz) {
+            Some(h) if h.is_finite() => h,
+            _ => old_y,
+        };
+        let target_yaw = moved_vec.x.atan2(moved_vec.y);
+        let new_yaw = smooth_yaw(yaw, target_yaw, TURN_RATE * dt);
+        let u = &mut self.units[idx];
+        u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
+        u.yaw = new_yaw;
+        u.stuck_ticks = 0;
+        SteerOutcome::Moved
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn steer_unit_internal(
         &mut self,
@@ -1333,40 +1620,50 @@ impl SimWorld {
         if !step.is_finite() || step <= 0.0 {
             return SteerOutcome::Blocked;
         }
-        let mut flow_dir = Vec2::ZERO;
+
         let mut flow_cell: Option<(i32, i32)> = None;
+        let mut cur_cell: Option<(i32, i32)> = None;
         let mut near_target = true;
-        let mut direct_legal = false;
-        let mut direct_candidate: Option<Vec2> = None;
         if let Some(ft) = flow_target {
-            let Some(cell) = self.resolve_walkable_cell(ft, 8) else {
+            let Some(cell) = self.resolve_flow_target_cell(ft) else {
                 self.bump_stuck(idx);
                 return SteerOutcome::Unreachable;
             };
-            let Some(cur_cell) = self.nav_grid.world_to_cell(cur) else {
+            let Some(unit_cell) = self.nav_grid.world_to_cell(cur) else {
                 self.bump_stuck(idx);
                 return SteerOutcome::Unreachable;
             };
-            if !self.reach.same_component(cur_cell, cell) {
+            if !self.reach.same_component(unit_cell, cell) {
                 self.bump_stuck(idx);
                 return SteerOutcome::Unreachable;
             }
+            cur_cell = Some(unit_cell);
             flow_cell = Some(cell);
             let d_ft = (ft - cur).length();
             near_target = d_ft <= direct_radius.max(0.5) || dist <= DIRECT_NEAR;
-            if direct_first {
-                if !near_target {
-                    // 开阔地直达一步合法时无需流场（避免目标移动导致流场频繁重算）。
-                    let cand = self.try_move_xz(cur, cur + direct_dir * step);
-                    if (cand - cur).length() >= step * 0.999 {
-                        direct_legal = true;
-                        direct_candidate = Some(cand);
-                    }
-                }
-            } else {
-                // 固定目的地保持原有流场导引语义。
-                self.ensure_flow_cell_at(cell);
-                let (reachable, fdir) = self.flow_info_for(cell, cur);
+        }
+
+        // 快路径：追逐目标且开阔地直达一步完全合法时直接前进，无需计算/查询流场。
+        let mut direct_candidate: Option<Vec2> = None;
+        if direct_first {
+            let cand = self.try_move_xz_cached(cur, cur_cell, cur + direct_dir * step);
+            if (cand - cur).length() >= step * 0.999 {
+                return self.apply_steer_move(idx, cand, cand - cur, old_y, yaw, dt);
+            }
+            direct_candidate = Some(cand);
+        }
+
+        let mut flow_dir = Vec2::ZERO;
+        if flow_target.is_some()
+            && !near_target
+            && let Some(cell) = flow_cell
+        {
+            let Some(unit_cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
+                self.bump_stuck(idx);
+                return SteerOutcome::Unreachable;
+            };
+            cur_cell = Some(unit_cell);
+            if let Some((reachable, fdir)) = self.flow_step_at(cell, unit_cell) {
                 if !reachable {
                     self.bump_stuck(idx);
                     return SteerOutcome::Unreachable;
@@ -1374,34 +1671,22 @@ impl SimWorld {
                 flow_dir = fdir;
             }
         }
-        let dir = if flow_target.is_some() && !near_target && !direct_legal {
-            if flow_dir.length_squared() > 1e-8 {
-                flow_dir
-            } else if let Some(cell) = flow_cell {
-                self.ensure_flow_cell_at(cell);
-                let (reachable, fdir) = self.flow_info_for(cell, cur);
-                if !reachable {
-                    self.bump_stuck(idx);
-                    return SteerOutcome::Unreachable;
-                }
-                flow_dir = fdir;
-                if flow_dir.length_squared() > 1e-8 {
-                    flow_dir
-                } else {
-                    direct_dir
-                }
-            } else {
-                direct_dir
-            }
+        let dir = if flow_target.is_some()
+            && !near_target
+            && flow_dir.length_squared() > 1e-8
+        {
+            flow_dir
         } else {
             direct_dir
         };
-        let (mut new_xz, mut moved_vec) = if dir == direct_dir
-            && let Some(cand) = direct_candidate
-        {
+        let (mut new_xz, mut moved_vec) = if dir == direct_dir {
+            let cand = match direct_candidate {
+                Some(cand) => cand,
+                None => self.try_move_xz_cached(cur, cur_cell, cur + direct_dir * step),
+            };
             (cand, cand - cur)
         } else {
-            let cand = self.try_move_xz(cur, cur + dir * step);
+            let cand = self.try_move_xz_cached(cur, cur_cell, cur + dir * step);
             (cand, cand - cur)
         };
         if moved_vec.length() <= 1e-6 {
@@ -1409,16 +1694,21 @@ impl SimWorld {
             if flow_dir.length_squared() <= 1e-8
                 && let Some(cell) = flow_cell
             {
-                self.ensure_flow_cell_at(cell);
-                let (reachable, fdir) = self.flow_info_for(cell, cur);
-                if !reachable {
+                let Some(unit_cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
                     self.bump_stuck(idx);
                     return SteerOutcome::Unreachable;
+                };
+                cur_cell = Some(unit_cell);
+                if let Some((reachable, fdir)) = self.flow_step_at(cell, unit_cell) {
+                    if !reachable {
+                        self.bump_stuck(idx);
+                        return SteerOutcome::Unreachable;
+                    }
+                    flow_dir = fdir;
                 }
-                flow_dir = fdir;
             }
             if flow_dir.length_squared() > 1e-8 && (dir - flow_dir).length() > 1e-3 {
-                let cand = self.try_move_xz(cur, cur + flow_dir * step);
+                let cand = self.try_move_xz_cached(cur, cur_cell, cur + flow_dir * step);
                 let mv = cand - cur;
                 if mv.length() > 1e-6 {
                     new_xz = cand;
@@ -1428,12 +1718,11 @@ impl SimWorld {
         }
         if moved_vec.length() <= 1e-6 {
             // 沿垂直方向滑动，避免凸角锁死。
-            let angle = std::f32::consts::FRAC_PI_2;
-            let (s, c) = angle.sin_cos();
+            let (s, c) = std::f32::consts::FRAC_PI_2.sin_cos();
             for sign in [1.0f32, -1.0f32] {
                 let (ss, cc) = (s * sign, c);
                 let perp = Vec2::new(dir.x * cc - dir.y * ss, dir.x * ss + dir.y * cc);
-                let cand = self.try_move_xz(cur, cur + perp * step);
+                let cand = self.try_move_xz_cached(cur, cur_cell, cur + perp * step);
                 let mv = cand - cur;
                 if mv.length() > 1e-6 {
                     new_xz = cand;
@@ -1447,19 +1736,7 @@ impl SimWorld {
             self.bump_stuck(idx);
             return SteerOutcome::Blocked;
         }
-        let new_y = match self.nav_grid.surface_height_at_world(new_xz) {
-            Some(h) if h.is_finite() => h,
-            _ => old_y,
-        };
-        let target_yaw = moved_vec.x.atan2(moved_vec.y);
-        let new_yaw = smooth_yaw(yaw, target_yaw, TURN_RATE * dt);
-        {
-            let u = &mut self.units[idx];
-            u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
-            u.yaw = new_yaw;
-            u.stuck_ticks = 0;
-        }
-        SteerOutcome::Moved
+        self.apply_steer_move(idx, new_xz, moved_vec, old_y, yaw, dt)
     }
 
     // -----------------------------------------------------------------------
@@ -2191,7 +2468,7 @@ impl SimWorld {
     // -----------------------------------------------------------------------
 
     /// 返回是否有单位位置发生变化（调用方据此判断空间哈希是否需重建）。
-    fn apply_separation(&mut self, dt: f32, scratch: &mut Vec<u32>) -> bool {
+    fn apply_separation(&mut self, dt: f32) -> bool {
         let strength = if self.config.separation_strength.is_finite() {
             self.config.separation_strength.max(0.0)
         } else {
@@ -2211,65 +2488,102 @@ impl SimWorld {
         self.sep_displacements.resize(total, Vec2::ZERO);
         let max_disp = SEP_MAX_SPEED * dt;
 
-        // 基于同一份位置快照计算每个单位所受推力（按 id 升序，结果确定）。
+        // 稠密网格按单元顺序遍历：同格无序对 + 4 个正向邻格，每个无序对仅计算一次，
+        // 既避免逐单位哈希查询/排序分配，又保持确定性（网格尺寸与插入顺序均由 id 决定）。
+        self.sep_grid.reset(&self.nav_grid, max_radius);
         for idx in 0..total {
             if !self.units[idx].alive {
                 continue;
             }
-            let (pos, radius) = {
-                let u = &self.units[idx];
-                (Vec2::new(u.pos.x, u.pos.z), u.stats.radius.max(0.0))
-            };
-            if !pos.is_finite() {
-                continue;
+            let u = &self.units[idx];
+            self.sep_grid
+                .insert(idx as u32, Vec2::new(u.pos.x, u.pos.z));
+        }
+        {
+            let Self {
+                units,
+                sep_displacements,
+                sep_grid,
+                ..
+            } = self;
+            let cols = sep_grid.cols as i32;
+            for &cell_idx in &sep_grid.touched {
+                let cell_usize = cell_idx as usize;
+                let cx = (cell_idx as i32) % cols;
+                let cz = (cell_idx as i32) / cols;
+                let bucket = &sep_grid.cells[cell_usize];
+                for a in 0..bucket.len() {
+                    let i = bucket[a] as usize;
+                    if i >= total || !units[i].alive {
+                        continue;
+                    }
+                    let ui = &units[i];
+                    let pi = Vec2::new(ui.pos.x, ui.pos.z);
+                    if !pi.is_finite() {
+                        continue;
+                    }
+                    let ri = ui.stats.radius.max(0.0);
+                    for &j_raw in &bucket[a + 1..] {
+                        let j = j_raw as usize;
+                        if j >= total || !units[j].alive {
+                            continue;
+                        }
+                        let uj = &units[j];
+                        let pj = Vec2::new(uj.pos.x, uj.pos.z);
+                        if !pj.is_finite() {
+                            continue;
+                        }
+                        accumulate_sep_pair(
+                            sep_displacements,
+                            i,
+                            j,
+                            pi,
+                            ri,
+                            pj,
+                            uj.stats.radius.max(0.0),
+                            strength,
+                        );
+                    }
+                }
+                for &(dx, dz) in &SEP_NEIGHBOR_DIRS {
+                    let Some(other) = sep_grid.bucket(cx + dx, cz + dz) else {
+                        continue;
+                    };
+                    for &i_raw in bucket {
+                        let i = i_raw as usize;
+                        if i >= total || !units[i].alive {
+                            continue;
+                        }
+                        let ui = &units[i];
+                        let pi = Vec2::new(ui.pos.x, ui.pos.z);
+                        if !pi.is_finite() {
+                            continue;
+                        }
+                        let ri = ui.stats.radius.max(0.0);
+                        for &j_raw in other {
+                            let j = j_raw as usize;
+                            if j >= total || !units[j].alive {
+                                continue;
+                            }
+                            let uj = &units[j];
+                            let pj = Vec2::new(uj.pos.x, uj.pos.z);
+                            if !pj.is_finite() {
+                                continue;
+                            }
+                            accumulate_sep_pair(
+                                sep_displacements,
+                                i,
+                                j,
+                                pi,
+                                ri,
+                                pj,
+                                uj.stats.radius.max(0.0),
+                                strength,
+                            );
+                        }
+                    }
+                }
             }
-            let query_radius = radius + max_radius;
-            if query_radius <= 0.0 {
-                continue;
-            }
-            self.spatial.query_radius(pos, query_radius, scratch);
-            let mut disp = Vec2::ZERO;
-            for &nid in scratch.iter() {
-                let j = nid as usize;
-                if j == idx || j >= total {
-                    continue;
-                }
-                let nb = &self.units[j];
-                if !nb.alive {
-                    continue;
-                }
-                let np = Vec2::new(nb.pos.x, nb.pos.z);
-                if !np.is_finite() {
-                    continue;
-                }
-                let nr = nb.stats.radius.max(0.0);
-                let min_dist = radius + nr;
-                if min_dist <= 0.0 {
-                    continue;
-                }
-                let offset = pos - np;
-                let d2 = offset.length_squared();
-                if d2 >= min_dist * min_dist {
-                    continue;
-                }
-                let (dir, dist) = if d2 > 1e-12 {
-                    let d = d2.sqrt();
-                    (offset / d, d)
-                } else {
-                    (pair_push_dir(idx as u32, nid), 0.0)
-                };
-                let overlap = min_dist - dist;
-                // 质量按半径平方近似；重单位被推开的比例更小。
-                let m_self = (radius * radius).max(1e-4);
-                let m_nb = (nr * nr).max(1e-4);
-                let weight = m_nb / (m_self + m_nb);
-                disp += dir * (overlap * weight * SEPARATION_FACTOR * strength);
-            }
-            let len = disp.length();
-            if len.is_finite() && len > max_disp && len > 0.0 {
-                disp = disp / len * max_disp;
-            }
-            self.sep_displacements[idx] = disp;
         }
 
         // 按 id 升序应用位移，并做地形合法性校验。
@@ -2278,7 +2592,11 @@ impl SimWorld {
             if !self.units[idx].alive {
                 continue;
             }
-            let disp = self.sep_displacements[idx];
+            let mut disp = self.sep_displacements[idx];
+            let len = disp.length();
+            if len.is_finite() && len > max_disp && len > 0.0 {
+                disp = disp / len * max_disp;
+            }
             if !disp.is_finite() || disp.length_squared() <= 1e-12 {
                 continue;
             }
@@ -2789,6 +3107,98 @@ fn wrap_angle(angle: f32) -> f32 {
 }
 
 /// 两个 id 重合时的确定性推开方向（单位向量）。
+/// 分离网格只处理四个正向邻格，保证每对相邻单元恰好配对一次。
+const SEP_NEIGHBOR_DIRS: [(i32, i32); 4] = [(1, 0), (0, 1), (1, 1), (-1, 1)];
+
+/// 邻边通行性检查记录：(起点单元, 终点单元, 旧可通行性)。
+type NavEdgeCheck = ((i32, i32), (i32, i32), bool);
+
+/// 导航网格 8 邻域偏移（用于增量地形更新的通行关系检查）。
+const NAV_EDGE_NEIGHBORS: [(i32, i32); 8] = [
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+    (-1, 0),
+    (1, 0),
+    (-1, 1),
+    (0, 1),
+    (1, 1),
+];
+
+/// 从已算出的流场读取当前单元步进方向；`(可通行, 方向)`。
+fn flow_step_from_field(field: &FlowField, cur_cell: (i32, i32)) -> (bool, Vec2) {
+    if !field.is_reachable() {
+        return (false, Vec2::ZERO);
+    }
+    if !field.distance_at_cell(cur_cell.0, cur_cell.1).is_finite() {
+        return (false, Vec2::ZERO);
+    }
+    let dir = field.dir_at_cell(cur_cell.0, cur_cell.1);
+    if dir.is_finite() && dir.length_squared() > 1e-8 {
+        (true, dir)
+    } else {
+        (true, Vec2::ZERO)
+    }
+}
+
+/// 判断流场中 `from` 单元的方向是否恰好指向相邻单元 `to`（即路径树使用了该有向边）。
+fn flow_points_along_edge(field: &FlowField, from: (i32, i32), to: (i32, i32)) -> bool {
+    if !field.is_reachable() {
+        return false;
+    }
+    let dir = field.dir_at_cell(from.0, from.1);
+    if dir.length_squared() <= 1e-8 {
+        return false;
+    }
+    let dx = (to.0 - from.0) as f32;
+    let dz = (to.1 - from.1) as f32;
+    let len = (dx * dx + dz * dz).sqrt();
+    if !len.is_finite() || len <= 0.0 {
+        return false;
+    }
+    let expect = Vec2::new(dx / len, dz / len);
+    let dot = dir.normalize().dot(expect);
+    dot > 0.999
+}
+
+/// 对一个无序单位对施加对称质量加权分离推力（状态推进基于同一份位置快照）。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_sep_pair(
+    disp: &mut [Vec2],
+    i: usize,
+    j: usize,
+    pi: Vec2,
+    ri: f32,
+    pj: Vec2,
+    rj: f32,
+    strength: f32,
+) {
+    let min_dist = ri + rj;
+    if min_dist <= 0.0 {
+        return;
+    }
+    let offset = pi - pj;
+    let d2 = offset.length_squared();
+    if !d2.is_finite() || d2 >= min_dist * min_dist {
+        return;
+    }
+    let (dir, dist) = if d2 > 1e-12 {
+        let d = d2.sqrt();
+        (offset / d, d)
+    } else {
+        (pair_push_dir(i as u32, j as u32), 0.0)
+    };
+    let overlap = min_dist - dist;
+    // 质量按半径平方近似；重单位被推开的比例更小。
+    let m_i = (ri * ri).max(1e-4);
+    let m_j = (rj * rj).max(1e-4);
+    let inv = 1.0 / (m_i + m_j);
+    let factor = overlap * SEPARATION_FACTOR * strength;
+    disp[i] += dir * (factor * m_j * inv);
+    disp[j] -= dir * (factor * m_i * inv);
+}
+
 fn pair_push_dir(a: u32, b: u32) -> Vec2 {
     let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);

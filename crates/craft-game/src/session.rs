@@ -1,0 +1,601 @@
+//! 权威对局会话：场景 → 体素世界/导航/模拟构建，推进、事件处理、胜负与确定性哈希。
+
+use craft_core::{TeamId, Vec2};
+use craft_nav::NavGrid;
+use craft_sim::{
+    Order, ProjectileKind, SimConfig, SimEvent, SimWorld, TeamStats, UnitKind, UnitSnapshot,
+    UnitState,
+};
+use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
+
+use crate::scene::{OrderConfig, SceneConfig, SceneError, VictoryConfig, validate_scene};
+
+/// 一个场景的对局运行时（无窗口/无渲染依赖，窗口与无头模式共用）。
+pub struct GameSession {
+    scene_name: String,
+    seed: u64,
+    tick_hz: u32,
+    world: VoxelWorld,
+    sim: SimWorld,
+    world_height: usize,
+    teams: Vec<TeamId>,
+    victory: VictoryConfig,
+    winner: Option<TeamId>,
+    tick_count: u64,
+    deaths: u32,
+    explosions: u32,
+    nav_updates: u32,
+    nav_topology_changes: u32,
+    events_buf: Vec<SimEvent>,
+}
+
+/// 8 邻域偏移，用于检测地形高度变化是否改变可通行关系。
+const NAV_NEIGHBORS: [(i32, i32); 8] = [
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+];
+
+impl GameSession {
+    /// 校验场景并构建完整对局（体素世界 + 导航 + 模拟 + 初始部署与指令）。
+    pub fn from_scene(scene: &SceneConfig) -> Result<Self, SceneError> {
+        validate_scene(scene)?;
+        let map = &scene.map;
+        let world_cfg = WorldGenConfig {
+            seed: map.seed,
+            size_x: map.size_x,
+            size_z: map.size_z,
+            max_height: map.max_height,
+            base_height: map.base_height,
+            hill_amplitude: map.hill_amplitude,
+        };
+        let mut world = VoxelWorld::generate(BlockRegistry::default_blocks(), &world_cfg);
+        world.mark_all_dirty();
+        let nav = build_nav(&world, map.size_x, map.size_z, map.max_height);
+        let sim_cfg = SimConfig {
+            tick_hz: scene.tick_hz,
+            ..SimConfig::default()
+        };
+        let mut sim = SimWorld::with_seed(nav, sim_cfg, scene.seed);
+
+        for dep in &scene.deployments {
+            let team = TeamId(dep.team);
+            let kind = dep.kind.to_sim();
+            let formation = dep.formation.to_sim();
+            let order = dep.order.to_sim();
+            for iz in 0..dep.squads_z {
+                for ix in 0..dep.squads_x {
+                    let center = Vec2::new(
+                        dep.origin.0 + ix as f32 * dep.stride.0,
+                        dep.origin.1 + iz as f32 * dep.stride.1,
+                    );
+                    let squad = sim.spawn_squad(kind, team, center, dep.count as usize, formation);
+                    if dep.stance != crate::scene::StanceConfig::default() {
+                        sim.issue_squad_order(squad, Order::SetStance(dep.stance.to_sim()));
+                    }
+                    sim.issue_squad_order(squad, order.clone());
+                }
+            }
+        }
+
+        // 预热初始指令目标的共享流场：把整图流场计算移出模拟步，避免首个 tick 尖峰。
+        for dep in &scene.deployments {
+            if let Some(target) = order_target(&dep.order) {
+                sim.precompute_flow_at(target);
+            }
+        }
+
+        let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
+        let mut session = Self {
+            scene_name: scene.name.clone(),
+            seed: scene.seed,
+            tick_hz: scene.tick_hz,
+            world,
+            sim,
+            world_height: map.max_height,
+            teams,
+            victory: scene.victory.clone(),
+            winner: None,
+            tick_count: 0,
+            deaths: 0,
+            explosions: 0,
+            nav_updates: 0,
+            nav_topology_changes: 0,
+            events_buf: Vec::new(),
+        };
+        session.update_victory();
+        Ok(session)
+    }
+
+    pub fn scene_name(&self) -> &str {
+        &self.scene_name
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    pub fn tick_hz(&self) -> u32 {
+        self.tick_hz
+    }
+
+    pub fn world(&self) -> &VoxelWorld {
+        &self.world
+    }
+
+    pub fn sim(&self) -> &SimWorld {
+        &self.sim
+    }
+
+    pub fn teams(&self) -> &[TeamId] {
+        &self.teams
+    }
+
+    pub fn winner(&self) -> Option<TeamId> {
+        self.winner
+    }
+
+    pub fn tick_count(&self) -> u64 {
+        self.tick_count
+    }
+
+    pub fn deaths(&self) -> u32 {
+        self.deaths
+    }
+
+    pub fn explosions(&self) -> u32 {
+        self.explosions
+    }
+
+    pub fn nav_updates(&self) -> u32 {
+        self.nav_updates
+    }
+
+    pub fn nav_topology_changes(&self) -> u32 {
+        self.nav_topology_changes
+    }
+
+    pub fn team_stats(&self, team: TeamId) -> TeamStats {
+        self.sim.team_stats(team)
+    }
+
+    /// 推进一个固定模拟步；处理爆炸对体素/导航的影响与胜负判定。结束后不再推进。
+    pub fn step(&mut self) {
+        if self.winner.is_some() {
+            return;
+        }
+        self.sim.tick(&self.world);
+        self.tick_count += 1;
+
+        let mut events = std::mem::take(&mut self.events_buf);
+        self.sim.drain_events(&mut events);
+        let mut removed_columns: Vec<(i32, i32)> = Vec::new();
+        for ev in &events {
+            match ev {
+                SimEvent::Explosion { pos, radius } => {
+                    self.explosions += 1;
+                    // 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板（与 M1 一致）。
+                    let carve_radius = (radius * 0.25).clamp(0.6, 1.2);
+                    for p in self.world.explode(*pos, carve_radius) {
+                        removed_columns.push((p.x, p.z));
+                    }
+                }
+                SimEvent::UnitDied { .. } => self.deaths += 1,
+                SimEvent::Impact { .. } => {}
+            }
+        }
+        if !removed_columns.is_empty() {
+            self.apply_terrain_nav_updates(&mut removed_columns);
+        }
+        self.update_victory();
+        self.events_buf = events;
+    }
+
+    /// 连续推进至指定 tick 上限或对局结束；返回实际执行的步数。
+    pub fn run_until(&mut self, max_ticks: u64) -> u64 {
+        let mut ran = 0;
+        while ran < max_ticks && self.winner.is_none() {
+            self.step();
+            ran += 1;
+        }
+        ran
+    }
+
+    /// 将爆炸破坏的列增量同步到导航网格：仅重采样受影响列，
+    /// 并检测是否改变相邻单元的可通行关系（决定流场缓存是否需要失效）。
+    fn apply_terrain_nav_updates(&mut self, removed_columns: &mut Vec<(i32, i32)>) {
+        removed_columns.sort_unstable();
+        removed_columns.dedup();
+        let mut updates: Vec<(i32, i32, Option<f32>)> =
+            Vec::with_capacity(removed_columns.len());
+        let mut topology_changed = false;
+        {
+            let old_nav = self.sim.nav_grid();
+            let mut new_nav = old_nav.clone();
+            let max_y = self.world_height as i32;
+            for &(x, z) in removed_columns.iter() {
+                let Some((cx, cz)) = old_nav.world_to_cell(Vec2::new(x as f32 + 0.5, z as f32 + 0.5))
+                else {
+                    continue;
+                };
+                let new_h = self.world.surface_top(x, z, max_y);
+                if old_nav.height(cx, cz) != new_h {
+                    new_nav.set_surface(cx, cz, new_h);
+                    updates.push((cx, cz, new_h));
+                }
+            }
+            if !updates.is_empty() {
+                // 受高度变化影响的边不仅包括与变化格相邻的边，也包括变化格作为对角拐角
+                // 参与的邻格对角边；取变化格 3×3 膨胀区域内的全部双向 `can_step` 对比。
+                let mut region: Vec<(i32, i32)> = Vec::with_capacity(updates.len() * 9);
+                for &(cx, cz, _) in &updates {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            region.push((cx + dx, cz + dz));
+                        }
+                    }
+                }
+                region.sort_unstable();
+                region.dedup();
+                'outer: for &(ax, az) in &region {
+                    for &(dx, dz) in &NAV_NEIGHBORS {
+                        let bx = ax + dx;
+                        let bz = az + dz;
+                        if old_nav.can_step((ax, az), (bx, bz))
+                            != new_nav.can_step((ax, az), (bx, bz))
+                        {
+                            topology_changed = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        self.sim.patch_nav_cells(&updates, topology_changed);
+        self.nav_updates += 1;
+        if topology_changed {
+            self.nav_topology_changes += 1;
+        }
+    }
+
+    /// 确定性状态哈希（FNV-1a 64）：覆盖步数、阵营统计、体素变化计数、
+    /// 全部存活单位与活跃投射物，用于固定种子回归（AS-08）。
+    pub fn state_hash(&self) -> u64 {
+        let mut h = StateHasher::new();
+        h.write_u64(self.tick_count);
+        h.write_u64(self.seed);
+        h.write_u64(u64::from(self.deaths));
+        h.write_u64(u64::from(self.explosions));
+        h.write_u64(self.world.solid_count() as u64);
+        for team in &self.teams {
+            let stats = self.sim.team_stats(*team);
+            h.write_u8(team.0);
+            h.write_u64(stats.initial as u64);
+            h.write_u64(stats.alive as u64);
+            h.write_u64(stats.casualties as u64);
+        }
+        let mut units: Vec<UnitSnapshot> = Vec::new();
+        self.sim.units_snapshot(&mut units);
+        h.write_u64(units.len() as u64);
+        for u in &units {
+            h.write_u32(u.id.0);
+            h.write_u8(u.team.0);
+            h.write_u8(kind_tag(u.kind));
+            h.write_f32(u.pos.x);
+            h.write_f32(u.pos.y);
+            h.write_f32(u.pos.z);
+            h.write_f32(u.yaw);
+            h.write_f32(u.hp_ratio);
+            h.write_u8(state_tag(u.state));
+        }
+        let mut projectiles = Vec::new();
+        self.sim.projectiles_snapshot(&mut projectiles);
+        h.write_u64(projectiles.len() as u64);
+        for p in &projectiles {
+            h.write_u8(projectile_tag(p.kind));
+            h.write_u8(p.team.0);
+            h.write_f32(p.pos.x);
+            h.write_f32(p.pos.y);
+            h.write_f32(p.pos.z);
+            h.write_f32(p.velocity.x);
+            h.write_f32(p.velocity.y);
+            h.write_f32(p.velocity.z);
+        }
+        h.finish()
+    }
+
+    fn update_victory(&mut self) {
+        if self.winner.is_some() {
+            return;
+        }
+        match self.victory {
+            VictoryConfig::Annihilation => {
+                let alive_teams: Vec<TeamId> = self
+                    .teams
+                    .iter()
+                    .copied()
+                    .filter(|t| self.sim.team_stats(*t).alive > 0)
+                    .collect();
+                if alive_teams.is_empty() {
+                    // 同归于尽判首个阵营胜，与 M1 语义保持一致。
+                    self.winner = self.teams.first().copied();
+                } else if alive_teams.len() == 1 {
+                    self.winner = Some(alive_teams[0]);
+                }
+            }
+        }
+    }
+}
+
+fn order_target(order: &OrderConfig) -> Option<Vec2> {
+    match order {
+        OrderConfig::Move(x, z)
+        | OrderConfig::AttackMove(x, z)
+        | OrderConfig::Charge(x, z)
+        | OrderConfig::Retreat(x, z) => Some(Vec2::new(*x, *z)),
+        _ => None,
+    }
+}
+
+/// 由体素世界生成导航网格（1 m 列，需跨越 ≤ 1 格高差）。
+pub fn build_nav(world: &VoxelWorld, size_x: usize, size_z: usize, max_height: usize) -> NavGrid {
+    let heights = world.nav_heights(0, 0, size_x, size_z, 1, max_height as i32);
+    NavGrid::from_surface_heights(size_x, size_z, 1.0, Vec2::ZERO, 1.0, heights)
+}
+
+fn kind_tag(kind: UnitKind) -> u8 {
+    match kind {
+        UnitKind::Swordsman => 0,
+        UnitKind::Archer => 1,
+        UnitKind::Cavalry => 2,
+        UnitKind::Cannon => 3,
+    }
+}
+
+fn state_tag(state: UnitState) -> u8 {
+    match state {
+        UnitState::Idle => 0,
+        UnitState::Moving => 1,
+        UnitState::Attacking => 2,
+        UnitState::Routing => 3,
+        UnitState::Dead => 4,
+    }
+}
+
+fn projectile_tag(kind: ProjectileKind) -> u8 {
+    match kind {
+        ProjectileKind::Arrow => 0,
+        ProjectileKind::Bullet => 1,
+        ProjectileKind::Cannonball => 2,
+        ProjectileKind::Shell => 3,
+    }
+}
+
+/// FNV-1a 64 位增量哈希器（无堆分配，逐字段写入）。
+struct StateHasher(u64);
+
+impl StateHasher {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.write_bytes(&[v]);
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_f32(&mut self, v: f32) {
+        // 规范化 -0.0 与 NaN，避免同平台位模式噪声影响回归哈希。
+        let bits = if v == 0.0 {
+            0u32
+        } else if v.is_nan() {
+            f32::NAN.to_bits()
+        } else {
+            v.to_bits()
+        };
+        self.write_u32(bits);
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{
+        DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, TeamConfig,
+        UnitKindConfig, parse_scene,
+    };
+
+    fn small_scene() -> SceneConfig {
+        let ron = r#"
+SceneConfig(
+    name: "session 测试",
+    seed: 2024,
+    tick_hz: 20,
+    map: MapConfig(
+        seed: 11,
+        size_x: 64,
+        size_z: 64,
+        max_height: 32,
+        base_height: 8.0,
+        hill_amplitude: 2.0,
+    ),
+    teams: [
+        TeamConfig(id: 0, name: "蓝方", color: (0.2, 0.4, 0.9)),
+        TeamConfig(id: 1, name: "红方", color: (0.9, 0.2, 0.2)),
+    ],
+    deployments: [
+        DeploymentConfig(
+            team: 0,
+            kind: Swordsman,
+            formation: Square,
+            count: 8,
+            squads_x: 1,
+            squads_z: 1,
+            origin: (28.0, 28.0),
+            stride: (8.0, 8.0),
+            order: AttackMove(28.0, 40.0),
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Swordsman,
+            formation: Square,
+            count: 4,
+            squads_x: 1,
+            squads_z: 1,
+            origin: (28.0, 40.0),
+            stride: (8.0, 8.0),
+            order: Hold,
+        ),
+    ],
+)
+"#;
+        parse_scene(ron).expect("scene parses")
+    }
+
+    #[test]
+    fn builds_session_and_resolves_melee_quickly() {
+        let scene = small_scene();
+        let mut session = GameSession::from_scene(&scene).expect("session builds");
+        assert_eq!(session.tick_hz(), 20);
+        assert_eq!(session.seed(), 2024);
+        assert_eq!(session.teams(), &[TeamId(0), TeamId(1)]);
+        assert_eq!(session.team_stats(TeamId(0)).initial, 8);
+        assert_eq!(session.team_stats(TeamId(1)).initial, 4);
+        assert_eq!(session.tick_count(), 0);
+        assert_eq!(session.winner(), None);
+
+        let ran = session.run_until(4000);
+        assert!(ran > 0 && ran <= 4000);
+        let winner = session.winner().expect("battle resolves");
+        assert_eq!(winner, TeamId(0), "8 swordsmen should defeat 4");
+        assert_eq!(session.deaths(), 4);
+        assert_eq!(session.team_stats(TeamId(1)).alive, 0);
+        assert!(session.team_stats(TeamId(0)).alive > 0);
+        let ticks_after_win = session.tick_count();
+        let hash_after_win = session.state_hash();
+        // 胜负已定后模拟必须停止。
+        session.step();
+        assert_eq!(session.tick_count(), ticks_after_win);
+        assert_eq!(session.state_hash(), hash_after_win);
+    }
+
+    #[test]
+    fn fixed_seed_runs_are_deterministic_and_seed_sensitive() {
+        let scene = small_scene();
+        let mut a = GameSession::from_scene(&scene).expect("build a");
+        let mut b = GameSession::from_scene(&scene).expect("build b");
+        assert_eq!(a.state_hash(), b.state_hash());
+        for _ in 0..100 {
+            a.step();
+            b.step();
+        }
+        assert_eq!(a.tick_count(), 100);
+        assert_eq!(a.state_hash(), b.state_hash());
+
+        let mut other = scene.clone();
+        other.seed = 999;
+        let mut c = GameSession::from_scene(&other).expect("build c");
+        for _ in 0..100 {
+            c.step();
+        }
+        assert_ne!(a.state_hash(), c.state_hash());
+    }
+
+    #[test]
+    fn session_rejects_invalid_scene() {
+        let mut scene = small_scene();
+        scene.deployments[0].team = 7;
+        let err = match GameSession::from_scene(&scene) {
+            Ok(_) => panic!("非法场景不应构建成功"),
+            Err(e) => e,
+        };
+        assert_eq!(err.field.as_deref(), Some("deployments[0].team"));
+    }
+
+    #[test]
+    fn scene_defaults_and_types_are_configurable() {
+        let scene = SceneConfig {
+            name: "..".into(),
+            seed: 1,
+            tick_hz: 10,
+            map: MapConfig {
+                seed: 2,
+                size_x: 32,
+                size_z: 32,
+                max_height: 24,
+                base_height: 6.0,
+                hill_amplitude: 1.0,
+            },
+            teams: vec![
+                TeamConfig {
+                    id: 3,
+                    name: "甲".into(),
+                    color: (1.0, 0.0, 0.0),
+                },
+                TeamConfig {
+                    id: 4,
+                    name: "乙".into(),
+                    color: (0.0, 0.0, 1.0),
+                },
+            ],
+            lod: LodConfig::default(),
+            victory: VictoryConfig::Annihilation,
+            deployments: vec![
+                DeploymentConfig {
+                    team: 3,
+                    kind: UnitKindConfig::Swordsman,
+                    formation: FormationConfig::Column,
+                    count: 2,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (8.0, 8.0),
+                    stride: (1.0, 1.0),
+                    order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Defensive,
+                },
+                DeploymentConfig {
+                    team: 4,
+                    kind: UnitKindConfig::Archer,
+                    formation: FormationConfig::Loose,
+                    count: 2,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (24.0, 24.0),
+                    stride: (1.0, 1.0),
+                    order: OrderConfig::SetStance(crate::scene::StanceConfig::HoldFire),
+                    stance: crate::scene::StanceConfig::Aggressive,
+                },
+            ],
+        };
+        let session = GameSession::from_scene(&scene).expect("non-zero team ids work");
+        assert_eq!(session.team_stats(TeamId(3)).initial, 2);
+        assert_eq!(session.team_stats(TeamId(4)).initial, 2);
+        assert_eq!(session.teams(), &[TeamId(3), TeamId(4)]);
+    }
+}

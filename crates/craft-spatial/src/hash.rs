@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use craft_core::Vec2;
 
@@ -8,6 +9,39 @@ const MIN_CELL_SIZE: f32 = 1e-3;
 const DEFAULT_CELL_SIZE: f32 = 1.0;
 /// 候选 cell 扫描预算相对条目数的倍数；超过时退化为全条目扫描。
 const SCAN_CELL_FACTOR: usize = 4;
+/// 桶数量超过该阈值且空桶比例过高时回收空桶，避免长期移动导致表膨胀。
+const PRUNE_BUCKET_THRESHOLD: usize = 128;
+
+/// 确定性快速整数哈希器（FNV-1a 混合乘法），替代 SipHash 降低每步重建开销。
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0 ^ 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ u64::from(v))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29);
+    }
+
+    fn write_i32(&mut self, v: i32) {
+        self.write_u32(v as u32);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -25,8 +59,8 @@ struct Entry {
 #[derive(Clone, Debug)]
 pub struct SpatialHash {
     cell_size: f32,
-    buckets: HashMap<(i32, i32), Vec<(u32, Vec2)>>,
-    entries: HashMap<u32, Entry>,
+    buckets: FastMap<(i32, i32), Vec<(u32, Vec2)>>,
+    entries: FastMap<u32, Entry>,
 }
 
 impl SpatialHash {
@@ -76,8 +110,8 @@ impl SpatialHash {
         };
         Self {
             cell_size: cs,
-            buckets: HashMap::new(),
-            entries: HashMap::new(),
+            buckets: FastMap::default(),
+            entries: FastMap::default(),
         }
     }
 
@@ -125,10 +159,34 @@ impl SpatialHash {
         }
     }
 
+    /// 批量重建（每步由调用方复用）：保留桶容量以减少热路径分配；
+    /// 重复 id 仍保持“后者覆盖前者”的 `insert` 语义。
     pub fn rebuild(&mut self, items: impl IntoIterator<Item = (u32, Vec2)>) {
-        self.clear();
+        for bucket in self.buckets.values_mut() {
+            bucket.clear();
+        }
+        self.entries.clear();
         for (id, pos) in items {
-            self.insert(id, pos);
+            if !pos.is_finite() {
+                continue;
+            }
+            let cell = self.cell_of(pos);
+            if let Some(old) = self.entries.insert(id, Entry { pos, cell }) {
+                // 重复 id：移除旧桶中的条目，保持与 insert 一致。
+                if let Some(bucket) = self.buckets.get_mut(&old.cell)
+                    && let Some(idx) = bucket.iter().position(|&(v, _)| v == id)
+                {
+                    bucket.swap_remove(idx);
+                }
+            }
+            self.buckets.entry(cell).or_default().push((id, pos));
+        }
+        if self.buckets.len() > PRUNE_BUCKET_THRESHOLD {
+            let occupied = self.buckets.values().filter(|b| !b.is_empty()).count();
+            if occupied * 2 < self.buckets.len() {
+                self.buckets.retain(|_, bucket| !bucket.is_empty());
+                self.buckets.shrink_to(occupied.max(16));
+            }
         }
     }
 

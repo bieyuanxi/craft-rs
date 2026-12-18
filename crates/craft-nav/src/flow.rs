@@ -4,7 +4,7 @@ use std::collections::BinaryHeap;
 use craft_core::Vec2;
 
 use crate::NavGrid;
-use crate::grid::{NEIGHBORS, step_len};
+use crate::grid::NEIGHBORS;
 
 #[derive(Clone, Copy, Debug)]
 struct HeapState {
@@ -93,26 +93,67 @@ impl FlowField {
             cost: 0.0,
             idx: tidx,
         });
+        let heights = grid.heights_raw();
+        let w_i = width as i32;
+        let d_i = depth as i32;
+        let max_step = grid.max_step() + 1e-5;
+        let step_orth = cs;
+        let step_diag = cs * std::f32::consts::SQRT_2;
+        let diag_dir = std::f32::consts::FRAC_1_SQRT_2;
         while let Some(state) = heap.pop() {
             if state.cost > dists[state.idx] {
                 continue;
             }
-            let (cx, cz) = grid.cell_from_index(state.idx);
+            let cx = (state.idx % width) as i32;
+            let cz = (state.idx / width) as i32;
+            let Some(from_h) = heights[state.idx] else {
+                continue;
+            };
             for &(dx, dz) in &NEIGHBORS {
                 let nx = cx + dx;
                 let nz = cz + dz;
-                if !grid.can_step((cx, cz), (nx, nz)) {
+                if nx < 0 || nz < 0 || nx >= w_i || nz >= d_i {
                     continue;
                 }
-                let Some(nidx) = grid.index_of(nx, nz) else {
+                let nidx = nz as usize * width + nx as usize;
+                let Some(to_h) = heights[nidx] else {
                     continue;
                 };
-                let step = cs * step_len(dx, dz);
+                if (to_h - from_h).abs() > max_step {
+                    continue;
+                }
+                let diagonal = dx != 0 && dz != 0;
+                if diagonal {
+                    // 对角移动禁止穿角：两条正交邻格也必须与当前格可通行。
+                    let h_x = match heights[cz as usize * width + nx as usize] {
+                        Some(h) => h,
+                        None => continue,
+                    };
+                    if (h_x - from_h).abs() > max_step {
+                        continue;
+                    }
+                    let h_z = match heights[nz as usize * width + cx as usize] {
+                        Some(h) => h,
+                        None => continue,
+                    };
+                    if (h_z - from_h).abs() > max_step {
+                        continue;
+                    }
+                }
+                let step = if diagonal { step_diag } else { step_orth };
                 let nd = state.cost + step;
                 if nd < dists[nidx] {
                     dists[nidx] = nd;
-                    let to_parent = Vec2::new(-dx as f32, -dz as f32).normalize();
-                    dirs[nidx] = to_parent;
+                    dirs[nidx] = if diagonal {
+                        Vec2::new(
+                            -diag_dir * dx as f32,
+                            -diag_dir * dz as f32,
+                        )
+                    } else if dx != 0 {
+                        Vec2::new(-dx as f32, 0.0)
+                    } else {
+                        Vec2::new(0.0, -dz as f32)
+                    };
                     heap.push(HeapState {
                         cost: nd,
                         idx: nidx,

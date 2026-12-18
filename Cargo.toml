@@ -9,11 +9,15 @@ edition = "2024"
 [workspace.dependencies]
 glam = "0.33"
 bevy = "0.20.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+ron = "0.12.3"
 craft-core = { path = "crates/craft-core" }
 craft-spatial = { path = "crates/craft-spatial" }
 craft-voxel = { path = "crates/craft-voxel" }
 craft-nav = { path = "crates/craft-nav" }
 craft-sim = { path = "crates/craft-sim" }
+craft-game = { path = "crates/craft-game" }
 
 [profile.dev]
 opt-level = 1

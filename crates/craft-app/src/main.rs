@@ -1,6 +1,7 @@
-//! Craft-rs：基于 Bevy 的体素风格大规模战争模拟沙盒（M1 垂直切片）。
+//! Craft-rs：基于 Bevy 的体素风格大规模战争模拟沙盒（M2 Alpha）。
 
 mod camera;
+mod cli;
 mod game;
 mod input;
 mod render;
@@ -11,6 +12,7 @@ use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
 use bevy::window::WindowResolution;
 
 use camera::{RtsCamera, camera_controls, setup_camera_and_light};
+use cli::Command;
 use game::{advance_simulation, setup_battle};
 use input::{InputState, handle_battle_input};
 use render::{
@@ -19,6 +21,40 @@ use render::{
 use ui::{UiFps, setup_hud, update_hud};
 
 fn main() {
+    match cli::parse_args(std::env::args().skip(1)) {
+        Ok(Command::Gui) => run_gui(),
+        Ok(Command::Help) => print!("{}", cli::USAGE),
+        Ok(Command::Headless(args)) => {
+            match cli::run_headless(&args) {
+                Ok(report) => match serde_json::to_string_pretty(&report) {
+                    Ok(json) => {
+                        if let Some(path) = &args.report {
+                            if let Err(e) = std::fs::write(path, format!("{json}\n")) {
+                                eprintln!("错误: 无法写入报告 `{}`: {e}", path.display());
+                                std::process::exit(1);
+                            }
+                        }
+                        println!("{json}");
+                    }
+                    Err(e) => {
+                        eprintln!("错误: 报告序列化失败: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("错误: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("参数错误: {e}\n\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_gui() {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
