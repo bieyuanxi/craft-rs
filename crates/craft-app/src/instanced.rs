@@ -626,7 +626,7 @@ pub(crate) fn lerp_yaw(a: f32, b: f32, t: f32) -> f32 {
 
 /// 渲染插值打包核心：
 /// - 单位：在上一 tick 与当前 tick 快照间按 `alpha` 线性插值位置/朝向（固定步长到渲染帧平滑）；
-/// - 投射物：按当前速度向 `proj_advance` 秒外推，消除高速弹道 20Hz 阶跃；
+/// - 投射物：按当前速度向 `proj_advance` 秒外推，消除高速弹道固定步进阶跃；
 /// - 爆炸特效：沿用真实时间年龄动画。
 pub fn pack_scene_into(
     units: &[UnitSnapshot],
@@ -742,7 +742,7 @@ pub fn pack_instances(
     let elapsed = time.elapsed_secs();
     let tick_dt = 1.0 / game.sim.config().tick_hz.max(1) as f32;
     let alpha = (game.accumulator / tick_dt).clamp(0.0, 1.0);
-    // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在 20Hz 下跳动。
+    // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在固定步长下跳动。
     let proj_advance = game.accumulator.clamp(0.0, tick_dt);
     data.count = pack_scene_into(
         &game.units,

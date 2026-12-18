@@ -35,8 +35,8 @@ impl fmt::Display for TeamId {
     }
 }
 
-/// 默认固定模拟频率（Hz）。
-pub const DEFAULT_TICK_HZ: u32 = 20;
+/// 默认固定模拟频率（Hz）：32 Hz（2 的幂，`1/32` 可在浮点中精确表示）。
+pub const DEFAULT_TICK_HZ: u32 = 32;
 
 /// 固定步长转秒。
 #[inline]

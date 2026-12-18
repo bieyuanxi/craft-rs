@@ -156,7 +156,7 @@ mod tests {
         let scene = SceneConfig {
             name: "回放测试".into(),
             seed: 123,
-            tick_hz: 20,
+            tick_hz: 32,
             ..SceneConfig::default()
         };
         let mut log = ReplayLog::new(&scene);

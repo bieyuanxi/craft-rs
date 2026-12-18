@@ -9,7 +9,7 @@
 SceneConfig(
     name: "Alpha 100k 阵线对抗",
     seed: 20261218,
-    tick_hz: 20,
+    tick_hz: 32,
     map: MapConfig(
         seed: 777001,
         size_x: 512,

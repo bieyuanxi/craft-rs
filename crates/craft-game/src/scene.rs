@@ -566,7 +566,7 @@ mod tests {
 SceneConfig(
     name: "小场景",
     seed: 42,
-    tick_hz: 20,
+    tick_hz: 32,
     map: MapConfig(
         seed: 7,
         size_x: 64,

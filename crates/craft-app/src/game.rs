@@ -54,7 +54,7 @@ pub struct GameState {
     pub world: VoxelWorld,
     pub sim: SimWorld,
     pub units: Vec<UnitSnapshot>,
-    /// 上一模拟 tick 的单位快照，用于相邻 tick 间渲染插值（消除 20Hz 步进卡顿）。
+    /// 上一模拟 tick 的单位快照，用于相邻 tick 间渲染插值（消除固定步进卡顿）。
     pub prev_units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
     pub selection: BTreeSet<UnitId>,
@@ -388,10 +388,11 @@ mod tests {
         }
         let blue = game.sim.team_stats(PLAYER_TEAM);
         let red = game.sim.team_stats(ENEMY_TEAM);
+        let tick_hz = game.sim.config().tick_hz.max(1) as u64;
         eprintln!(
             "battle resolved at tick {} ({}s): winner={:?}, blue={}/{} red={}/{}, deaths={}, max_projectiles={}, explosions={}",
             game.tick_count,
-            game.tick_count / 20,
+            game.tick_count / tick_hz,
             game.winner,
             blue.alive,
             blue.initial,

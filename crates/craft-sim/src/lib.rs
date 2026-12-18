@@ -341,12 +341,12 @@ const CHARGE_SPEED_MULT: f32 = 1.4;
 const ARRIVE_EPS: f32 = 1e-3;
 /// 距离目标点该范围内直接朝阵型槽位/终点收敛，不再采样流场。
 const DIRECT_NEAR: f32 = 2.0;
-/// 单兵自动索敌刷新间隔（tick，按单位 id 错峰；结果仍确定）。
-const ACQUIRE_STRIDE: u64 = 4;
-/// 小队共享目标刷新间隔（tick，按小队 id 错峰；20Hz 下约 0.4s）。
-const SQUAD_ACQUIRE_STRIDE: u64 = 8;
-/// 成员对共享目标的 LOS 周期抽查间隔（tick，按单位 id 错峰）。
-const MEMBER_LOS_CHECK_STRIDE: u64 = 20;
+/// 单兵自动索敌刷新间隔（tick，按单位 id 错峰；32Hz 下约 0.19s）。
+const ACQUIRE_STRIDE: u64 = 6;
+/// 小队共享目标刷新间隔（tick，按小队 id 错峰；32Hz 下约 0.41s）。
+const SQUAD_ACQUIRE_STRIDE: u64 = 13;
+/// 成员对共享目标的 LOS 周期抽查间隔（tick，按单位 id 错峰；32Hz 下约 1s）。
+const MEMBER_LOS_CHECK_STRIDE: u64 = 32;
 /// 弹丸单子步最大位移（m）。
 const MAX_SUBSTEP_DIST: f32 = 0.5;
 /// 弹丸单 tick 最大子步数。
@@ -359,12 +359,12 @@ const LOS_TOLERANCE: f32 = 1e-3;
 const LOS_TARGET_EPS: f32 = 0.05;
 /// 近战阻挡检查高度（相对脚底，低于 1m 矮墙）。
 const MELEE_SIGHT_HEIGHT: f32 = 0.6;
-/// 连续被阻挡达到该 tick 数后触发重规划/放弃目标。
-const STUCK_LIMIT: u32 = 20;
-/// 不可达目标的避免有效期（tick，过期后可重试）。
-const UNREACHABLE_AVOID_TICKS: u64 = 200;
-/// LOS 受阻目标的避免有效期（tick，过期后重新校验）。
-const LOS_AVOID_TICKS: u64 = 40;
+/// 连续被阻挡达到该 tick 数后触发重规划/放弃目标（32Hz 下约 1s）。
+const STUCK_LIMIT: u32 = 32;
+/// 不可达目标的避免有效期（tick，32Hz 下约 10 秒，过期后可重试）。
+const UNREACHABLE_AVOID_TICKS: u64 = 320;
+/// LOS 受阻目标的避免有效期（tick，32Hz 下约 2 秒，过期后重新校验）。
+const LOS_AVOID_TICKS: u64 = 64;
 /// 溅射伤害允许的最大垂直落差（m）。
 const SPLASH_VERTICAL_TOLERANCE: f32 = 2.0;
 /// 每个单位最多记录的目标避免项。
@@ -375,14 +375,14 @@ const MIN_ROUT_SQUAD_SIZE: u32 = 8;
 const MORALE_ROUT_THRESHOLD: f32 = 0.30;
 /// 重整后的士气值。
 const MORALE_RALLY_VALUE: f32 = 0.55;
-/// 溃逃后脱离伤害的冷静时间（tick，20Hz 下 3 秒）达到后重整。
-const ROUT_CALM_TICKS: u32 = 60;
+/// 溃逃后脱离伤害的冷静时间（tick，32Hz 下 3 秒）达到后重整。
+const ROUT_CALM_TICKS: u32 = 96;
 /// 溃逃移动速度倍率。
 const ROUT_SPEED_MULT: f32 = 1.15;
 /// 溃逃远离最近敌人的距离（m）。
 const ROUT_FLEE_DISTANCE: f32 = 80.0;
-/// 溃逃中重新选择撤离方向的间隔（tick，20Hz 下 2 秒），避免在敌群中来回折返。
-const ROUT_RETARGET_TICKS: u64 = 40;
+/// 溃逃中重新选择撤离方向的间隔（tick，32Hz 下 2 秒），避免在敌群中来回折返。
+const ROUT_RETARGET_TICKS: u64 = 64;
 /// 炮兵/爆炸对周围单位的士气冲击。
 const ARTILLERY_MORALE_SHOCK: f32 = 0.03;
 /// 侧翼/背后受击的额外士气伤害。
@@ -400,8 +400,8 @@ const PURSUIT_FLOW_QUANTIZE_DISTANCE: f32 = 12.0;
 const LOD_L1_STRIDE: u8 = 2;
 /// 模拟 LOD L2 低频更新步长（tick）：每 4 tick 更新一次，移动按 4×dt 补偿。
 const LOD_L2_STRIDE: u8 = 4;
-/// 模拟 LOD 配额随伤亡/增援周期重平衡间隔（tick）。
-const LOD_REBALANCE_TICKS: u64 = 100;
+/// 模拟 LOD 配额随伤亡/增援周期重平衡间隔（tick，32Hz 下 5 秒）。
+const LOD_REBALANCE_TICKS: u64 = 160;
 /// 并行分离固定线程数（与机器核数无关，保证不同环境结果一致）。
 const SEP_PARALLEL_WORKERS: usize = 4;
 /// 并行分离触发的最小存活单位数（低于该值顺序计算更省）。

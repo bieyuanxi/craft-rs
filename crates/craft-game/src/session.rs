@@ -563,7 +563,7 @@ mod tests {
 SceneConfig(
     name: "session 测试",
     seed: 2024,
-    tick_hz: 20,
+    tick_hz: 32,
     map: MapConfig(
         seed: 11,
         size_x: 64,
@@ -609,7 +609,7 @@ SceneConfig(
     fn builds_session_and_resolves_melee_quickly() {
         let scene = small_scene();
         let mut session = GameSession::from_scene(&scene).expect("session builds");
-        assert_eq!(session.tick_hz(), 20);
+        assert_eq!(session.tick_hz(), 32);
         assert_eq!(session.seed(), 2024);
         assert_eq!(session.teams(), &[TeamId(0), TeamId(1)]);
         assert_eq!(session.team_stats(TeamId(0)).initial, 8);
@@ -764,7 +764,7 @@ SceneConfig(
 SceneConfig(
     name: "士气崩溃胜利",
     seed: 77,
-    tick_hz: 20,
+    tick_hz: 32,
     map: MapConfig(
         seed: 5,
         size_x: 64,

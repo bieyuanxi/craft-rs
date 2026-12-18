@@ -867,7 +867,7 @@ fn charge_is_faster_and_retreat_reaches_target() {
             target: Vec2::new(20.0, 10.0),
         },
     );
-    run_ticks(&mut w, &terrain, 20); // 1.0 s
+    run_ticks(&mut w, &terrain, 32); // 1.0 s（32Hz 固定步长）
     let members = w.squad_members(sq);
     let p = w.unit_position(members[0]).unwrap();
     // 1.4 * 3.2 = 4.48 m/s，1 秒位移约 4.48m。
@@ -1955,7 +1955,7 @@ fn squad_routs_on_heavy_losses_and_rallies_after_calm() {
         UnitKind::Swordsman,
         TeamId(1),
         Vec2::new(24.0, 20.0),
-        10,
+        16,
         Formation::Line,
     );
     w.issue_squad_order(sq0, Order::AttackMove { target: Vec2::new(26.0, 20.0) });
@@ -1963,7 +1963,7 @@ fn squad_routs_on_heavy_losses_and_rallies_after_calm() {
 
     let routed = {
         let mut routed = None;
-        for _ in 0..3000 {
+        for _ in 0..4000 {
             w.tick(&terrain);
             if w.squad_is_routing(sq0) == Some(true) {
                 routed = Some(sq0);
@@ -2056,7 +2056,7 @@ fn player_order_interrupts_rout_and_restores_morale() {
         UnitKind::Swordsman,
         TeamId(1),
         Vec2::new(24.0, 20.0),
-        10,
+        16,
         Formation::Line,
     );
     w.issue_squad_order(sq0, Order::AttackMove { target: Vec2::new(26.0, 20.0) });
@@ -2064,7 +2064,7 @@ fn player_order_interrupts_rout_and_restores_morale() {
 
     let routed = {
         let mut routed = None;
-        for _ in 0..3000 {
+        for _ in 0..4000 {
             w.tick(&terrain);
             if w.squad_is_routing(sq0) == Some(true) {
                 routed = Some(sq0);
@@ -2221,7 +2221,7 @@ fn l2_cavalry_large_step_moves_straight_without_cross_cell_drift() {
     w.assign_simulation_lod();
     assert_eq!(w.sim_lod_counts(), [0, 0, 1], "cavalry squad must be L2");
     let start = w.unit_position(cav).unwrap();
-    run_ticks(&mut w, &terrain, 40);
+    run_ticks(&mut w, &terrain, 64);
     let end = w.unit_position(cav).unwrap();
     assert!(
         end.z - start.z > 8.0,
@@ -2286,14 +2286,14 @@ fn stance_change_does_not_interrupt_rout() {
         UnitKind::Swordsman,
         TeamId(1),
         Vec2::new(24.0, 20.0),
-        10,
+        16,
         Formation::Line,
     );
     w.issue_squad_order(sq0, Order::AttackMove { target: Vec2::new(26.0, 20.0) });
     w.issue_squad_order(sq1, Order::AttackMove { target: Vec2::new(18.0, 20.0) });
     let routed = {
         let mut routed = None;
-        for _ in 0..3000 {
+        for _ in 0..4000 {
             w.tick(&terrain);
             if w.squad_is_routing(sq0) == Some(true) {
                 routed = Some(sq0);

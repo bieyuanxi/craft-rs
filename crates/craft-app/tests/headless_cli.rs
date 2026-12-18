@@ -21,7 +21,7 @@ const TINY_SCENE: &str = r#"
 SceneConfig(
     name: "CLI 小场景",
     seed: 321,
-    tick_hz: 20,
+    tick_hz: 32,
     map: MapConfig(
         seed: 7,
         size_x: 64,
@@ -88,7 +88,7 @@ fn headless_cli_emits_json_report_and_is_deterministic() {
     let report: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is valid JSON");
     assert_eq!(report["scene"], "CLI 小场景");
     assert_eq!(report["seed"], 321);
-    assert_eq!(report["tick_hz"], 20);
+    assert_eq!(report["tick_hz"], 32);
     assert_eq!(report["ticks_requested"], 10);
     assert_eq!(report["ticks_run"], 10);
     assert_eq!(report["teams"].as_array().unwrap().len(), 2);
