@@ -2357,10 +2357,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-rs"
+name = "craft-app"
 version = "0.1.0"
 dependencies = [
  "bevy",
+]
+
+[[package]]
+name = "craft-core"
+version = "0.1.0"
+dependencies = [
+ "glam",
+]
+
+[[package]]
+name = "craft-nav"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
+]
+
+[[package]]
+name = "craft-sim"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
+ "craft-nav",
+ "craft-spatial",
+]
+
+[[package]]
+name = "craft-spatial"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
+]
+
+[[package]]
+name = "craft-voxel"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
 ]
 
 [[package]]

@@ -1,0 +1,7 @@
+[package]
+name = "craft-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true

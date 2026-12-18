@@ -1,0 +1,7 @@
+[package]
+name = "craft-nav"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+craft-core.workspace = true

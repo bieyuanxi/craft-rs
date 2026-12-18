@@ -1,0 +1,9 @@
+[package]
+name = "craft-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+craft-core.workspace = true
+craft-spatial.workspace = true
+craft-nav.workspace = true

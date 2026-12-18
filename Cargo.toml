@@ -1,7 +1,22 @@
-[package]
-name = "craft-rs"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+glam = "0.33"
 bevy = "0.20.1"
+craft-core = { path = "crates/craft-core" }
+craft-spatial = { path = "crates/craft-spatial" }
+craft-voxel = { path = "crates/craft-voxel" }
+craft-nav = { path = "crates/craft-nav" }
+craft-sim = { path = "crates/craft-sim" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

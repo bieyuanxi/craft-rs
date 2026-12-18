@@ -1,1 +1,4 @@
 /target
+/.worktrees
+/.screenshots
+.DS_Store

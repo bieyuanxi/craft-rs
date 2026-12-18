@@ -1,0 +1,7 @@
+[package]
+name = "craft-voxel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+craft-core.workspace = true
