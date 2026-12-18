@@ -7,11 +7,13 @@
 //! - 移动由 `craft-nav::{NavGrid, FlowField}` 引导，单位之间使用质量加权分离。
 //! - 地形交互通过 `craft_core::TerrainQuery`（地表高度、体素射线），不直接依赖体素 crate。
 
+mod acquire;
 mod ballistic;
 mod formation;
 
 use std::collections::BTreeMap;
 
+use acquire::AcquireGrid;
 use craft_core::{Rng, TerrainQuery, Vec2, Vec3};
 pub use craft_core::{SquadId, TeamId, UnitId};
 use craft_nav::{FlowField, NavGrid};
@@ -288,8 +290,12 @@ const CHARGE_SPEED_MULT: f32 = 1.4;
 const ARRIVE_EPS: f32 = 1e-3;
 /// 距离目标点该范围内直接朝阵型槽位/终点收敛，不再采样流场。
 const DIRECT_NEAR: f32 = 2.0;
-/// 自动索敌刷新间隔（tick，按单位 id 错峰；结果仍确定）。
+/// 单兵自动索敌刷新间隔（tick，按单位 id 错峰；结果仍确定）。
 const ACQUIRE_STRIDE: u64 = 4;
+/// 小队共享目标刷新间隔（tick，按小队 id 错峰；20Hz 下约 0.4s）。
+const SQUAD_ACQUIRE_STRIDE: u64 = 8;
+/// 成员对共享目标的 LOS 周期抽查间隔（tick，按单位 id 错峰）。
+const MEMBER_LOS_CHECK_STRIDE: u64 = 20;
 /// 弹丸单子步最大位移（m）。
 const MAX_SUBSTEP_DIST: f32 = 0.5;
 /// 弹丸单 tick 最大子步数。
@@ -355,6 +361,10 @@ struct Squad {
     formation_radius: f32,
     /// 成员碰撞半径（用于变阵重算间距）。
     radius: f32,
+    /// 小队共享索敌目标缓存（成员复用，减少重复查询）。
+    target: Option<UnitId>,
+    /// 下次允许刷新共享目标的 tick（按小队 id 错峰）。
+    next_target_refresh: u64,
 }
 
 struct Projectile {
@@ -402,9 +412,100 @@ struct ImpactSpec {
     splash_radius: f32,
 }
 
+/// 导航网格连通分量标签（按当前 `NavGrid` 缓存的静态拓扑）。
+///
+/// 用于 O(1) 判断两点是否可达，避免为追逐移动目标反复计算整张流场。
+struct NavReach {
+    width: usize,
+    depth: usize,
+    labels: Vec<u32>,
+}
+
+impl NavReach {
+    fn new(nav: &NavGrid) -> Self {
+        let width = nav.width();
+        let depth = nav.depth();
+        let mut labels = vec![0u32; width.saturating_mul(depth)];
+        if width == 0 || depth == 0 {
+            return Self {
+                width,
+                depth,
+                labels,
+            };
+        }
+        const DIRS: [(i32, i32); 8] = [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ];
+        let mut stack: Vec<(i32, i32)> = Vec::new();
+        let mut next_label = 1u32;
+        for z in 0..depth {
+            for x in 0..width {
+                let idx = z * width + x;
+                if labels[idx] != 0 || !nav.is_walkable(x as i32, z as i32) {
+                    continue;
+                }
+                let label = next_label;
+                next_label = next_label.wrapping_add(1).max(1);
+                labels[idx] = label;
+                stack.clear();
+                stack.push((x as i32, z as i32));
+                while let Some((cx, cz)) = stack.pop() {
+                    for &(dx, dz) in &DIRS {
+                        let nx = cx + dx;
+                        let nz = cz + dz;
+                        if nx < 0 || nz < 0 || nx >= width as i32 || nz >= depth as i32 {
+                            continue;
+                        }
+                        let nidx = nz as usize * width + nx as usize;
+                        if labels[nidx] != 0 {
+                            continue;
+                        }
+                        // 双向均可通行才视为连通，保证判可达结果不依赖遍历方向。
+                        if !nav.can_step((cx, cz), (nx, nz)) || !nav.can_step((nx, nz), (cx, cz)) {
+                            continue;
+                        }
+                        labels[nidx] = label;
+                        stack.push((nx, nz));
+                    }
+                }
+            }
+        }
+        Self {
+            width,
+            depth,
+            labels,
+        }
+    }
+
+    fn label_of(&self, cell: (i32, i32)) -> u32 {
+        if cell.0 < 0
+            || cell.1 < 0
+            || cell.0 as usize >= self.width
+            || cell.1 as usize >= self.depth
+        {
+            return 0;
+        }
+        self.labels[cell.1 as usize * self.width + cell.0 as usize]
+    }
+
+    fn same_component(&self, a: (i32, i32), b: (i32, i32)) -> bool {
+        let la = self.label_of(a);
+        let lb = self.label_of(b);
+        la != 0 && la == lb
+    }
+}
+
 /// 权威模拟世界。
 pub struct SimWorld {
     nav_grid: NavGrid,
+    reach: NavReach,
     config: SimConfig,
     units: Vec<Unit>,
     squads: Vec<Squad>,
@@ -414,6 +515,8 @@ pub struct SimWorld {
     /// 按目标单元缓存流场；set_nav_grid 时清空。
     flow_cache: BTreeMap<(i32, i32), FlowField>,
     spatial: SpatialHash,
+    /// 粗粒度索敌分区索引（与细粒度碰撞哈希分离）。
+    acquire_grid: AcquireGrid,
     seed: u64,
     alive_unit_count: usize,
     tick_index: u64,
@@ -430,8 +533,11 @@ impl SimWorld {
 
     /// 以指定随机种子构造世界（内部仅用于弹丸散布等模拟随机）。
     pub fn with_seed(nav_grid: NavGrid, config: SimConfig, seed: u64) -> Self {
+        let acquire_grid = AcquireGrid::from_nav_grid(&nav_grid);
+        let reach = NavReach::new(&nav_grid);
         Self {
             nav_grid,
+            reach,
             config,
             units: Vec::new(),
             squads: Vec::new(),
@@ -440,6 +546,7 @@ impl SimWorld {
             events: Vec::new(),
             flow_cache: BTreeMap::new(),
             spatial: SpatialHash::new(HASH_CELL_SIZE),
+            acquire_grid,
             seed,
             alive_unit_count: 0,
             tick_index: 0,
@@ -461,6 +568,8 @@ impl SimWorld {
         self.nav_grid = grid;
         self.flow_cache.clear();
         self.spatial.clear();
+        self.acquire_grid = AcquireGrid::from_nav_grid(&self.nav_grid);
+        self.reach = NavReach::new(&self.nav_grid);
         let grid = &self.nav_grid;
         for unit in self.units.iter_mut() {
             if unit.alive {
@@ -492,20 +601,33 @@ impl SimWorld {
         // 1. 校正小队集火目标（无效/死亡/友军目标回到自动索敌）。
         self.validate_targets();
 
-        // 2. 每 tick 仅重建一次空间哈希（供 AI 索敌），后续移动增量更新。
-        self.rebuild_spatial();
+        // 2. 重建粗粒度索敌索引并刷新到期的小队共享目标（O(N)）。
+        self.rebuild_acquire_grid();
+        self.refresh_squad_targets(terrain, tick_index, &mut scratch);
 
-        // 3. AI 决策与移动（移动时增量更新空间哈希）。
+        // 3. AI 决策与移动（不再增量维护碰撞空间哈希）。
         self.update_ai_and_movement(terrain, dt, tick_index, &mut scratch);
 
-        // 4. 基于当前空间哈希计算并应用质量加权分离（移动后增量更新哈希）。
-        self.apply_separation(dt, &mut scratch);
+        // 4. 分离需要移动后的位置快照：按需重建一次空间哈希并计算位移。
+        let mut spatial_valid = false;
+        if self.separation_active() {
+            self.rebuild_spatial();
+            spatial_valid = true;
+            if self.apply_separation(dt, &mut scratch) {
+                spatial_valid = false;
+            }
+        }
 
-        // 5. 结算近战/远程攻击（生成弹丸）；哈希已是最新单位位置。
+        // 5. 结算近战/远程攻击（生成弹丸）。
         self.update_combat(terrain, dt);
 
-        // 6. 弹丸积分、碰撞与伤害结算。
-        self.update_projectiles(terrain, dt, &mut scratch);
+        // 6. 弹丸积分、碰撞与伤害结算：仅存在弹丸时确保空间哈希为最新位置。
+        if !self.projectiles.is_empty() {
+            if !spatial_valid {
+                self.rebuild_spatial();
+            }
+            self.update_projectiles(terrain, dt, &mut scratch);
+        }
 
         self.scratch_ids = scratch;
     }
@@ -541,6 +663,8 @@ impl SimWorld {
             stance: Stance::Aggressive,
             formation_radius,
             radius: stats.radius,
+            target: None,
+            next_target_refresh: (squad_id.0 as u64) % SQUAD_ACQUIRE_STRIDE,
         });
         for offset in offsets {
             let pos = center + offset;
@@ -740,6 +864,7 @@ impl SimWorld {
         match order {
             Order::SetStance(stance) => {
                 self.squads[idx].stance = *stance;
+                self.reset_squad_target(idx);
             }
             Order::SetFormation(formation) => {
                 self.squads[idx].formation = *formation;
@@ -768,6 +893,7 @@ impl SimWorld {
             Order::Stop => {
                 // 停止后原地待命（可原地反击），直到新指令；不自动追击。
                 self.squads[idx].order = Some(Order::Stop);
+                self.reset_squad_target(idx);
                 let members = self.squads[idx].members.clone();
                 for uid in members {
                     if let Some(u) = self.units.get_mut(uid.0 as usize)
@@ -782,6 +908,7 @@ impl SimWorld {
             }
             Order::Hold => {
                 self.squads[idx].order = Some(Order::Hold);
+                self.reset_squad_target(idx);
                 let members = self.squads[idx].members.clone();
                 for uid in members {
                     if let Some(u) = self.units.get_mut(uid.0 as usize)
@@ -796,6 +923,7 @@ impl SimWorld {
             }
             other => {
                 self.squads[idx].order = Some(other.clone());
+                self.reset_squad_target(idx);
                 let members = self.squads[idx].members.clone();
                 for uid in members {
                     if let Some(u) = self.units.get_mut(uid.0 as usize) {
@@ -806,6 +934,14 @@ impl SimWorld {
                 }
             }
         }
+    }
+
+    fn reset_squad_target(&mut self, idx: usize) {
+        let Some(squad) = self.squads.get_mut(idx) else {
+            return;
+        };
+        squad.target = None;
+        squad.next_target_refresh = self.tick_index;
     }
 
     fn apply_solo_order(&mut self, uid: UnitId, order: &Order) {
@@ -883,6 +1019,27 @@ impl SimWorld {
             let p = self.units[idx].pos;
             self.spatial.insert(idx as u32, Vec2::new(p.x, p.z));
         }
+    }
+
+    /// O(N) 重建索敌粗网格（仅存活单位）。
+    fn rebuild_acquire_grid(&mut self) {
+        let Self {
+            units,
+            acquire_grid,
+            ..
+        } = self;
+        acquire_grid.rebuild(units.iter().enumerate().filter_map(|(idx, u)| {
+            if u.alive {
+                Some((idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
+            } else {
+                None
+            }
+        }));
+    }
+
+    fn separation_active(&self) -> bool {
+        let strength = self.config.separation_strength;
+        strength.is_finite() && strength > 0.0 && self.alive_unit_count > 0
     }
 
     /// 将任意点映射到网格内单元（界外夹到边界单元）。
@@ -973,8 +1130,7 @@ impl SimWorld {
         (pos, 0.0)
     }
 
-    fn ensure_flow_cell(&mut self, point: Vec2, max_ring: i32) -> Option<(i32, i32)> {
-        let cell = self.resolve_walkable_cell(point, max_ring)?;
+    fn ensure_flow_cell_at(&mut self, cell: (i32, i32)) {
         if !self.flow_cache.contains_key(&cell) {
             if self.flow_cache.len() >= MAX_FLOW_CACHE {
                 self.flow_cache.clear();
@@ -982,7 +1138,6 @@ impl SimWorld {
             let field = FlowField::compute(&self.nav_grid, cell);
             self.flow_cache.insert(cell, field);
         }
-        Some(cell)
     }
 
     /// 返回 (目标是否从当前位置可达, 流场方向单位向量)。
@@ -1113,7 +1268,6 @@ impl SimWorld {
             u.yaw = new_yaw;
             u.stuck_ticks = 0;
         }
-        self.spatial.insert(idx as u32, new_xz);
         true
     }
 
@@ -1127,6 +1281,33 @@ impl SimWorld {
         direct_radius: f32,
         speed: f32,
         dt: f32,
+    ) -> SteerOutcome {
+        self.steer_unit_internal(idx, dest, flow_target, direct_radius, speed, dt, false)
+    }
+
+    /// 追逐移动目标时优先直线推进，仅在受阻时按需计算流场（避免目标跨格频繁重算）。
+    fn steer_pursuit(
+        &mut self,
+        idx: usize,
+        dest: Vec2,
+        flow_target: Option<Vec2>,
+        direct_radius: f32,
+        speed: f32,
+        dt: f32,
+    ) -> SteerOutcome {
+        self.steer_unit_internal(idx, dest, flow_target, direct_radius, speed, dt, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn steer_unit_internal(
+        &mut self,
+        idx: usize,
+        dest: Vec2,
+        flow_target: Option<Vec2>,
+        direct_radius: f32,
+        speed: f32,
+        dt: f32,
+        direct_first: bool,
     ) -> SteerOutcome {
         let (alive, cur, yaw, old_y) = {
             let u = &self.units[idx];
@@ -1148,47 +1329,101 @@ impl SimWorld {
             return SteerOutcome::Arrived;
         }
         let direct_dir = delta / dist;
-        let mut flow_dir = Vec2::ZERO;
-        if let Some(ft) = flow_target {
-            let Some(cell) = self.ensure_flow_cell(ft, 8) else {
-                self.bump_stuck(idx);
-                return SteerOutcome::Unreachable;
-            };
-            let (reachable, dir) = self.flow_info_for(cell, cur);
-            if !reachable {
-                self.bump_stuck(idx);
-                return SteerOutcome::Unreachable;
-            }
-            flow_dir = dir;
-        }
-        let near_target = match flow_target {
-            Some(ft) => {
-                let d_ft = (ft - cur).length();
-                d_ft <= direct_radius.max(0.5) || dist <= DIRECT_NEAR
-            }
-            None => true,
-        };
-        let dir = if flow_target.is_some() && !near_target && flow_dir.length_squared() > 1e-8 {
-            flow_dir
-        } else {
-            direct_dir
-        };
         let step = (speed * dt).min(dist);
         if !step.is_finite() || step <= 0.0 {
             return SteerOutcome::Blocked;
         }
-        let mut new_xz = self.try_move_xz(cur, cur + dir * step);
-        let mut moved_vec = new_xz - cur;
-        if moved_vec.length() <= 1e-6
-            && flow_dir.length_squared() > 1e-8
-            && (dir - flow_dir).length() > 1e-3
+        let mut flow_dir = Vec2::ZERO;
+        let mut flow_cell: Option<(i32, i32)> = None;
+        let mut near_target = true;
+        let mut direct_legal = false;
+        let mut direct_candidate: Option<Vec2> = None;
+        if let Some(ft) = flow_target {
+            let Some(cell) = self.resolve_walkable_cell(ft, 8) else {
+                self.bump_stuck(idx);
+                return SteerOutcome::Unreachable;
+            };
+            let Some(cur_cell) = self.nav_grid.world_to_cell(cur) else {
+                self.bump_stuck(idx);
+                return SteerOutcome::Unreachable;
+            };
+            if !self.reach.same_component(cur_cell, cell) {
+                self.bump_stuck(idx);
+                return SteerOutcome::Unreachable;
+            }
+            flow_cell = Some(cell);
+            let d_ft = (ft - cur).length();
+            near_target = d_ft <= direct_radius.max(0.5) || dist <= DIRECT_NEAR;
+            if direct_first {
+                if !near_target {
+                    // 开阔地直达一步合法时无需流场（避免目标移动导致流场频繁重算）。
+                    let cand = self.try_move_xz(cur, cur + direct_dir * step);
+                    if (cand - cur).length() >= step * 0.999 {
+                        direct_legal = true;
+                        direct_candidate = Some(cand);
+                    }
+                }
+            } else {
+                // 固定目的地保持原有流场导引语义。
+                self.ensure_flow_cell_at(cell);
+                let (reachable, fdir) = self.flow_info_for(cell, cur);
+                if !reachable {
+                    self.bump_stuck(idx);
+                    return SteerOutcome::Unreachable;
+                }
+                flow_dir = fdir;
+            }
+        }
+        let dir = if flow_target.is_some() && !near_target && !direct_legal {
+            if flow_dir.length_squared() > 1e-8 {
+                flow_dir
+            } else if let Some(cell) = flow_cell {
+                self.ensure_flow_cell_at(cell);
+                let (reachable, fdir) = self.flow_info_for(cell, cur);
+                if !reachable {
+                    self.bump_stuck(idx);
+                    return SteerOutcome::Unreachable;
+                }
+                flow_dir = fdir;
+                if flow_dir.length_squared() > 1e-8 {
+                    flow_dir
+                } else {
+                    direct_dir
+                }
+            } else {
+                direct_dir
+            }
+        } else {
+            direct_dir
+        };
+        let (mut new_xz, mut moved_vec) = if dir == direct_dir
+            && let Some(cand) = direct_candidate
         {
-            // 直达就近受阻时改用流场方向绕行。
-            let cand = self.try_move_xz(cur, cur + flow_dir * step);
-            let mv = cand - cur;
-            if mv.length() > 1e-6 {
-                new_xz = cand;
-                moved_vec = mv;
+            (cand, cand - cur)
+        } else {
+            let cand = self.try_move_xz(cur, cur + dir * step);
+            (cand, cand - cur)
+        };
+        if moved_vec.length() <= 1e-6 {
+            // 直达/流场受阻时按需补算流场方向绕行。
+            if flow_dir.length_squared() <= 1e-8
+                && let Some(cell) = flow_cell
+            {
+                self.ensure_flow_cell_at(cell);
+                let (reachable, fdir) = self.flow_info_for(cell, cur);
+                if !reachable {
+                    self.bump_stuck(idx);
+                    return SteerOutcome::Unreachable;
+                }
+                flow_dir = fdir;
+            }
+            if flow_dir.length_squared() > 1e-8 && (dir - flow_dir).length() > 1e-3 {
+                let cand = self.try_move_xz(cur, cur + flow_dir * step);
+                let mv = cand - cur;
+                if mv.length() > 1e-6 {
+                    new_xz = cand;
+                    moved_vec = mv;
+                }
             }
         }
         if moved_vec.length() <= 1e-6 {
@@ -1224,13 +1459,67 @@ impl SimWorld {
             u.yaw = new_yaw;
             u.stuck_ticks = 0;
         }
-        self.spatial.insert(idx as u32, new_xz);
         SteerOutcome::Moved
     }
 
     // -----------------------------------------------------------------------
     // AI / 指令行为与移动
     // -----------------------------------------------------------------------
+
+    /// 刷新到期或失效的小队共享目标（每 tick 在单位决策前执行一次）。
+    fn refresh_squad_targets(
+        &mut self,
+        terrain: &dyn TerrainQuery,
+        tick_index: u64,
+        scratch: &mut Vec<u32>,
+    ) {
+        let squad_total = self.squads.len();
+        for sid in 0..squad_total {
+            let stance = self.squads[sid].stance;
+            if stance == Stance::HoldFire {
+                self.squads[sid].target = None;
+                continue;
+            }
+            let leader = self.squads[sid].members.iter().copied().find(|id| {
+                self.units
+                    .get(id.0 as usize)
+                    .map(|u| u.alive)
+                    .unwrap_or(false)
+            });
+            let Some(leader_id) = leader else {
+                self.squads[sid].target = None;
+                continue;
+            };
+            let leader_idx = leader_id.0 as usize;
+            let stats = self.units[leader_idx].stats;
+            let is_charge = matches!(self.squads[sid].order, Some(Order::Charge { .. }));
+            let radius = if is_charge {
+                stats.vision_range
+            } else {
+                auto_acquire_radius(stats, stance)
+            };
+            let due = tick_index >= self.squads[sid].next_target_refresh;
+            let cached = self.squads[sid].target;
+            let cached_ok = match cached {
+                Some(t) => self.quick_target_usable(leader_idx, t, radius, tick_index),
+                None => false,
+            };
+            if !due {
+                if cached.is_some() && !cached_ok {
+                    // 目标失效/超视野/被避开：清空并尽快重索（最多 3 tick 错峰延迟）。
+                    self.squads[sid].target = None;
+                    let stagger = sid as u64 % 4;
+                    self.squads[sid].next_target_refresh = tick_index.saturating_add(stagger);
+                }
+                continue;
+            }
+            let cur = if cached_ok { cached } else { None };
+            let target =
+                self.acquire_for_origin(leader_idx, cur, radius, terrain, tick_index, scratch);
+            self.squads[sid].target = target;
+            self.squads[sid].next_target_refresh = tick_index.saturating_add(SQUAD_ACQUIRE_STRIDE);
+        }
+    }
 
     fn update_ai_and_movement(
         &mut self,
@@ -1274,11 +1563,7 @@ impl SimWorld {
             let refresh = tick_index
                 .wrapping_add(idx as u64)
                 .is_multiple_of(ACQUIRE_STRIDE);
-            let auto_radius = match stance {
-                Stance::HoldFire => 0.0,
-                Stance::Defensive => stats.attack_range.max(4.0).min(stats.vision_range),
-                Stance::Aggressive => stats.vision_range,
-            };
+            let auto_radius = auto_acquire_radius(stats, stance);
             let mut new_target: Option<UnitId> = None;
             let mut moved = false;
 
@@ -1357,7 +1642,7 @@ impl SimWorld {
                                 new_target = Some(enemy);
                             } else if stance == Stance::Aggressive {
                                 let outcome =
-                                    self.steer_unit(idx, epos, Some(epos), 0.0, stats.speed, dt);
+                                    self.steer_pursuit(idx, epos, Some(epos), 0.0, stats.speed, dt);
                                 let res = self
                                     .resolve_target_steer(idx, outcome, epos, enemy, tick_index);
                                 moved |= res.moved;
@@ -1415,7 +1700,7 @@ impl SimWorld {
                             && attack_line_clear(terrain, &stats, cur_pos, tpos3);
                         if !can_hit {
                             let outcome =
-                                self.steer_unit(idx, tpos, Some(tpos), 0.0, stats.speed, dt);
+                                self.steer_pursuit(idx, tpos, Some(tpos), 0.0, stats.speed, dt);
                             match outcome {
                                 SteerOutcome::Moved => moved = true,
                                 SteerOutcome::Unreachable => {
@@ -1474,8 +1759,14 @@ impl SimWorld {
                             if can_hit {
                                 new_target = Some(enemy);
                             } else {
-                                let outcome =
-                                    self.steer_unit(idx, epos, Some(epos), 0.0, charge_speed, dt);
+                                let outcome = self.steer_pursuit(
+                                    idx,
+                                    epos,
+                                    Some(epos),
+                                    0.0,
+                                    charge_speed,
+                                    dt,
+                                );
                                 let res = self
                                     .resolve_target_steer(idx, outcome, epos, enemy, tick_index);
                                 moved |= res.moved;
@@ -1541,7 +1832,7 @@ impl SimWorld {
                                 && attack_line_clear(terrain, &stats, cur_pos, epos3);
                             if !can_hit {
                                 let outcome =
-                                    self.steer_unit(idx, epos, Some(epos), 0.0, stats.speed, dt);
+                                    self.steer_pursuit(idx, epos, Some(epos), 0.0, stats.speed, dt);
                                 let res = self
                                     .resolve_target_steer(idx, outcome, epos, enemy, tick_index);
                                 moved |= res.moved;
@@ -1644,57 +1935,128 @@ impl SimWorld {
         }
     }
 
-    fn acquire_auto(&mut self, ctx: AcquireCtx<'_>, scratch: &mut Vec<u32>) -> Option<UnitId> {
-        let AcquireCtx {
-            terrain,
-            idx,
-            cur_target,
-            refresh,
-            radius,
-            tick_index,
-        } = ctx;
-        if radius <= 0.0 || !radius.is_finite() {
-            return None;
-        }
-        let (team, pos2, stats, cur_pos) = {
-            let u = &self.units[idx];
-            (u.team, Vec2::new(u.pos.x, u.pos.z), u.stats, u.pos)
+    /// 单位是否可在当前 tick 直接复用目标（存活敌方、未被避开、自身有效）。
+    fn shared_target_usable(&self, origin_idx: usize, target: UnitId, tick_index: u64) -> bool {
+        let Some(origin) = self.units.get(origin_idx) else {
+            return false;
         };
-        if !pos2.is_finite() || !cur_pos.is_finite() {
+        if !origin.alive {
+            return false;
+        }
+        let Some(t) = self.units.get(target.0 as usize) else {
+            return false;
+        };
+        if !t.alive || t.team == origin.team || !t.pos.is_finite() {
+            return false;
+        }
+        !avoid_active(&origin.avoid_targets, target, tick_index)
+    }
+
+    fn quick_target_usable(
+        &self,
+        origin_idx: usize,
+        target: UnitId,
+        radius: f32,
+        tick_index: u64,
+    ) -> bool {
+        if !(radius > 0.0 && radius.is_finite()) {
+            return false;
+        }
+        if !self.shared_target_usable(origin_idx, target, tick_index) {
+            return false;
+        }
+        let origin = &self.units[origin_idx];
+        let t = &self.units[target.0 as usize];
+        let dx = t.pos.x - origin.pos.x;
+        let dz = t.pos.z - origin.pos.z;
+        let d2 = dx * dx + dz * dz;
+        d2.is_finite() && d2 <= radius * radius
+    }
+
+    /// 从粗粒度索敌网格查询最近可见敌人；仅对必要候选做 LOS 检测。
+    fn acquire_for_origin(
+        &mut self,
+        origin_idx: usize,
+        cur_target: Option<UnitId>,
+        radius: f32,
+        terrain: &dyn TerrainQuery,
+        tick_index: u64,
+        scratch: &mut Vec<u32>,
+    ) -> Option<UnitId> {
+        if !(radius > 0.0 && radius.is_finite()) {
             return None;
         }
-        if refresh {
-            self.units[idx]
-                .avoid_targets
-                .retain(|&(_, expires)| expires > tick_index);
+        let (team, cur_pos, stats, alive) = {
+            let u = self.units.get(origin_idx)?;
+            (u.team, u.pos, u.stats, u.alive)
+        };
+        if !alive || !cur_pos.is_finite() {
+            return None;
         }
-        let avoid: Vec<UnitId> = self.units[idx]
+        let pos2 = Vec2::new(cur_pos.x, cur_pos.z);
+        self.units[origin_idx]
             .avoid_targets
-            .iter()
-            .map(|&(id, _)| id)
-            .collect();
+            .retain(|&(_, expires)| expires > tick_index);
+
+        // 1. 已有目标仍有效时只做一次 LOS 校验。
         if let Some(t) = cur_target
-            && is_valid_enemy_target(&self.units, team, t)
-            && !avoid.contains(&t)
+            && self.quick_target_usable(origin_idx, t, radius, tick_index)
         {
             let tp = self.units[t.0 as usize].pos;
-            let dx = tp.x - pos2.x;
-            let dz = tp.z - pos2.y;
-            if dx * dx + dz * dz <= radius * radius {
-                if !refresh {
-                    return Some(t);
-                }
-                // 错峰刷新时校验 LOS/可攻击性；受阻则释放并避开一段时间。
-                if attack_line_clear(terrain, &stats, cur_pos, tp) {
-                    return Some(t);
-                }
-                self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);
+            if attack_line_clear(terrain, &stats, cur_pos, tp) {
+                return Some(t);
             }
+            self.mark_target_avoid(origin_idx, t, tick_index, LOS_AVOID_TICKS);
         }
-        if !refresh {
+
+        // 2. 粗网格候选（已按阵营与精确半径过滤）。
+        self.acquire_grid
+            .collect_enemies(team, pos2, radius, scratch);
+        if scratch.is_empty() {
             return None;
         }
-        self.spatial.query_radius(pos2, radius, scratch);
+        let radius2 = radius * radius;
+
+        // 常见路径：不排序，直接单遍找最近候选，LOS 通过即返回。
+        let nearest = {
+            let units = &self.units;
+            let avoid = &units[origin_idx].avoid_targets;
+            let avoid_empty = avoid.is_empty();
+            let mut best: Option<(f32, u32)> = None;
+            for &uid in scratch.iter() {
+                let Some(u) = units.get(uid as usize) else {
+                    continue;
+                };
+                if !u.alive || u.team == team {
+                    continue;
+                }
+                let dx = u.pos.x - pos2.x;
+                let dz = u.pos.z - pos2.y;
+                let d2 = dx * dx + dz * dz;
+                if !d2.is_finite() || d2 > radius2 {
+                    continue;
+                }
+                if !avoid_empty && avoid_active(avoid, UnitId(uid), tick_index) {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((bd, bid)) => d2 < bd || (d2 == bd && uid < bid),
+                };
+                if better {
+                    best = Some((d2, uid));
+                }
+            }
+            best.map(|(_, uid)| uid)
+        };
+        if let Some(uid) = nearest {
+            let tp = self.units[uid as usize].pos;
+            if attack_line_clear(terrain, &stats, cur_pos, tp) {
+                return Some(UnitId(uid));
+            }
+        }
+
+        // 3. 最近候选被遮挡（少见）：按距离+id 排序后线性扫描，最多记录 8 个遮挡目标。
         {
             let units = &self.units;
             let dist2_of = |uid: u32| -> f32 {
@@ -1711,7 +2073,8 @@ impl SimWorld {
                 dist2_of(a).total_cmp(&dist2_of(b)).then_with(|| a.cmp(&b))
             });
         }
-        let mut blocked: Vec<UnitId> = Vec::new();
+        let mut blocked = [UnitId(0); 8];
+        let mut blocked_len = 0usize;
         let mut selected: Option<UnitId> = None;
         for &uid in scratch.iter() {
             let Some(u) = self.units.get(uid as usize) else {
@@ -1722,40 +2085,120 @@ impl SimWorld {
             }
             let dx = u.pos.x - pos2.x;
             let dz = u.pos.z - pos2.y;
-            if dx * dx + dz * dz > radius * radius {
+            let d2 = dx * dx + dz * dz;
+            if !d2.is_finite() || d2 > radius2 {
                 continue;
             }
             let tid = UnitId(uid);
-            if avoid.contains(&tid) {
+            if avoid_active(&self.units[origin_idx].avoid_targets, tid, tick_index) {
                 continue;
             }
             if !attack_line_clear(terrain, &stats, cur_pos, u.pos) {
-                if blocked.len() < 8 {
-                    blocked.push(tid);
+                if blocked_len < blocked.len() {
+                    blocked[blocked_len] = tid;
+                    blocked_len += 1;
                 }
                 continue;
             }
             selected = Some(tid);
             break;
         }
-        for tid in blocked {
-            self.mark_target_avoid(idx, tid, tick_index, LOS_AVOID_TICKS);
+        for &tid in &blocked[..blocked_len] {
+            self.mark_target_avoid(origin_idx, tid, tick_index, LOS_AVOID_TICKS);
         }
         selected
+    }
+
+    fn acquire_auto(&mut self, ctx: AcquireCtx<'_>, scratch: &mut Vec<u32>) -> Option<UnitId> {
+        let AcquireCtx {
+            terrain,
+            idx,
+            cur_target,
+            refresh,
+            radius,
+            tick_index,
+        } = ctx;
+        if !(radius > 0.0 && radius.is_finite()) {
+            return None;
+        }
+        let (cur_pos, stats, squad) = {
+            let u = &self.units[idx];
+            (u.pos, u.stats, u.squad)
+        };
+        if !cur_pos.is_finite() {
+            return None;
+        }
+
+        if let Some(sid) = squad
+            && let Some(squad) = self.squads.get(sid.0 as usize)
+        {
+            // 小队成员优先复用共享目标，避免每单位重复索敌。
+            if let Some(t) = squad.target {
+                if self.quick_target_usable(idx, t, radius, tick_index) {
+                    let los_due = tick_index
+                        .wrapping_add((idx as u64).wrapping_mul(7))
+                        .is_multiple_of(MEMBER_LOS_CHECK_STRIDE);
+                    let tp = self.units[t.0 as usize].pos;
+                    if !(los_due && !attack_line_clear(terrain, &stats, cur_pos, tp)) {
+                        return Some(t);
+                    }
+                    self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);
+                }
+                // 共享目标不可用（成员 LOS 被挡/避开）：保留单位级缓存与兜底查询。
+                if let Some(t) = cur_target
+                    && self.quick_target_usable(idx, t, radius, tick_index)
+                {
+                    if !refresh {
+                        return Some(t);
+                    }
+                    let tp = self.units[t.0 as usize].pos;
+                    if attack_line_clear(terrain, &stats, cur_pos, tp) {
+                        return Some(t);
+                    }
+                    self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);
+                }
+                if refresh {
+                    return self
+                        .acquire_for_origin(idx, None, radius, terrain, tick_index, scratch);
+                }
+                return None;
+            }
+            // 小队暂无共享目标：由小队级错峰刷新统一查询，成员不再各自扫图。
+            return None;
+        }
+
+        // 单兵：沿用按单位 id 错峰的刷新节奏。
+        if let Some(t) = cur_target
+            && self.quick_target_usable(idx, t, radius, tick_index)
+        {
+            if !refresh {
+                return Some(t);
+            }
+            let tp = self.units[t.0 as usize].pos;
+            if attack_line_clear(terrain, &stats, cur_pos, tp) {
+                return Some(t);
+            }
+            self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);
+        }
+        if !refresh {
+            return None;
+        }
+        self.acquire_for_origin(idx, None, radius, terrain, tick_index, scratch)
     }
 
     // -----------------------------------------------------------------------
     // 群体分离
     // -----------------------------------------------------------------------
 
-    fn apply_separation(&mut self, dt: f32, scratch: &mut Vec<u32>) {
+    /// 返回是否有单位位置发生变化（调用方据此判断空间哈希是否需重建）。
+    fn apply_separation(&mut self, dt: f32, scratch: &mut Vec<u32>) -> bool {
         let strength = if self.config.separation_strength.is_finite() {
             self.config.separation_strength.max(0.0)
         } else {
             0.0
         };
         if strength <= 0.0 || self.alive_unit_count == 0 {
-            return;
+            return false;
         }
         let total = self.units.len();
         let mut max_radius = 0.0f32;
@@ -1830,6 +2273,7 @@ impl SimWorld {
         }
 
         // 按 id 升序应用位移，并做地形合法性校验。
+        let mut changed = false;
         for idx in 0..total {
             if !self.units[idx].alive {
                 continue;
@@ -1855,8 +2299,9 @@ impl SimWorld {
             };
             let u = &mut self.units[idx];
             u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
-            self.spatial.insert(idx as u32, new_xz);
+            changed = true;
         }
+        changed
     }
 
     // -----------------------------------------------------------------------
@@ -2245,6 +2690,22 @@ impl SimWorld {
 // ---------------------------------------------------------------------------
 // 无状态辅助函数
 // ---------------------------------------------------------------------------
+
+/// 目标是否仍处于避让有效期内。
+fn avoid_active(avoid: &[(UnitId, u64)], target: UnitId, tick_index: u64) -> bool {
+    avoid
+        .iter()
+        .any(|&(id, expires)| id == target && expires > tick_index)
+}
+
+/// 按姿态计算自动索敌半径（Defensive 不追击视野外目标，HoldFire 不索敌）。
+fn auto_acquire_radius(stats: UnitStats, stance: Stance) -> f32 {
+    match stance {
+        Stance::HoldFire => 0.0,
+        Stance::Defensive => stats.attack_range.max(4.0).min(stats.vision_range),
+        Stance::Aggressive => stats.vision_range,
+    }
+}
 
 fn is_valid_enemy_target(units: &[Unit], team: TeamId, target: UnitId) -> bool {
     units

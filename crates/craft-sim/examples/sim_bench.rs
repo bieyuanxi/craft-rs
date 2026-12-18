@@ -1,17 +1,18 @@
-//! 无 Bevy 性能参考：大规模混合兵种 200 tick 耗时打印。
+//! 无 Bevy 性能参考：大规模混合兵种单步耗时打印。
 //!
-//! 运行：cargo run -p craft-sim --offline --example sim_bench [每方单位数]
-//! 注意：本示例不纳入测试断言，仅用于粗略观察单步开销。
+//! 运行：cargo run -p craft-sim --offline --release --example sim_bench -- [每方单位数] [mode] [ticks]
+//! mode: baseline | separation | acquire | attackmove | all（默认 attackmove）。
+//! 默认每方 5000（合计 1 万单位）、120 tick；先预热 5 tick。
+//! 注意：本示例不纳入测试断言，仅用于复现单步开销。
 
 use std::time::Instant;
 
 use craft_core::{RayHit, TerrainQuery, Vec2, Vec3};
 use craft_nav::NavGrid;
-use craft_sim::{Formation, Order, SimConfig, SimWorld, TeamId, UnitKind};
+use craft_sim::{Formation, Order, SimConfig, SimWorld, Stance, TeamId, UnitKind};
 
-const GRID: usize = 180;
+const GRID: usize = 400;
 const SQUAD_SIZE: usize = 32;
-const TICKS: usize = 200;
 
 struct FlatTerrain;
 
@@ -41,16 +42,7 @@ impl TerrainQuery for FlatTerrain {
     }
 }
 
-fn main() {
-    let per_team = std::env::args()
-        .nth(1)
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(SQUAD_SIZE * 64)
-        .clamp(SQUAD_SIZE, 2500);
-    let squads_per_team = per_team.div_ceil(SQUAD_SIZE);
-    let cols = (squads_per_team as f32).sqrt().ceil() as usize;
-    let rows = squads_per_team.div_ceil(cols);
-
+fn run(mode: &str, per_team: usize, ticks: usize) {
     let grid = NavGrid::from_surface_heights(
         GRID,
         GRID,
@@ -59,9 +51,16 @@ fn main() {
         1.0,
         vec![Some(0.0); GRID * GRID],
     );
-    let mut world = SimWorld::new(grid, SimConfig::default());
+    let cfg = SimConfig {
+        separation_strength: if mode == "baseline" || mode == "acquire" {
+            0.0
+        } else {
+            1.0
+        },
+        ..Default::default()
+    };
+    let mut world = SimWorld::new(grid, cfg);
     let terrain = FlatTerrain;
-
     let kinds = [
         UnitKind::Swordsman,
         UnitKind::Archer,
@@ -70,10 +69,11 @@ fn main() {
         UnitKind::Archer,
         UnitKind::Cannon,
     ];
-
-    let team_centers = [Vec2::new(40.0, 90.0), Vec2::new(140.0, 90.0)];
-    for (team_idx, center) in team_centers.iter().enumerate() {
-        let team = TeamId(team_idx as u8);
+    let squads_per_team = per_team.div_ceil(SQUAD_SIZE);
+    let cols = (squads_per_team as f32).sqrt().ceil() as usize;
+    let rows = squads_per_team.div_ceil(cols);
+    for (ti, cx) in [60.0f32, 340.0f32].iter().enumerate() {
+        let team = TeamId(ti as u8);
         let mut spawned = 0usize;
         for si in 0..squads_per_team {
             let count = SQUAD_SIZE.min(per_team - spawned);
@@ -83,36 +83,70 @@ fn main() {
             spawned += count;
             let col = si % cols;
             let row = si / cols;
-            let x = center.x + (col as f32 - (cols as f32 - 1.0) * 0.5) * 8.0;
-            let z = center.y + (row as f32 - (rows as f32 - 1.0) * 0.5) * 8.0;
+            let x = cx + (col as f32 - (cols as f32 - 1.0) * 0.5) * 9.0;
+            let z = 200.0 + (row as f32 - (rows as f32 - 1.0) * 0.5) * 9.0;
             let kind = kinds[si % kinds.len()];
             let sq = world.spawn_squad(kind, team, Vec2::new(x, z), count, Formation::Square);
-            let target_x = if team_idx == 0 { 140.0 } else { 40.0 };
-            world.issue_squad_order(
-                sq,
-                Order::AttackMove {
-                    target: Vec2::new(target_x, 90.0),
-                },
-            );
+            match mode {
+                "baseline" | "separation" => {
+                    world.issue_squad_order(sq, Order::SetStance(Stance::HoldFire));
+                    world.issue_squad_order(sq, Order::Hold);
+                }
+                "acquire" => {
+                    world.issue_squad_order(sq, Order::SetStance(Stance::Aggressive));
+                    world.issue_squad_order(sq, Order::Hold);
+                }
+                _ => {
+                    world.issue_squad_order(sq, Order::SetStance(Stance::Aggressive));
+                    let tx = if ti == 0 { 320.0 } else { 80.0 };
+                    world.issue_squad_order(
+                        sq,
+                        Order::AttackMove {
+                            target: Vec2::new(tx, 200.0),
+                        },
+                    );
+                }
+            }
         }
     }
     let units = world.unit_count();
-    let start = Instant::now();
-    for _ in 0..TICKS {
+    for _ in 0..5 {
         world.tick(&terrain);
     }
-    let elapsed = start.elapsed();
-    let mut events = Vec::new();
-    world.drain_events(&mut events);
-    let ms = elapsed.as_secs_f64() * 1000.0;
+    let start = Instant::now();
+    for _ in 0..ticks {
+        world.tick(&terrain);
+    }
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "units={} squads={} ticks={} total={:.2}ms per_tick={:.3}ms alive={} events={}",
+        "mode={mode} units={} squads={} ticks={} total={:.2}ms per_tick={:.3}ms alive={}",
         units,
         world.squad_count(),
-        TICKS,
+        ticks,
         ms,
-        ms / TICKS as f64,
-        world.unit_count(),
-        events.len()
+        ms / ticks as f64,
+        world.unit_count()
     );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let per_team = args
+        .get(1)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(5000)
+        .max(SQUAD_SIZE);
+    let mode = args.get(2).map(|s| s.as_str()).unwrap_or("attackmove");
+    let ticks = args
+        .get(3)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(120)
+        .max(1);
+    if mode == "all" {
+        for m in ["baseline", "separation", "acquire", "attackmove"] {
+            run(m, per_team, ticks);
+        }
+    } else {
+        run(mode, per_team, ticks);
+    }
 }
