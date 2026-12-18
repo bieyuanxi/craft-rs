@@ -33,6 +33,22 @@ pub struct CommandMarker {
     pub ttl: f32,
 }
 
+/// 爆炸视觉特效实例（视觉层，不参与模拟确定性哈希）。
+#[derive(Clone, Copy, Debug)]
+pub struct ExplosionFx {
+    pub pos: Vec3,
+    pub radius: f32,
+    pub age: f32,
+    pub life: f32,
+    pub seed: u32,
+}
+
+/// 同时活跃的爆炸特效上限：超限丢弃最旧效果，保证极端规模下开销有界。
+pub const MAX_EXPLOSION_FX: usize = 256;
+
+/// 爆炸特效持续时间（秒）。
+pub const EXPLOSION_FX_LIFE: f32 = 0.8;
+
 #[derive(Resource)]
 pub struct GameState {
     pub world: VoxelWorld,
@@ -52,6 +68,8 @@ pub struct GameState {
     pub explosion_count: u32,
     pub death_count: u32,
     pub generation: u32,
+    /// 活跃爆炸特效（仅渲染使用，按真实时间衰减）。
+    pub explosion_fx: Vec<ExplosionFx>,
 }
 
 impl GameState {
@@ -89,7 +107,28 @@ impl GameState {
             explosion_count: 0,
             death_count: 0,
             generation: 0,
+            explosion_fx: Vec::new(),
         }
+    }
+
+    /// 生成一次爆炸特效；超上限时丢弃最旧效果。
+    fn spawn_explosion_fx(&mut self, pos: Vec3, radius: f32) {
+        if self.explosion_fx.len() >= MAX_EXPLOSION_FX {
+            self.explosion_fx.swap_remove(0);
+        }
+        let seed = self
+            .explosion_count
+            .wrapping_mul(0x9E37_79B9)
+            ^ pos.x.to_bits().rotate_left(7)
+            ^ pos.z.to_bits().rotate_left(13)
+            ^ pos.y.to_bits().rotate_left(19);
+        self.explosion_fx.push(ExplosionFx {
+            pos,
+            radius,
+            age: 0.0,
+            life: EXPLOSION_FX_LIFE,
+            seed,
+        });
     }
 
     pub fn issue_to_selected(&mut self, order: Order, marker_kind: Option<MarkerKind>, pos: Option<Vec2>) {
@@ -118,6 +157,7 @@ impl GameState {
             match ev {
                 SimEvent::Explosion { pos, radius } => {
                     self.explosion_count += 1;
+                    self.spawn_explosion_fx(*pos, *radius);
                     // 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板。
                     let carve_radius = (radius * 0.25).clamp(0.6, 1.2);
                     let removed = self.world.explode(*pos, carve_radius);
@@ -283,6 +323,12 @@ pub fn setup_battle(mut commands: Commands) {
 
 pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
     let real_dt = time.delta_secs().min(0.1);
+    // 爆炸特效按真实时间推进（不依赖固定模拟步），暂停/结束后仍自然消散。
+    for fx in &mut game.explosion_fx {
+        fx.age += real_dt;
+    }
+    game.explosion_fx
+        .retain(|fx| fx.age < fx.life && fx.life > 0.0);
     if let Some(marker) = &mut game.marker {
         marker.ttl -= real_dt;
         if marker.ttl <= 0.0 {

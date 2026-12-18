@@ -35,7 +35,7 @@ use bevy::shader::Shader;
 
 use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitKind, UnitSnapshot, UnitState};
 
-use crate::game::GameState;
+use crate::game::{ExplosionFx, GameState};
 use crate::render::{projectile_index, team_linear_color};
 
 /// 单实例字节数：4 × vec4<f32>（位置、四元数、颜色、尺寸）。
@@ -458,10 +458,165 @@ fn push_instance(
     }
 }
 
+fn hash01(seed: u32, index: u32) -> f32 {
+    let mut x = seed ^ index.wrapping_mul(0x9E37_79B9);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    (x & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn mix_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// 单次爆炸最多输出的实例数（闪光核心 + 火焰团 + 火花 + 烟团）。
+pub const MAX_FX_INSTANCES_PER_EXPLOSION: usize = 20;
+
+/// 把爆炸特效展开为少量自发光立方体实例（与单位共用单批次 GPU 实例化管线）。
+/// 全过程在 CPU 只做 O(活跃特效 × 16) 的确定性计算，GPU 端不增加 draw call。
+pub fn pack_explosion_instances(fx: &ExplosionFx, bytes: &mut Vec<u8>) -> u32 {
+    let life = fx.life.max(0.05);
+    let t = (fx.age / life).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return 0;
+    }
+    let base = (fx.radius * 0.62).clamp(0.9, 4.5);
+    let age = fx.age.max(0.0);
+    let mut pushed = 0u32;
+
+    // 1) 闪光核心：前段迅速膨胀再收缩，白热 → 橙红。
+    let core_t = (t * 2.6).clamp(0.0, 1.0);
+    let core = base * 1.55 * (1.0 - core_t).powi(2);
+    if core > 0.04 {
+        let c = mix_rgb([2.3, 1.85, 0.75], [1.45, 0.46, 0.06], core_t);
+        let pos = Vec3::new(
+            fx.pos.x,
+            fx.pos.y + base * 0.45 + age * base * 0.35,
+            fx.pos.z,
+        );
+        push_instance(
+            bytes,
+            pos,
+            Quat::from_rotation_y(hash01(fx.seed, 1) * std::f32::consts::TAU),
+            [c[0], c[1], c[2], 1.0],
+            Vec3::splat(core),
+        );
+        pushed += 1;
+    }
+
+    // 2) 火焰团：向外扩散并上升，逐渐缩小变暗。
+    for i in 0..6u32 {
+        let k = 10 + i * 4;
+        let angle = hash01(fx.seed, k) * std::f32::consts::TAU;
+        let r = 0.25 + 0.55 * hash01(fx.seed, k + 1);
+        let rise_k = 0.5 + 0.5 * hash01(fx.seed, k + 2);
+        let size = base
+            * (0.44 + 0.28 * hash01(fx.seed, k + 3))
+            * (0.30 + 0.70 * (t * 7.0).min(1.0))
+            * (1.0 - t).powf(0.65);
+        if size <= 0.025 {
+            continue;
+        }
+        let dist = base * r * t.sqrt();
+        let pos = Vec3::new(
+            fx.pos.x + angle.cos() * dist,
+            fx.pos.y + base * 0.40 + base * (0.2 + 0.7 * t) * rise_k,
+            fx.pos.z + angle.sin() * dist,
+        );
+        let c = mix_rgb([1.85, 0.88, 0.22], [0.72, 0.14, 0.02], (t * 1.35).min(1.0));
+        push_instance(
+            bytes,
+            pos,
+            Quat::from_rotation_y(angle + hash01(fx.seed, k + 1) * std::f32::consts::TAU),
+            [c[0], c[1], c[2], 1.0],
+            Vec3::splat(size),
+        );
+        pushed += 1;
+    }
+
+    // 3) 火花碎片：真实秒数抛物线飞行，快速缩小熄灭。
+    const SPARK_LIFE: f32 = 0.48;
+    if age < SPARK_LIFE {
+        let st = (age / SPARK_LIFE).clamp(0.0, 1.0);
+        for i in 0..7u32 {
+            let k = 60 + i * 5;
+            let angle = hash01(fx.seed, k) * std::f32::consts::TAU;
+            let speed = base * (1.5 + 1.9 * hash01(fx.seed, k + 1));
+            let up = base * (1.15 + 1.55 * hash01(fx.seed, k + 2));
+            let size = base
+                * (0.085 + 0.075 * hash01(fx.seed, k + 3))
+                * (1.0 - st).powf(0.5);
+            if size <= 0.015 {
+                continue;
+            }
+            let pos = Vec3::new(
+                fx.pos.x + angle.cos() * speed * age,
+                fx.pos.y + base * 0.35 + up * age - 4.9 * age * age,
+                fx.pos.z + angle.sin() * speed * age,
+            );
+            if pos.y < fx.pos.y {
+                continue;
+            }
+            let c = mix_rgb([2.0, 1.15, 0.30], [1.05, 0.24, 0.03], st);
+            push_instance(
+                bytes,
+                pos,
+                Quat::from_euler(EulerRot::XYZ, angle, angle * 0.7, st * 3.0),
+                [c[0], c[1], c[2], 1.0],
+                Vec3::splat(size),
+            );
+            pushed += 1;
+        }
+    }
+
+    // 4) 烟团：后半程升腾扩散，暗红烟过渡为灰色并收尾消散。
+    let smoke_t = ((t - 0.16) / 0.84).clamp(0.0, 1.0);
+    if smoke_t > 0.0 {
+        for i in 0..5u32 {
+            let k = 120 + i * 4;
+            let angle = hash01(fx.seed, k) * std::f32::consts::TAU;
+            let r = 0.18 + 0.55 * hash01(fx.seed, k + 1);
+            let rise_k = 0.5 + 0.6 * hash01(fx.seed, k + 2);
+            let size = base
+                * (0.46 + 0.26 * hash01(fx.seed, k + 3))
+                * (0.35 + 0.65 * smoke_t.sqrt())
+                * (1.0 - smoke_t).powf(0.55);
+            if size <= 0.025 {
+                continue;
+            }
+            let dist = base * r * smoke_t.sqrt();
+            let pos = Vec3::new(
+                fx.pos.x + angle.cos() * dist,
+                fx.pos.y + base * 0.45 + base * (0.35 + 1.05 * smoke_t) * rise_k,
+                fx.pos.z + angle.sin() * dist,
+            );
+            let c = mix_rgb([0.42, 0.14, 0.04], [0.25, 0.23, 0.22], (smoke_t * 1.7).min(1.0));
+            push_instance(
+                bytes,
+                pos,
+                Quat::from_rotation_y(angle + smoke_t * 1.5),
+                [c[0], c[1], c[2], 1.0],
+                Vec3::splat(size),
+            );
+            pushed += 1;
+        }
+    }
+    pushed
+}
+
 /// 纯函数实例打包：可脱离 Bevy 资源进行单元测试。
 pub fn pack_instances_into(
     units: &[UnitSnapshot],
     projectiles: &[ProjectileSnapshot],
+    explosions: &[ExplosionFx],
     elapsed: f32,
     bytes: &mut Vec<u8>,
 ) -> u32 {
@@ -471,7 +626,8 @@ pub fn pack_instances_into(
         .filter(|s| s.state != UnitState::Dead)
         .map(|s| unit_parts(s.kind).len())
         .sum::<usize>()
-        + projectiles.len();
+        + projectiles.len()
+        + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
     bytes.reserve(total_instances * INSTANCE_STRIDE);
     let mut count = 0u32;
     for s in units {
@@ -505,6 +661,9 @@ pub fn pack_instances_into(
         push_instance(bytes, p.pos, rot, projectile_color(p.kind), shape);
         count += 1;
     }
+    for fx in explosions {
+        count += pack_explosion_instances(fx, bytes);
+    }
     count
 }
 
@@ -529,7 +688,13 @@ pub fn pack_instances(
         return;
     }
     let elapsed = time.elapsed_secs();
-    data.count = pack_instances_into(&game.units, &game.projectiles, elapsed, &mut data.bytes);
+    data.count = pack_instances_into(
+        &game.units,
+        &game.projectiles,
+        &game.explosion_fx,
+        elapsed,
+        &mut data.bytes,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -924,7 +1089,7 @@ mod tests {
         }];
         let mut bytes = Vec::new();
         let elapsed = 0.5;
-        let count = pack_instances_into(&units, &projectiles, elapsed, &mut bytes);
+        let count = pack_instances_into(&units, &projectiles, &[], elapsed, &mut bytes);
         let sword_parts = unit_parts(UnitKind::Swordsman).len();
         let archer_parts = unit_parts(UnitKind::Archer).len();
         assert_eq!(count as usize, sword_parts + archer_parts + 1);
@@ -982,10 +1147,10 @@ mod tests {
         // 同输入重复打包字节完全一致（确定性），并复用缓冲容量。
         let cap = bytes.capacity();
         let mut again = Vec::new();
-        let count2 = pack_instances_into(&units, &projectiles, elapsed, &mut again);
+        let count2 = pack_instances_into(&units, &projectiles, &[], elapsed, &mut again);
         assert_eq!(count2, count);
         assert_eq!(again, bytes);
-        let count3 = pack_instances_into(&units, &projectiles, elapsed, &mut bytes);
+        let count3 = pack_instances_into(&units, &projectiles, &[], elapsed, &mut bytes);
         assert_eq!(count3, count);
         assert!(bytes.capacity() >= cap);
         assert_eq!(bytes.len(), count as usize * INSTANCE_STRIDE);
@@ -1030,6 +1195,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn explosion_fx_packs_bounded_emissive_instances() {
+        let fx = ExplosionFx {
+            pos: Vec3::new(10.0, 8.0, 20.0),
+            radius: 5.0,
+            age: 0.0,
+            life: 0.62,
+            seed: 0x1234_5678,
+        };
+        let mut bytes = Vec::new();
+        let count0 = pack_explosion_instances(&fx, &mut bytes);
+        assert!(count0 >= 10, "爆炸初始应包含闪光/火焰/火花/烟团实例: {count0}");
+        assert!(count0 as usize <= MAX_FX_INSTANCES_PER_EXPLOSION);
+        assert_eq!(bytes.len(), count0 as usize * INSTANCE_STRIDE);
+        // 所有特效实例均为自发光材质（alpha 通道作为 unlit 标记 = 1）。
+        for i in 0..count0 as usize {
+            assert!((f32_at(&bytes, i, 11) - 1.0).abs() < 1e-6);
+            assert!(f32_at(&bytes, i, 12) > 0.0 && f32_at(&bytes, i, 13) > 0.0);
+        }
+        // 确定性：同输入重复打包字节一致。
+        let mut again = Vec::new();
+        assert_eq!(pack_explosion_instances(&fx, &mut again), count0);
+        assert_eq!(again, bytes);
+
+        // 中段仍在播放，末段应结束输出；不同年龄形状/配色随时间变化。
+        let mut mid = fx;
+        mid.age = 0.3;
+        let mut mid_bytes = Vec::new();
+        let count_mid = pack_explosion_instances(&mid, &mut mid_bytes);
+        assert!(count_mid > 0);
+        assert_ne!(mid_bytes, bytes);
+        let mut done = fx;
+        done.age = fx.life + 0.01;
+        let mut done_bytes = Vec::new();
+        assert_eq!(pack_explosion_instances(&done, &mut done_bytes), 0);
+        assert!(done_bytes.is_empty());
+
+        // 满上限 256 个并发爆炸仍保持线性有界实例数（<= 256 × 16）。
+        let many: Vec<ExplosionFx> = (0..256u32)
+            .map(|i| ExplosionFx {
+                pos: Vec3::new(i as f32, 8.0, 0.0),
+                radius: 5.0,
+                age: 0.12,
+                life: 0.62,
+                seed: i.wrapping_mul(0x9E37_79B9),
+            })
+            .collect();
+        let mut many_bytes = Vec::new();
+        let many_count = pack_instances_into(&[], &[], &many, 0.0, &mut many_bytes);
+        assert!(many_count as usize <= many.len() * MAX_FX_INSTANCES_PER_EXPLOSION);
+        assert_eq!(many_bytes.len(), many_count as usize * INSTANCE_STRIDE);
     }
 
     #[test]
