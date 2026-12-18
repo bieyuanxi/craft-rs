@@ -1,7 +1,6 @@
-use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use craft_core::Vec2;
 
@@ -34,6 +33,106 @@ struct LocalField {
     dist: Vec<f32>,
 }
 
+/// 单个区域内预计算的可通行邻接位图（仅依赖区域内单元，可随区域失效重建）。
+struct RegionGraph {
+    min_x: i32,
+    min_z: i32,
+    lw: usize,
+    lh: usize,
+    /// 每单元 8 位掩码，位 i 对应 `NEIGHBORS[i]` 在区域内可合法移动。
+    mask: Vec<u16>,
+}
+
+fn build_region_graph(grid: &NavGrid, region_cell: (i32, i32)) -> RegionGraph {
+    let (rx, rz) = region_of_cell(region_cell);
+    let min_x = rx * REGION_SIZE;
+    let min_z = rz * REGION_SIZE;
+    let max_x = (min_x + REGION_SIZE).min(grid.width() as i32);
+    let max_z = (min_z + REGION_SIZE).min(grid.depth() as i32);
+    let lw = (max_x - min_x).max(0) as usize;
+    let lh = (max_z - min_z).max(0) as usize;
+    let mut mask = vec![0u16; lw * lh];
+    for lz in 0..lh {
+        for lx in 0..lw {
+            let cell = (min_x + lx as i32, min_z + lz as i32);
+            if !grid.is_walkable(cell.0, cell.1) {
+                continue;
+            }
+            let mut m = 0u16;
+            for (i, &(dx, dz)) in NEIGHBORS.iter().enumerate() {
+                let nb = (cell.0 + dx, cell.1 + dz);
+                if nb.0 < min_x || nb.0 >= max_x || nb.1 < min_z || nb.1 >= max_z {
+                    continue;
+                }
+                if grid.can_step(cell, nb) {
+                    m |= 1 << i;
+                }
+            }
+            mask[lz * lw + lx] = m;
+        }
+    }
+    RegionGraph {
+        min_x,
+        min_z,
+        lw,
+        lh,
+        mask,
+    }
+}
+
+#[inline]
+fn heap_less(a: u32, b: u32, dist: &[f32]) -> bool {
+    let da = dist[a as usize];
+    let db = dist[b as usize];
+    da < db || (da == db && a < b)
+}
+
+#[inline]
+fn heap_push(heap: &mut Vec<u32>, dist: &[f32], item: u32) {
+    let mut i = heap.len();
+    heap.push(item);
+    while i > 0 {
+        let p = (i - 1) >> 1;
+        let pv = heap[p];
+        if !heap_less(item, pv, dist) {
+            break;
+        }
+        heap[i] = pv;
+        i = p;
+    }
+    heap[i] = item;
+}
+
+#[inline]
+fn heap_pop(heap: &mut Vec<u32>, dist: &[f32]) -> Option<u32> {
+    let top = *heap.first()?;
+    let last = heap.pop()?;
+    if heap.is_empty() {
+        return Some(top);
+    }
+    let len = heap.len();
+    let mut i = 0usize;
+    loop {
+        let l = 2 * i + 1;
+        if l >= len {
+            break;
+        }
+        let r = l + 1;
+        let mut c = l;
+        if r < len && heap_less(heap[r], heap[l], dist) {
+            c = r;
+        }
+        if heap_less(heap[c], last, dist) {
+            heap[i] = heap[c];
+            i = c;
+        } else {
+            break;
+        }
+    }
+    heap[i] = last;
+    Some(top)
+}
+
 impl LocalField {
     #[inline]
     fn dist_at(&self, cell: (i32, i32)) -> f32 {
@@ -44,32 +143,6 @@ impl LocalField {
         }
         let idx = z as usize * self.lw + x as usize;
         self.dist.get(idx).copied().unwrap_or(f32::INFINITY)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LocalState {
-    cost: f32,
-    idx: usize,
-}
-
-impl PartialEq for LocalState {
-    fn eq(&self, other: &Self) -> bool {
-        self.cost.total_cmp(&other.cost) == Ordering::Equal && self.idx == other.idx
-    }
-}
-impl Eq for LocalState {}
-impl PartialOrd for LocalState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for LocalState {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .cost
-            .total_cmp(&self.cost)
-            .then_with(|| other.idx.cmp(&self.idx))
     }
 }
 
@@ -105,56 +178,55 @@ impl Ord for HpaState {
     }
 }
 
-fn compute_local_field(grid: &NavGrid, origin: (i32, i32)) -> LocalField {
-    let (rx, rz) = region_of_cell(origin);
-    let min_x = rx * REGION_SIZE;
-    let min_z = rz * REGION_SIZE;
-    let max_x = (min_x + REGION_SIZE).min(grid.width() as i32);
-    let max_z = (min_z + REGION_SIZE).min(grid.depth() as i32);
-    let lw = (max_x - min_x).max(0) as usize;
-    let lh = (max_z - min_z).max(0) as usize;
-    let mut dist = vec![f32::INFINITY; lw * lh];
-    let to_local = |c: (i32, i32)| ((c.1 - min_z) as usize) * lw + (c.0 - min_x) as usize;
-    let from_local = |idx: usize| -> (i32, i32) {
-        let x = idx % lw;
-        let z = idx / lw;
-        (min_x + x as i32, min_z + z as i32)
-    };
-    let s_idx = to_local(origin);
+fn compute_local_field(graph: &RegionGraph, origin: (i32, i32), cs: f32) -> LocalField {
+    let lw = graph.lw;
+    let lh = graph.lh;
+    let n = lw * lh;
+    let mut dist = vec![f32::INFINITY; n];
+    let lx0 = origin.0 - graph.min_x;
+    let lz0 = origin.1 - graph.min_z;
+    if lx0 < 0 || lz0 < 0 || lx0 as usize >= lw || lz0 as usize >= lh {
+        return LocalField {
+            min_x: graph.min_x,
+            min_z: graph.min_z,
+            lw,
+            dist,
+        };
+    }
+    let s_idx = lz0 as usize * lw + lx0 as usize;
     dist[s_idx] = 0.0;
-    let cs = grid.cell_size();
-    let mut heap = BinaryHeap::new();
-    heap.push(LocalState {
-        cost: 0.0,
-        idx: s_idx,
-    });
-    while let Some(state) = heap.pop() {
-        if state.cost > dist[state.idx] {
+    let mut done = vec![0u8; n];
+    let mut heap: Vec<u32> = Vec::with_capacity(256);
+    heap_push(&mut heap, &dist, s_idx as u32);
+    let diag_cost = cs * std::f32::consts::SQRT_2;
+    while let Some(idx_u) = heap_pop(&mut heap, &dist) {
+        let idx = idx_u as usize;
+        if done[idx] != 0 {
             continue;
         }
-        let cur = from_local(state.idx);
-        for &(dx, dz) in &NEIGHBORS {
-            let nb = (cur.0 + dx, cur.1 + dz);
-            if nb.0 < min_x || nb.0 >= max_x || nb.1 < min_z || nb.1 >= max_z {
-                continue;
-            }
-            if !grid.can_step(cur, nb) {
-                continue;
-            }
-            let nidx = to_local(nb);
-            let nd = state.cost + cs * step_len(dx, dz);
+        done[idx] = 1;
+        let cur_dist = dist[idx];
+        let lx = idx % lw;
+        let lz = idx / lw;
+        let mut mask = graph.mask[idx];
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (dx, dz) = NEIGHBORS[k];
+            let nx = (lx as i32 + dx) as usize;
+            let nz = (lz as i32 + dz) as usize;
+            let nidx = nz * lw + nx;
+            let step = if dx != 0 && dz != 0 { diag_cost } else { cs };
+            let nd = cur_dist + step;
             if nd < dist[nidx] {
                 dist[nidx] = nd;
-                heap.push(LocalState {
-                    cost: nd,
-                    idx: nidx,
-                });
+                heap_push(&mut heap, &dist, nidx as u32);
             }
         }
     }
     LocalField {
-        min_x,
-        min_z,
+        min_x: graph.min_x,
+        min_z: graph.min_z,
         lw,
         dist,
     }
@@ -169,7 +241,8 @@ pub struct NavPlanner {
     region_cols: usize,
     portals: Vec<Vec<usize>>,
     is_portal: Vec<bool>,
-    local_cache: RefCell<HashMap<usize, Rc<LocalField>>>,
+    local_cache: Mutex<HashMap<usize, Arc<LocalField>>>,
+    region_graphs: Mutex<HashMap<usize, Arc<RegionGraph>>>,
 }
 
 impl NavPlanner {
@@ -194,7 +267,8 @@ impl NavPlanner {
             region_cols,
             portals,
             is_portal,
-            local_cache: RefCell::new(HashMap::new()),
+            local_cache: Mutex::new(HashMap::new()),
+            region_graphs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -232,23 +306,43 @@ impl NavPlanner {
         }
     }
 
-    fn field_for(&self, cell: (i32, i32)) -> Rc<LocalField> {
-        let Some(idx) = self.grid.index_of(cell.0, cell.1) else {
-            return Rc::new(compute_local_field(&self.grid, cell));
-        };
-        if self.is_portal.get(idx).copied().unwrap_or(false) {
-            if let Some(field) = self.local_cache.borrow().get(&idx) {
-                return Rc::clone(field);
+    fn region_graph_for(&self, cell: (i32, i32)) -> Arc<RegionGraph> {
+        let rid = region_id(cell, self.region_cols);
+        {
+            let graphs = self.region_graphs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(g) = graphs.get(&rid) {
+                return Arc::clone(g);
             }
-            let field = Rc::new(compute_local_field(&self.grid, cell));
-            let mut cache = self.local_cache.borrow_mut();
-            if cache.len() >= LOCAL_CACHE_LIMIT {
+        }
+        let graph = Arc::new(build_region_graph(&self.grid, cell));
+        let mut graphs = self.region_graphs.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(graphs.entry(rid).or_insert(graph))
+    }
+
+    fn field_for(&self, cell: (i32, i32)) -> Arc<LocalField> {
+        let cs = self.grid.cell_size();
+        let Some(idx) = self.grid.index_of(cell.0, cell.1) else {
+            let graph = self.region_graph_for(cell);
+            return Arc::new(compute_local_field(&graph, cell, cs));
+        };
+        let graph = self.region_graph_for(cell);
+        if self.is_portal.get(idx).copied().unwrap_or(false) {
+            if let Some(field) = self
+                .local_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&idx)
+            {
+                return Arc::clone(field);
+            }
+            let new_field = Arc::new(compute_local_field(&graph, cell, cs));
+            let mut cache = self.local_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= LOCAL_CACHE_LIMIT && !cache.contains_key(&idx) {
                 cache.clear();
             }
-            cache.insert(idx, Rc::clone(&field));
-            return field;
+            return Arc::clone(cache.entry(idx).or_insert(new_field));
         }
-        Rc::new(compute_local_field(&self.grid, cell))
+        Arc::new(compute_local_field(&graph, cell, cs))
     }
 
     fn hpa_cells(&self, start: (i32, i32), goal: (i32, i32)) -> Option<Vec<(i32, i32)>> {
@@ -323,23 +417,29 @@ impl NavPlanner {
                     relax(nidx, state.g + cs * step_len(dx, dz));
                 }
             }
-            let field = self.field_for(cell);
-            if cell_region < self.portals.len() {
-                for &q_idx in &self.portals[cell_region] {
-                    if q_idx == state.idx {
-                        continue;
-                    }
-                    let q_cell = self.grid.cell_from_index(q_idx);
-                    let cost = field.dist_at(q_cell);
-                    if cost.is_finite() {
-                        relax(q_idx, state.g + cost);
+            let goal_region = region_id(goal, self.region_cols);
+            let has_portals =
+                cell_region < self.portals.len() && !self.portals[cell_region].is_empty();
+            let need_goal_transition = goal_region == cell_region;
+            if has_portals || need_goal_transition {
+                let field = self.field_for(cell);
+                if has_portals {
+                    for &q_idx in &self.portals[cell_region] {
+                        if q_idx == state.idx {
+                            continue;
+                        }
+                        let q_cell = self.grid.cell_from_index(q_idx);
+                        let cost = field.dist_at(q_cell);
+                        if cost.is_finite() {
+                            relax(q_idx, state.g + cost);
+                        }
                     }
                 }
-            }
-            if region_id(goal, self.region_cols) == cell_region {
-                let cost = field.dist_at(goal);
-                if cost.is_finite() {
-                    relax(g_idx, state.g + cost);
+                if need_goal_transition {
+                    let cost = field.dist_at(goal);
+                    if cost.is_finite() {
+                        relax(g_idx, state.g + cost);
+                    }
                 }
             }
         }
@@ -431,9 +531,13 @@ impl NavPlanner {
             return;
         }
         let changed_region = region_id((cx, cz), self.region_cols);
+        {
+            let mut graphs = self.region_graphs.lock().unwrap_or_else(|e| e.into_inner());
+            graphs.remove(&changed_region);
+        }
         let grid = &self.grid;
         let region_cols = self.region_cols;
-        let mut cache = self.local_cache.borrow_mut();
+        let mut cache = self.local_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|&origin_idx, _| {
             let cell = grid.cell_from_index(origin_idx);
             region_id(cell, region_cols) != changed_region

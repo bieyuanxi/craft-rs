@@ -6,6 +6,8 @@ use crate::SpatialStats;
 
 const MIN_CELL_SIZE: f32 = 1e-3;
 const DEFAULT_CELL_SIZE: f32 = 1.0;
+/// 候选 cell 扫描预算相对条目数的倍数；超过时退化为全条目扫描。
+const SCAN_CELL_FACTOR: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -23,7 +25,7 @@ struct Entry {
 #[derive(Clone, Debug)]
 pub struct SpatialHash {
     cell_size: f32,
-    buckets: HashMap<(i32, i32), Vec<u32>>,
+    buckets: HashMap<(i32, i32), Vec<(u32, Vec2)>>,
     entries: HashMap<u32, Entry>,
 }
 
@@ -43,6 +45,25 @@ impl SpatialHash {
             Vec2::new(min.x.min(max.x), min.y.min(max.y)),
             Vec2::new(min.x.max(max.x), min.y.max(max.y)),
         )
+    }
+
+    /// 计算候选 cell 范围；覆盖 cell 数超过预算时返回 None，调用方走全条目扫描，
+    /// 避免大半径/大 AABB 遍历巨量空 cell。
+    fn cell_range_capped(&self, lo: Vec2, hi: Vec2) -> Option<((i32, i32), (i32, i32))> {
+        if !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        let cmin = self.cell_of(lo);
+        let cmax = self.cell_of(hi);
+        let sx = (cmax.0 as i64 - cmin.0 as i64 + 1).max(0) as f64;
+        let sz = (cmax.1 as i64 - cmin.1 as i64 + 1).max(0) as f64;
+        let est_cells = sx * sz;
+        let budget = self.entries.len().saturating_mul(SCAN_CELL_FACTOR).max(16) as f64;
+        if est_cells > budget {
+            None
+        } else {
+            Some((cmin, cmax))
+        }
     }
 }
 
@@ -65,9 +86,7 @@ impl SpatialHash {
     }
 
     pub fn clear(&mut self) {
-        for bucket in self.buckets.values_mut() {
-            bucket.clear();
-        }
+        self.buckets.clear();
         self.entries.clear();
     }
 
@@ -78,18 +97,31 @@ impl SpatialHash {
         let cell = self.cell_of(pos);
         if let Some(old) = self.entries.get_mut(&id) {
             if old.cell != cell {
-                if let Some(bucket) = self.buckets.get_mut(&old.cell)
-                    && let Some(idx) = bucket.iter().position(|&v| v == id)
-                {
-                    bucket.swap_remove(idx);
+                let old_cell = old.cell;
+                let remove_empty = if let Some(bucket) = self.buckets.get_mut(&old_cell) {
+                    if let Some(idx) = bucket.iter().position(|&(v, _)| v == id) {
+                        bucket.swap_remove(idx);
+                    }
+                    bucket.is_empty()
+                } else {
+                    false
+                };
+                if remove_empty {
+                    self.buckets.remove(&old_cell);
                 }
-                self.buckets.entry(cell).or_default().push(id);
+                self.buckets.entry(cell).or_default().push((id, pos));
                 old.cell = cell;
+            } else if let Some(bucket) = self.buckets.get_mut(&cell) {
+                if let Some(entry) = bucket.iter_mut().find(|(v, _)| *v == id) {
+                    entry.1 = pos;
+                } else {
+                    bucket.push((id, pos));
+                }
             }
             old.pos = pos;
         } else {
             self.entries.insert(id, Entry { pos, cell });
-            self.buckets.entry(cell).or_default().push(id);
+            self.buckets.entry(cell).or_default().push((id, pos));
         }
     }
 
@@ -102,61 +134,71 @@ impl SpatialHash {
 
     pub fn query_radius(&self, center: Vec2, radius: f32, out: &mut Vec<u32>) {
         out.clear();
-        if !center.is_finite() || radius.is_nan() || radius < 0.0 {
-            return;
-        }
-        if radius.is_infinite() {
-            for (&id, e) in &self.entries {
-                let d = e.pos - center;
-                if d.length_squared() <= radius * radius {
-                    out.push(id);
-                }
-            }
-            out.sort_unstable();
-            out.dedup();
+        if !center.is_finite() || radius.is_nan() || radius < 0.0 || self.entries.is_empty() {
             return;
         }
         let r2 = radius * radius;
         let lo = center - Vec2::splat(radius);
         let hi = center + Vec2::splat(radius);
-        self.collect_cells(lo, hi, out);
-        out.retain(|&id| {
-            self.entries
-                .get(&id)
-                .is_some_and(|e| (e.pos - center).length_squared() <= r2)
-        });
+        let range = if radius.is_infinite() {
+            None
+        } else {
+            self.cell_range_capped(lo, hi)
+        };
+        if let Some((cmin, cmax)) = range {
+            for cz in cmin.1 as i64..=cmax.1 as i64 {
+                for cx in cmin.0 as i64..=cmax.0 as i64 {
+                    if let Some(bucket) = self.buckets.get(&(cx as i32, cz as i32)) {
+                        for &(id, pos) in bucket {
+                            if (pos - center).length_squared() <= r2 {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for bucket in self.buckets.values() {
+                for &(id, pos) in bucket {
+                    if (pos - center).length_squared() <= r2 {
+                        out.push(id);
+                    }
+                }
+            }
+        }
         out.sort_unstable();
         out.dedup();
     }
 
     pub fn query_aabb(&self, min: Vec2, max: Vec2, out: &mut Vec<u32>) {
         out.clear();
-        if !min.is_finite() || !max.is_finite() {
+        if !min.is_finite() || !max.is_finite() || self.entries.is_empty() {
             return;
         }
         let (lo, hi) = Self::normalize_bounds(min, max);
-        self.collect_cells(lo, hi, out);
-        out.retain(|&id| {
-            self.entries.get(&id).is_some_and(|e| {
-                e.pos.x >= lo.x && e.pos.x <= hi.x && e.pos.y >= lo.y && e.pos.y <= hi.y
-            })
-        });
-        out.sort_unstable();
-        out.dedup();
-    }
-
-    fn collect_cells(&self, lo: Vec2, hi: Vec2, out: &mut Vec<u32>) {
-        let cmin = self.cell_of(lo);
-        let cmax = self.cell_of(hi);
-        for cz in cmin.1..=cmax.1 {
-            for cx in cmin.0..=cmax.0 {
-                if let Some(bucket) = self.buckets.get(&(cx, cz)) {
-                    for &id in bucket {
+        if let Some((cmin, cmax)) = self.cell_range_capped(lo, hi) {
+            for cz in cmin.1 as i64..=cmax.1 as i64 {
+                for cx in cmin.0 as i64..=cmax.0 as i64 {
+                    if let Some(bucket) = self.buckets.get(&(cx as i32, cz as i32)) {
+                        for &(id, pos) in bucket {
+                            if pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for bucket in self.buckets.values() {
+                for &(id, pos) in bucket {
+                    if pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y {
                         out.push(id);
                     }
                 }
             }
         }
+        out.sort_unstable();
+        out.dedup();
     }
 
     pub fn len(&self) -> usize {
@@ -183,5 +225,33 @@ impl SpatialHash {
             entries,
             max_bucket,
         }
+    }
+}
+
+#[cfg(test)]
+mod internal_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_map_does_not_accumulate_empty_cells() {
+        let mut s = SpatialHash::new(1.0);
+        for round in 0..1000u32 {
+            let id = round % 10;
+            s.insert(
+                id,
+                Vec2::new((round % 37) as f32 * 3.0, (round % 23) as f32 * 5.0),
+            );
+            assert_eq!(s.buckets.len(), s.stats().occupied_cells);
+            assert!(s.buckets.len() <= s.len());
+            assert!(s.buckets.values().all(|b| !b.is_empty()));
+        }
+        let st = s.stats();
+        assert_eq!(st.entries, 10);
+        assert_eq!(st.occupied_cells, s.buckets.len());
+        assert!(st.entries <= 10);
+        s.clear();
+        assert_eq!(s.buckets.len(), 0);
+        assert_eq!(s.entries.len(), 0);
+        assert_eq!(s.stats(), SpatialStats::default());
     }
 }

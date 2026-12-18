@@ -408,6 +408,100 @@ fn octree_raycast_tie_breaks_by_insertion_order() {
 }
 
 #[test]
+fn spatial_huge_queries_match_full_scan_and_return_fast() {
+    let mut rng = TestRng::new(4242);
+    let mut s = SpatialHash::new(2.0);
+    let mut points: Vec<(u32, Vec2)> = Vec::new();
+    for i in 0..200u32 {
+        let p = Vec2::new(rng.range(-1000.0, 1000.0), rng.range(-1000.0, 1000.0));
+        s.insert(i, p);
+        points.push((i, p));
+    }
+    // Huge radii / AABBs must match a brute-force scan and not iterate a huge
+    // grid of empty cells.
+    let mut out = Vec::new();
+    for &(center, radius) in &[
+        (Vec2::new(0.0, 0.0), 1e6f32),
+        (Vec2::new(-500.0, 300.0), 2500.0),
+        (Vec2::new(0.0, 0.0), f32::INFINITY),
+    ] {
+        let t0 = std::time::Instant::now();
+        s.query_radius(center, radius, &mut out);
+        assert!(t0.elapsed().as_millis() < 500, "huge query too slow");
+        let mut expect: Vec<u32> = points
+            .iter()
+            .filter(|(_, p)| (*p - center).length_squared() <= radius * radius)
+            .map(|(id, _)| *id)
+            .collect();
+        expect.sort_unstable();
+        assert_eq!(out, expect);
+    }
+    for &(lo, hi) in &[
+        (Vec2::new(-1e6, -1e6), Vec2::new(1e6, 1e6)),
+        (Vec2::new(-2e5, -2e5), Vec2::new(2e5, 2e5)),
+        (Vec2::new(5000.0, 5000.0), Vec2::new(6000.0, 6000.0)),
+    ] {
+        let t0 = std::time::Instant::now();
+        s.query_aabb(lo, hi, &mut out);
+        assert!(t0.elapsed().as_millis() < 500, "huge query too slow");
+        let mut expect: Vec<u32> = points
+            .iter()
+            .filter(|(_, p)| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y)
+            .map(|(id, _)| *id)
+            .collect();
+        expect.sort_unstable();
+        assert_eq!(out, expect);
+    }
+    // Very small entry count with astronomically distant positions.
+    let mut tiny = SpatialHash::new(1.0);
+    tiny.insert(3, Vec2::new(1e7, 2e7));
+    tiny.insert(1, Vec2::new(-1e7, -2e7));
+    tiny.query_radius(Vec2::new(0.0, 0.0), 1e9, &mut out);
+    assert_eq!(out, vec![1, 3]);
+    tiny.query_aabb(Vec2::new(-1e8, -1e8), Vec2::new(1e8, 1e8), &mut out);
+    assert_eq!(out, vec![1, 3]);
+}
+
+#[test]
+fn spatial_many_moves_keep_invariants() {
+    let mut rng = TestRng::new(31337);
+    let mut s = SpatialHash::new(1.0);
+    let mut positions: Vec<(u32, Vec2)> = Vec::new();
+    for id in 0..200u32 {
+        let p = Vec2::new(rng.range(-20.0, 20.0), rng.range(-20.0, 20.0));
+        s.insert(id, p);
+        positions.push((id, p));
+    }
+    for _ in 0..5000 {
+        let idx = rng.next_u64() as usize % positions.len();
+        let p = Vec2::new(rng.range(-200.0, 200.0), rng.range(-200.0, 200.0));
+        positions[idx].1 = p;
+        s.insert(positions[idx].0, p);
+    }
+    let st = s.stats();
+    assert_eq!(s.len(), 200);
+    assert_eq!(st.entries, 200);
+    assert!(st.occupied_cells <= 200);
+    assert!(st.max_bucket <= 200);
+    // A full-map AABB must return all ids sorted.
+    let mut out = vec![999];
+    s.query_aabb(
+        Vec2::new(-1000.0, -1000.0),
+        Vec2::new(1000.0, 1000.0),
+        &mut out,
+    );
+    let mut expect: Vec<u32> = (0..200).collect();
+    expect.sort_unstable();
+    assert_eq!(out, expect);
+    // Replacing an id with a duplicate position must not duplicate results.
+    let p = positions[0].1;
+    s.insert(positions[1].0, p);
+    s.query_radius(p, 0.0, &mut out);
+    assert!(out.len() <= 2);
+    assert!(out.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
 fn octree_smoke_large() {
     let root = Aabb::new(Vec3::splat(-128.0), Vec3::splat(128.0));
     let mut tree = Octree::new(root, 8, 6);

@@ -568,6 +568,81 @@ fn planner_dynamic_updates_stay_consistent() {
 }
 
 #[test]
+fn planner_is_send_sync_and_concurrent_safe() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<NavPlanner>();
+    assert_send_sync::<NavGrid>();
+    assert_send_sync::<FlowField>();
+
+    let grid = flat_grid(40, 40, 1.0, Vec2::ZERO, 1.0);
+    let planner = NavPlanner::new(grid.clone());
+    let s = grid.cell_center(1, 1);
+    let g = grid.cell_center(38, 38);
+    let expected = planner.find_path(s, g);
+    assert!(expected.is_some());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let planner = &planner;
+            let expected = expected.clone();
+            handles.push(scope.spawn(move || {
+                for _ in 0..5 {
+                    assert_eq!(planner.find_path(s, g), expected);
+                }
+                let ff = planner.flow_field((38, 38));
+                assert!(ff.is_reachable());
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+}
+
+#[test]
+fn planner_large_map_above_fallback_limit_matches_grid_astar() {
+    let mut rng = TestRng::new(0x5EED);
+    let w = 260usize;
+    let d = 260usize;
+    assert!(w * d > 65_536);
+    let mut heights = Vec::with_capacity(w * d);
+    for _ in 0..w * d {
+        if rng.next_usize(100) < 18 {
+            heights.push(None);
+        } else {
+            heights.push(Some(rng.next_usize(2) as f32));
+        }
+    }
+    let grid = NavGrid::from_surface_heights(w, d, 1.0, Vec2::new(-50.0, -70.0), 1.0, heights);
+    let planner = NavPlanner::new(grid.clone());
+    // Long-distance queries across the map (definitely above the grid-A* fallback limit).
+    let walkable: Vec<(i32, i32)> = (0..d as i32)
+        .flat_map(|z| (0..w as i32).map(move |x| (x, z)))
+        .filter(|&(x, z)| grid.is_walkable(x, z))
+        .collect();
+    assert!(walkable.len() > 20_000);
+    let mut some_count = 0usize;
+    for attempt in 0..4 {
+        let a = walkable[(attempt * 7919) % walkable.len()];
+        let b = walkable[(walkable.len() - 1 - (attempt * 4999) % walkable.len()) % walkable.len()];
+        let s = grid.cell_center(a.0, a.1);
+        let g = grid.cell_center(b.0, b.1);
+        let expected = find_path(&grid, s, g);
+        let got = planner.find_path(s, g);
+        assert_eq!(
+            got.is_some(),
+            expected.is_some(),
+            "reachability mismatch on large map: {a:?} -> {b:?}"
+        );
+        if let Some(p) = got {
+            validate_path(&grid, &p, s, g);
+            some_count += 1;
+        }
+    }
+    assert!(some_count > 0, "large random map test should find paths");
+}
+
+#[test]
 fn planner_smoke_large_map() {
     let mut rng = TestRng::new(99);
     let w = 80;
