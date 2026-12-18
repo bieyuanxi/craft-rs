@@ -6,6 +6,7 @@ use bevy::text::FontSize;
 use craft_core::TeamId;
 
 use crate::game::{GameState, PLAYER_TEAM, ENEMY_TEAM};
+use crate::instanced::InstancedRenderData;
 
 #[derive(Component)]
 pub struct HudText;
@@ -38,6 +39,7 @@ pub fn setup_hud(mut commands: Commands) {
 
 pub fn update_hud(
     game: Res<GameState>,
+    render: Res<InstancedRenderData>,
     time: Res<Time>,
     mut fps: ResMut<UiFps>,
     mut hud_q: Query<&mut Text, With<HudText>>,
@@ -71,11 +73,12 @@ pub fn update_hud(
     };
     let pause_line = if game.paused { " [PAUSED]" } else { "" };
     let text = format!(
-        "CRAFT-RS  |  Voxel War Simulator  |  M1 Vertical Slice\n\
+        "CRAFT-RS  |  Voxel War Simulator  |  M2 Alpha  |  {scene}\n\
          {winner_line}\n\
-         Blue: {blue_alive:>4} / {blue_init:<4} (casualties {blue_dead})    Red: {red_alive:>4} / {red_init:<4} (casualties {red_dead})\n\
+         Blue: {blue_alive:>5} / {blue_init:<5} (casualties {blue_dead})    Red: {red_alive:>5} / {red_init:<5} (casualties {red_dead})\n\
          Tick: {tick}   Speed: {speed:.2}x{pause_line}   FPS: {fps:.0}   Sim step: {sim_ms:.2} ms\n\
          Units: {units}   Projectiles: {proj}   Selected: {sel}   Formation: {formation}   Stance: {stance}\n\
+         Render LOD: full {l0} / mid {l1} / far {l2}   Instances: {inst}   Pack: {pack_ms:.2} ms\n\
          Explosions: {expl}   Deaths: {deaths}\n\
          \n\
          LEFT click / drag : select blue units (Shift add / box add)\n\
@@ -83,6 +86,7 @@ pub fn update_hud(
          C / V             : charge / retreat to cursor      X: stop   H: hold\n\
          F / G             : cycle formation / stance\n\
          WASD pan   Q/E rotate   ,/. pitch   Wheel zoom   SPACE pause   [ ] speed",
+        scene = game.scene_name,
         blue_alive = blue.alive,
         blue_init = blue.initial,
         blue_dead = blue.casualties,
@@ -98,6 +102,11 @@ pub fn update_hud(
         sel = game.selection.len(),
         expl = game.explosion_count,
         deaths = game.death_count,
+        l0 = render.lod_counts[0],
+        l1 = render.lod_counts[1],
+        l2 = render.lod_counts[2],
+        inst = render.count,
+        pack_ms = render.pack_ms,
     );
     for mut t in &mut hud_q {
         t.0 = text.clone();

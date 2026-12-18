@@ -6,6 +6,8 @@ use std::time::Instant;
 use bevy::prelude::*;
 
 use craft_core::{TeamId, UnitId, Vec2};
+use craft_game::scene::MORALE_COLLAPSE_ALIVE_RATIO;
+use craft_game::{OrderConfig, SceneConfig, VictoryConfig, load_scene, validate_scene};
 use craft_nav::NavGrid;
 use craft_sim::{
     Formation, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld, Stance, UnitKind,
@@ -17,6 +19,22 @@ pub const MAP_SIZE: usize = 192;
 pub const WORLD_HEIGHT: usize = 48;
 pub const PLAYER_TEAM: TeamId = TeamId(0);
 pub const ENEMY_TEAM: TeamId = TeamId(1);
+
+/// 8 邻域偏移（与 craft-game 场景导航增量同步一致）。
+const NAV_NEIGHBORS: [(i32, i32); 8] = [
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+];
+
+/// 启动时加载的 RON 场景路径（None 使用内嵌演示会战）。
+#[derive(Resource, Default)]
+pub struct StartupScene(pub Option<std::path::PathBuf>);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MarkerKind {
@@ -72,6 +90,20 @@ pub struct GameState {
     pub generation: u32,
     /// 活跃爆炸特效（仅渲染使用，按真实时间衰减）。
     pub explosion_fx: Vec<ExplosionFx>,
+    /// 当前地图边长（格，支持不同尺寸场景）。
+    pub map_size: usize,
+    /// 当前地图最大高度（格）。
+    pub world_height: usize,
+    /// 场景显示名（HUD 展示）。
+    pub scene_name: String,
+    /// 当前对局阵营列表（胜负判定用）。
+    teams: Vec<TeamId>,
+    /// 胜负规则（歼灭或士气崩溃）。
+    victory: VictoryConfig,
+    /// 由 RON 场景构建时保留配置，用于按 R 重开同一场景。
+    scene_cfg: Option<SceneConfig>,
+    /// 事件缓冲复用，避免大规模伤亡每 tick 分配。
+    events_buf: Vec<SimEvent>,
 }
 
 impl GameState {
@@ -86,7 +118,7 @@ impl GameState {
         };
         let mut world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
         world.mark_all_dirty();
-        let nav = build_nav(&world);
+        let nav = build_nav_sized(&world, MAP_SIZE, MAP_SIZE, WORLD_HEIGHT);
         let mut sim = SimWorld::new(nav, SimConfig::default());
         spawn_armies(&mut sim);
         let mut units = Vec::new();
@@ -112,7 +144,106 @@ impl GameState {
             death_count: 0,
             generation: 0,
             explosion_fx: Vec::new(),
+            map_size: MAP_SIZE,
+            world_height: WORLD_HEIGHT,
+            scene_name: "Built-in Demo".into(),
+            teams: vec![PLAYER_TEAM, ENEMY_TEAM],
+            victory: VictoryConfig::Annihilation,
+            scene_cfg: None,
+            events_buf: Vec::new(),
         }
+    }
+
+    /// 由 RON 场景配置构建窗口对局（与无头 GameSession 共用同一套场景初始化语义）。
+    pub fn from_scene_path(path: &std::path::Path) -> Result<Self, String> {
+        let scene = load_scene(path).map_err(|e| e.to_string())?;
+        validate_scene(&scene).map_err(|e| e.to_string())?;
+        Self::from_scene(&scene)
+    }
+
+    pub fn from_scene(scene: &SceneConfig) -> Result<Self, String> {
+        validate_scene(scene).map_err(|e| e.to_string())?;
+        let map = &scene.map;
+        let cfg = WorldGenConfig {
+            seed: map.seed,
+            size_x: map.size_x,
+            size_z: map.size_z,
+            max_height: map.max_height,
+            base_height: map.base_height,
+            hill_amplitude: map.hill_amplitude,
+        };
+        let mut world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
+        world.mark_all_dirty();
+        let nav = build_nav_sized(&world, map.size_x, map.size_z, map.max_height);
+        let sim_cfg = SimConfig {
+            tick_hz: scene.tick_hz,
+            l0_quota: scene.lod.l0_quota,
+            l1_quota: scene.lod.l1_quota,
+            ..SimConfig::default()
+        };
+        let mut sim = SimWorld::with_seed(nav, sim_cfg, scene.seed);
+        for dep in &scene.deployments {
+            let team = TeamId(dep.team);
+            let kind = dep.kind.to_sim();
+            let formation = dep.formation.to_sim();
+            let order = dep.order.to_sim();
+            for iz in 0..dep.squads_z {
+                for ix in 0..dep.squads_x {
+                    let center = Vec2::new(
+                        dep.origin.0 + ix as f32 * dep.stride.0,
+                        dep.origin.1 + iz as f32 * dep.stride.1,
+                    );
+                    let squad =
+                        sim.spawn_squad(kind, team, center, dep.count as usize, formation);
+                    if dep.stance != craft_game::StanceConfig::default() {
+                        sim.issue_squad_order(
+                            squad,
+                            Order::SetStance(dep.stance.to_sim()),
+                        );
+                    }
+                    sim.issue_squad_order(squad, order.clone());
+                }
+            }
+        }
+        sim.assign_simulation_lod();
+        // 预热共享流场，避免首帧出现计算尖峰。
+        for dep in &scene.deployments {
+            if let Some(target) = order_target(&dep.order) {
+                sim.precompute_flow_at(target);
+            }
+        }
+        let mut units = Vec::new();
+        sim.units_snapshot(&mut units);
+        let prev_units = units.clone();
+        let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
+        Ok(Self {
+            world,
+            sim,
+            units,
+            prev_units,
+            projectiles: Vec::new(),
+            selection: BTreeSet::new(),
+            accumulator: 0.0,
+            paused: false,
+            speed: 1.0,
+            winner: None,
+            tick_count: 0,
+            last_sim_ms: 0.0,
+            current_formation: Formation::Line,
+            current_stance: Stance::Aggressive,
+            marker: None,
+            explosion_count: 0,
+            death_count: 0,
+            generation: 0,
+            explosion_fx: Vec::new(),
+            map_size: map.size_x.max(map.size_z),
+            world_height: map.max_height,
+            scene_name: hud_scene_label(&scene.name),
+            teams,
+            victory: scene.victory.clone(),
+            scene_cfg: Some(scene.clone()),
+            events_buf: Vec::new(),
+        })
     }
 
     /// 生成一次爆炸特效；超上限时丢弃最旧效果。
@@ -154,9 +285,9 @@ impl GameState {
     pub fn step_tick(&mut self) {
         self.sim.tick(&self.world);
         self.tick_count += 1;
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.events_buf);
         self.sim.drain_events(&mut events);
-        let mut terrain_changed = false;
+        let mut removed_columns: Vec<(i32, i32)> = Vec::new();
         for ev in &events {
             match ev {
                 SimEvent::Explosion { pos, radius } => {
@@ -164,9 +295,8 @@ impl GameState {
                     self.spawn_explosion_fx(*pos, *radius);
                     // 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板。
                     let carve_radius = (radius * 0.25).clamp(0.6, 1.2);
-                    let removed = self.world.explode(*pos, carve_radius);
-                    if !removed.is_empty() {
-                        terrain_changed = true;
+                    for p in self.world.explode(*pos, carve_radius) {
+                        removed_columns.push((p.x, p.z));
                     }
                 }
                 SimEvent::UnitDied { .. } => {
@@ -175,20 +305,13 @@ impl GameState {
                 SimEvent::Impact { .. } => {}
             }
         }
-        if terrain_changed {
-            let nav = build_nav(&self.world);
-            self.sim.set_nav_grid(nav);
+        self.events_buf = events;
+        if !removed_columns.is_empty() {
+            // 增量同步受影响列到导航，避免大场景每次爆炸重建整张 512² 导航网格。
+            self.apply_terrain_nav_updates(&mut removed_columns);
         }
         if self.winner.is_none() {
-            let blue_alive = self.sim.team_stats(PLAYER_TEAM).alive;
-            let red_alive = self.sim.team_stats(ENEMY_TEAM).alive;
-            if blue_alive == 0 && red_alive == 0 {
-                self.winner = Some(PLAYER_TEAM);
-            } else if red_alive == 0 {
-                self.winner = Some(PLAYER_TEAM);
-            } else if blue_alive == 0 {
-                self.winner = Some(ENEMY_TEAM);
-            }
+            self.update_victory();
         }
         // 交换缓冲复用内存：prev_units 保存上一 tick，units 写入当前 tick。
         std::mem::swap(&mut self.prev_units, &mut self.units);
@@ -197,19 +320,144 @@ impl GameState {
         let sim = &self.sim;
         self.selection.retain(|id| sim.unit_position(*id).is_some());
     }
+
+    /// 将爆炸破坏的列增量同步到导航网格（与 GameSession 语义一致）。
+    fn apply_terrain_nav_updates(&mut self, removed_columns: &mut Vec<(i32, i32)>) {
+        removed_columns.sort_unstable();
+        removed_columns.dedup();
+        let mut updates: Vec<(i32, i32, Option<f32>)> =
+            Vec::with_capacity(removed_columns.len());
+        let mut topology_changed = false;
+        {
+            let old_nav = self.sim.nav_grid();
+            let mut new_nav = old_nav.clone();
+            let max_y = self.world_height as i32;
+            for &(x, z) in removed_columns.iter() {
+                let Some((cx, cz)) =
+                    old_nav.world_to_cell(Vec2::new(x as f32 + 0.5, z as f32 + 0.5))
+                else {
+                    continue;
+                };
+                let new_h = self.world.surface_top(x, z, max_y);
+                if old_nav.height(cx, cz) != new_h {
+                    new_nav.set_surface(cx, cz, new_h);
+                    updates.push((cx, cz, new_h));
+                }
+            }
+            if !updates.is_empty() {
+                let mut region: Vec<(i32, i32)> = Vec::with_capacity(updates.len() * 9);
+                for &(cx, cz, _) in &updates {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            region.push((cx + dx, cz + dz));
+                        }
+                    }
+                }
+                region.sort_unstable();
+                region.dedup();
+                'outer: for &(ax, az) in &region {
+                    for &(dx, dz) in &NAV_NEIGHBORS {
+                        let bx = ax + dx;
+                        let bz = az + dz;
+                        if old_nav.can_step((ax, az), (bx, bz))
+                            != new_nav.can_step((ax, az), (bx, bz))
+                        {
+                            topology_changed = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        self.sim.patch_nav_cells(&updates, topology_changed);
+    }
+
+    /// 按当前胜负规则更新 winner（歼灭 / 士气崩溃）。
+    fn update_victory(&mut self) {
+        match self.victory {
+            VictoryConfig::Annihilation => {
+                let alive_teams: Vec<TeamId> = self
+                    .teams
+                    .iter()
+                    .copied()
+                    .filter(|t| self.sim.team_stats(*t).alive > 0)
+                    .collect();
+                if alive_teams.is_empty() {
+                    self.winner = self.teams.first().copied();
+                } else if alive_teams.len() == 1 {
+                    self.winner = Some(alive_teams[0]);
+                }
+            }
+            VictoryConfig::MoraleCollapse => {
+                let mut standing: Vec<TeamId> = Vec::new();
+                let mut surviving: Vec<TeamId> = Vec::new();
+                let mut best: Option<(TeamId, f32)> = None;
+                for &team in &self.teams {
+                    let stats = self.sim.team_stats(team);
+                    if stats.alive == 0 {
+                        continue;
+                    }
+                    surviving.push(team);
+                    let ratio = if stats.initial == 0 {
+                        0.0
+                    } else {
+                        stats.alive as f32 / stats.initial as f32
+                    };
+                    if ratio > MORALE_COLLAPSE_ALIVE_RATIO {
+                        standing.push(team);
+                    }
+                    if best.is_none_or(|(_, r)| ratio > r) {
+                        best = Some((team, ratio));
+                    }
+                }
+                if standing.len() == 1 {
+                    self.winner = Some(standing[0]);
+                } else if standing.is_empty() {
+                    self.winner = match surviving.as_slice() {
+                        [] => self.teams.first().copied(),
+                        [only] => Some(*only),
+                        _ => best.map(|(team, _)| team),
+                    };
+                }
+            }
+        }
+    }
 }
 
-fn build_nav(world: &VoxelWorld) -> NavGrid {
-    let heights = world.nav_heights(0, 0, MAP_SIZE, MAP_SIZE, 1, WORLD_HEIGHT as i32);
+/// HUD 默认字体不含中文字形：取场景名的 ASCII 前缀（如 "Alpha 100k 阵线对抗" → "Alpha 100k"），
+/// 纯中文名回退到 "Custom Scene"，避免界面出现缺字方块。
+fn hud_scene_label(name: &str) -> String {
+    let prefix: String = name.chars().take_while(|c| c.is_ascii()).collect();
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        "Custom Scene".into()
+    } else {
+        prefix.into()
+    }
+}
+
+fn order_target(order: &OrderConfig) -> Option<Vec2> {
+    match order {
+        OrderConfig::Move(x, z)
+        | OrderConfig::AttackMove(x, z)
+        | OrderConfig::Charge(x, z)
+        | OrderConfig::Retreat(x, z) => Some(Vec2::new(*x, *z)),
+        _ => None,
+    }
+}
+
+fn build_nav_sized(
+    world: &VoxelWorld,
+    size_x: usize,
+    size_z: usize,
+    max_height: usize,
+) -> NavGrid {
+    let heights = world.nav_heights(0, 0, size_x, size_z, 1, max_height as i32);
     // 与 craft-game 场景导航保持一致：允许跨越 ≤ 3 格高差，弹坑不割裂为孤立区域。
-    NavGrid::from_surface_heights(
-        MAP_SIZE,
-        MAP_SIZE,
-        1.0,
-        Vec2::ZERO,
-        3.0,
-        heights,
-    )
+    NavGrid::from_surface_heights(size_x, size_z, 1.0, Vec2::ZERO, 3.0, heights)
 }
 
 /// 在战场两侧生成蓝方（玩家）与红方（AI）军队，并下达分路进攻指令使演示对局自动进行。
@@ -343,8 +591,18 @@ fn spawn_armies(sim: &mut SimWorld) {
     }
 }
 
-pub fn setup_battle(mut commands: Commands) {
-    commands.insert_resource(GameState::build());
+pub fn setup_battle(mut commands: Commands, startup: Res<StartupScene>) {
+    let state = match &startup.0 {
+        Some(path) => match GameState::from_scene_path(path) {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!("错误: 加载场景 `{}` 失败: {e}", path.display());
+                std::process::exit(1);
+            }
+        },
+        None => GameState::build(),
+    };
+    commands.insert_resource(state);
 }
 
 pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
@@ -385,7 +643,13 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
 
 pub fn restart_battle(game: &mut GameState) {
     let generation = game.generation.wrapping_add(1);
-    let mut fresh = GameState::build();
+    let mut fresh = match &game.scene_cfg {
+        Some(scene) => match GameState::from_scene(scene) {
+            Ok(state) => state,
+            Err(_) => GameState::build(),
+        },
+        None => GameState::build(),
+    };
     fresh.generation = generation;
     *game = fresh;
 }
@@ -431,5 +695,40 @@ mod tests {
             red.alive
         );
         assert!(max_deaths > 50, "too few casualties: {max_deaths}");
+    }
+
+    #[test]
+    fn loads_scene_with_dynamic_map_size_and_restarts_same_scene() {
+        let ron = r#"SceneConfig(
+            name: "小场景测试",
+            seed: 11,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            lod: LodConfig(l0_quota: 100, l1_quota: 100),
+            victory: Annihilation,
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 4, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Archer, formation: Loose, count: 4, squads_x: 1, squads_z: 1, origin: (42.0, 42.0), stride: (6.0, 6.0), order: AttackMove(20.0, 20.0)),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        assert_eq!(game.map_size, 64);
+        assert_eq!(game.world_height, 24);
+        assert_eq!(game.scene_name, "Custom Scene");
+        assert_eq!(game.sim.unit_count(), 8);
+        game.step_tick();
+        assert_eq!(game.tick_count, 1);
+        assert_eq!(game.units.len(), 8);
+        restart_battle(&mut game);
+        assert_eq!(game.map_size, 64);
+        assert_eq!(game.tick_count, 0);
+        assert_eq!(game.sim.unit_count(), 8);
+        assert_eq!(game.generation, 1);
+        assert!(GameState::from_scene_path(std::path::Path::new("/nonexistent.ron")).is_err());
     }
 }

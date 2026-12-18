@@ -7,9 +7,7 @@ use craft_core::TerrainQuery;
 use craft_sim::{Formation, Order, Stance, UnitId};
 
 use crate::camera::{RtsCamera, RtsCameraTag};
-use crate::game::{
-    GameState, MAP_SIZE, MarkerKind, PLAYER_TEAM, restart_battle,
-};
+use crate::game::{GameState, MarkerKind, PLAYER_TEAM, restart_battle};
 
 #[derive(Resource, Default)]
 pub struct InputState {
@@ -83,7 +81,7 @@ pub fn handle_battle_input(
                 marker_pos,
             );
         } else if let Some(ground) = cursor_ground(&game, camera, cam_gt, c) {
-            let target = clamp_to_map(ground);
+            let target = clamp_to_map(ground, game.map_size);
             let (order, kind) = if shift {
                 (Order::Move { target }, MarkerKind::Move)
             } else {
@@ -122,7 +120,7 @@ pub fn handle_battle_input(
     if keys.just_pressed(KeyCode::KeyC) || keys.just_pressed(KeyCode::KeyV) {
         if let Some(c) = cursor {
             if let Some(ground) = cursor_ground(&game, camera, cam_gt, c) {
-                let target = clamp_to_map(ground);
+                let target = clamp_to_map(ground, game.map_size);
                 if keys.just_pressed(KeyCode::KeyC) {
                     game.issue_to_selected(
                         Order::Charge { target },
@@ -142,6 +140,7 @@ pub fn handle_battle_input(
     if keys.just_pressed(KeyCode::KeyR) && game.winner.is_some() {
         restart_battle(&mut game);
         *rts_camera = RtsCamera::default();
+        rts_camera.fit_to_map(game.map_size);
         input.drag_start = None;
     }
 }
@@ -164,8 +163,8 @@ fn next_stance(cur: Stance) -> Stance {
     }
 }
 
-fn clamp_to_map(p: Vec3) -> Vec2 {
-    let m = MAP_SIZE as f32 - 1.0;
+fn clamp_to_map(p: Vec3, map_size: usize) -> Vec2 {
+    let m = map_size as f32 - 1.0;
     Vec2::new(p.x.clamp(1.0, m), p.z.clamp(1.0, m))
 }
 

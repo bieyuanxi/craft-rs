@@ -12,11 +12,11 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
 use bevy::window::WindowResolution;
 
-use camera::{RtsCamera, camera_controls, setup_camera_and_light};
+use camera::{RtsCamera, camera_controls, fit_camera_to_scene, setup_camera_and_light};
 use cli::Command;
-use game::{advance_simulation, setup_battle};
+use game::{GameState, StartupScene, advance_simulation, setup_battle};
 use input::{InputState, handle_battle_input};
-use instanced::{InstancedRenderPlugin, pack_instances};
+use instanced::{InstancedRenderData, InstancedRenderPlugin, pack_instances};
 use render::{
     draw_markers, setup_visuals, sync_projectiles, sync_units, sync_voxel,
 };
@@ -24,7 +24,7 @@ use ui::{UiFps, setup_hud, update_hud};
 
 fn main() {
     match cli::parse_args(std::env::args().skip(1)) {
-        Ok(Command::Gui) => run_gui(),
+        Ok(Command::Gui { scene }) => run_gui(scene),
         Ok(Command::Help) => print!("{}", cli::USAGE),
         Ok(Command::Headless(args)) => {
             match cli::run_headless(&args) {
@@ -65,11 +65,11 @@ fn main() {
     }
 }
 
-fn run_gui() {
+fn run_gui(scene: Option<std::path::PathBuf>) {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Craft-rs | Voxel War Simulator (M1)".into(),
+                title: "Craft-rs | Voxel War Simulator (M2 Alpha)".into(),
                 resolution: WindowResolution::new(1440, 900),
                 ..default()
             }),
@@ -77,12 +77,20 @@ fn run_gui() {
         }))
         .add_plugins(InstancedRenderPlugin)
         .insert_resource(ClearColor(Color::srgb(0.56, 0.72, 0.88)))
+        .insert_resource(StartupScene(scene))
         .init_resource::<RtsCamera>()
         .init_resource::<InputState>()
         .init_resource::<UiFps>()
         .add_systems(
             Startup,
-            (setup_battle, setup_camera_and_light, setup_visuals, setup_hud),
+            (
+                setup_battle,
+                fit_camera_to_scene,
+                setup_camera_and_light,
+                setup_visuals,
+                setup_hud,
+            )
+                .chain(),
         )
         .add_systems(
             Update,
@@ -96,11 +104,43 @@ fn run_gui() {
                 sync_projectiles,
                 draw_markers,
                 update_hud,
+                perf_log,
                 dev_screenshot,
             )
                 .chain(),
         )
         .run();
+}
+
+/// 设置环境变量 `CRAFT_PERF_LOG=1` 时每 2 秒输出一行性能统计（用于 10 万单位 GUI 验收）。
+fn perf_log(
+    time: Res<Time>,
+    game: Res<GameState>,
+    render: Res<InstancedRenderData>,
+    mut elapsed: Local<f32>,
+    mut frames: Local<u32>,
+) {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("CRAFT_PERF_LOG").is_some()) {
+        return;
+    }
+    *elapsed += time.delta_secs();
+    *frames += 1;
+    if *elapsed >= 2.0 {
+        let fps = *frames as f32 / *elapsed;
+        eprintln!(
+            "[perf] fps={fps:.1} units={} inst={} lod={:?} sim_ms={:.2} pack_ms={:.2} tick={}",
+            game.units.len(),
+            render.count,
+            render.lod_counts,
+            game.last_sim_ms,
+            render.pack_ms,
+            game.tick_count
+        );
+        *elapsed = 0.0;
+        *frames = 0;
+    }
 }
 
 /// F12 手动截图；设置环境变量 `CRAFT_SCREENSHOT=<path>` 可在指定帧自动截图并退出（用于验收）。

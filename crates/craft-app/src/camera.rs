@@ -3,7 +3,7 @@
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 
-use crate::game::{GameState, MAP_SIZE, WORLD_HEIGHT};
+use crate::game::{GameState, MAP_SIZE};
 
 #[derive(Component)]
 pub struct RtsCameraTag;
@@ -30,7 +30,7 @@ impl Default for RtsCamera {
 
 impl RtsCamera {
     pub const MIN_DISTANCE: f32 = 8.0;
-    pub const MAX_DISTANCE: f32 = 185.0;
+    pub const MAX_DISTANCE: f32 = 420.0;
     pub const MIN_PITCH: f32 = 0.35;
     pub const MAX_PITCH: f32 = 1.45;
 
@@ -53,6 +53,17 @@ impl RtsCamera {
         let (s, c) = self.yaw.sin_cos();
         Vec3::new(c, 0.0, -s)
     }
+
+    /// 按地图尺寸设置初始焦点与视距（192 内陆演示保持原构图，大场景拉远看全阵线）。
+    pub fn fit_to_map(&mut self, map_size: usize) {
+        let map = map_size as f32;
+        self.focus = Vec3::new(map * 0.5, 12.0, map * 0.5);
+        self.distance = if map_size > MAP_SIZE + 32 {
+            (map * 0.62).min(Self::MAX_DISTANCE)
+        } else {
+            108.0
+        };
+    }
 }
 
 pub fn setup_camera_and_light(mut commands: Commands, camera: Res<RtsCamera>) {
@@ -73,6 +84,11 @@ pub fn setup_camera_and_light(mut commands: Commands, camera: Res<RtsCamera>) {
         },
         Transform::from_xyz(40.0, 90.0, 20.0).looking_at(Vec3::new(96.0, 0.0, 96.0), Vec3::Y),
     ));
+}
+
+/// 启动时按场景地图尺寸调整相机焦点与初始视距（大场景拉远看全阵线）。
+pub fn fit_camera_to_scene(game: Res<GameState>, mut cam: ResMut<RtsCamera>) {
+    cam.fit_to_map(game.map_size);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,13 +144,14 @@ pub fn camera_controls(
             .clamp(RtsCamera::MIN_DISTANCE, RtsCamera::MAX_DISTANCE);
     }
 
-    cam.focus.x = cam.focus.x.clamp(2.0, MAP_SIZE as f32 - 2.0);
-    cam.focus.z = cam.focus.z.clamp(2.0, MAP_SIZE as f32 - 2.0);
+    let map = game.map_size as f32;
+    cam.focus.x = cam.focus.x.clamp(2.0, map - 2.0);
+    cam.focus.z = cam.focus.z.clamp(2.0, map - 2.0);
     let gx = cam.focus.x.floor() as i32;
     let gz = cam.focus.z.floor() as i32;
     let ground = game
         .world
-        .surface_top(gx, gz, WORLD_HEIGHT as i32)
+        .surface_top(gx, gz, game.world_height as i32)
         .unwrap_or(10.0);
     cam.focus.y = ground + 1.5;
 
@@ -144,7 +161,7 @@ pub fn camera_controls(
         let ez = eye.z.floor() as i32;
         let eye_ground = game
             .world
-            .surface_top(ex, ez, WORLD_HEIGHT as i32)
+            .surface_top(ex, ez, game.world_height as i32)
             .unwrap_or(10.0);
         if eye.y < eye_ground + 1.4 {
             eye.y = eye_ground + 1.4;

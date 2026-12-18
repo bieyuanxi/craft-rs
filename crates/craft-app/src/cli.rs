@@ -10,7 +10,8 @@ use serde::Serialize;
 
 pub const USAGE: &str = "\
 Craft-rs 命令行用法：
-  craft-app                                    启动图形界面（窗口模式）
+  craft-app                                    启动图形界面（内嵌演示会战）
+  craft-app --scene <FILE>                     启动图形界面并加载 RON 场景
   craft-app --headless --scene <FILE> [选项]   无头运行场景并输出 JSON 报告
 
 无头模式选项：
@@ -29,7 +30,7 @@ Craft-rs 命令行用法：
 /// 解析后的命令行动作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    Gui,
+    Gui { scene: Option<PathBuf> },
     Headless(HeadlessArgs),
     Help,
 }
@@ -71,7 +72,7 @@ where
 {
     let args: Vec<String> = args.into_iter().collect();
     if args.is_empty() {
-        return Ok(Command::Gui);
+        return Ok(Command::Gui { scene: None });
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return Ok(Command::Help);
@@ -88,6 +89,7 @@ where
     let mut soak = false;
     let mut sample_interval: u64 = 100;
     let mut sample_interval_set = false;
+    let mut headless_opt_used = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -101,30 +103,44 @@ where
             "--headless" => headless = true,
             "--scene" => scene = Some(PathBuf::from(take_value("--scene")?)),
             "--ticks" => {
+                headless_opt_used = true;
                 let raw = take_value("--ticks")?;
                 ticks = raw
                     .parse::<u64>()
                     .map_err(|_| format!("--ticks 取值非法: `{raw}`（需要非负整数）"))?;
             }
             "--seed" => {
+                headless_opt_used = true;
                 let raw = take_value("--seed")?;
                 seed = Some(parse_u64(&raw).ok_or_else(|| {
                     format!("--seed 取值非法: `{raw}`（支持十进制或 0x 十六进制）")
                 })?);
             }
-            "--report" => report = Some(PathBuf::from(take_value("--report")?)),
-            "--replay" => replay = Some(PathBuf::from(take_value("--replay")?)),
+            "--report" => {
+                headless_opt_used = true;
+                report = Some(PathBuf::from(take_value("--report")?));
+            }
+            "--replay" => {
+                headless_opt_used = true;
+                replay = Some(PathBuf::from(take_value("--replay")?));
+            }
             "--record-replay" => {
-                record_replay = Some(PathBuf::from(take_value("--record-replay")?))
+                headless_opt_used = true;
+                record_replay = Some(PathBuf::from(take_value("--record-replay")?));
             }
             "--expect-hash" => {
+                headless_opt_used = true;
                 let raw = take_value("--expect-hash")?;
                 expect_hash = Some(parse_u64(&raw).ok_or_else(|| {
                     format!("--expect-hash 取值非法: `{raw}`（支持十进制或 0x 十六进制）")
                 })?);
             }
-            "--soak" => soak = true,
+            "--soak" => {
+                headless_opt_used = true;
+                soak = true;
+            }
             "--sample-interval" => {
+                headless_opt_used = true;
                 let raw = take_value("--sample-interval")?;
                 sample_interval = raw
                     .parse::<u64>()
@@ -140,7 +156,10 @@ where
     }
 
     if !headless {
-        return Err("检测到无头模式参数但缺少 --headless".into());
+        if headless_opt_used {
+            return Err("检测到无头模式参数但缺少 --headless".into());
+        }
+        return Ok(Command::Gui { scene });
     }
     let scene = scene.ok_or_else(|| "无头模式必须指定 --scene <FILE>".to_string())?;
     if ticks == 0 {
@@ -649,7 +668,13 @@ mod tests {
 
     #[test]
     fn parses_gui_by_default_and_help() {
-        assert_eq!(parse_args(s(&[])), Ok(Command::Gui));
+        assert_eq!(parse_args(s(&[])), Ok(Command::Gui { scene: None }));
+        assert_eq!(
+            parse_args(s(&["--scene", "scenes/alpha_100k.ron"])),
+            Ok(Command::Gui {
+                scene: Some(PathBuf::from("scenes/alpha_100k.ron")),
+            })
+        );
         assert_eq!(parse_args(s(&["--help"])), Ok(Command::Help));
         assert_eq!(parse_args(s(&["-h"])), Ok(Command::Help));
     }
@@ -725,7 +750,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_arguments() {
-        assert!(parse_args(s(&["--scene", "a.ron"])).is_err());
+        assert!(parse_args(s(&["--ticks", "10"])).is_err());
         assert!(parse_args(s(&["--headless"])).is_err());
         assert!(parse_args(s(&["--headless", "--scene", "a.ron", "--ticks", "0"])).is_err());
         assert!(

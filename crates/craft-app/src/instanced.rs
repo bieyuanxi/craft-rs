@@ -81,6 +81,10 @@ impl RenderBackend {
 pub struct InstancedRenderData {
     pub bytes: Vec<u8>,
     pub count: u32,
+    /// 本帧渲染 LOD 统计 `[近景完整模型, 中景简化模型, 远景代理盒]`。
+    pub lod_counts: [usize; 3],
+    /// 本帧实例打包耗时（毫秒）。
+    pub pack_ms: f32,
 }
 
 /// 主世界持有的实例化着色器资源。
@@ -296,6 +300,118 @@ const HIGH_ARC_ARCHER_PARTS: [ModelPart; 9] = [
         color: PartColor::Gold,
     },
 ];
+
+// ---- 渲染 LOD：中景 2 盒简化体、远景 1 盒代理 ----
+const SWORDSMAN_LOD1: [ModelPart; 2] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.62, 0.0),
+        size: Vec3::new(0.55, 1.05, 0.45),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.05, 0.0),
+        size: Vec3::new(0.30, 0.28, 0.30),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+];
+
+const ARCHER_LOD1: [ModelPart; 2] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.60, 0.0),
+        size: Vec3::new(0.45, 1.05, 0.40),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.02, 0.0),
+        size: Vec3::new(0.24, 0.24, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+];
+
+const HIGH_ARC_LOD1: [ModelPart; 2] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.62, 0.0),
+        size: Vec3::new(0.38, 1.10, 0.30),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.08, 0.0),
+        size: Vec3::new(0.42, 0.16, 0.42),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+];
+
+const CAVALRY_LOD1: [ModelPart; 2] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.65, 0.0),
+        size: Vec3::new(0.80, 0.90, 1.30),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.25, 0.0),
+        size: Vec3::new(0.44, 0.55, 0.44),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+];
+
+const CANNON_LOD1: [ModelPart; 2] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.40, 0.0),
+        size: Vec3::new(0.80, 0.60, 1.25),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.75, 0.10),
+        size: Vec3::new(0.35, 0.30, 0.90),
+        rot: ZERO_ROT,
+        color: PartColor::MetalDark,
+    },
+];
+
+fn unit_lod1_parts(kind: UnitKind) -> &'static [ModelPart] {
+    match kind {
+        UnitKind::Swordsman => &SWORDSMAN_LOD1,
+        UnitKind::Archer => &ARCHER_LOD1,
+        UnitKind::Cavalry => &CAVALRY_LOD1,
+        UnitKind::Cannon => &CANNON_LOD1,
+        UnitKind::HighArcArcher => &HIGH_ARC_LOD1,
+    }
+}
+
+/// 远景单盒代形的 (尺寸, 局部中心偏移)。
+fn unit_lod2_shape(kind: UnitKind) -> (Vec3, Vec3) {
+    match kind {
+        UnitKind::Swordsman => (
+            Vec3::new(0.60, 1.30, 0.50),
+            Vec3::new(0.0, 0.65, 0.0),
+        ),
+        UnitKind::Archer => (
+            Vec3::new(0.48, 1.20, 0.42),
+            Vec3::new(0.0, 0.60, 0.0),
+        ),
+        UnitKind::Cavalry => (
+            Vec3::new(0.85, 1.55, 1.40),
+            Vec3::new(0.0, 0.78, 0.0),
+        ),
+        UnitKind::Cannon => (
+            Vec3::new(0.85, 0.90, 1.35),
+            Vec3::new(0.0, 0.45, 0.0),
+        ),
+        UnitKind::HighArcArcher => (
+            Vec3::new(0.50, 1.25, 0.46),
+            Vec3::new(0.0, 0.63, 0.0),
+        ),
+    }
+}
 
 const CAVALRY_PARTS: [ModelPart; 14] = [
     ModelPart {
@@ -688,6 +804,7 @@ pub(crate) fn lerp_yaw(a: f32, b: f32, t: f32) -> f32 {
 /// - 单位：在上一 tick 与当前 tick 快照间按 `alpha` 线性插值位置/朝向（固定步长到渲染帧平滑）；
 /// - 投射物：按当前速度向 `proj_advance` 秒外推，消除高速弹道固定步进阶跃；
 /// - 爆炸特效：沿用真实时间年龄动画。
+#[cfg(test)]
 pub fn pack_scene_into(
     units: &[UnitSnapshot],
     prev_units: &[UnitSnapshot],
@@ -698,16 +815,62 @@ pub fn pack_scene_into(
     elapsed: f32,
     bytes: &mut Vec<u8>,
 ) -> u32 {
+    let mut counts = [0usize; 3];
+    pack_scene_into_lod(
+        units,
+        prev_units,
+        alpha,
+        projectiles,
+        proj_advance,
+        explosions,
+        elapsed,
+        None,
+        0.0,
+        &mut counts,
+        bytes,
+    )
+}
+
+/// 带相机距离 LOD 的实例打包：
+/// - 近景：完整多部件模型；
+/// - 中景：2 盒简化模型；
+/// - 远景：每单位 1 个代理盒（10 万单位仅约 10 万实例 / 6.4 MB 每帧）。
+#[allow(clippy::too_many_arguments)]
+pub fn pack_scene_into_lod(
+    units: &[UnitSnapshot],
+    prev_units: &[UnitSnapshot],
+    alpha: f32,
+    projectiles: &[ProjectileSnapshot],
+    proj_advance: f32,
+    explosions: &[ExplosionFx],
+    elapsed: f32,
+    eye: Option<Vec3>,
+    cam_distance: f32,
+    lod_counts: &mut [usize; 3],
+    bytes: &mut Vec<u8>,
+) -> u32 {
     let alpha = alpha.clamp(0.0, 1.0);
+    lod_counts[0] = 0;
+    lod_counts[1] = 0;
+    lod_counts[2] = 0;
     bytes.clear();
-    let total_instances = units
-        .iter()
-        .filter(|s| s.state != UnitState::Dead)
-        .map(|s| unit_parts(s.kind).len())
-        .sum::<usize>()
+    let reserve_units = if eye.is_some() {
+        units.len().saturating_mul(2)
+    } else {
+        units
+            .iter()
+            .filter(|s| s.state != UnitState::Dead)
+            .map(|s| unit_parts(s.kind).len())
+            .sum::<usize>()
+    };
+    let total_instances = reserve_units
         + projectiles.len()
         + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
     bytes.reserve(total_instances * INSTANCE_STRIDE);
+    let full_r = (cam_distance * 1.5).min(150.0);
+    let mid_r = (cam_distance * 2.2).min(260.0);
+    let full_r2 = full_r * full_r;
+    let mid_r2 = mid_r * mid_r;
     let mut count = 0u32;
     let mut prev_ptr = 0usize;
     for s in units {
@@ -733,12 +896,46 @@ pub fn pack_scene_into(
         let base = pos + Vec3::new(0.0, bob, 0.0);
         let yaw_q = Quat::from_rotation_y(yaw);
         let team = s.team.0 as usize;
-        for part in unit_parts(s.kind) {
-            let p = base + yaw_q * part.offset;
-            let rot = yaw_q * part_rotation(part.rot);
-            let c = part_color_linear(team, part.color);
-            push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
-            count += 1;
+        let lod = match eye {
+            None => 0usize,
+            Some(eye) => {
+                let d2 = pos.distance_squared(eye);
+                if d2 <= full_r2 {
+                    0
+                } else if d2 <= mid_r2 {
+                    1
+                } else {
+                    2
+                }
+            }
+        };
+        lod_counts[lod] += 1;
+        match lod {
+            0 => {
+                for part in unit_parts(s.kind) {
+                    let p = base + yaw_q * part.offset;
+                    let rot = yaw_q * part_rotation(part.rot);
+                    let c = part_color_linear(team, part.color);
+                    push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
+                    count += 1;
+                }
+            }
+            1 => {
+                for part in unit_lod1_parts(s.kind) {
+                    let p = base + yaw_q * part.offset;
+                    let rot = yaw_q * part_rotation(part.rot);
+                    let c = part_color_linear(team, part.color);
+                    push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
+                    count += 1;
+                }
+            }
+            _ => {
+                let (shape, offset) = unit_lod2_shape(s.kind);
+                let c = part_color_linear(team, PartColor::Team);
+                let p = base + yaw_q * offset;
+                push_instance(bytes, p, yaw_q, [c[0], c[1], c[2], 0.0], shape);
+                count += 1;
+            }
         }
     }
     for p in projectiles {
@@ -790,10 +987,11 @@ fn projectile_shape(idx: usize) -> Vec3 {
     }
 }
 
-/// 主世界系统：按当前模拟快照打包实例（默认每帧执行）。
+/// 主世界系统：按当前模拟快照与相机距离 LOD 打包实例（默认每帧执行）。
 pub fn pack_instances(
     backend: Res<RenderBackend>,
     game: Res<GameState>,
+    camera: Res<crate::camera::RtsCamera>,
     time: Res<Time>,
     mut data: ResMut<InstancedRenderData>,
 ) {
@@ -801,12 +999,14 @@ pub fn pack_instances(
         data.count = 0;
         return;
     }
+    let start = std::time::Instant::now();
     let elapsed = time.elapsed_secs();
     let tick_dt = 1.0 / game.sim.config().tick_hz.max(1) as f32;
     let alpha = (game.accumulator / tick_dt).clamp(0.0, 1.0);
     // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在固定步长下跳动。
     let proj_advance = game.accumulator.clamp(0.0, tick_dt);
-    data.count = pack_scene_into(
+    let mut counts = [0usize; 3];
+    let count = pack_scene_into_lod(
         &game.units,
         &game.prev_units,
         alpha,
@@ -814,8 +1014,14 @@ pub fn pack_instances(
         proj_advance,
         &game.explosion_fx,
         elapsed,
+        Some(camera.eye()),
+        camera.distance,
+        &mut counts,
         &mut data.bytes,
     );
+    data.count = count;
+    data.lod_counts = counts;
+    data.pack_ms = start.elapsed().as_secs_f32() * 1000.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,6 +1626,70 @@ mod tests {
         let count = pack_scene_into(&[], &[], 0.0, &proj, 0.025, &[], 0.0, &mut bytes);
         assert_eq!(count, 1);
         assert!((f32_at(&bytes, 0, 0) - 2.125).abs() < 1e-5, "x 应外推 5*0.025");
+    }
+
+    #[test]
+    fn render_lod_switches_detail_by_camera_distance() {
+        let unit = [UnitSnapshot {
+            id: UnitId(0),
+            team: TeamId(0),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::new(0.0, 10.0, 0.0),
+            yaw: 0.0,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: UnitState::Idle,
+        }];
+        let mut bytes = Vec::new();
+        let mut counts = [0usize; 3];
+        // 近景：完整多部件模型。
+        let n = pack_scene_into_lod(
+            &unit,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            Some(Vec3::new(0.0, 10.0, 20.0)),
+            100.0,
+            &mut counts,
+            &mut bytes,
+        );
+        assert_eq!(n as usize, unit_parts(UnitKind::Swordsman).len());
+        assert_eq!(counts, [1, 0, 0]);
+        // 中景：2 盒简化模型。
+        let n = pack_scene_into_lod(
+            &unit,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            Some(Vec3::new(0.0, 10.0, 180.0)),
+            100.0,
+            &mut counts,
+            &mut bytes,
+        );
+        assert_eq!(n, 2);
+        assert_eq!(counts, [0, 1, 0]);
+        // 远景：单盒代理，10 万单位仅 10 万实例。
+        let n = pack_scene_into_lod(
+            &unit,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            Some(Vec3::new(0.0, 10.0, 300.0)),
+            100.0,
+            &mut counts,
+            &mut bytes,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(counts, [0, 0, 1]);
     }
 
     #[test]

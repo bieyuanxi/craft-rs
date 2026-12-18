@@ -12,7 +12,7 @@ use craft_core::IVec3;
 use craft_sim::{ProjectileKind, UnitKind, UnitState};
 use craft_voxel::{MeshData, mesh_chunk};
 
-use crate::game::{GameState, WORLD_HEIGHT};
+use crate::game::GameState;
 
 #[derive(Resource)]
 pub struct VisualAssets {
@@ -402,7 +402,7 @@ pub fn draw_markers(
         let gz = marker.pos.y.floor() as i32;
         let ground = game
             .world
-            .surface_top(gx, gz, WORLD_HEIGHT as i32)
+            .surface_top(gx, gz, game.world_height as i32)
             .unwrap_or(10.0);
         let radius = 1.2 + (1.0 - alpha) * 2.5;
         let iso = Isometry3d::new(
