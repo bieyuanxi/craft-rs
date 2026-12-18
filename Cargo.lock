@@ -2366,6 +2366,7 @@ dependencies = [
  "craft-nav",
  "craft-sim",
  "craft-voxel",
+ "libc",
  "serde",
  "serde_json",
 ]

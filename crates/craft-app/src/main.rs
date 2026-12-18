@@ -4,6 +4,7 @@ mod camera;
 mod cli;
 mod game;
 mod input;
+mod instanced;
 mod render;
 mod ui;
 
@@ -15,6 +16,7 @@ use camera::{RtsCamera, camera_controls, setup_camera_and_light};
 use cli::Command;
 use game::{advance_simulation, setup_battle};
 use input::{InputState, handle_battle_input};
+use instanced::{InstancedRenderPlugin, pack_instances};
 use render::{
     draw_markers, setup_visuals, sync_projectiles, sync_units, sync_voxel,
 };
@@ -26,21 +28,30 @@ fn main() {
         Ok(Command::Help) => print!("{}", cli::USAGE),
         Ok(Command::Headless(args)) => {
             match cli::run_headless(&args) {
-                Ok(report) => match serde_json::to_string_pretty(&report) {
-                    Ok(json) => {
-                        if let Some(path) = &args.report {
-                            if let Err(e) = std::fs::write(path, format!("{json}\n")) {
-                                eprintln!("错误: 无法写入报告 `{}`: {e}", path.display());
-                                std::process::exit(1);
+                Ok(report) => {
+                    let soak_failed = report.soak.as_ref().is_some_and(|s| !s.passed);
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(json) => {
+                            if let Some(path) = &args.report {
+                                if let Err(e) = std::fs::write(path, format!("{json}\n")) {
+                                    eprintln!("错误: 无法写入报告 `{}`: {e}", path.display());
+                                    std::process::exit(1);
+                                }
                             }
+                            println!("{json}");
                         }
-                        println!("{json}");
+                        Err(e) => {
+                            eprintln!("错误: 报告序列化失败: {e}");
+                            std::process::exit(1);
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("错误: 报告序列化失败: {e}");
+                    if soak_failed {
+                        eprintln!(
+                            "错误: 浸泡测试未通过（详见 JSON 报告 invariant_errors/entity_leak/memory_*）"
+                        );
                         std::process::exit(1);
                     }
-                },
+                }
                 Err(e) => {
                     eprintln!("错误: {e}");
                     std::process::exit(1);
@@ -64,6 +75,7 @@ fn run_gui() {
             }),
             ..default()
         }))
+        .add_plugins(InstancedRenderPlugin)
         .insert_resource(ClearColor(Color::srgb(0.56, 0.72, 0.88)))
         .init_resource::<RtsCamera>()
         .init_resource::<InputState>()
@@ -78,6 +90,7 @@ fn run_gui() {
                 camera_controls,
                 handle_battle_input,
                 advance_simulation,
+                pack_instances,
                 sync_voxel,
                 sync_units,
                 sync_projectiles,

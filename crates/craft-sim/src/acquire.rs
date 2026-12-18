@@ -74,6 +74,11 @@ impl AcquireGrid {
         }
     }
 
+    /// 网格中已索引的单位条目数（一致性校验用）。
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
     fn cell_of(&self, p: Vec2) -> (usize, usize) {
         let inv = 1.0 / self.cell_size;
         let cx = ((p.x - self.origin.x) * inv).floor();

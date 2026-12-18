@@ -277,6 +277,15 @@ pub struct TeamStats {
     pub casualties: usize,
 }
 
+/// 模拟内部实体容器规模快照（浸泡测试泄漏检测）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SimSlotCounts {
+    pub unit_slots: usize,
+    pub squad_slots: usize,
+    pub projectile_slots: usize,
+    pub flow_cache_entries: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct SimConfig {
     pub tick_hz: u32,
@@ -1298,6 +1307,166 @@ impl SimWorld {
     /// 当前活跃投射物数量。
     pub fn projectile_count(&self) -> usize {
         self.projectiles.iter().filter(|p| p.alive).count()
+    }
+
+    /// 实体槽位/容器规模快照（浸泡泄漏检测用）。
+    pub fn slot_counts(&self) -> SimSlotCounts {
+        SimSlotCounts {
+            unit_slots: self.units.len(),
+            squad_slots: self.squads.len(),
+            projectile_slots: self.projectiles.len(),
+            flow_cache_entries: self.flow_cache.len(),
+        }
+    }
+
+    /// 重建并核对空间索引（空间哈希与索敌网格）与当前单位状态一致。
+    /// 返回不一致项；空表示通过。该检查会刷新索引到当前存活单位。
+    pub fn verify_spatial_indices(&mut self) -> Vec<String> {
+        self.rebuild_spatial();
+        self.rebuild_acquire_grid();
+        let mut errors = Vec::new();
+        let alive = self.alive_unit_count;
+        if self.spatial.len() != alive {
+            errors.push(format!(
+                "空间哈希条目 {} 与存活单位 {} 不一致",
+                self.spatial.len(),
+                alive
+            ));
+        }
+        if self.acquire_grid.total() != alive {
+            errors.push(format!(
+                "索敌网格条目 {} 与存活单位 {} 不一致",
+                self.acquire_grid.total(),
+                alive
+            ));
+        }
+        let mut out = std::mem::take(&mut self.scratch_ids);
+        let radius = self.spatial.cell_size().max(0.5);
+        let mut checked = 0usize;
+        for (idx, u) in self.units.iter().enumerate() {
+            if !u.alive || idx % 97 != 0 {
+                continue;
+            }
+            if checked >= 32 {
+                break;
+            }
+            checked += 1;
+            out.clear();
+            self.spatial
+                .query_radius(Vec2::new(u.pos.x, u.pos.z), radius, &mut out);
+            if !out.contains(&(idx as u32)) {
+                errors.push(format!("空间哈希未命中存活单位 {idx}"));
+            }
+        }
+        self.scratch_ids = out;
+        errors
+    }
+
+    /// 索引与统计一致性自检（FR-TOOL-03 浸泡测试）：返回发现的问题列表，空表示通过。
+    pub fn check_invariants(&self) -> Vec<String> {
+        const MAX_ERRORS: usize = 64;
+        let mut errors = Vec::new();
+        let mut alive_units = 0usize;
+        let mut team_alive: BTreeMap<TeamId, usize> = BTreeMap::new();
+        for (idx, u) in self.units.iter().enumerate() {
+            if !u.alive {
+                continue;
+            }
+            alive_units += 1;
+            *team_alive.entry(u.team).or_insert(0) += 1;
+            if (!(u.pos.x.is_finite() && u.pos.y.is_finite() && u.pos.z.is_finite())
+                || !u.yaw.is_finite())
+                && errors.len() < MAX_ERRORS
+            {
+                errors.push(format!("单位 {idx} 状态非有限值: pos={:?} yaw={}", u.pos, u.yaw));
+            }
+        }
+        if alive_units != self.alive_unit_count {
+            if errors.len() < MAX_ERRORS {
+                errors.push(format!(
+                    "alive_unit_count 不一致: 字段 {} vs 实际 {}",
+                    self.alive_unit_count, alive_units
+                ));
+            }
+        }
+        for (&team, stats) in &self.teams {
+            let actual = team_alive.get(&team).copied().unwrap_or(0);
+            if stats.alive != actual && errors.len() < MAX_ERRORS {
+                errors.push(format!(
+                    "阵营 {:?} 存活统计不一致: 字段 {} vs 实际 {}",
+                    team, stats.alive, actual
+                ));
+            }
+            if stats.alive + stats.casualties != stats.initial && errors.len() < MAX_ERRORS {
+                errors.push(format!(
+                    "阵营 {:?} 初始/存活/伤亡不守恒: {} != {} + {}",
+                    team, stats.initial, stats.alive, stats.casualties
+                ));
+            }
+        }
+        for (team, &actual) in &team_alive {
+            if !self.teams.contains_key(team) && errors.len() < MAX_ERRORS {
+                errors.push(format!("未知阵营 {:?} 仍有 {actual} 个存活单位", team));
+            }
+        }
+        // 先按小队成员表建立归属映射，避免逐单位线性扫描成员表。
+        let mut member_owner: Vec<Option<u32>> = vec![None; self.units.len()];
+        let mut seen_members = vec![false; self.units.len()];
+        for (si, sq) in self.squads.iter().enumerate() {
+            for &mid in &sq.members {
+                let idx = mid.0 as usize;
+                if idx >= self.units.len() {
+                    if errors.len() < MAX_ERRORS {
+                        errors.push(format!("小队 {si} 引用越界单位 {mid:?}"));
+                    }
+                    continue;
+                }
+                if seen_members[idx] && errors.len() < MAX_ERRORS {
+                    errors.push(format!("单位 {idx} 被多个小队重复引用"));
+                }
+                seen_members[idx] = true;
+                member_owner[idx] = Some(si as u32);
+                let unit = &self.units[idx];
+                if unit.alive
+                    && unit.squad != Some(SquadId(si as u32))
+                    && errors.len() < MAX_ERRORS
+                {
+                    errors.push(format!("单位 {idx} 小队归属与小队 {si} 成员表不一致"));
+                }
+                if unit.alive && unit.team != sq.team && errors.len() < MAX_ERRORS {
+                    errors.push(format!("小队 {si} 成员 {idx} 阵营不一致"));
+                }
+            }
+        }
+        for (idx, u) in self.units.iter().enumerate() {
+            if u.alive && let Some(sid) = u.squad {
+                let matches = member_owner[idx] == Some(sid.0)
+                    && self
+                        .squads
+                        .get(sid.0 as usize)
+                        .is_some_and(|sq| sq.team == u.team);
+                if !matches && errors.len() < MAX_ERRORS {
+                    errors.push(format!("单位 {idx} 小队引用 {sid:?} 与成员表不一致"));
+                }
+            }
+        }
+        for (pi, p) in self.projectiles.iter().enumerate() {
+            if !p.alive {
+                continue;
+            }
+            if (!(p.pos.x.is_finite() && p.pos.y.is_finite() && p.pos.z.is_finite())
+                || !(p.velocity.x.is_finite()
+                    && p.velocity.y.is_finite()
+                    && p.velocity.z.is_finite()))
+                && errors.len() < MAX_ERRORS
+            {
+                errors.push(format!("投射物 {pi} 状态非有限值"));
+            }
+        }
+        if errors.len() >= MAX_ERRORS {
+            errors.push("…（更多不一致项已省略）".into());
+        }
+        errors
     }
 
     // -----------------------------------------------------------------------

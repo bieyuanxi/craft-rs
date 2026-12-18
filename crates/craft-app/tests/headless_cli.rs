@@ -121,6 +121,126 @@ fn headless_cli_emits_json_report_and_is_deterministic() {
 }
 
 #[test]
+fn headless_cli_replay_and_hash_verification() {
+    let dir = temp_dir("replay");
+    let scene_path = dir.join("tiny.ron");
+    std::fs::write(&scene_path, TINY_SCENE).unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_craft-app"))
+            .arg("--headless")
+            .arg("--scene")
+            .arg(&scene_path)
+            .args(extra)
+            .output()
+            .expect("run craft-app headless")
+    };
+
+    // 基准运行并记录状态哈希。
+    let base = run(&["--ticks", "20"]);
+    assert!(
+        base.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let base_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&base.stdout)).unwrap();
+    let base_hash = base_report["state_hash"].as_str().unwrap().to_string();
+
+    // 回放日志：tick 2 对蓝方下达 Hold，改变后续走向。
+    let replay_path = dir.join("orders.ron");
+    let scene_cfg = craft_game::load_scene(&scene_path).expect("load scene");
+    let mut log = craft_game::ReplayLog::new(&scene_cfg);
+    log.record(2, 0, craft_game::OrderConfig::Hold);
+    log.record(6, 1, craft_game::OrderConfig::Move(28.0, 34.0));
+    std::fs::write(&replay_path, log.to_ron().unwrap()).unwrap();
+    let recorded_path = dir.join("recorded.ron");
+    let rec = run(&[
+        "--ticks",
+        "20",
+        "--replay",
+        replay_path.to_str().unwrap(),
+        "--record-replay",
+        recorded_path.to_str().unwrap(),
+    ]);
+    assert!(rec.status.success(), "stderr={}", String::from_utf8_lossy(&rec.stderr));
+    let rec_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&rec.stdout)).unwrap();
+    assert_eq!(rec_report["replay_applied"], 2);
+    let rec_hash = rec_report["state_hash"].as_str().unwrap().to_string();
+    assert_ne!(rec_hash, base_hash, "replay orders should change the simulation");
+
+    // 固定种子回放两次哈希一致；用录制出的回放日志再次回放也一致。
+    let again = run(&["--ticks", "20", "--replay", replay_path.to_str().unwrap()]);
+    assert!(again.status.success());
+    let again_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&again.stdout)).unwrap();
+    assert_eq!(again_report["state_hash"].as_str().unwrap(), rec_hash);
+    let rec2 = run(&["--ticks", "20", "--replay", recorded_path.to_str().unwrap()]);
+    assert!(rec2.status.success(), "stderr={}", String::from_utf8_lossy(&rec2.stderr));
+    let rec2_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&rec2.stdout)).unwrap();
+    assert_eq!(rec2_report["state_hash"].as_str().unwrap(), rec_hash);
+
+    // --expect-hash 校验通过/失败。
+    let ok = run(&["--ticks", "20", "--replay", replay_path.to_str().unwrap(), "--expect-hash", &rec_hash]);
+    assert!(ok.status.success(), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    let bad = run(&["--ticks", "20", "--replay", replay_path.to_str().unwrap(), "--expect-hash", &base_hash]);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("状态哈希不匹配"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // 场景/种子不匹配的回放日志给出可读错误。
+    let bad_replay = dir.join("bad.ron");
+    let mut bad_log = craft_game::ReplayLog::new(&scene_cfg);
+    bad_log.scene_seed = 999;
+    std::fs::write(&bad_replay, bad_log.to_ron().unwrap()).unwrap();
+    let mismatch = run(&["--ticks", "5", "--replay", bad_replay.to_str().unwrap()]);
+    assert!(!mismatch.status.success());
+    let stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(stderr.contains("bad.ron"), "stderr={stderr}");
+    assert!(stderr.contains("种子"), "stderr={stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn headless_cli_soak_mode_samples_memory_and_invariants() {
+    let dir = temp_dir("soak");
+    let scene_path = dir.join("tiny.ron");
+    std::fs::write(&scene_path, TINY_SCENE).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_craft-app"))
+        .arg("--headless")
+        .arg("--scene")
+        .arg(&scene_path)
+        .args(["--ticks", "40", "--soak", "--sample-interval", "10"])
+        .output()
+        .expect("run craft-app soak");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(report["ticks_run"], 40);
+    let soak = &report["soak"];
+    assert!(soak.is_object(), "soak report missing");
+    assert_eq!(soak["sample_interval"], 10);
+    assert_eq!(soak["passed"], true, "soak={soak}");
+    assert_eq!(soak["entity_leak"], false);
+    let samples = soak["samples"].as_array().expect("samples array");
+    assert!(samples.len() >= 5, "expected start + 4 periodic samples, got {}", samples.len());
+    assert_eq!(samples[0]["tick"], 0);
+    assert_eq!(samples.last().unwrap()["tick"], 40);
+    for s in samples {
+        assert!(s["invariant_errors"].as_u64().unwrap() == 0, "sample={s}");
+        assert!(s["alive_units"].as_u64().unwrap() <= 6);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn headless_cli_reports_readable_config_error() {
     let dir = temp_dir("bad");
     let scene_path = dir.join("bad.ron");

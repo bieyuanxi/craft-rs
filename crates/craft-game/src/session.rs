@@ -27,6 +27,8 @@ pub struct GameSession {
     nav_updates: u32,
     nav_topology_changes: u32,
     events_buf: Vec<SimEvent>,
+    /// 浸泡测试模式：胜负判定后仍继续推进模拟（默认结束后停止）。
+    continue_after_winner: bool,
 }
 
 /// 8 邻域偏移，用于检测地形高度变化是否改变可通行关系。
@@ -110,6 +112,7 @@ impl GameSession {
             nav_updates: 0,
             nav_topology_changes: 0,
             events_buf: Vec::new(),
+            continue_after_winner: false,
         };
         session.update_victory();
         Ok(session)
@@ -167,9 +170,94 @@ impl GameSession {
         self.sim.team_stats(team)
     }
 
+    /// 设置胜负判定后是否继续推进（默认 false：结束后模拟停止，供浸泡/压力测试开关）。
+    pub fn set_continue_after_winner(&mut self, flag: bool) {
+        self.continue_after_winner = flag;
+    }
+
+    /// 对指定阵营的全部存活单位下达一条指令（回放/外部驱动与窗口模式共用）。
+    pub fn apply_order(&mut self, team: u8, order: &OrderConfig) -> Result<(), SceneError> {
+        let team_id = TeamId(team);
+        if !self.teams.contains(&team_id) {
+            return Err(SceneError::new(
+                "order.team",
+                format!("指令引用未声明阵营 id {team}"),
+            ));
+        }
+        let mut units = Vec::new();
+        self.sim.units_snapshot(&mut units);
+        let ids: Vec<_> = units
+            .iter()
+            .filter(|u| u.team == team_id)
+            .map(|u| u.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.sim.issue_order(&ids, order.to_sim());
+        Ok(())
+    }
+
+    /// 应用回放日志中落在当前 tick 的全部指令；返回本次应用的条数。
+    pub fn apply_replay_tick(&mut self, log: &crate::replay::ReplayLog) -> Result<usize, SceneError> {
+        let tick = self.tick_count;
+        let mut applied = 0usize;
+        for entry in &log.entries {
+            if entry.tick == tick {
+                self.apply_order(entry.team, &entry.order)?;
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// 会话级一致性自检：模拟索引/统计不变量 + 空间索引 + 快照计数一致性。
+    pub fn check_invariants(&mut self) -> Vec<String> {
+        let mut errors = self.sim.check_invariants();
+        errors.extend(self.sim.verify_spatial_indices());
+        let mut units = Vec::new();
+        self.sim.units_snapshot(&mut units);
+        if units.len() != self.sim.unit_count() {
+            errors.push(format!(
+                "单位快照数量 {} 与存活计数 {} 不一致",
+                units.len(),
+                self.sim.unit_count()
+            ));
+        }
+        let kinds: usize = self.sim.alive_kind_counts().iter().sum();
+        if kinds != units.len() {
+            errors.push(format!(
+                "兵种统计合计 {kinds} 与存活快照 {} 不一致",
+                units.len()
+            ));
+        }
+        // alive_state_counts 末槽为 Dead 且恒为 0，仅统计前 4 个存活状态。
+        let states: usize = self.sim.alive_state_counts()[..4].iter().sum();
+        if states != units.len() {
+            errors.push(format!(
+                "状态统计合计 {states} 与存活快照 {} 不一致",
+                units.len()
+            ));
+        }
+        let mut projectiles = Vec::new();
+        self.sim.projectiles_snapshot(&mut projectiles);
+        if projectiles.len() != self.sim.projectile_count() {
+            errors.push(format!(
+                "投射物快照 {} 与活跃计数 {} 不一致",
+                projectiles.len(),
+                self.sim.projectile_count()
+            ));
+        }
+        if errors.len() > 16 {
+            errors.truncate(16);
+            errors.push("…（更多不一致项已省略）".into());
+        }
+        errors
+    }
+
     /// 推进一个固定模拟步；处理爆炸对体素/导航的影响与胜负判定。结束后不再推进。
     pub fn step(&mut self) {
-        if self.winner.is_some() {
+        if self.winner.is_some() && !self.continue_after_winner {
             return;
         }
         self.sim.tick(&self.world);
@@ -202,7 +290,7 @@ impl GameSession {
     /// 连续推进至指定 tick 上限或对局结束；返回实际执行的步数。
     pub fn run_until(&mut self, max_ticks: u64) -> u64 {
         let mut ran = 0;
-        while ran < max_ticks && self.winner.is_none() {
+        while ran < max_ticks && (self.winner.is_none() || self.continue_after_winner) {
             self.step();
             ran += 1;
         }
@@ -564,6 +652,38 @@ SceneConfig(
             c.step();
         }
         assert_ne!(a.state_hash(), c.state_hash());
+    }
+
+    #[test]
+    fn replay_orders_apply_and_continue_after_winner_steps() {
+        let scene = small_scene();
+        let mut base = GameSession::from_scene(&scene).expect("build base");
+        let mut replay = GameSession::from_scene(&scene).expect("build replay");
+        let mut log = crate::replay::ReplayLog::new(&scene);
+        log.record(1, 0, OrderConfig::Hold);
+        log.validate(&scene).expect("valid replay log");
+        for _ in 0..20 {
+            base.step();
+            let applied = replay.apply_replay_tick(&log).expect("apply replay tick");
+            if replay.tick_count() == 1 {
+                assert_eq!(applied, 1);
+            }
+            replay.step();
+        }
+        assert_ne!(base.state_hash(), replay.state_hash());
+        assert!(replay.apply_order(9, &OrderConfig::Hold).is_err());
+
+        // 默认胜负后停止；浸泡模式显式开启后继续推进。
+        let mut session = GameSession::from_scene(&scene).expect("build session");
+        session.run_until(4000);
+        assert!(session.winner().is_some());
+        let ticks_at_win = session.tick_count();
+        session.step();
+        assert_eq!(session.tick_count(), ticks_at_win);
+        session.set_continue_after_winner(true);
+        session.step();
+        assert_eq!(session.tick_count(), ticks_at_win + 1);
+        assert!(session.check_invariants().is_empty());
     }
 
     #[test]

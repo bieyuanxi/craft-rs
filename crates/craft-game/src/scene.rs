@@ -513,7 +513,7 @@ fn validate_lod(lod: &LodConfig) -> Result<(), SceneError> {
     Ok(())
 }
 
-fn validate_order(
+pub(crate) fn validate_order(
     order: &OrderConfig,
     field: &str,
     map_x: f32,

@@ -1,0 +1,677 @@
+//! GPU 实例化渲染：单位/投射物紧凑实例打包 + 单批次 Storage Buffer 实例绘制。
+//!
+//! 架构：
+//! - 主世界：`pack_instances` 每帧把存活单位与活跃投射物打包为 64 字节实例
+//!   （位置/旋转四元数/线性配色/形状尺寸），复用同一 `Vec<u8>` 缓冲避免分配抖动；
+//! - 渲染世界：提取实例数据 → 持久化 storage buffer（容量不足才重建）→ 每视图
+//!   写入相机矩阵与光照参数 → 在 Core3d 主通道后以 `draw(0..36, 0..count)` 一次绘制。
+//! - 环境变量 `CRAFT_RENDER=cpu`（或 `CRAFT_CPU_RENDER=1`）可切换回逐实体 CPU 回退路径。
+
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::OnceLock;
+
+use bevy::camera::{MainPassResolutionOverride, Viewport};
+use bevy::core_pipeline::core_3d::{
+    CORE_3D_DEPTH_FORMAT, main_opaque_pass_3d, main_transparent_pass_3d,
+};
+use bevy::core_pipeline::{Core3d, Core3dSystems};
+use bevy::prelude::*;
+use bevy::render::camera::ExtractedCamera;
+use bevy::render::render_resource::{
+    BindGroup, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
+    binding_types::{storage_buffer_read_only_sized, uniform_buffer_sized},
+    Buffer, BufferDescriptor, BufferUsages, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+    CompareFunction, DepthBiasState, DepthStencilState, Face, FragmentState, MultisampleState,
+    PipelineCache, PrimitiveState, PrimitiveTopology, RenderPassDescriptor, RenderPipelineDescriptor,
+    ShaderStages, StencilFaceState, StencilState, StoreOp, TextureFormat, VertexState,
+};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::view::{
+    ExtractedView, Msaa, ViewDepthStencilTexture, ViewTarget,
+};
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
+use bevy::shader::Shader;
+
+use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitSnapshot, UnitState};
+
+use crate::game::GameState;
+use crate::render::{
+    kind_half_height, kind_index, projectile_index, team_linear_color, unit_shape,
+};
+
+/// 单实例字节数：4 × vec4<f32>（位置、四元数、颜色、尺寸）。
+pub const INSTANCE_STRIDE: usize = 64;
+/// 每实例顶点数（立方体 6 面 × 2 三角形）。
+pub const CUBE_VERTEX_COUNT: u32 = 36;
+/// 视图 uniform 字节数：mat4 + 3 × vec4。
+pub const VIEW_UNIFORM_SIZE: u64 = 112;
+
+/// 渲染后端选择（默认 GPU 实例化；CPU 回退用于小规模/兼容排查）。
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderBackend {
+    GpuInstanced,
+    CpuFallback,
+}
+
+impl Default for RenderBackend {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl RenderBackend {
+    pub fn from_env() -> Self {
+        static CACHE: OnceLock<RenderBackend> = OnceLock::new();
+        *CACHE.get_or_init(|| {
+            let mode = std::env::var("CRAFT_RENDER").unwrap_or_default();
+            let cpu_env = std::env::var("CRAFT_CPU_RENDER").unwrap_or_default();
+            if mode.eq_ignore_ascii_case("cpu")
+                || mode.eq_ignore_ascii_case("fallback")
+                || matches!(cpu_env.as_str(), "1" | "true" | "TRUE")
+            {
+                RenderBackend::CpuFallback
+            } else {
+                RenderBackend::GpuInstanced
+            }
+        })
+    }
+}
+
+/// 主世界实例缓冲（每帧由 `pack_instances` 原地复用填充）。
+#[derive(Resource, Default)]
+pub struct InstancedRenderData {
+    pub bytes: Vec<u8>,
+    pub count: u32,
+}
+
+/// 主世界持有的实例化着色器资源。
+#[derive(Resource)]
+pub struct InstancedAssets {
+    pub shader: Handle<Shader>,
+}
+
+impl FromWorld for InstancedAssets {
+    fn from_world(world: &mut World) -> Self {
+        let asset_server = world.resource::<AssetServer>();
+        let shader = asset_server.add(Shader::from_wgsl(
+            include_str!("instanced_units.wgsl"),
+            "instanced_units.wgsl",
+        ));
+        Self { shader }
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        srgb_to_linear(rgb[0]),
+        srgb_to_linear(rgb[1]),
+        srgb_to_linear(rgb[2]),
+    ]
+}
+
+fn projectile_color(kind: ProjectileKind) -> [f32; 4] {
+    let srgb = match kind {
+        ProjectileKind::Arrow => [0.98, 0.82, 0.32],
+        ProjectileKind::Bullet => [1.0, 0.95, 0.7],
+        ProjectileKind::Cannonball => [0.12, 0.12, 0.14],
+        ProjectileKind::Shell => [1.0, 0.42, 0.1],
+    };
+    let c = linear_rgb(srgb);
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn push_instance(
+    bytes: &mut Vec<u8>,
+    pos: Vec3,
+    rot: Quat,
+    color: [f32; 4],
+    shape: Vec3,
+) {
+    let values = [
+        pos.x,
+        pos.y,
+        pos.z,
+        0.0,
+        rot.x,
+        rot.y,
+        rot.z,
+        rot.w,
+        color[0],
+        color[1],
+        color[2],
+        color[3],
+        shape.x,
+        shape.y,
+        shape.z,
+        0.0,
+    ];
+    for v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// 纯函数实例打包：可脱离 Bevy 资源进行单元测试。
+pub fn pack_instances_into(
+    units: &[UnitSnapshot],
+    projectiles: &[ProjectileSnapshot],
+    elapsed: f32,
+    bytes: &mut Vec<u8>,
+) -> u32 {
+    bytes.clear();
+    bytes.reserve((units.len() + projectiles.len()) * INSTANCE_STRIDE);
+    let mut count = 0u32;
+    let team_colors = [
+        linear_rgb(team_linear_color(0)),
+        linear_rgb(team_linear_color(1)),
+    ];
+    for s in units {
+        if s.state == UnitState::Dead {
+            continue;
+        }
+        let half_h = kind_half_height(s.kind);
+        let bob = if s.state == UnitState::Moving {
+            (elapsed * 9.0 + s.id.0 as f32 * 0.37).sin() * 0.06
+        } else {
+            0.0
+        };
+        let pos = s.pos + Vec3::new(0.0, half_h + bob, 0.0);
+        let rot = Quat::from_rotation_y(s.yaw);
+        let color_idx = (s.team.0 as usize).min(team_colors.len() - 1);
+        let c = team_colors[color_idx];
+        let shape = unit_shape(kind_index(s.kind));
+        push_instance(bytes, pos, rot, [c[0], c[1], c[2], 0.0], shape);
+        count += 1;
+    }
+    for p in projectiles {
+        let dir = p.velocity.normalize_or_zero();
+        let rot = if dir.length_squared() > 0.0 {
+            Quat::from_rotation_arc(Vec3::Z, dir)
+        } else {
+            Quat::IDENTITY
+        };
+        let shape = projectile_shape(projectile_index(p.kind));
+        push_instance(bytes, p.pos, rot, projectile_color(p.kind), shape);
+        count += 1;
+    }
+    count
+}
+
+fn projectile_shape(idx: usize) -> Vec3 {
+    match idx {
+        0 => Vec3::new(0.08, 0.08, 0.9),
+        1 => Vec3::new(0.05, 0.05, 0.55),
+        2 => Vec3::new(0.30, 0.30, 0.30),
+        _ => Vec3::new(0.42, 0.42, 0.42),
+    }
+}
+
+/// 主世界系统：按当前模拟快照打包实例（默认每帧执行）。
+pub fn pack_instances(
+    backend: Res<RenderBackend>,
+    game: Res<GameState>,
+    time: Res<Time>,
+    mut data: ResMut<InstancedRenderData>,
+) {
+    if *backend != RenderBackend::GpuInstanced {
+        data.count = 0;
+        return;
+    }
+    let elapsed = time.elapsed_secs();
+    data.count = pack_instances_into(&game.units, &game.projectiles, elapsed, &mut data.bytes);
+}
+
+// ---------------------------------------------------------------------------
+// 渲染世界
+// ---------------------------------------------------------------------------
+
+#[derive(Resource, Default)]
+struct RenderInstances {
+    bytes: Vec<u8>,
+    count: u32,
+}
+
+#[derive(Resource, Default)]
+struct ExtractedInstancedShader {
+    shader: Option<Handle<Shader>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PipelineKey {
+    format: TextureFormat,
+    samples: u32,
+}
+
+#[derive(Resource, Default)]
+struct InstancedPipelines {
+    cache: HashMap<PipelineKey, CachedRenderPipelineId>,
+}
+
+struct PreparedView {
+    uniform_buffer: Buffer,
+    bind_group: BindGroup,
+    pipeline: CachedRenderPipelineId,
+    count: u32,
+    buffer_generation: u64,
+}
+
+#[derive(Resource, Default)]
+struct InstancedGpu {
+    buffer: Option<Buffer>,
+    capacity: u32,
+    buffer_generation: u64,
+    layout: Option<BindGroupLayout>,
+    views: HashMap<Entity, PreparedView>,
+}
+
+fn layout_descriptor() -> BindGroupLayoutDescriptor {
+    let entries = BindGroupLayoutEntries::<2>::sequential(
+        ShaderStages::VERTEX_FRAGMENT,
+        (
+            uniform_buffer_sized(false, NonZeroU64::new(VIEW_UNIFORM_SIZE)),
+            storage_buffer_read_only_sized(false, NonZeroU64::new(INSTANCE_STRIDE as u64)),
+        ),
+    );
+    BindGroupLayoutDescriptor::new("instanced_units_layout", &entries)
+}
+
+fn pipeline_descriptor(
+    shader: Handle<Shader>,
+    key: PipelineKey,
+) -> RenderPipelineDescriptor {
+    let layout = layout_descriptor();
+    RenderPipelineDescriptor {
+        label: Some("instanced_units_pipeline".into()),
+        layout: vec![layout],
+        immediate_size: 0,
+        vertex: VertexState {
+            shader: shader.clone(),
+            shader_defs: Vec::new(),
+            entry_point: Some("vs_main".into()),
+            buffers: Vec::new(),
+            constants: Vec::new(),
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: bevy::render::render_resource::FrontFace::Ccw,
+            cull_mode: Some(Face::Back),
+            unclipped_depth: false,
+            polygon_mode: bevy::render::render_resource::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(DepthStencilState {
+            format: CORE_3D_DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(CompareFunction::GreaterEqual),
+            stencil: StencilState {
+                front: StencilFaceState::IGNORE,
+                back: StencilFaceState::IGNORE,
+                read_mask: 0,
+                write_mask: 0,
+            },
+            bias: DepthBiasState {
+                constant: 0,
+                slope_scale: 0.0,
+                clamp: 0.0,
+            },
+        }),
+        multisample: MultisampleState {
+            count: key.samples,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(FragmentState {
+            shader,
+            shader_defs: Vec::new(),
+            entry_point: Some("fs_main".into()),
+            targets: vec![Some(ColorTargetState {
+                format: key.format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            constants: Vec::new(),
+        }),
+        zero_initialize_workgroup_memory: false,
+    }
+}
+
+fn extract_instanced(
+    mut render_data: ResMut<RenderInstances>,
+    mut shader_res: ResMut<ExtractedInstancedShader>,
+    data: Extract<Res<InstancedRenderData>>,
+    assets: Extract<Option<Res<InstancedAssets>>>,
+) {
+    // 复用渲染世界缓冲容量，避免每帧 clone 分配。
+    render_data.bytes.clear();
+    render_data.bytes.extend_from_slice(&data.bytes);
+    render_data.count = data.count;
+    shader_res.shader = assets.as_ref().map(|a| a.shader.clone());
+}
+
+fn view_uniform_bytes(clip_from_world: &Mat4) -> [u8; VIEW_UNIFORM_SIZE as usize] {
+    // 与主场景 DirectionalLight 方向一致（指向太阳）+ 近似环境/太阳光强度。
+    let sun_dir = Vec3::new(-56.0, 90.0, -76.0).normalize();
+    let mut values = [0.0f32; 28];
+    values[..16].copy_from_slice(&clip_from_world.to_cols_array());
+    values[16] = sun_dir.x;
+    values[17] = sun_dir.y;
+    values[18] = sun_dir.z;
+    values[19] = 0.85; // 环境强度（线性近似）
+    values[20] = 0.95;
+    values[21] = 0.88;
+    values[22] = 0.75; // 太阳光颜色/强度
+    values[23] = 1.0;
+    values[24] = 0.30;
+    values[25] = 0.34;
+    values[26] = 0.44; // 环境光颜色
+    values[27] = 1.0;
+    let mut bytes = [0u8; VIEW_UNIFORM_SIZE as usize];
+    for (i, v) in values.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_instanced(
+    mut gpu: ResMut<InstancedGpu>,
+    mut pipelines: ResMut<InstancedPipelines>,
+    data: Res<RenderInstances>,
+    shader_res: Res<ExtractedInstancedShader>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    pipeline_cache: Res<PipelineCache>,
+    views: Query<(Entity, &ExtractedView, &ExtractedCamera, Option<&Msaa>, &ViewTarget)>,
+) {
+    let Some(shader) = shader_res.shader.clone() else {
+        return;
+    };
+    let valid_count = data
+        .count
+        .min((data.bytes.len() / INSTANCE_STRIDE) as u32);
+    debug_assert_eq!(data.count, valid_count, "实例缓冲字节数与实例数不匹配");
+
+    if gpu.layout.is_none() {
+        gpu.layout = Some(pipeline_cache.get_bind_group_layout(&layout_descriptor()));
+    }
+    let layout = gpu.layout.as_ref().expect("layout initialized").clone();
+
+    // 实例 storage buffer：按 2 的幂扩容并复用，避免每帧重建。
+    let needed = valid_count.max(1);
+    if gpu.buffer.is_none() || gpu.capacity < needed {
+        let capacity = needed.next_power_of_two().max(256);
+        let size = capacity as u64 * INSTANCE_STRIDE as u64;
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("instanced_units_buffer"),
+            size,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.buffer = Some(buffer);
+        gpu.capacity = capacity;
+        gpu.buffer_generation = gpu.buffer_generation.wrapping_add(1);
+    }
+    let instance_buffer = gpu.buffer.as_ref().expect("buffer initialized").clone();
+    if valid_count > 0 {
+        let used = valid_count as usize * INSTANCE_STRIDE;
+        queue.write_buffer(&instance_buffer, 0, &data.bytes[..used]);
+    }
+
+    let mut seen: Vec<Entity> = Vec::with_capacity(views.iter().len());
+    for (entity, view, _camera, msaa, _target) in views.iter() {
+        seen.push(entity);
+        let key = PipelineKey {
+            format: view.target_format,
+            samples: msaa.map(|m| m.samples()).unwrap_or(4),
+        };
+        let pipeline_id = match pipelines.cache.get(&key) {
+            Some(id) => *id,
+            None => {
+                let id = pipeline_cache.queue_render_pipeline(pipeline_descriptor(
+                    shader.clone(),
+                    key,
+                ));
+                pipelines.cache.insert(key, id);
+                id
+            }
+        };
+
+        let clip_from_world = view.clip_from_world.unwrap_or_else(|| {
+            view.clip_from_view * view.world_from_view.to_matrix().inverse()
+        });
+        let uniform = view_uniform_bytes(&clip_from_world);
+
+        let uniform_buffer = match gpu.views.get(&entity) {
+            Some(prev) => prev.uniform_buffer.clone(),
+            None => device.create_buffer(&BufferDescriptor {
+                label: Some("instanced_units_view_uniform"),
+                size: VIEW_UNIFORM_SIZE,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
+        queue.write_buffer(&uniform_buffer, 0, &uniform);
+
+        // 仅当实例缓冲扩容（generation 变化）或视图首次出现时重建 bind group。
+        let bind_group = match gpu.views.get(&entity) {
+            Some(prev) if prev.buffer_generation == gpu.buffer_generation => prev.bind_group.clone(),
+            _ => {
+                let entries = [
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: instance_buffer.as_entire_binding(),
+                    },
+                ];
+                device.create_bind_group("instanced_units_bind_group", &layout, &entries)
+            }
+        };
+        let buffer_generation = gpu.buffer_generation;
+        gpu.views.insert(
+            entity,
+            PreparedView {
+                uniform_buffer,
+                bind_group,
+                pipeline: pipeline_id,
+                count: valid_count,
+                buffer_generation,
+            },
+        );
+    }
+    gpu.views.retain(|entity, _| seen.contains(entity));
+}
+
+fn draw_instanced_units(
+    view: ViewQuery<(
+        &ExtractedCamera,
+        &ExtractedView,
+        &ViewTarget,
+        &ViewDepthStencilTexture,
+        Option<&MainPassResolutionOverride>,
+    )>,
+    gpu: Res<InstancedGpu>,
+    pipeline_cache: Res<PipelineCache>,
+    mut ctx: RenderContext,
+) {
+    let Some(prepared) = gpu.views.get(&view.entity()) else {
+        return;
+    };
+    if prepared.count == 0 {
+        return;
+    }
+    let Some(pipeline) = pipeline_cache.get_render_pipeline(prepared.pipeline) else {
+        return;
+    };
+    let (camera, _extracted_view, target, depth, resolution_override) = view.into_inner();
+    let color_attachments = [Some(target.get_color_attachment())];
+    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+    let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("instanced_units_pass"),
+        color_attachments: &color_attachments,
+        depth_stencil_attachment,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    if let Some(viewport) =
+        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
+    {
+        pass.set_camera_viewport(&viewport);
+    }
+    pass.set_render_pipeline(pipeline);
+    pass.set_bind_group(0, &prepared.bind_group, &[]);
+    pass.draw(0..CUBE_VERTEX_COUNT, 0..prepared.count);
+}
+
+/// 注册 GPU 实例化渲染插件（窗口模式使用；无头模式不依赖）。
+pub struct InstancedRenderPlugin;
+
+impl Plugin for InstancedRenderPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<RenderBackend>();
+        app.init_resource::<InstancedRenderData>();
+        if !app.world().contains_resource::<InstancedAssets>() {
+            let assets = InstancedAssets::from_world(app.world_mut());
+            app.insert_resource(assets);
+        }
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .init_resource::<RenderInstances>()
+                .init_resource::<ExtractedInstancedShader>()
+                .init_resource::<InstancedPipelines>()
+                .init_resource::<InstancedGpu>()
+                .add_systems(ExtractSchedule, extract_instanced)
+                .add_systems(
+                    Render,
+                    prepare_instanced.in_set(RenderSystems::PrepareBindGroups),
+                )
+                .add_systems(
+                    Core3d,
+                    draw_instanced_units
+                        .in_set(Core3dSystems::MainPass)
+                        .after(main_opaque_pass_3d)
+                        .before(main_transparent_pass_3d),
+                );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_core::{TeamId, UnitId, Vec3};
+    use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitKind, UnitSnapshot, UnitState};
+
+    fn f32_at(bytes: &[u8], index: usize, lane: usize) -> f32 {
+        let base = index * INSTANCE_STRIDE + lane * 4;
+        f32::from_le_bytes(bytes[base..base + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn packs_units_and_projectiles_into_compact_instances() {
+        let units = [
+            UnitSnapshot {
+                id: UnitId(0),
+                team: TeamId(0),
+                kind: UnitKind::Swordsman,
+                pos: Vec3::new(1.0, 2.0, 3.0),
+                yaw: 0.0,
+                hp_ratio: 1.0,
+                morale: 1.0,
+                state: UnitState::Moving,
+            },
+            UnitSnapshot {
+                id: UnitId(1),
+                team: TeamId(1),
+                kind: UnitKind::Archer,
+                pos: Vec3::new(4.0, 5.0, 6.0),
+                yaw: std::f32::consts::FRAC_PI_2,
+                hp_ratio: 1.0,
+                morale: 1.0,
+                state: UnitState::Idle,
+            },
+            UnitSnapshot {
+                id: UnitId(2),
+                team: TeamId(0),
+                kind: UnitKind::Swordsman,
+                pos: Vec3::ZERO,
+                yaw: 0.0,
+                hp_ratio: 0.0,
+                morale: 0.0,
+                state: UnitState::Dead,
+            },
+        ];
+        let projectiles = [ProjectileSnapshot {
+            kind: ProjectileKind::Arrow,
+            team: TeamId(0),
+            pos: Vec3::new(10.0, 12.0, 14.0),
+            velocity: Vec3::new(5.0, 0.0, 0.0),
+        }];
+        let mut bytes = Vec::new();
+        let elapsed = 0.5;
+        let count = pack_instances_into(&units, &projectiles, elapsed, &mut bytes);
+        assert_eq!(count, 3);
+        assert_eq!(bytes.len(), count as usize * INSTANCE_STRIDE);
+
+        // 实例 0：剑士，y=脚底高度 + 半高 + 行走浮动。
+        let bob = (elapsed * 9.0).sin() * 0.06;
+        assert!((f32_at(&bytes, 0, 0) - 1.0).abs() < 1e-6);
+        assert!((f32_at(&bytes, 0, 1) - (2.0 + 0.625 + bob)).abs() < 1e-5);
+        assert!((f32_at(&bytes, 0, 2) - 3.0).abs() < 1e-6);
+        assert!((f32_at(&bytes, 0, 7) - 1.0).abs() < 1e-6, "yaw=0 四元数 w 应为 1");
+        let blue = linear_rgb(team_linear_color(0));
+        assert!((f32_at(&bytes, 0, 8) - blue[0]).abs() < 1e-6);
+        assert!((f32_at(&bytes, 0, 11)).abs() < 1e-6, "单位应为受光照材质");
+        assert!((f32_at(&bytes, 0, 12) - 0.55).abs() < 1e-6);
+        assert!((f32_at(&bytes, 0, 13) - 1.25).abs() < 1e-6);
+        assert!((f32_at(&bytes, 0, 14) - 0.45).abs() < 1e-6);
+
+        // 实例 1：红方弓手，yaw=90°。
+        assert!((f32_at(&bytes, 1, 1) - (5.0 + 0.575)).abs() < 1e-6);
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((f32_at(&bytes, 1, 5) - inv_sqrt2).abs() < 1e-6);
+        assert!((f32_at(&bytes, 1, 7) - inv_sqrt2).abs() < 1e-6);
+        let red = linear_rgb(team_linear_color(1));
+        assert!((f32_at(&bytes, 1, 8) - red[0]).abs() < 1e-6);
+
+        // 实例 2：箭矢（沿 +X 飞行，自发光）。
+        assert!((f32_at(&bytes, 2, 0) - 10.0).abs() < 1e-6);
+        assert!((f32_at(&bytes, 2, 11) - 1.0).abs() < 1e-6, "投射物应自发光");
+        assert!((f32_at(&bytes, 2, 14) - 0.9).abs() < 1e-6);
+        assert!((f32_at(&bytes, 2, 5) - inv_sqrt2).abs() < 1e-6);
+
+        // 同输入重复打包字节完全一致（确定性），并复用缓冲容量。
+        let cap = bytes.capacity();
+        let mut again = Vec::new();
+        let count2 = pack_instances_into(&units, &projectiles, elapsed, &mut again);
+        assert_eq!(count2, count);
+        assert_eq!(again, bytes);
+        let count3 = pack_instances_into(&units, &projectiles, elapsed, &mut bytes);
+        assert_eq!(count3, count);
+        assert!(bytes.capacity() >= cap);
+        assert_eq!(bytes.len(), count as usize * INSTANCE_STRIDE);
+    }
+
+    #[test]
+    fn matching_lighting_uniform_layout() {
+        let clip = Mat4::IDENTITY;
+        let bytes = view_uniform_bytes(&clip);
+        assert_eq!(bytes.len() as u64, VIEW_UNIFORM_SIZE);
+        let first = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(first, 1.0);
+        let sun_y = f32::from_le_bytes(bytes[17 * 4..17 * 4 + 4].try_into().unwrap());
+        assert!(sun_y > 0.0, "太阳方向应朝上照亮顶面");
+    }
+}

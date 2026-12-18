@@ -1,11 +1,11 @@
-//! 命令行入口与无头模拟（FR-SCEN-04 / FR-TOOL-02）。
+//! 命令行入口、无头模拟、回放校验与浸泡基准（FR-SCEN-04 / FR-SAVE-02 / FR-TOOL-02 / FR-TOOL-03）。
 //!
 //! 无头模式不启动 Bevy 窗口：加载场景、固定步长运行指定 tick 数，并输出机器可读 JSON 报告。
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use craft_game::GameSession;
+use craft_game::{GameSession, ReplayLog};
 use serde::Serialize;
 
 pub const USAGE: &str = "\
@@ -14,11 +14,16 @@ Craft-rs 命令行用法：
   craft-app --headless --scene <FILE> [选项]   无头运行场景并输出 JSON 报告
 
 无头模式选项：
-  --scene <FILE>     场景配置文件（RON，必填）
-  --ticks <N>        最多推进的模拟步数（默认 1000）
-  --seed <S>         覆盖场景模拟随机种子（十进制或 0x 十六进制）
-  --report <FILE>    将 JSON 报告写入指定文件（同时打印到标准输出）
-  -h, --help         显示本帮助
+  --scene <FILE>            场景配置文件（RON，必填）
+  --ticks <N>               最多推进的模拟步数（默认 1000）
+  --seed <S>                覆盖场景模拟随机种子（十进制或 0x 十六进制）
+  --report <FILE>           将 JSON 报告写入指定文件（同时打印到标准输出）
+  --replay <FILE>           加载 RON 回放日志，在对应 tick 应用指令
+  --record-replay <FILE>    将本次实际应用的（回放）指令写成 RON 回放日志
+  --expect-hash <HEX>       校验运行结束后的状态哈希，不一致则返回非零退出码
+  --soak                    浸泡模式：胜负后继续推进、周期采样内存与一致性校验
+  --sample-interval <N>     浸泡模式采样间隔（tick，默认 100，需配合 --soak）
+  -h, --help                显示本帮助
 ";
 
 /// 解析后的命令行动作。
@@ -36,6 +41,27 @@ pub struct HeadlessArgs {
     pub ticks: u64,
     pub seed: Option<u64>,
     pub report: Option<PathBuf>,
+    pub replay: Option<PathBuf>,
+    pub record_replay: Option<PathBuf>,
+    pub expect_hash: Option<u64>,
+    pub soak: bool,
+    pub sample_interval: u64,
+}
+
+impl Default for HeadlessArgs {
+    fn default() -> Self {
+        Self {
+            scene: PathBuf::new(),
+            ticks: 1000,
+            seed: None,
+            report: None,
+            replay: None,
+            record_replay: None,
+            expect_hash: None,
+            soak: false,
+            sample_interval: 100,
+        }
+    }
 }
 
 /// 解析参数序列（不含程序名）。
@@ -56,6 +82,12 @@ where
     let mut ticks: u64 = 1000;
     let mut seed: Option<u64> = None;
     let mut report: Option<PathBuf> = None;
+    let mut replay: Option<PathBuf> = None;
+    let mut record_replay: Option<PathBuf> = None;
+    let mut expect_hash: Option<u64> = None;
+    let mut soak = false;
+    let mut sample_interval: u64 = 100;
+    let mut sample_interval_set = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -81,6 +113,27 @@ where
                 })?);
             }
             "--report" => report = Some(PathBuf::from(take_value("--report")?)),
+            "--replay" => replay = Some(PathBuf::from(take_value("--replay")?)),
+            "--record-replay" => {
+                record_replay = Some(PathBuf::from(take_value("--record-replay")?))
+            }
+            "--expect-hash" => {
+                let raw = take_value("--expect-hash")?;
+                expect_hash = Some(parse_u64(&raw).ok_or_else(|| {
+                    format!("--expect-hash 取值非法: `{raw}`（支持十进制或 0x 十六进制）")
+                })?);
+            }
+            "--soak" => soak = true,
+            "--sample-interval" => {
+                let raw = take_value("--sample-interval")?;
+                sample_interval = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("--sample-interval 取值非法: `{raw}`（需要正整数）"))?;
+                if sample_interval == 0 {
+                    return Err("--sample-interval 必须 ≥ 1".into());
+                }
+                sample_interval_set = true;
+            }
             other => return Err(format!("未知参数 `{other}`")),
         }
         i += 1;
@@ -93,11 +146,19 @@ where
     if ticks == 0 {
         return Err("--ticks 必须 ≥ 1".into());
     }
+    if sample_interval_set && !soak {
+        return Err("--sample-interval 需要配合 --soak 使用".into());
+    }
     Ok(Command::Headless(HeadlessArgs {
         scene,
         ticks,
         seed,
         report,
+        replay,
+        record_replay,
+        expect_hash,
+        soak,
+        sample_interval,
     }))
 }
 
@@ -129,6 +190,68 @@ pub struct TeamReport {
     pub casualties: usize,
 }
 
+/// 浸泡采样点：内存、实体计数与一致性校验快照。
+#[derive(Clone, Debug, Serialize)]
+pub struct SoakSample {
+    pub tick: u64,
+    pub rss_kb: Option<u64>,
+    pub rss_delta_kb: Option<i64>,
+    pub alive_units: usize,
+    pub active_projectiles: usize,
+    pub deaths: u32,
+    pub explosions: u32,
+    pub nav_updates: u32,
+    pub state_hash: String,
+    pub invariant_errors: usize,
+}
+
+/// 模拟内部容器规模快照（JSON 报告）。
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct SlotCountReport {
+    pub unit_slots: usize,
+    pub squad_slots: usize,
+    pub projectile_slots: usize,
+    pub flow_cache_entries: usize,
+}
+
+impl From<craft_sim::SimSlotCounts> for SlotCountReport {
+    fn from(v: craft_sim::SimSlotCounts) -> Self {
+        Self {
+            unit_slots: v.unit_slots,
+            squad_slots: v.squad_slots,
+            projectile_slots: v.projectile_slots,
+            flow_cache_entries: v.flow_cache_entries,
+        }
+    }
+}
+
+/// 浸泡测试报告（FR-TOOL-03 / AS-07）。
+#[derive(Clone, Debug, Serialize)]
+pub struct SoakReport {
+    pub sample_interval: u64,
+    /// 内存基线前预热步数（避开首次分配与流场缓存预热对 RSS 的扰动）。
+    pub warmup_ticks: u64,
+    pub memory_checked: bool,
+    pub memory_start_kb: Option<u64>,
+    pub memory_end_kb: Option<u64>,
+    pub memory_peak_kb: Option<u64>,
+    pub memory_growth_kb: Option<i64>,
+    pub memory_growth_ratio: Option<f64>,
+    pub memory_growth_limit_kb: u64,
+    pub initial_units: usize,
+    pub alive_end: usize,
+    pub slots_start: SlotCountReport,
+    pub slots_end: SlotCountReport,
+    pub entity_leak: bool,
+    pub passed: bool,
+    pub invariant_errors: Vec<String>,
+    pub samples: Vec<SoakSample>,
+}
+
+/// 浸泡内存增长限值：相对基线 5%（NFR-REL），并保留 16 MiB 短程噪声容差。
+pub const SOAK_MEMORY_GROWTH_RATIO: f64 = 0.05;
+pub const SOAK_MEMORY_MIN_SLACK_KB: u64 = 16 * 1024;
+
 /// 无头运行报告（FR-TOOL-02 机器可读 JSON）。
 #[derive(Clone, Debug, Serialize)]
 pub struct HeadlessReport {
@@ -157,31 +280,95 @@ pub struct HeadlessReport {
     pub alive_by_state: [usize; 5],
     /// 存活单位模拟 LOD 分布 `[L0 精细, L1 简化, L2 低频简化]`。
     pub lod_counts: [usize; 3],
+    /// 本次运行实际应用的回放指令条数。
+    pub replay_applied: usize,
+    /// 回放日志中未执行（tick 超出运行范围或已提前结束）的指令条数。
+    pub replay_skipped: usize,
+    /// 浸泡模式报告（未启用 `--soak` 时为 null）。
+    pub soak: Option<SoakReport>,
 }
 
 /// 运行无头模拟并生成报告。
 pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
-    let mut scene = craft_game::load_scene(&args.scene)
-        .map_err(|e| e.to_string())?;
+    let mut scene = craft_game::load_scene(&args.scene).map_err(|e| e.to_string())?;
     if let Some(seed) = args.seed {
         scene.seed = seed;
     }
+
+    let replay_log = match &args.replay {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("无法读取回放日志 `{}`: {e}", path.display()))?;
+            let log = ReplayLog::from_ron(&text)
+                .map_err(|e| format!("回放日志 `{}` 无效: {e}", path.display()))?;
+            log.validate(&scene)
+                .map_err(|e| format!("回放日志 `{}` 与场景不匹配: {e}", path.display()))?;
+            Some(log)
+        }
+        None => None,
+    };
+    let mut record_log = ReplayLog::new(&scene);
+
     let build_start = Instant::now();
     let mut session = GameSession::from_scene(&scene).map_err(|e| e.to_string())?;
     let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+    if args.soak {
+        session.set_continue_after_winner(true);
+    }
 
     // 限制预分配，避免超大 --ticks 直接占满内存；实际采样仍按 args.ticks 执行。
-    let mut durations_ms: Vec<f64> =
-        Vec::with_capacity(args.ticks.min(100_000) as usize);
+    let mut durations_ms: Vec<f64> = Vec::with_capacity(args.ticks.min(100_000) as usize);
+    let mut replay_applied = 0usize;
+    let warmup_ticks = (args.ticks / 10).clamp(1, 100);
+    let mut soak_tracker = SoakTracker::new(args.sample_interval, warmup_ticks);
+    if args.soak {
+        soak_tracker.sample(&mut session);
+    }
     let run_start = Instant::now();
-    while (durations_ms.len() as u64) < args.ticks && session.winner().is_none() {
+    while (durations_ms.len() as u64) < args.ticks
+        && (args.soak || session.winner().is_none())
+    {
+        let tick = session.tick_count();
+        if let Some(log) = &replay_log {
+            for entry in log.entries.iter().filter(|e| e.tick == tick) {
+                session
+                    .apply_order(entry.team, &entry.order)
+                    .map_err(|e| e.to_string())?;
+                replay_applied += 1;
+                if args.record_replay.is_some() {
+                    record_log.record(tick, entry.team, entry.order.clone());
+                }
+            }
+        }
         let tick_start = Instant::now();
         session.step();
         durations_ms.push(tick_start.elapsed().as_secs_f64() * 1000.0);
+        if args.soak && session.tick_count() % soak_tracker.interval == 0 {
+            soak_tracker.sample(&mut session);
+        }
     }
     let wall_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+    if args.soak && soak_tracker.last_tick() != Some(session.tick_count()) {
+        soak_tracker.sample(&mut session);
+    }
 
-    let teams = session
+    let final_hash = session.state_hash();
+    if let Some(expected) = args.expect_hash
+        && expected != final_hash
+    {
+        return Err(format!(
+            "状态哈希不匹配: 期望 0x{expected:016x}，实际 0x{final_hash:016x}"
+        ));
+    }
+    if let Some(path) = &args.record_replay {
+        let text = record_log
+            .to_ron()
+            .map_err(|e| format!("回放日志序列化失败: {e}"))?;
+        std::fs::write(path, text)
+            .map_err(|e| format!("无法写入回放日志 `{}`: {e}", path.display()))?;
+    }
+
+    let teams: Vec<TeamReport> = session
         .teams()
         .iter()
         .map(|team| {
@@ -194,6 +381,18 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
             }
         })
         .collect();
+    let initial_units: usize = teams.iter().map(|t| t.initial).sum();
+    let alive_units = session.sim().unit_count();
+    let soak = if args.soak {
+        let slots_end: SlotCountReport = session.sim().slot_counts().into();
+        Some(soak_tracker.finish(initial_units, alive_units, slots_end))
+    } else {
+        None
+    };
+    let replay_skipped = replay_log
+        .as_ref()
+        .map(|log| log.entries.len().saturating_sub(replay_applied))
+        .unwrap_or(0);
 
     let report = HeadlessReport {
         scene: scene.name.clone(),
@@ -204,22 +403,211 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         build_ms,
         wall_ms,
         tick_ms: summarize_ticks(&mut durations_ms),
-        state_hash: format!("0x{:016x}", session.state_hash()),
+        state_hash: format!("0x{final_hash:016x}"),
         winner: session.winner().map(|t| t.0),
         teams,
         deaths: session.deaths(),
         explosions: session.explosions(),
         nav_updates: session.nav_updates(),
         nav_topology_changes: session.nav_topology_changes(),
-        alive_units: session.sim().unit_count(),
+        alive_units,
         active_projectiles: session.sim().projectile_count(),
         routing_squads: session.sim().routing_squad_count(),
         routing_units: session.sim().routing_unit_count(),
         alive_by_kind: session.sim().alive_kind_counts(),
         alive_by_state: session.sim().alive_state_counts(),
         lod_counts: session.sim().sim_lod_counts(),
+        replay_applied,
+        replay_skipped,
+        soak,
     };
     Ok(report)
+}
+
+/// 浸泡采样累积器。
+struct SoakTracker {
+    interval: u64,
+    warmup_ticks: u64,
+    samples: Vec<SoakSample>,
+    invariant_errors: Vec<String>,
+    total_invariant_errors: usize,
+    baseline_rss_kb: Option<u64>,
+    slots_start: Option<SlotCountReport>,
+}
+
+impl SoakTracker {
+    fn new(interval: u64, warmup_ticks: u64) -> Self {
+        Self {
+            interval: interval.max(1),
+            warmup_ticks,
+            samples: Vec::new(),
+            invariant_errors: Vec::new(),
+            total_invariant_errors: 0,
+            baseline_rss_kb: None,
+            slots_start: None,
+        }
+    }
+
+    fn last_tick(&self) -> Option<u64> {
+        self.samples.last().map(|s| s.tick)
+    }
+
+    fn sample(&mut self, session: &mut GameSession) {
+        let tick = session.tick_count();
+        let errors = session.check_invariants();
+        let error_count = errors.len();
+        if !errors.is_empty() {
+            self.total_invariant_errors += errors.len();
+            for err in errors {
+                if self.invariant_errors.len() < 32 {
+                    self.invariant_errors.push(format!("tick {tick}: {err}"));
+                }
+            }
+        }
+        let hash = session.state_hash();
+        // 完成临时快照分配后再读取 RSS，避免采样自身扰动内存基线。
+        let rss_kb = read_rss_kb();
+        if self.baseline_rss_kb.is_none() && tick >= self.warmup_ticks {
+            self.baseline_rss_kb = rss_kb;
+        }
+        let slots: SlotCountReport = session.sim().slot_counts().into();
+        if self.slots_start.is_none() {
+            self.slots_start = Some(slots);
+        }
+        self.samples.push(SoakSample {
+            tick,
+            rss_kb,
+            rss_delta_kb: match (rss_kb, self.baseline_rss_kb) {
+                (Some(now), Some(start)) => Some(now as i64 - start as i64),
+                _ => None,
+            },
+            alive_units: session.sim().unit_count(),
+            active_projectiles: session.sim().projectile_count(),
+            deaths: session.deaths(),
+            explosions: session.explosions(),
+            nav_updates: session.nav_updates(),
+            state_hash: format!("0x{hash:016x}"),
+            invariant_errors: error_count,
+        });
+    }
+
+    fn finish(
+        self,
+        initial_units: usize,
+        alive_end: usize,
+        slots_end: SlotCountReport,
+    ) -> SoakReport {
+        let rss_values: Vec<u64> = self.samples.iter().filter_map(|s| s.rss_kb).collect();
+        let baseline = self
+            .baseline_rss_kb
+            .or_else(|| rss_values.first().copied());
+        let memory_start_kb = baseline;
+        let memory_peak_kb = rss_values.iter().copied().max();
+        // 结束 RSS 取最后一次采样值；缺失时退化为峰值。
+        let memory_end_kb = self
+            .samples
+            .iter()
+            .rev()
+            .find_map(|s| s.rss_kb)
+            .or(memory_peak_kb);
+        let memory_growth_kb = match (memory_start_kb, memory_end_kb) {
+            (Some(start), Some(end)) => Some(end as i64 - start as i64),
+            _ => None,
+        };
+        let memory_growth_ratio = match (memory_start_kb, memory_growth_kb) {
+            (Some(start), Some(growth)) if start > 0 => Some(growth as f64 / start as f64),
+            _ => None,
+        };
+        let memory_growth_limit_kb = match memory_start_kb {
+            Some(start) => ((start as f64 * SOAK_MEMORY_GROWTH_RATIO) as u64)
+                .max(SOAK_MEMORY_MIN_SLACK_KB),
+            None => SOAK_MEMORY_MIN_SLACK_KB,
+        };
+        let slots_start = self.slots_start.unwrap_or_default();
+        let entity_leak = alive_end > initial_units
+            || slots_end.unit_slots > slots_start.unit_slots
+            || slots_end.squad_slots > slots_start.squad_slots;
+        let memory_checked = memory_growth_kb.is_some();
+        let memory_ok = memory_growth_kb
+            .map(|growth| growth <= memory_growth_limit_kb as i64)
+            .unwrap_or(false);
+        let passed = self.total_invariant_errors == 0
+            && !entity_leak
+            && memory_checked
+            && memory_ok;
+        SoakReport {
+            sample_interval: self.interval,
+            warmup_ticks: self.warmup_ticks,
+            memory_checked,
+            memory_start_kb,
+            memory_end_kb,
+            memory_peak_kb,
+            memory_growth_kb,
+            memory_growth_ratio,
+            memory_growth_limit_kb,
+            initial_units,
+            alive_end,
+            slots_start,
+            slots_end,
+            entity_leak,
+            passed,
+            invariant_errors: self.invariant_errors,
+            samples: self.samples,
+        }
+    }
+}
+
+/// 读取当前进程常驻内存（KB）：Linux 读 `/proc/self/status`；macOS 用 `proc_pidinfo`；
+/// 其余 Unix 回退 `getrusage`（峰值 RSS）；不支持平台返回 None。
+fn read_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok())
+                {
+                    return Some(kb);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_pidinfo 仅写入调用方提供的 proc_taskinfo 缓冲区，尺寸参数与类型一致。
+        let rss = unsafe {
+            let mut info: libc::proc_taskinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+            let ret = libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            );
+            if ret == size {
+                Some(info.pti_resident_size / 1024)
+            } else {
+                None
+            }
+        };
+        if rss.is_some() {
+            return rss;
+        }
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage 写入调用方提供的 rusage 结构，RUSAGE_SELF 恒定有效。
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) == 0 {
+                let raw = usage.ru_maxrss.max(0) as u64;
+                // macOS 的 ru_maxrss 单位为字节，Linux 为 KB。
+                return Some(if cfg!(target_os = "macos") { raw / 1024 } else { raw });
+            }
+        }
+    }
+    None
 }
 
 fn summarize_ticks(durations: &mut [f64]) -> TickStats {
@@ -287,8 +675,52 @@ mod tests {
                 ticks: 50,
                 seed: Some(42),
                 report: Some(PathBuf::from("out.json")),
+                ..HeadlessArgs::default()
             })
         );
+    }
+
+    #[test]
+    fn parses_replay_and_soak_arguments() {
+        let cmd = parse_args(s(&[
+            "--headless",
+            "--scene",
+            "s.ron",
+            "--ticks",
+            "20",
+            "--replay",
+            "in.ron",
+            "--record-replay",
+            "out.ron",
+            "--expect-hash",
+            "0xDEADBEEF",
+            "--soak",
+            "--sample-interval",
+            "5",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cmd,
+            Command::Headless(HeadlessArgs {
+                scene: PathBuf::from("s.ron"),
+                ticks: 20,
+                seed: None,
+                report: None,
+                replay: Some(PathBuf::from("in.ron")),
+                record_replay: Some(PathBuf::from("out.ron")),
+                expect_hash: Some(0xDEADBEEF),
+                soak: true,
+                sample_interval: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn reads_current_process_rss() {
+        let rss = read_rss_kb();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(rss.is_some_and(|kb| kb > 0), "rss={rss:?}");
+        }
     }
 
     #[test]
@@ -301,5 +733,13 @@ mod tests {
         );
         assert!(parse_args(s(&["--headless", "--scene"])).is_err());
         assert!(parse_args(s(&["--headless", "--scene", "a.ron", "--bogus"])).is_err());
+        assert!(parse_args(s(&["--headless", "--scene", "a.ron", "--expect-hash", "xyz"])).is_err());
+        assert!(
+            parse_args(s(&["--headless", "--scene", "a.ron", "--soak", "--sample-interval", "0"]))
+                .is_err()
+        );
+        assert!(
+            parse_args(s(&["--headless", "--scene", "a.ron", "--sample-interval", "5"])).is_err()
+        );
     }
 }

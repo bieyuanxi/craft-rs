@@ -160,7 +160,7 @@ pub fn sync_voxel(
     }
 }
 
-fn kind_index(kind: UnitKind) -> usize {
+pub(crate) fn kind_index(kind: UnitKind) -> usize {
     match kind {
         UnitKind::Swordsman => 0,
         UnitKind::Archer => 1,
@@ -169,7 +169,7 @@ fn kind_index(kind: UnitKind) -> usize {
     }
 }
 
-fn kind_half_height(kind: UnitKind) -> f32 {
+pub(crate) fn kind_half_height(kind: UnitKind) -> f32 {
     match kind {
         UnitKind::Swordsman => 0.625,
         UnitKind::Archer => 0.575,
@@ -178,7 +178,25 @@ fn kind_half_height(kind: UnitKind) -> f32 {
     }
 }
 
-fn projectile_index(kind: ProjectileKind) -> usize {
+/// 单位/投射物实例尺寸（宽、高、深），与逐实体网格尺寸一致。
+pub(crate) fn unit_shape(index: usize) -> Vec3 {
+    match index {
+        0 => Vec3::new(0.55, 1.25, 0.45),
+        1 => Vec3::new(0.45, 1.15, 0.40),
+        2 => Vec3::new(0.85, 1.55, 1.25),
+        _ => Vec3::new(0.75, 0.85, 1.35),
+    }
+}
+
+/// 阵营 sRGB 基础配色（与 `unit_materials` 保持一致，GPU 实例化路径做线性转换）。
+pub(crate) fn team_linear_color(team: usize) -> [f32; 3] {
+    match team {
+        0 => [0.20, 0.42, 0.92],
+        _ => [0.90, 0.22, 0.18],
+    }
+}
+
+pub(crate) fn projectile_index(kind: ProjectileKind) -> usize {
     match kind {
         ProjectileKind::Arrow => 0,
         ProjectileKind::Bullet => 1,
@@ -189,11 +207,16 @@ fn projectile_index(kind: ProjectileKind) -> usize {
 
 pub fn sync_units(
     mut commands: Commands,
+    backend: Res<crate::instanced::RenderBackend>,
     game: Res<GameState>,
     assets: Res<VisualAssets>,
     mut state: ResMut<UnitRenderState>,
     time: Res<Time>,
 ) {
+    // GPU 实例化路径接管单位绘制时跳过逐实体同步（CPU 回退路径保持原行为）。
+    if *backend != crate::instanced::RenderBackend::CpuFallback {
+        return;
+    }
     if state.generation != game.generation {
         for slot in state.by_id.drain(..) {
             if let Some(entity) = slot {
@@ -252,10 +275,14 @@ pub fn sync_units(
 
 pub fn sync_projectiles(
     mut commands: Commands,
+    backend: Res<crate::instanced::RenderBackend>,
     game: Res<GameState>,
     assets: Res<VisualAssets>,
     mut state: ResMut<ProjectileRenderState>,
 ) {
+    if *backend != crate::instanced::RenderBackend::CpuFallback {
+        return;
+    }
     if state.generation != game.generation {
         for entity in state.entities.drain(..) {
             commands.entity(entity).despawn();
