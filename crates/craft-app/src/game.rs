@@ -155,12 +155,13 @@ impl GameState {
 
 fn build_nav(world: &VoxelWorld) -> NavGrid {
     let heights = world.nav_heights(0, 0, MAP_SIZE, MAP_SIZE, 1, WORLD_HEIGHT as i32);
+    // 与 craft-game 场景导航保持一致：允许跨越 ≤ 3 格高差，弹坑不割裂为孤立区域。
     NavGrid::from_surface_heights(
         MAP_SIZE,
         MAP_SIZE,
         1.0,
         Vec2::ZERO,
-        1.0,
+        3.0,
         heights,
     )
 }

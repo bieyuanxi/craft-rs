@@ -8,7 +8,7 @@
 use craft_core::Vec2;
 use craft_nav::NavGrid;
 
-use crate::TeamId;
+use crate::{TeamId, UnitId};
 
 /// 粗粒度索敌单元边长（m）。
 const COARSE_CELL_SIZE: f32 = 32.0;
@@ -220,6 +220,102 @@ impl AcquireGrid {
         }
     }
 
+    /// 从中心单元向外按环查找最近敌方单位；找到足够近的目标后提前终止。
+    /// `exclude = (避让列表, 到期阈值)`：仅跳过 `expires > 阈值` 的长期避让（不可达），
+    /// 允许调用方忽略短暂 LOS 避让。`accept` 用于过滤不可达/不合条件的候选。
+    /// 返回 `(最近敌人 id, 距离)`，平距取更小 id。
+    pub(crate) fn nearest_enemy(
+        &self,
+        own_team: TeamId,
+        center: Vec2,
+        max_radius: f32,
+        exclude: Option<(&[(UnitId, u64)], u64)>,
+        mut accept: impl FnMut(u32, Vec2) -> bool,
+    ) -> Option<(u32, f32)> {
+        if self.total == 0
+            || self.cols == 0
+            || self.rows == 0
+            || !center.is_finite()
+            || !max_radius.is_finite()
+            || max_radius < 0.0
+            || !self.cell_size.is_finite()
+            || self.cell_size <= 0.0
+            || self.teams.is_empty()
+        {
+            return None;
+        }
+        let max_r2 = max_radius * max_radius;
+        let (ccx, ccz) = self.cell_of(center);
+        let edge_ring = (ccx.max(self.cols - 1 - ccx))
+            .max(ccz.max(self.rows - 1 - ccz)) as i32;
+        // 半径为 max_radius 的查询无需扫描更远的粗格（环 r 的最近可能距离 ≥ (r-1)*cell）。
+        let radius_ring = (max_radius / self.cell_size).ceil() as i32 + 1;
+        let max_ring = edge_ring.min(radius_ring);
+        let cols_i = self.cols as i32;
+        let rows_i = self.rows as i32;
+        let mut best: Option<(f32, u32)> = None;
+        for ring in 0..=max_ring {
+            // 环 r 内任意点到中心点的距离至少为 (r-1)*cell_size；已找到更近目标即可停止。
+            if let Some((bd, _)) = best {
+                let min_d = ((ring as f32) - 1.0).max(0.0) * self.cell_size;
+                if min_d * min_d > bd + 1e-3 {
+                    break;
+                }
+            }
+            let rx0 = ccx as i32 - ring;
+            let rx1 = ccx as i32 + ring;
+            let rz0 = ccz as i32 - ring;
+            let rz1 = ccz as i32 + ring;
+            let x0 = rx0.max(0);
+            let x1 = rx1.min(cols_i - 1);
+            let z0 = rz0.max(0);
+            let z1 = rz1.min(rows_i - 1);
+            if x0 > x1 || z0 > z1 {
+                continue;
+            }
+            for team in &self.teams {
+                if team.team == own_team {
+                    continue;
+                }
+                for cz in z0..=z1 {
+                    let row = cz as usize * self.cols;
+                    for cx in x0..=x1 {
+                        // 仅扫描本环外框；环编号基于未裁剪坐标，避免边界裁剪后重复扫描。
+                        if cx != rx0 && cx != rx1 && cz != rz0 && cz != rz1 {
+                            continue;
+                        }
+                        for &(id, p) in &team.cells[row + cx as usize] {
+                            if let Some((list, threshold)) = exclude
+                                && list
+                                    .iter()
+                                    .any(|&(uid, expires)| uid.0 == id && expires > threshold)
+                            {
+                                continue;
+                            }
+                            let dx = p.x - center.x;
+                            let dz = p.y - center.y;
+                            let d2 = dx * dx + dz * dz;
+                            if !d2.is_finite() || d2 > max_r2 {
+                                continue;
+                            }
+                            if !accept(id, p) {
+                                continue;
+                            }
+                            let better = match best {
+                                None => true,
+                                Some((bd, bid)) => d2 < bd || (d2 == bd && id < bid),
+                            };
+                            if better {
+                                best = Some((d2, id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(d2, id)| (id, d2.sqrt()))
+    }
+
     #[cfg(test)]
     pub(crate) fn cell_count(&self) -> (usize, usize) {
         (self.cols, self.rows)
@@ -324,5 +420,87 @@ mod tests {
         assert!(out.is_empty());
         grid.collect_enemies(TeamId(1), Vec2::ZERO, f32::NAN, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn nearest_enemy_returns_closest_reachable_candidate_across_cells() {
+        let nav = NavGrid::from_surface_heights(
+            160,
+            160,
+            1.0,
+            Vec2::ZERO,
+            1.0,
+            vec![Some(0.0); 160 * 160],
+        );
+        let mut grid = AcquireGrid::from_nav_grid(&nav);
+        // 粗格尺寸约数十米；把更近目标放到相邻粗格，验证环形扫描不会按错误量纲提前终止。
+        let items = [
+            (10u32, TeamId(1), Vec2::new(12.0, 12.0)),
+            (4u32, TeamId(1), Vec2::new(70.0, 12.0)),
+            (7u32, TeamId(0), Vec2::new(20.0, 20.0)),
+        ];
+        grid.rebuild(items.iter().copied());
+        let all = |_: u32, _: Vec2| true;
+        let (id, dist) = grid
+            .nearest_enemy(TeamId(0), Vec2::new(18.0, 12.0), 80.0, None, all)
+            .expect("nearest enemy");
+        assert_eq!(id, 10);
+        assert!((dist - 6.0).abs() < 1e-3);
+        // 半径过滤：查询半径 5 应排除 6m 处候选。
+        assert!(
+            grid.nearest_enemy(TeamId(0), Vec2::new(18.0, 12.0), 5.0, None, all)
+                .is_none()
+        );
+        // accept 过滤：拒绝 id=10 后改选更远的 id=4。
+        let (id2, _) = grid
+            .nearest_enemy(TeamId(0), Vec2::new(18.0, 12.0), 100.0, None, |uid, _| {
+                uid != 10
+            })
+            .expect("fallback candidate");
+        assert_eq!(id2, 4);
+        // 长期避让排除：id=10 被排除后同样回退到 id=4；短暂避让（expires <= 阈值）不排除。
+        let exclude = [(UnitId(10), 500u64)];
+        let (id3, _) = grid
+            .nearest_enemy(
+                TeamId(0),
+                Vec2::new(18.0, 12.0),
+                100.0,
+                Some((&exclude, 100)),
+                all,
+            )
+            .expect("excluded long avoid");
+        assert_eq!(id3, 4);
+        let (id4, _) = grid
+            .nearest_enemy(
+                TeamId(0),
+                Vec2::new(18.0, 12.0),
+                100.0,
+                Some((&exclude, 600)),
+                all,
+            )
+            .expect("short avoid ignored");
+        assert_eq!(id4, 10);
+    }
+
+    #[test]
+    fn nearest_enemy_tie_breaks_on_smaller_id() {
+        let nav = NavGrid::from_surface_heights(
+            120,
+            120,
+            1.0,
+            Vec2::ZERO,
+            1.0,
+            vec![Some(0.0); 120 * 120],
+        );
+        let mut grid = AcquireGrid::from_nav_grid(&nav);
+        grid.rebuild([
+            (9u32, TeamId(1), Vec2::new(30.0, 20.0)),
+            (3u32, TeamId(1), Vec2::new(10.0, 20.0)),
+        ]);
+        let (id, dist) = grid
+            .nearest_enemy(TeamId(0), Vec2::new(20.0, 20.0), 50.0, None, |_, _| true)
+            .expect("tie candidate");
+        assert_eq!(id, 3);
+        assert!((dist - 10.0).abs() < 1e-3);
     }
 }

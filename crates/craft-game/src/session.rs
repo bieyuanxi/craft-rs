@@ -294,6 +294,7 @@ impl GameSession {
             h.write_f32(u.pos.z);
             h.write_f32(u.yaw);
             h.write_f32(u.hp_ratio);
+            h.write_f32(u.morale);
             h.write_u8(state_tag(u.state));
         }
         let mut projectiles = Vec::new();
@@ -331,6 +332,39 @@ impl GameSession {
                     self.winner = Some(alive_teams[0]);
                 }
             }
+            VictoryConfig::MoraleCollapse => {
+                // 一方兵力崩溃即结束；双方同时崩溃时比较存活比例（同比例判首个阵营）。
+                let mut standing: Vec<TeamId> = Vec::new();
+                let mut surviving: Vec<TeamId> = Vec::new();
+                let mut best: Option<(TeamId, f32)> = None;
+                for &team in &self.teams {
+                    let stats = self.sim.team_stats(team);
+                    if stats.alive == 0 {
+                        continue;
+                    }
+                    surviving.push(team);
+                    let ratio = if stats.initial == 0 {
+                        0.0
+                    } else {
+                        stats.alive as f32 / stats.initial as f32
+                    };
+                    if ratio > crate::scene::MORALE_COLLAPSE_ALIVE_RATIO {
+                        standing.push(team);
+                    }
+                    if best.is_none_or(|(_, r)| ratio > r) {
+                        best = Some((team, ratio));
+                    }
+                }
+                if standing.len() == 1 {
+                    self.winner = Some(standing[0]);
+                } else if standing.is_empty() {
+                    self.winner = match surviving.as_slice() {
+                        [] => self.teams.first().copied(),
+                        [only] => Some(*only),
+                        _ => best.map(|(team, _)| team),
+                    };
+                }
+            }
         }
     }
 }
@@ -345,10 +379,12 @@ fn order_target(order: &OrderConfig) -> Option<Vec2> {
     }
 }
 
-/// 由体素世界生成导航网格（1 m 列，需跨越 ≤ 1 格高差）。
+/// 由体素世界生成导航网格（1 m 列；场景地图允许跨越 ≤ 3 格高差以保持山丘/弹坑连通）。
 pub fn build_nav(world: &VoxelWorld, size_x: usize, size_z: usize, max_height: usize) -> NavGrid {
     let heights = world.nav_heights(0, 0, size_x, size_z, 1, max_height as i32);
-    NavGrid::from_surface_heights(size_x, size_z, 1.0, Vec2::ZERO, 1.0, heights)
+    // 场景地图允许跨越最高 3 格的高度差：山丘起伏与爆炸弹坑壁不会形成孤立不可达区域，
+    // 避免残兵掉入小坑后与主战场永久割裂（既有单测地图使用各自 max_step，不受影响）。
+    NavGrid::from_surface_heights(size_x, size_z, 1.0, Vec2::ZERO, 3.0, heights)
 }
 
 fn kind_tag(kind: UnitKind) -> u8 {
@@ -597,5 +633,66 @@ SceneConfig(
         assert_eq!(session.team_stats(TeamId(3)).initial, 2);
         assert_eq!(session.team_stats(TeamId(4)).initial, 2);
         assert_eq!(session.teams(), &[TeamId(3), TeamId(4)]);
+    }
+
+    #[test]
+    fn morale_collapse_victory_triggers_before_annihilation() {
+        let ron = r#"
+SceneConfig(
+    name: "士气崩溃胜利",
+    seed: 77,
+    tick_hz: 20,
+    map: MapConfig(
+        seed: 5,
+        size_x: 64,
+        size_z: 64,
+        max_height: 32,
+        base_height: 8.0,
+        hill_amplitude: 1.0,
+    ),
+    teams: [
+        TeamConfig(id: 0, name: "蓝方", color: (0.2, 0.4, 0.9)),
+        TeamConfig(id: 1, name: "红方", color: (0.9, 0.2, 0.2)),
+    ],
+    victory: MoraleCollapse,
+    deployments: [
+        DeploymentConfig(
+            team: 0,
+            kind: Swordsman,
+            formation: Square,
+            count: 64,
+            squads_x: 1,
+            squads_z: 1,
+            origin: (24.0, 26.0),
+            stride: (8.0, 8.0),
+            order: AttackMove(24.0, 40.0),
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Swordsman,
+            formation: Square,
+            count: 12,
+            squads_x: 1,
+            squads_z: 1,
+            origin: (24.0, 40.0),
+            stride: (8.0, 8.0),
+            order: Hold,
+        ),
+    ],
+)
+"#;
+        let scene = parse_scene(ron).expect("scene parses");
+        let mut session = GameSession::from_scene(&scene).expect("session builds");
+        session.run_until(4000);
+        assert_eq!(session.winner(), Some(TeamId(0)));
+        let red_alive = session.team_stats(TeamId(1)).alive;
+        assert!(
+            red_alive > 0,
+            "morale collapse should resolve before the last enemy dies"
+        );
+        assert!(
+            red_alive as f32 / 12.0 <= crate::scene::MORALE_COLLAPSE_ALIVE_RATIO,
+            "collapsed side ratio below threshold, alive={red_alive}"
+        );
     }
 }

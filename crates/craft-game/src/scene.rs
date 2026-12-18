@@ -119,7 +119,13 @@ pub enum VictoryConfig {
     /// 全歼：仅剩一个阵营存活时该阵营获胜；全部阵亡判首个阵营胜（与 M1 一致）。
     #[default]
     Annihilation,
+    /// 士气崩溃：一方存活兵力降至初始兵力的 10% 及以下即判定其崩溃，另一方获胜；
+    /// 若双方同时崩溃，则按剩余兵力比例决定（同比例判首个阵营）。
+    MoraleCollapse,
 }
+
+/// 士气崩溃胜利条件的兵力保留阈值：存活比例 ≤ 该值即视为全军士气崩溃。
+pub const MORALE_COLLAPSE_ALIVE_RATIO: f32 = 0.10;
 
 /// 兵种配置枚举（与 `craft_sim::UnitKind` 一一对应）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

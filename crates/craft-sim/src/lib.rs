@@ -237,6 +237,8 @@ pub struct UnitSnapshot {
     /// 水平朝向弧度：前向 = (sin(yaw), 0, cos(yaw))。
     pub yaw: f32,
     pub hp_ratio: f32,
+    /// 士气（0..=1，独立单位为 1）。
+    pub morale: f32,
     pub state: UnitState,
 }
 
@@ -352,6 +354,33 @@ const LOS_AVOID_TICKS: u64 = 40;
 const SPLASH_VERTICAL_TOLERANCE: f32 = 2.0;
 /// 每个单位最多记录的目标避免项。
 const MAX_AVOID_TARGETS: usize = 16;
+/// 只有达到该规模的小队才会因士气崩溃进入溃逃（避免小分队刚接战即溃散）。
+const MIN_ROUT_SQUAD_SIZE: u32 = 8;
+/// 士气崩溃进入溃逃的阈值。
+const MORALE_ROUT_THRESHOLD: f32 = 0.30;
+/// 重整后的士气值。
+const MORALE_RALLY_VALUE: f32 = 0.55;
+/// 溃逃后脱离伤害的冷静时间（tick，20Hz 下 3 秒）达到后重整。
+const ROUT_CALM_TICKS: u32 = 60;
+/// 溃逃移动速度倍率。
+const ROUT_SPEED_MULT: f32 = 1.15;
+/// 溃逃远离最近敌人的距离（m）。
+const ROUT_FLEE_DISTANCE: f32 = 80.0;
+/// 溃逃中重新选择撤离方向的间隔（tick，20Hz 下 2 秒），避免在敌群中来回折返。
+const ROUT_RETARGET_TICKS: u64 = 40;
+/// 炮兵/爆炸对周围单位的士气冲击。
+const ARTILLERY_MORALE_SHOCK: f32 = 0.03;
+/// 侧翼/背后受击的额外士气伤害。
+const FLANK_MORALE_DAMAGE: f32 = 0.01;
+/// 到达目标后主动清剿的局部搜索半径（m）：范围内可达敌人直接追歼，否则前往集结点。
+const CLEANUP_ENGAGE_RADIUS: f32 = 64.0;
+/// 清剿目标保持上限（m）：目标逃离过远即放弃并重新搜索/集结，避免跨图无限追逐。
+const CLEANUP_LEASH_RADIUS: f32 = CLEANUP_ENGAGE_RADIUS * 2.0;
+/// 追击流场目标量化的单元块边长（格）：移动中的敌人共享同一块流场，
+/// 避免目标每跨一格就触发整图流场重算。
+const PURSUIT_FLOW_BLOCK_CELLS: i32 = 8;
+/// 仅在距离超过该值时才使用量化流场目标（近距离直接转向/滑步足够）。
+const PURSUIT_FLOW_QUANTIZE_DISTANCE: f32 = 12.0;
 
 // ---------------------------------------------------------------------------
 // 内部数据
@@ -399,6 +428,24 @@ struct Squad {
     target: Option<UnitId>,
     /// 下次允许刷新共享目标的 tick（按小队 id 错峰）。
     next_target_refresh: u64,
+    /// 小队初始人数（用于按伤亡比例扣减士气）。
+    initial_members: u32,
+    /// 小队士气（0..=1）；崩溃后进入溃逃。
+    morale: f32,
+    /// 是否处于溃逃状态。
+    routing: bool,
+    /// 溃逃时的撤离目标点。
+    rout_target: Vec2,
+    /// 下次允许在溃逃中重选撤离目标点的 tick。
+    rout_next_retarget: u64,
+    /// 最近一次受到伤害/士气打击的 tick（用于判定脱离交火后的重整窗口）。
+    last_damage_tick: u64,
+    /// 溃逃后附近持续无威胁的累计 tick。
+    calm_ticks: u32,
+    /// 到达行军目标后无视野内敌人时，局部搜索到的最邻近可达清剿目标。
+    cleanup_target: Option<UnitId>,
+    /// 附近无可达敌人时的集结点（地图中心），促成双方残兵重新接触。
+    cleanup_sweep: Option<Vec2>,
 }
 
 struct Projectile {
@@ -907,6 +954,15 @@ impl SimWorld {
             radius: stats.radius,
             target: None,
             next_target_refresh: (squad_id.0 as u64) % SQUAD_ACQUIRE_STRIDE,
+            initial_members: count as u32,
+            morale: 1.0,
+            routing: false,
+            rout_target: center,
+            rout_next_retarget: 0,
+            last_damage_tick: 0,
+            calm_ticks: 0,
+            cleanup_target: None,
+            cleanup_sweep: None,
         });
         for offset in offsets {
             let pos = center + offset;
@@ -956,6 +1012,84 @@ impl SimWorld {
             return None;
         }
         u.squad
+    }
+
+    /// 小队当前士气（0..=1）；无效小队返回 None。
+    pub fn squad_morale(&self, squad: SquadId) -> Option<f32> {
+        self.squads.get(squad.0 as usize).map(|sq| sq.morale)
+    }
+
+    /// 小队是否正在溃逃；无效小队返回 None。
+    pub fn squad_is_routing(&self, squad: SquadId) -> Option<bool> {
+        self.squads.get(squad.0 as usize).map(|sq| sq.routing)
+    }
+
+    /// 当前处于溃逃状态且仍有存活成员的小队数量（用于基准报告与 UI）。
+    pub fn routing_squad_count(&self) -> usize {
+        self.squads
+            .iter()
+            .filter(|sq| {
+                sq.routing
+                    && sq.members.iter().any(|id| {
+                        self.units
+                            .get(id.0 as usize)
+                            .map(|u| u.alive)
+                            .unwrap_or(false)
+                    })
+            })
+            .count()
+    }
+
+    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵]`。
+    pub fn alive_kind_counts(&self) -> [usize; 4] {
+        let mut counts = [0usize; 4];
+        for u in &self.units {
+            if !u.alive {
+                continue;
+            }
+            let idx = match u.kind {
+                UnitKind::Swordsman => 0,
+                UnitKind::Archer => 1,
+                UnitKind::Cavalry => 2,
+                UnitKind::Cannon => 3,
+            };
+            counts[idx] += 1;
+        }
+        counts
+    }
+
+    /// 存活单位按状态统计：`[Idle, Moving, Attacking, Routing, Dead]`（仅存活单位，Dead 槽恒 0）。
+    pub fn alive_state_counts(&self) -> [usize; 5] {
+        let mut counts = [0usize; 5];
+        for u in &self.units {
+            if !u.alive {
+                continue;
+            }
+            let idx = match u.state {
+                UnitState::Idle => 0,
+                UnitState::Moving => 1,
+                UnitState::Attacking => 2,
+                UnitState::Routing => 3,
+                UnitState::Dead => 4,
+            };
+            counts[idx] += 1;
+        }
+        counts
+    }
+
+    /// 当前处于溃逃状态且存活的单位数量。
+    pub fn routing_unit_count(&self) -> usize {
+        self.squads
+            .iter()
+            .filter(|sq| sq.routing)
+            .flat_map(|sq| sq.members.iter())
+            .filter(|id| {
+                self.units
+                    .get(id.0 as usize)
+                    .map(|u| u.alive)
+                    .unwrap_or(false)
+            })
+            .count()
     }
 
     /// 返回该小队当前存活成员（按 UnitId 升序）。
@@ -1018,6 +1152,15 @@ impl SimWorld {
             } else {
                 0.0
             };
+            let morale = match u.squad {
+                Some(sid) => self
+                    .squads
+                    .get(sid.0 as usize)
+                    .map(|sq| sq.morale)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0),
+                None => 1.0,
+            };
             out.push(UnitSnapshot {
                 id: UnitId(idx as u32),
                 team: u.team,
@@ -1025,6 +1168,7 @@ impl SimWorld {
                 pos: u.pos,
                 yaw: u.yaw,
                 hp_ratio,
+                morale,
                 state: u.state,
             });
         }
@@ -1103,6 +1247,19 @@ impl SimWorld {
         let Some(idx) = self.squads.get(squad.0 as usize).map(|_| squad.0 as usize) else {
             return;
         };
+        // 玩家/上级的行动类指令可接管正在溃逃的小队，并恢复基础士气避免立刻再度溃散；
+        // 仅切换姿态/阵型不应廉价打断溃逃。
+        let takes_control = !matches!(order, Order::SetStance(_) | Order::SetFormation(_));
+        if takes_control
+            && let Some(sq) = self.squads.get_mut(idx)
+            && sq.routing
+        {
+            sq.routing = false;
+            sq.calm_ticks = 0;
+            if sq.morale < MORALE_RALLY_VALUE {
+                sq.morale = MORALE_RALLY_VALUE;
+            }
+        }
         match order {
             Order::SetStance(stance) => {
                 self.squads[idx].stance = *stance;
@@ -1183,6 +1340,8 @@ impl SimWorld {
             return;
         };
         squad.target = None;
+        squad.cleanup_target = None;
+        squad.cleanup_sweep = None;
         squad.next_target_refresh = self.tick_index;
     }
 
@@ -1410,6 +1569,24 @@ impl SimWorld {
         }
     }
 
+    /// 将目标点量化到 `block` 格方块中心的规范坐标（用于共享流场目标单元）。
+    fn quantized_flow_point(&self, p: Vec2, block: i32) -> Vec2 {
+        let block = block.max(1);
+        let Some((cx, cz)) = self.nav_grid.world_to_cell(p) else {
+            return p;
+        };
+        let w = self.nav_grid.width() as i32;
+        let d = self.nav_grid.depth() as i32;
+        if w <= 0 || d <= 0 {
+            return p;
+        }
+        let qx = (cx.div_euclid(block) * block + block / 2).clamp(0, w - 1);
+        let qz = (cz.div_euclid(block) * block + block / 2).clamp(0, d - 1);
+        let cell = self.nav_grid.cell_size();
+        let o = self.nav_grid.origin();
+        Vec2::new(o.x + (qx as f32 + 0.5) * cell, o.y + (qz as f32 + 0.5) * cell)
+    }
+
     /// 解析流场目标点所在可通行单元；相同目标点（同队/同部署连续单位）走单条目缓存。
     fn resolve_flow_target_cell(&mut self, point: Vec2) -> Option<(i32, i32)> {
         let key = ((point.x.to_bits() as u64) << 32) | point.y.to_bits() as u64;
@@ -1625,7 +1802,15 @@ impl SimWorld {
         let mut cur_cell: Option<(i32, i32)> = None;
         let mut near_target = true;
         if let Some(ft) = flow_target {
-            let Some(cell) = self.resolve_flow_target_cell(ft) else {
+            // 追击移动目标时把流场目标量化到块中心，减少流场反复整图重算。
+            let flow_point = if direct_first
+                && (ft - cur).length() > PURSUIT_FLOW_QUANTIZE_DISTANCE
+            {
+                self.quantized_flow_point(ft, PURSUIT_FLOW_BLOCK_CELLS)
+            } else {
+                ft
+            };
+            let Some(cell) = self.resolve_flow_target_cell(flow_point) else {
                 self.bump_stuck(idx);
                 return SteerOutcome::Unreachable;
             };
@@ -1743,6 +1928,217 @@ impl SimWorld {
     // AI / 指令行为与移动
     // -----------------------------------------------------------------------
 
+    /// 清理小队成员的当前目标（进入溃逃/重整时调用）。
+    fn clear_squad_member_targets(&mut self, sid: usize) {
+        let Some(sq) = self.squads.get(sid) else {
+            return;
+        };
+        let members = sq.members.clone();
+        for uid in members {
+            if let Some(u) = self.units.get_mut(uid.0 as usize) {
+                u.target = None;
+            }
+        }
+    }
+
+    /// 小队从溃逃中重整：恢复士气并重新开始索敌。
+    fn rally_squad(&mut self, sid: usize) {
+        let members = {
+            let Some(sq) = self.squads.get_mut(sid) else {
+                return;
+            };
+            sq.routing = false;
+            sq.calm_ticks = 0;
+            sq.morale = sq.morale.max(MORALE_RALLY_VALUE);
+            sq.target = None;
+            sq.cleanup_target = None;
+            sq.cleanup_sweep = None;
+            sq.next_target_refresh = self.tick_index;
+            sq.members.clone()
+        };
+        for uid in members {
+            if let Some(u) = self.units.get_mut(uid.0 as usize)
+                && u.alive
+            {
+                u.target = None;
+                u.avoid_targets.clear();
+                u.stuck_ticks = 0;
+            }
+        }
+    }
+
+    /// 将坐标夹到导航地图内部（留 2m 边距），用于溃逃目标。
+    fn clamp_to_map(&self, p: Vec2) -> Vec2 {
+        let cell = self.nav_grid.cell_size();
+        let w = self.nav_grid.width() as f32 * cell;
+        let d = self.nav_grid.depth() as f32 * cell;
+        if !cell.is_finite() || cell <= 0.0 || !w.is_finite() || !d.is_finite() || w <= 0.0 || d <= 0.0
+        {
+            return p;
+        }
+        let o = self.nav_grid.origin();
+        let mx = (w * 0.5).min(2.0);
+        let mz = (d * 0.5).min(2.0);
+        Vec2::new(
+            p.x.clamp(o.x + mx, o.x + w - mx),
+            p.y.clamp(o.y + mz, o.y + d - mz),
+        )
+    }
+
+    /// 更新各小队的士气崩溃/溃逃/重整状态（每 tick 在共享索敌前执行）。
+    fn update_squad_rout(&mut self, tick_index: u64, scratch: &mut Vec<u32>) {
+        let squad_total = self.squads.len();
+        for sid in 0..squad_total {
+            let leader_idx = {
+                let Some(sq) = self.squads.get(sid) else {
+                    continue;
+                };
+                sq.members.iter().copied().find_map(|id| {
+                    self.units
+                        .get(id.0 as usize)
+                        .filter(|u| u.alive)
+                        .map(|_| id.0 as usize)
+                })
+            };
+            let Some(leader_idx) = leader_idx else {
+                if let Some(sq) = self.squads.get_mut(sid) {
+                    sq.target = None;
+                    sq.cleanup_target = None;
+                    sq.cleanup_sweep = None;
+                    sq.routing = false;
+                    sq.calm_ticks = 0;
+                }
+                continue;
+            };
+            let (team, leader_pos, stats) = {
+                let u = &self.units[leader_idx];
+                (u.team, u.pos, u.stats)
+            };
+            let leader_pos2 = Vec2::new(leader_pos.x, leader_pos.z);
+            let (routing, due, initial, morale) = {
+                let sq = &self.squads[sid];
+                (
+                    sq.routing,
+                    tick_index >= sq.next_target_refresh,
+                    sq.initial_members,
+                    sq.morale,
+                )
+            };
+
+            if routing {
+                if !due {
+                    continue;
+                }
+                // 只在局部威胁范围内统计敌人：避免每支溃逃小队全局扫描 10 万级敌群。
+                let scan_radius = stats.vision_range.max(24.0) * 1.5;
+                self.acquire_grid
+                    .collect_enemies(team, leader_pos2, scan_radius, scratch);
+                let (nearest, repulse) = nearby_enemies_summary(
+                    &self.units,
+                    scratch,
+                    team,
+                    leader_pos2,
+                );
+                let (retarget_due, last_damage) = {
+                    let sq = &self.squads[sid];
+                    (tick_index >= sq.rout_next_retarget, sq.last_damage_tick)
+                };
+                let since_damage = tick_index.saturating_sub(last_damage);
+                let next_calm = if since_damage >= u64::from(ROUT_CALM_TICKS) {
+                    ROUT_CALM_TICKS
+                } else {
+                    0
+                };
+                if retarget_due {
+                    if let Some(sq) = self.squads.get_mut(sid) {
+                        sq.rout_next_retarget =
+                            tick_index.saturating_add(ROUT_RETARGET_TICKS);
+                    }
+                    // 远离附近敌群的整体合力方向（被包围时退化为远离最近敌人）。
+                    let flee_dir = if repulse.length_squared() > 0.04 {
+                        Some(repulse.normalize())
+                    } else {
+                        nearest.and_then(|(enemy_id, _)| {
+                            let epos = self.units[enemy_id.0 as usize].pos;
+                            let d = leader_pos2 - Vec2::new(epos.x, epos.z);
+                            let len = d.length();
+                            (len.is_finite() && len > 1e-4).then(|| d / len)
+                        })
+                    };
+                    if let Some(dir) = flee_dir {
+                        let existing = self.squads[sid].rout_target;
+                        let to_target = existing - leader_pos2;
+                        let target_len = to_target.length();
+                        // 滞回：新方向与当前撤离方向大角度冲突时保留原方向，避免敌群中折返；
+                        // 但若原目标正朝向最近敌人（威胁换侧/被包围），立即改向。
+                        let toward_nearest = nearest
+                            .map(|(enemy_id, _)| {
+                                let epos = self.units[enemy_id.0 as usize].pos;
+                                let to_enemy =
+                                    Vec2::new(epos.x, epos.z) - leader_pos2;
+                                to_target.dot(to_enemy) > 0.0
+                            })
+                            .unwrap_or(false);
+                        let keep_direction = target_len > 4.0
+                            && to_target.dot(dir) < 0.2 * target_len
+                            && !toward_nearest;
+                        if !keep_direction {
+                            let target =
+                                self.clamp_to_map(leader_pos2 + dir * ROUT_FLEE_DISTANCE);
+                            if let Some(sq) = self.squads.get_mut(sid) {
+                                sq.rout_target = target;
+                            }
+                        }
+                    }
+                }
+                if let Some(sq) = self.squads.get_mut(sid) {
+                    sq.calm_ticks = next_calm;
+                    sq.next_target_refresh =
+                        tick_index.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                }
+                if next_calm >= ROUT_CALM_TICKS {
+                    self.rally_squad(sid);
+                }
+                continue;
+            }
+
+            if initial >= MIN_ROUT_SQUAD_SIZE && morale <= MORALE_ROUT_THRESHOLD {
+                // 士气崩溃：向远离附近敌群的方向撤离，不再执行进攻指令。
+                let scan_radius = stats.vision_range.max(24.0) * 1.5;
+                self.acquire_grid
+                    .collect_enemies(team, leader_pos2, scan_radius, scratch);
+                let (nearest, repulse) =
+                    nearby_enemies_summary(&self.units, scratch, team, leader_pos2);
+                let flee_dir = if repulse.length_squared() > 0.04 {
+                    Some(repulse.normalize())
+                } else {
+                    nearest.and_then(|(enemy_id, _)| {
+                        let epos = self.units[enemy_id.0 as usize].pos;
+                        let d = leader_pos2 - Vec2::new(epos.x, epos.z);
+                        let len = d.length();
+                        (len.is_finite() && len > 1e-4).then(|| d / len)
+                    })
+                };
+                let rout_target = match flee_dir {
+                    Some(dir) => self.clamp_to_map(leader_pos2 + dir * ROUT_FLEE_DISTANCE),
+                    None => leader_pos2,
+                };
+                self.clear_squad_member_targets(sid);
+                if let Some(sq) = self.squads.get_mut(sid) {
+                    sq.routing = true;
+                    sq.rout_target = rout_target;
+                    sq.rout_next_retarget = tick_index.saturating_add(ROUT_RETARGET_TICKS);
+                    sq.calm_ticks = 0;
+                    sq.target = None;
+                    sq.cleanup_target = None;
+                    sq.cleanup_sweep = None;
+                    sq.next_target_refresh =
+                        tick_index.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                }
+            }
+        }
+    }
+
     /// 刷新到期或失效的小队共享目标（每 tick 在单位决策前执行一次）。
     fn refresh_squad_targets(
         &mut self,
@@ -1750,11 +2146,20 @@ impl SimWorld {
         tick_index: u64,
         scratch: &mut Vec<u32>,
     ) {
+        self.update_squad_rout(tick_index, scratch);
         let squad_total = self.squads.len();
         for sid in 0..squad_total {
             let stance = self.squads[sid].stance;
             if stance == Stance::HoldFire {
                 self.squads[sid].target = None;
+                self.squads[sid].cleanup_target = None;
+                self.squads[sid].cleanup_sweep = None;
+                continue;
+            }
+            if self.squads[sid].routing {
+                self.squads[sid].target = None;
+                self.squads[sid].cleanup_target = None;
+                self.squads[sid].cleanup_sweep = None;
                 continue;
             }
             let leader = self.squads[sid].members.iter().copied().find(|id| {
@@ -1765,11 +2170,23 @@ impl SimWorld {
             });
             let Some(leader_id) = leader else {
                 self.squads[sid].target = None;
+                self.squads[sid].cleanup_target = None;
+                self.squads[sid].cleanup_sweep = None;
                 continue;
             };
             let leader_idx = leader_id.0 as usize;
             let stats = self.units[leader_idx].stats;
-            let is_charge = matches!(self.squads[sid].order, Some(Order::Charge { .. }));
+            let (leader_team, leader_pos2) = {
+                let u = &self.units[leader_idx];
+                (u.team, Vec2::new(u.pos.x, u.pos.z))
+            };
+            let order = self.squads[sid].order.clone();
+            let formation_radius = self.squads[sid].formation_radius;
+            let attack_move_dest = match &order {
+                Some(Order::AttackMove { target }) => Some(*target),
+                _ => None,
+            };
+            let is_charge = matches!(order, Some(Order::Charge { .. }));
             let radius = if is_charge {
                 stats.vision_range
             } else {
@@ -1795,7 +2212,150 @@ impl SimWorld {
                 self.acquire_for_origin(leader_idx, cur, radius, terrain, tick_index, scratch);
             self.squads[sid].target = target;
             self.squads[sid].next_target_refresh = tick_index.saturating_add(SQUAD_ACQUIRE_STRIDE);
+
+            // 到达攻击移动目标点后若常规视野内没有敌人，转为清剿：
+            // 1) 附近存在导航可达敌人（忽略 LOS）时直接追近；
+            // 2) 附近无可达敌人且视野内也没有被墙隔开的敌人时，向地图中心集结，
+            //    让双方残兵重新接触，避免远距离追逐移动目标导致永久僵持；
+            // 3) 视野内存在被墙/断崖隔开的敌人时保持原驻守语义。
+            let prior_sweep = self.squads[sid].cleanup_sweep;
+            let mut cleanup = None;
+            // 一旦进入清剿集结状态就保留集结点，直到新指令/溃逃/姿态切换，
+            // 避免击杀目标后因远离原 dest 又折返、到达后再往中心跑的往复。
+            let mut sweep = prior_sweep;
+            if attack_move_dest.is_none() || stance != Stance::Aggressive {
+                sweep = None;
+            }
+            if target.is_none()
+                && stance == Stance::Aggressive
+                && let Some(dest) = attack_move_dest
+            {
+                let prev_cleanup = self.squads[sid].cleanup_target;
+                let existing = prev_cleanup.filter(|&t| {
+                    is_valid_enemy_target(&self.units, leader_team, t)
+                        && !avoid_unreachable(
+                            &self.units[leader_idx].avoid_targets,
+                            t,
+                            tick_index,
+                        )
+                        && {
+                            let u = &self.units[t.0 as usize];
+                            let cpos = Vec2::new(u.pos.x, u.pos.z);
+                            (cpos - leader_pos2).length() <= CLEANUP_LEASH_RADIUS
+                        }
+                });
+                if existing.is_some() {
+                    cleanup = existing;
+                } else {
+                    // 用小队目标中心判定到达（成员槽位可能因伤亡/位移偏离自身槽位）。
+                    let near_dest =
+                        (leader_pos2 - dest).length() <= formation_radius + DIRECT_NEAR + 1.0;
+                    let was_sweeping = prior_sweep.is_some();
+                    if near_dest || was_sweeping {
+                        let avoid = &self.units[leader_idx].avoid_targets;
+                        let exclude_until = tick_index.saturating_add(LOS_AVOID_TICKS);
+                        if let Some(leader_cell) = self.nav_grid.world_to_cell(leader_pos2) {
+                            let nav = &self.nav_grid;
+                            let reach = &self.reach;
+                            cleanup = self
+                                .acquire_grid
+                                .nearest_enemy(
+                                    leader_team,
+                                    leader_pos2,
+                                    CLEANUP_ENGAGE_RADIUS,
+                                    Some((avoid, exclude_until)),
+                                    |_, p| {
+                                        nav.world_to_cell(p)
+                                            .map(|cell| reach.same_component(leader_cell, cell))
+                                            .unwrap_or(false)
+                                    },
+                                )
+                                .map(|(id, _)| UnitId(id));
+                        }
+                        if cleanup.is_none() {
+                            let auto_radius = auto_acquire_radius(stats, stance);
+                            self.acquire_grid.collect_enemies(
+                                leader_team,
+                                leader_pos2,
+                                auto_radius,
+                                scratch,
+                            );
+                            let has_close_blocked = scratch.iter().any(|&uid| {
+                                self.units
+                                    .get(uid as usize)
+                                    .map(|u| u.alive && u.team != leader_team)
+                                    .unwrap_or(false)
+                            });
+                            if !has_close_blocked {
+                                sweep = Some(self.map_center());
+                            }
+                        }
+                    }
+                }
+            }
+            self.squads[sid].cleanup_target = cleanup;
+            self.squads[sid].cleanup_sweep = sweep;
         }
+    }
+
+    /// 导航地图中心点（清剿集结点）。
+    fn map_center(&self) -> Vec2 {
+        let cell = self.nav_grid.cell_size();
+        let w = self.nav_grid.width() as f32 * cell;
+        let d = self.nav_grid.depth() as f32 * cell;
+        if !cell.is_finite()
+            || cell <= 0.0
+            || !w.is_finite()
+            || !d.is_finite()
+            || w <= 0.0
+            || d <= 0.0
+        {
+            return Vec2::ZERO;
+        }
+        let o = self.nav_grid.origin();
+        self.clamp_to_map(Vec2::new(o.x + w * 0.5, o.y + d * 0.5))
+    }
+
+    /// 小队当前的清剿集结点（无则返回 None）。
+    fn cleanup_sweep_for(&self, idx: usize) -> Option<Vec2> {
+        let u = self.units.get(idx)?;
+        if !u.alive {
+            return None;
+        }
+        let sid = u.squad?;
+        let sq = self.squads.get(sid.0 as usize)?;
+        if !matches!(sq.order, Some(Order::AttackMove { .. }))
+            || sq.stance != Stance::Aggressive
+            || sq.routing
+        {
+            return None;
+        }
+        sq.cleanup_sweep
+    }
+
+    /// 成员是否可执行小队登记的清剿目标（已到达目标后由小队统一登记，成员直接执行）。
+    fn cleanup_target_for(&self, idx: usize, tick_index: u64) -> Option<UnitId> {
+        let u = self.units.get(idx)?;
+        if !u.alive {
+            return None;
+        }
+        let sid = u.squad?;
+        let sq = self.squads.get(sid.0 as usize)?;
+        if !matches!(sq.order, Some(Order::AttackMove { .. }))
+            || sq.stance != Stance::Aggressive
+            || sq.routing
+        {
+            return None;
+        }
+        let target = sq.cleanup_target?;
+        if !is_valid_enemy_target(&self.units, u.team, target) {
+            return None;
+        }
+        // 清剿目标允许忽略普通 LOS 避让继续靠近，但真正不可达时放弃该成员。
+        if avoid_unreachable(&u.avoid_targets, target, tick_index) {
+            return None;
+        }
+        Some(target)
     }
 
     fn update_ai_and_movement(
@@ -1816,19 +2376,38 @@ impl SimWorld {
                 continue;
             }
 
-            let (order, stance, formation_radius, slot, team, stats, cur_pos, cur_target) = {
+            let (
+                order,
+                stance,
+                formation_radius,
+                routing,
+                rout_target,
+                slot,
+                team,
+                stats,
+                cur_pos,
+                cur_target,
+            ) = {
                 let u = &self.units[idx];
-                let (order, stance, formation_radius) = match u.squad {
+                let (order, stance, formation_radius, routing, rout_target) = match u.squad {
                     Some(sid) => match self.squads.get(sid.0 as usize) {
-                        Some(sq) => (sq.order.clone(), sq.stance, sq.formation_radius),
-                        None => (u.order.clone(), u.stance, 0.0),
+                        Some(sq) => (
+                            sq.order.clone(),
+                            sq.stance,
+                            sq.formation_radius,
+                            sq.routing,
+                            sq.rout_target,
+                        ),
+                        None => (u.order.clone(), u.stance, 0.0, false, Vec2::ZERO),
                     },
-                    None => (u.order.clone(), u.stance, 0.0),
+                    None => (u.order.clone(), u.stance, 0.0, false, Vec2::ZERO),
                 };
                 (
                     order,
                     stance,
                     formation_radius,
+                    routing,
+                    rout_target,
                     u.slot_offset,
                     u.team,
                     u.stats,
@@ -1837,6 +2416,24 @@ impl SimWorld {
                 )
             };
             let pos2 = Vec2::new(cur_pos.x, cur_pos.z);
+            if routing {
+                // 溃逃：只向撤离点移动，不索敌、不执行原进攻指令。
+                // 溃逃按撤离方向直线移动（受阻时滑步），不申请流场：
+                // 每支溃逃小队撤离点不同，若逐个建流场会持续触发整图计算尖峰。
+                let outcome = self.steer_unit(
+                    idx,
+                    rout_target,
+                    None,
+                    0.0,
+                    stats.speed * ROUT_SPEED_MULT,
+                    dt,
+                );
+                let _ = self.resolve_order_steer(idx, outcome, rout_target);
+                let u = &mut self.units[idx];
+                u.target = None;
+                u.state = UnitState::Routing;
+                continue;
+            }
             let refresh = tick_index
                 .wrapping_add(idx as u64)
                 .is_multiple_of(ACQUIRE_STRIDE);
@@ -1898,7 +2495,7 @@ impl SimWorld {
                         );
                         moved |= self.resolve_order_steer(idx, outcome, *dest);
                     } else {
-                        let enemy = self.acquire_auto(
+                        let (enemy, from_cleanup) = match self.acquire_auto(
                             AcquireCtx {
                                 terrain,
                                 idx,
@@ -1908,7 +2505,14 @@ impl SimWorld {
                                 tick_index,
                             },
                             scratch,
-                        );
+                        ) {
+                            Some(enemy) => (Some(enemy), false),
+                            None if stance == Stance::Aggressive => (
+                                self.cleanup_target_for(idx, tick_index),
+                                true,
+                            ),
+                            None => (None, false),
+                        };
                         if let Some(enemy) = enemy {
                             let epos3 = self.units[enemy.0 as usize].pos;
                             let epos = Vec2::new(epos3.x, epos3.z);
@@ -1918,8 +2522,20 @@ impl SimWorld {
                             if can_hit {
                                 new_target = Some(enemy);
                             } else if stance == Stance::Aggressive {
-                                let outcome =
-                                    self.steer_pursuit(idx, epos, Some(epos), 0.0, stats.speed, dt);
+                                // 清剿目标用纯直线追击（受阻滑步），不申请整图流场：
+                                // 追移动目标若持续建流场会不断重算并挤占其他单位流场预算。
+                                let outcome = if from_cleanup {
+                                    self.steer_unit(idx, epos, None, 0.0, stats.speed, dt)
+                                } else {
+                                    self.steer_pursuit(
+                                        idx,
+                                        epos,
+                                        Some(epos),
+                                        0.0,
+                                        stats.speed,
+                                        dt,
+                                    )
+                                };
                                 let res = self
                                     .resolve_target_steer(idx, outcome, epos, enemy, tick_index);
                                 moved |= res.moved;
@@ -1953,6 +2569,12 @@ impl SimWorld {
                                 );
                                 moved |= self.resolve_order_steer(idx, outcome, *dest);
                             }
+                        } else if let Some(point) = self.cleanup_sweep_for(idx) {
+                            // 附近无可达敌人：向集结点（地图中心）靠拢，促成残兵再接触。
+                            // 直线+滑步移动，不建流场（集结点固定且开阔，避免流场缓存抖动）。
+                            let outcome =
+                                self.steer_unit(idx, point, None, 0.0, stats.speed, dt);
+                            moved |= self.resolve_order_steer(idx, outcome, point);
                         } else {
                             let dest_slot = *dest + slot;
                             let outcome = self.steer_unit(
@@ -2632,18 +3254,19 @@ impl SimWorld {
             if !self.units[idx].alive {
                 continue;
             }
-            let (stance, team, kind, stats, pos, yaw, target, cooldown) = {
+            let (stance, routing, team, kind, stats, pos, yaw, target, cooldown) = {
                 let u = &self.units[idx];
-                let stance = match u.squad {
+                let (stance, routing) = match u.squad {
                     Some(sid) => self
                         .squads
                         .get(sid.0 as usize)
-                        .map(|sq| sq.stance)
-                        .unwrap_or(u.stance),
-                    None => u.stance,
+                        .map(|sq| (sq.stance, sq.routing))
+                        .unwrap_or((u.stance, false)),
+                    None => (u.stance, false),
                 };
                 (
                     stance,
+                    routing,
                     u.team,
                     u.kind,
                     u.stats,
@@ -2653,7 +3276,7 @@ impl SimWorld {
                     u.attack_cooldown,
                 )
             };
-            if stance == Stance::HoldFire {
+            if stance == Stance::HoldFire || routing {
                 continue;
             }
             let Some(tid) = target else {
@@ -2686,9 +3309,22 @@ impl SimWorld {
             };
             let is_ranged = stats.projectile_speed.is_finite() && stats.projectile_speed > 0.0;
             if !is_ranged {
-                // 近战：直接扣血。
+                // 近战：直接扣血；从目标背后/侧后攻击附加士气打击。
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
+                let target_yaw = self.units[tid.0 as usize].yaw;
+                let to_attacker = Vec2::new(-dx, -dz);
+                let forward = Vec2::new(target_yaw.sin(), target_yaw.cos());
+                let len = to_attacker.length();
+                if len > 1e-6 && forward.dot(to_attacker / len) < -0.35 {
+                    let initial = self.units[tid.0 as usize]
+                        .squad
+                        .and_then(|sid| self.squads.get(sid.0 as usize))
+                        .map(|sq| sq.initial_members)
+                        .unwrap_or(8);
+                    let scale = 8.0 / initial.max(8) as f32;
+                    self.apply_morale_damage_to_unit(tid.0, FLANK_MORALE_DAMAGE * scale);
+                }
                 self.apply_damage_to_unit(tid.0, stats.attack_damage);
             } else {
                 let origin = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
@@ -2717,6 +3353,27 @@ impl SimWorld {
         }
     }
 
+    /// 对单位所属小队施加士气伤害（无小队/已死亡则忽略）。
+    fn apply_morale_damage_to_unit(&mut self, uid: u32, amount: f32) {
+        if !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        let Some(u) = self.units.get(uid as usize) else {
+            return;
+        };
+        if !u.alive {
+            return;
+        }
+        let Some(sid) = u.squad else {
+            return;
+        };
+        let tick = self.tick_index;
+        if let Some(sq) = self.squads.get_mut(sid.0 as usize) {
+            sq.morale = (sq.morale - amount).clamp(0.0, 1.0);
+            sq.last_damage_tick = sq.last_damage_tick.max(tick);
+        }
+    }
+
     /// 仅对敌方单位结算伤害（M1 约定无友军伤害）。
     fn apply_damage_to_unit(&mut self, uid: u32, damage: f32) {
         let idx = uid as usize;
@@ -2728,6 +3385,19 @@ impl SimWorld {
         }
         if !damage.is_finite() || damage <= 0.0 {
             return;
+        }
+        let (squad, max_hp) = (u.squad, u.stats.max_hp);
+        let tick = self.tick_index;
+        if let Some(sid) = squad
+            && max_hp.is_finite()
+            && max_hp > 0.0
+            && let Some(sq) = self.squads.get_mut(sid.0 as usize)
+        {
+            let ratio = (damage / max_hp).clamp(0.0, 1.0);
+            // 受击士气按小队规模归一，避免大队因承受更多次攻击而过早崩溃。
+            let hit_loss = 0.08 * ratio / sq.initial_members.max(8) as f32;
+            sq.morale = (sq.morale - hit_loss).clamp(0.0, 1.0);
+            sq.last_damage_tick = sq.last_damage_tick.max(tick);
         }
         let died = {
             let u = &mut self.units[idx];
@@ -2743,6 +3413,13 @@ impl SimWorld {
             }
         };
         if died {
+            if let Some(sid) = squad
+                && let Some(sq) = self.squads.get_mut(sid.0 as usize)
+            {
+                // 伤亡士气惩罚：按初始人数分摊（大规模小队按比例损失）。
+                let share = 0.5 / sq.initial_members.max(1) as f32;
+                sq.morale = (sq.morale - share).clamp(0.0, 1.0);
+            }
             let (team, kind, pos) = {
                 let u = &self.units[idx];
                 (u.team, u.kind, u.pos)
@@ -2948,13 +3625,17 @@ impl SimWorld {
     }
 
     fn apply_splash_damage(&mut self, impact: ImpactSpec, scratch: &mut Vec<u32>) {
-        if !impact.pos.is_finite() || !impact.damage.is_finite() {
+        if !impact.pos.is_finite() || !impact.damage.is_finite() || impact.splash_radius < 0.0 {
             return;
         }
         let center = Vec2::new(impact.pos.x, impact.pos.z);
         let radius = impact.splash_radius;
-        self.spatial.query_radius(center, radius, scratch);
+        let shock_radius = (radius * 1.8).max(radius);
+        self.spatial.query_radius(center, shock_radius, scratch);
         let radius2 = radius * radius;
+        let shock2 = shock_radius * shock_radius;
+        let tick = self.tick_index;
+        let mut shocked_squads: Vec<SquadId> = Vec::new();
         for &uid in scratch.iter() {
             let Some(u) = self.units.get(uid as usize) else {
                 continue;
@@ -2964,10 +3645,11 @@ impl SimWorld {
             }
             let dx = u.pos.x - center.x;
             let dz = u.pos.z - center.y;
-            if dx * dx + dz * dz > radius2 + 1e-4 {
+            let d2 = dx * dx + dz * dz;
+            if d2 > shock2 + 1e-4 {
                 continue;
             }
-            // 高度差约束：避免爆炸跨高台/深坑误伤明显不同高度的单位。
+            // 高度差约束同时作用于伤害与士气冲击，避免爆炸跨高台/深坑影响不同高度单位。
             let base = u.pos.y;
             let top = base + UNIT_HIT_HEIGHT;
             let vertical_gap = if impact.pos.y < base {
@@ -2980,7 +3662,23 @@ impl SimWorld {
             if vertical_gap > SPLASH_VERTICAL_TOLERANCE {
                 continue;
             }
-            self.apply_damage_to_unit(uid, impact.damage);
+            let squad = u.squad;
+            if d2 <= radius2 + 1e-4 {
+                self.apply_damage_to_unit(uid, impact.damage);
+            }
+            if d2 <= shock2
+                && let Some(sid) = squad
+                && !shocked_squads.contains(&sid)
+            {
+                // 炮兵威慑按小队去重：同一小队多个成员处于冲击圈只扣一次士气。
+                shocked_squads.push(sid);
+            }
+        }
+        for sid in shocked_squads {
+            if let Some(sq) = self.squads.get_mut(sid.0 as usize) {
+                sq.morale = (sq.morale - ARTILLERY_MORALE_SHOCK).clamp(0.0, 1.0);
+                sq.last_damage_tick = sq.last_damage_tick.max(tick);
+            }
         }
     }
 
@@ -3009,11 +3707,57 @@ impl SimWorld {
 // 无状态辅助函数
 // ---------------------------------------------------------------------------
 
+/// 汇总附近敌人的最近距离与远离合力方向（用于溃逃选向）。
+fn nearby_enemies_summary(
+    units: &[Unit],
+    candidates: &[u32],
+    team: TeamId,
+    pos: Vec2,
+) -> (Option<(UnitId, f32)>, Vec2) {
+    let mut best: Option<(f32, u32)> = None;
+    let mut repulse = Vec2::ZERO;
+    for &uid in candidates {
+        let Some(u) = units.get(uid as usize) else {
+            continue;
+        };
+        if !u.alive || u.team == team || !u.pos.is_finite() {
+            continue;
+        }
+        let dx = pos.x - u.pos.x;
+        let dz = pos.y - u.pos.z;
+        let d2 = dx * dx + dz * dz;
+        if !d2.is_finite() {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((bd, bid)) => d2 < bd || (d2 == bd && uid < bid),
+        };
+        if better {
+            best = Some((d2, uid));
+        }
+        let dist = d2.sqrt();
+        if dist > 1e-4 {
+            repulse += Vec2::new(dx / dist, dz / dist) / (dist + 1.0);
+        }
+    }
+    let nearest = best.map(|(d2, uid)| (UnitId(uid), d2.sqrt()));
+    (nearest, repulse)
+}
+
 /// 目标是否仍处于避让有效期内。
 fn avoid_active(avoid: &[(UnitId, u64)], target: UnitId, tick_index: u64) -> bool {
     avoid
         .iter()
         .any(|&(id, expires)| id == target && expires > tick_index)
+}
+
+/// 目标是否因不可达/卡死被避让（避让期显著长于 LOS 临时避让）。
+fn avoid_unreachable(avoid: &[(UnitId, u64)], target: UnitId, tick_index: u64) -> bool {
+    let threshold = tick_index.saturating_add(LOS_AVOID_TICKS);
+    avoid
+        .iter()
+        .any(|&(id, expires)| id == target && expires > threshold)
 }
 
 /// 按姿态计算自动索敌半径（Defensive 不追击视野外目标，HoldFire 不索敌）。

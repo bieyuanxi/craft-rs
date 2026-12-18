@@ -26,7 +26,7 @@ SceneConfig(
         l0_quota: 5000,
         l1_quota: 50000,
     ),
-    victory: Annihilation,
+    victory: MoraleCollapse,
     deployments: [
         // ---------------- 蓝方（南侧，z 小，向 +Z 推进） ----------------
         DeploymentConfig(

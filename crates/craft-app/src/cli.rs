@@ -149,6 +149,12 @@ pub struct HeadlessReport {
     pub nav_topology_changes: u32,
     pub alive_units: usize,
     pub active_projectiles: usize,
+    pub routing_squads: usize,
+    pub routing_units: usize,
+    /// 存活兵种统计 `[剑士, 弓手, 骑兵, 炮兵]`。
+    pub alive_by_kind: [usize; 4],
+    /// 存活单位状态统计 `[Idle, Moving, Attacking, Routing, Dead]`（仅统计存活单位，Dead 槽恒 0）。
+    pub alive_by_state: [usize; 5],
 }
 
 /// 运行无头模拟并生成报告。
@@ -205,6 +211,10 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         nav_topology_changes: session.nav_topology_changes(),
         alive_units: session.sim().unit_count(),
         active_projectiles: session.sim().projectile_count(),
+        routing_squads: session.sim().routing_squad_count(),
+        routing_units: session.sim().routing_unit_count(),
+        alive_by_kind: session.sim().alive_kind_counts(),
+        alive_by_state: session.sim().alive_state_counts(),
     };
     Ok(report)
 }

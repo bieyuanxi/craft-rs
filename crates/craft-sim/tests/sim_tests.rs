@@ -1751,6 +1751,94 @@ fn cannon_splash_respects_height_difference() {
     assert!(snap.iter().all(|s| s.id != low1 && s.id != low2));
 }
 
+#[test]
+fn cannon_morale_shock_applies_once_per_squad() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let _cannon = w.spawn_squad(
+        UnitKind::Cannon,
+        TeamId(0),
+        Vec2::new(10.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let target = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(30.0, 10.0),
+        16,
+        Formation::Square,
+    );
+    w.issue_squad_order(target, Order::SetStance(Stance::HoldFire));
+    w.issue_squad_order(target, Order::Hold);
+    for _ in 0..500 {
+        w.tick(&terrain);
+        if w.squad_morale(target).unwrap_or(1.0) < 1.0 {
+            break;
+        }
+    }
+    let morale = w.squad_morale(target).expect("target squad alive");
+    assert!(
+        morale > 0.7,
+        "one artillery shell must not stack shock per member (morale={morale})"
+    );
+}
+
+#[test]
+fn cannon_morale_shock_respects_height_difference() {
+    let mut heights = vec![Some(0.0); GRID * GRID];
+    for z in 6..=14 {
+        for x in 30..=40 {
+            heights[z * GRID + x] = Some(4.0);
+        }
+    }
+    let grid = NavGrid::from_surface_heights(GRID, GRID, 1.0, Vec2::ZERO, 1.0, heights);
+    let mut w = SimWorld::new(grid, SimConfig::default());
+    let terrain = MockTerrain::flat();
+    let _cannon = w.spawn_squad(
+        UnitKind::Cannon,
+        TeamId(0),
+        Vec2::new(10.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    let low = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(26.0, 10.0),
+        8,
+        Formation::Column,
+    );
+    let high = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(35.0, 10.0),
+        8,
+        Formation::Line,
+    );
+    for sid in [low, high] {
+        w.issue_squad_order(sid, Order::SetStance(Stance::HoldFire));
+        w.issue_squad_order(sid, Order::Hold);
+    }
+    assert!((w.unit_position(w.squad_members(high)[0]).unwrap().y - 4.0).abs() < 1e-3);
+    for _ in 0..500 {
+        w.tick(&terrain);
+        if w.squad_morale(low).unwrap_or(1.0) < 1.0 {
+            break;
+        }
+    }
+    let low_morale = w.squad_morale(low).expect("low squad alive");
+    let high_morale = w.squad_morale(high).expect("high squad alive");
+    assert!(
+        low_morale < 1.0,
+        "low ground squad should suffer artillery morale shock"
+    );
+    assert_eq!(
+        high_morale, 1.0,
+        "same shell must not shock squad on 4m platform"
+    );
+}
+
 fn collect_main_archer_volleys(with_extra: bool) -> Vec<Vec<ProjectileSnapshot>> {
     let mut w = SimWorld::with_seed(flat_grid(), SimConfig::default(), 0xABCDEF);
     let terrain = MockTerrain::flat();
@@ -1816,5 +1904,228 @@ fn weapon_spread_streams_are_per_unit_independent() {
     assert!(
         a.iter().any(|v| !v.is_empty()),
         "main archer should fire at least one arrow"
+    );
+}
+
+#[test]
+fn attack_move_cleans_up_far_enemy_after_arriving() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(8.0, 10.0),
+        4,
+        Formation::Line,
+    );
+    let enemy = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(40.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    w.issue_squad_order(enemy, Order::SetStance(Stance::HoldFire));
+    w.issue_squad_order(enemy, Order::Hold);
+    let dest = Vec2::new(10.0, 20.0);
+    w.issue_squad_order(sq, Order::AttackMove { target: dest });
+
+    run_ticks(&mut w, &terrain, 2500);
+    assert_eq!(
+        w.team_stats(TeamId(1)).alive,
+        0,
+        "squad should globally clean up remaining enemy after reaching attack-move dest"
+    );
+}
+
+#[test]
+fn squad_routs_on_heavy_losses_and_rallies_after_calm() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq0 = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(20.0, 20.0),
+        10,
+        Formation::Line,
+    );
+    let sq1 = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(24.0, 20.0),
+        10,
+        Formation::Line,
+    );
+    w.issue_squad_order(sq0, Order::AttackMove { target: Vec2::new(26.0, 20.0) });
+    w.issue_squad_order(sq1, Order::AttackMove { target: Vec2::new(18.0, 20.0) });
+
+    let routed = {
+        let mut routed = None;
+        for _ in 0..3000 {
+            w.tick(&terrain);
+            if w.squad_is_routing(sq0) == Some(true) {
+                routed = Some(sq0);
+                break;
+            }
+            if w.squad_is_routing(sq1) == Some(true) {
+                routed = Some(sq1);
+                break;
+            }
+        }
+        routed.expect("heavy casualties should trigger a rout before annihilation")
+    };
+    let other = if routed == sq0 { sq1 } else { sq0 };
+    // 让另一方停火驻守，确保溃逃方脱离威胁后有安定窗口重整。
+    w.issue_squad_order(other, Order::SetStance(Stance::HoldFire));
+    w.issue_squad_order(other, Order::Hold);
+
+    let mut rallied = false;
+    let mut waited = 0;
+    for _ in 0..3000 {
+        w.tick(&terrain);
+        waited += 1;
+        if w.squad_members(routed).is_empty() {
+            break;
+        }
+        if w.squad_is_routing(routed) == Some(false) {
+            rallied = true;
+            break;
+        }
+    }
+    assert!(
+        rallied,
+        "routed squad should rally after calm period (routed={routed:?}, waited={waited}, alive={}, routing={:?}, morale={:?}, routed_pos={:?}, other_pos={:?}, other_alive={}, other_routing={:?})",
+        w.squad_members(routed).len(),
+        w.squad_is_routing(routed),
+        w.squad_morale(routed),
+        centroid(&squad_positions(&w, routed)),
+        centroid(&squad_positions(&w, other)),
+        w.squad_members(other).len(),
+        w.squad_is_routing(other)
+    );
+    let morale = w.squad_morale(routed).unwrap();
+    assert!(
+        morale >= 0.5,
+        "rallied squad should recover morale, got {morale}"
+    );
+}
+
+#[test]
+fn opposing_attack_moves_resolve_after_reaching_goals() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let blue = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(10.0, 10.0),
+        6,
+        Formation::Line,
+    );
+    let red = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(50.0, 50.0),
+        6,
+        Formation::Line,
+    );
+    w.issue_squad_order(blue, Order::AttackMove { target: Vec2::new(10.0, 50.0) });
+    w.issue_squad_order(red, Order::AttackMove { target: Vec2::new(50.0, 10.0) });
+    run_ticks(&mut w, &terrain, 4000);
+    assert!(
+        w.team_stats(TeamId(0)).alive == 0 || w.team_stats(TeamId(1)).alive == 0,
+        "opposing attack-move survivors should clean each other up: blue={} red={}",
+        w.team_stats(TeamId(0)).alive,
+        w.team_stats(TeamId(1)).alive
+    );
+}
+
+#[test]
+fn player_order_interrupts_rout_and_restores_morale() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq0 = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(20.0, 20.0),
+        10,
+        Formation::Line,
+    );
+    let sq1 = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(24.0, 20.0),
+        10,
+        Formation::Line,
+    );
+    w.issue_squad_order(sq0, Order::AttackMove { target: Vec2::new(26.0, 20.0) });
+    w.issue_squad_order(sq1, Order::AttackMove { target: Vec2::new(18.0, 20.0) });
+
+    let routed = {
+        let mut routed = None;
+        for _ in 0..3000 {
+            w.tick(&terrain);
+            if w.squad_is_routing(sq0) == Some(true) {
+                routed = Some(sq0);
+                break;
+            }
+            if w.squad_is_routing(sq1) == Some(true) {
+                routed = Some(sq1);
+                break;
+            }
+        }
+        routed.expect("heavy casualties should trigger a rout before annihilation")
+    };
+    w.issue_squad_order(routed, Order::Hold);
+    assert_eq!(
+        w.squad_is_routing(routed),
+        Some(false),
+        "player order should take over routing squad"
+    );
+    assert!(
+        w.squad_morale(routed).unwrap() >= 0.5,
+        "player order should restore base morale"
+    );
+}
+
+#[test]
+fn stance_change_does_not_interrupt_rout() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq0 = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(20.0, 20.0),
+        10,
+        Formation::Line,
+    );
+    let sq1 = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(24.0, 20.0),
+        10,
+        Formation::Line,
+    );
+    w.issue_squad_order(sq0, Order::AttackMove { target: Vec2::new(26.0, 20.0) });
+    w.issue_squad_order(sq1, Order::AttackMove { target: Vec2::new(18.0, 20.0) });
+    let routed = {
+        let mut routed = None;
+        for _ in 0..3000 {
+            w.tick(&terrain);
+            if w.squad_is_routing(sq0) == Some(true) {
+                routed = Some(sq0);
+                break;
+            }
+            if w.squad_is_routing(sq1) == Some(true) {
+                routed = Some(sq1);
+                break;
+            }
+        }
+        routed.expect("heavy casualties should trigger a rout before annihilation")
+    };
+    w.issue_squad_order(routed, Order::SetStance(Stance::HoldFire));
+    assert_eq!(
+        w.squad_is_routing(routed),
+        Some(true),
+        "non-movement order must not cancel rout"
     );
 }
