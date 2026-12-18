@@ -6,6 +6,12 @@
 use craft_core::{IVec3, RayHit, TerrainQuery, Vec3};
 use std::collections::{BTreeSet, HashMap};
 
+mod mesh;
+mod noise;
+mod ray;
+#[cfg(test)]
+mod tests;
+
 pub const CHUNK_SIZE: i32 = 32;
 pub const CHUNK_VOLUME: usize = (CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) as usize;
 
@@ -58,15 +64,115 @@ pub struct BlockRegistry {
 impl BlockRegistry {
     /// 默认方块表：air、grass、dirt、stone、sand、wood、brick。
     pub fn default_blocks() -> Self {
-        todo!("implement BlockRegistry::default_blocks")
+        let mut reg = Self { blocks: Vec::new() };
+        let defs = [
+            (
+                block_ids::AIR,
+                "air",
+                false,
+                false,
+                false,
+                [0.0, 0.0, 0.0],
+                0.0,
+                0.0,
+            ),
+            (
+                block_ids::GRASS,
+                "grass",
+                true,
+                true,
+                true,
+                [0.13, 0.52, 0.13],
+                0.6,
+                1.0,
+            ),
+            (
+                block_ids::DIRT,
+                "dirt",
+                true,
+                true,
+                true,
+                [0.42, 0.28, 0.15],
+                0.5,
+                1.0,
+            ),
+            (
+                block_ids::STONE,
+                "stone",
+                true,
+                true,
+                true,
+                [0.50, 0.50, 0.52],
+                1.5,
+                4.0,
+            ),
+            (
+                block_ids::SAND,
+                "sand",
+                true,
+                true,
+                true,
+                [0.84, 0.76, 0.44],
+                0.5,
+                1.0,
+            ),
+            (
+                block_ids::WOOD,
+                "wood",
+                true,
+                true,
+                true,
+                [0.46, 0.29, 0.13],
+                1.2,
+                2.0,
+            ),
+            (
+                block_ids::BRICK,
+                "brick",
+                true,
+                true,
+                true,
+                [0.65, 0.18, 0.14],
+                2.0,
+                5.0,
+            ),
+        ];
+        for (id, name, solid, opaque, walkable, color, hardness, blast_resistance) in defs {
+            reg.register(BlockDef {
+                id: BlockId(id),
+                name: name.to_owned(),
+                solid,
+                opaque,
+                walkable,
+                color,
+                hardness,
+                blast_resistance,
+            })
+            .expect("default block table is valid");
+        }
+        reg
     }
 
-    pub fn register(&mut self, _def: BlockDef) -> Result<(), String> {
-        todo!("implement BlockRegistry::register")
+    pub fn register(&mut self, def: BlockDef) -> Result<(), String> {
+        if def.name.trim().is_empty() {
+            return Err("block name must not be empty".to_string());
+        }
+        let expected = self.blocks.len();
+        if def.id.0 as usize != expected {
+            return Err(format!(
+                "block id {} does not match next registry index {}",
+                def.id.0, expected
+            ));
+        }
+        if self.blocks.iter().any(|b| b.name == def.name) {
+            return Err(format!("duplicate block name: {}", def.name));
+        }
+        self.blocks.push(def);
+        Ok(())
     }
 
     pub fn get(&self, id: BlockId) -> Option<&BlockDef> {
-        todo!("implement BlockRegistry::get")
+        self.blocks.get(id.0 as usize)
     }
 
     pub fn blocks(&self) -> &[BlockDef] {
@@ -84,27 +190,57 @@ impl Default for BlockRegistry {
 #[derive(Clone, Debug)]
 pub struct Chunk {
     blocks: Vec<BlockId>,
+    non_air: usize,
 }
 
 impl Chunk {
     pub fn new() -> Self {
         Self {
             blocks: vec![BlockId::AIR; CHUNK_VOLUME],
+            non_air: 0,
         }
     }
 
+    #[inline]
+    fn index(x: i32, y: i32, z: i32) -> usize {
+        (x + z * CHUNK_SIZE + y * CHUNK_SIZE * CHUNK_SIZE) as usize
+    }
+
     /// 读取局部坐标 `[0, CHUNK_SIZE)`；越界返回 AIR。
-    pub fn get(&self, _x: i32, _y: i32, _z: i32) -> BlockId {
-        todo!("implement Chunk::get")
+    pub fn get(&self, x: i32, y: i32, z: i32) -> BlockId {
+        if !(0..CHUNK_SIZE).contains(&x)
+            || !(0..CHUNK_SIZE).contains(&y)
+            || !(0..CHUNK_SIZE).contains(&z)
+        {
+            return BlockId::AIR;
+        }
+        self.blocks[Self::index(x, y, z)]
     }
 
     /// 写入局部坐标；越界忽略并返回 false；值实际变化返回 true。
-    pub fn set(&mut self, _x: i32, _y: i32, _z: i32, _id: BlockId) -> bool {
-        todo!("implement Chunk::set")
+    pub fn set(&mut self, x: i32, y: i32, z: i32, id: BlockId) -> bool {
+        if !(0..CHUNK_SIZE).contains(&x)
+            || !(0..CHUNK_SIZE).contains(&y)
+            || !(0..CHUNK_SIZE).contains(&z)
+        {
+            return false;
+        }
+        let idx = Self::index(x, y, z);
+        let old = self.blocks[idx];
+        if old == id {
+            return false;
+        }
+        match (old.is_air(), id.is_air()) {
+            (true, false) => self.non_air += 1,
+            (false, true) => self.non_air -= 1,
+            _ => {}
+        }
+        self.blocks[idx] = id;
+        true
     }
 
     pub fn is_empty(&self) -> bool {
-        todo!("implement Chunk::is_empty")
+        self.non_air == 0
     }
 }
 
@@ -145,45 +281,272 @@ impl Default for WorldGenConfig {
 
 /// 世界生成与体素修改。
 pub struct VoxelWorld {
-    _placeholder: (),
+    registry: BlockRegistry,
+    chunks: ChunkMap,
+    dirty: DirtySet,
+    solid_count: usize,
+    /// 已知列的缓存：值为该列最高实心方块顶面 Y（block_y + 1）。
+    column_tops: HashMap<(i32, i32), Option<i32>>,
+    min_y: i32,
+    max_y: i32,
 }
 
 impl VoxelWorld {
-    pub fn new(_registry: BlockRegistry) -> Self {
-        todo!("implement VoxelWorld::new")
+    pub fn new(registry: BlockRegistry) -> Self {
+        Self {
+            registry,
+            chunks: HashMap::new(),
+            dirty: BTreeSet::new(),
+            solid_count: 0,
+            column_tops: HashMap::new(),
+            min_y: 0,
+            max_y: -1,
+        }
     }
 
     /// 确定性地形生成：相同 seed 与配置必须生成完全一致的世界。
-    pub fn generate(_registry: BlockRegistry, _cfg: &WorldGenConfig) -> Self {
-        todo!("implement VoxelWorld::generate")
+    pub fn generate(registry: BlockRegistry, cfg: &WorldGenConfig) -> Self {
+        let mut world = Self::new(registry);
+        if cfg.size_x == 0 || cfg.size_z == 0 || cfg.max_height == 0 {
+            return world;
+        }
+        let max_h_idx = (cfg.max_height - 1).min(i32::MAX as usize) as i32;
+        let lower_h = if max_h_idx >= 1 { 1 } else { 0 };
+        let grass = BlockId(block_ids::GRASS);
+        let dirt = BlockId(block_ids::DIRT);
+        let stone = BlockId(block_ids::STONE);
+        let sand = BlockId(block_ids::SAND);
+        let base = cfg.base_height;
+        let amp = cfg.hill_amplitude;
+        let noise_scale = 0.06_f32;
+
+        for z in 0..cfg.size_z {
+            let z_i = match i32::try_from(z) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            for x in 0..cfg.size_x {
+                let x_i = match i32::try_from(x) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let n = noise::fbm(
+                    cfg.seed,
+                    x as f32 * noise_scale,
+                    z as f32 * noise_scale,
+                );
+                let hf = base + (n * 2.0 - 1.0) * amp;
+                let h = (hf.round() as i32).clamp(lower_h, max_h_idx);
+                let surface = if (h as f32) < base - 2.0 { sand } else { grass };
+                let mut column_blocks = 0usize;
+                for y in 0..=h {
+                    let id = if y == h {
+                        surface
+                    } else if y >= h - 3 {
+                        dirt
+                    } else {
+                        stone
+                    };
+                    let cpos = IVec3::new(
+                        x_i.div_euclid(CHUNK_SIZE),
+                        y.div_euclid(CHUNK_SIZE),
+                        z_i.div_euclid(CHUNK_SIZE),
+                    );
+                    let chunk = world.chunks.entry(cpos).or_default();
+                    chunk.set(
+                        x_i.rem_euclid(CHUNK_SIZE),
+                        y.rem_euclid(CHUNK_SIZE),
+                        z_i.rem_euclid(CHUNK_SIZE),
+                        id,
+                    );
+                    column_blocks += 1;
+                }
+                world.solid_count += column_blocks;
+                world
+                    .column_tops
+                    .insert((x_i, z_i), Some(h.saturating_add(1)));
+            }
+        }
+        world.min_y = 0;
+        world.max_y = max_h_idx;
+        world
     }
 
     pub fn registry(&self) -> &BlockRegistry {
-        todo!("implement VoxelWorld::registry")
+        &self.registry
     }
 
     /// 读取世界方块坐标；未加载/不存在返回 AIR。
-    pub fn get_block(&self, _pos: IVec3) -> BlockId {
-        todo!("implement VoxelWorld::get_block")
+    pub fn get_block(&self, pos: IVec3) -> BlockId {
+        let cpos = Self::chunk_coord(pos);
+        let lx = pos.x.rem_euclid(CHUNK_SIZE);
+        let ly = pos.y.rem_euclid(CHUNK_SIZE);
+        let lz = pos.z.rem_euclid(CHUNK_SIZE);
+        self.chunks
+            .get(&cpos)
+            .map_or(BlockId::AIR, |c| c.get(lx, ly, lz))
+    }
+
+    #[inline]
+    fn chunk_coord(pos: IVec3) -> IVec3 {
+        IVec3::new(
+            pos.x.div_euclid(CHUNK_SIZE),
+            pos.y.div_euclid(CHUNK_SIZE),
+            pos.z.div_euclid(CHUNK_SIZE),
+        )
+    }
+
+    #[inline]
+    fn is_solid_id(&self, id: BlockId) -> bool {
+        !id.is_air() && self.registry.get(id).is_some_and(|d| d.solid)
+    }
+
+    #[inline]
+    fn is_opaque_id(&self, id: BlockId) -> bool {
+        !id.is_air() && self.registry.get(id).is_some_and(|d| d.opaque)
     }
 
     /// 写入方块；值变化返回 true，并将所在 Chunk（及边界相邻 Chunk）标脏。
-    pub fn set_block(&mut self, _pos: IVec3, _block: BlockId) -> bool {
-        todo!("implement VoxelWorld::set_block")
+    pub fn set_block(&mut self, pos: IVec3, block: BlockId) -> bool {
+        let old = self.get_block(pos);
+        if old == block {
+            return false;
+        }
+        let cpos = Self::chunk_coord(pos);
+        let lx = pos.x.rem_euclid(CHUNK_SIZE);
+        let ly = pos.y.rem_euclid(CHUNK_SIZE);
+        let lz = pos.z.rem_euclid(CHUNK_SIZE);
+        if block.is_air() {
+            let Some(chunk) = self.chunks.get_mut(&cpos) else {
+                return false;
+            };
+            if !chunk.set(lx, ly, lz, block) {
+                return false;
+            }
+            if chunk.is_empty() {
+                self.chunks.remove(&cpos);
+            }
+        } else {
+            let chunk = self.chunks.entry(cpos).or_default();
+            if !chunk.set(lx, ly, lz, block) {
+                return false;
+            }
+        }
+
+        let old_solid = self.is_solid_id(old);
+        let new_solid = self.is_solid_id(block);
+        match (old_solid, new_solid) {
+            (true, false) => self.solid_count = self.solid_count.saturating_sub(1),
+            (false, true) => self.solid_count += 1,
+            _ => {}
+        }
+        if new_solid {
+            self.min_y = self.min_y.min(pos.y);
+            self.max_y = self.max_y.max(pos.y);
+        }
+
+        let key = (pos.x, pos.z);
+        if new_solid && !old_solid {
+            let top = pos.y.saturating_add(1);
+            let entry = self.column_tops.entry(key).or_insert(None);
+            if entry.is_none_or(|cur| top > cur) {
+                *entry = Some(top);
+            }
+        } else if old_solid && !new_solid {
+            let removed_top = pos.y.saturating_add(1);
+            let needs_recompute = match self.column_tops.get(&key) {
+                Some(Some(cur)) => *cur == removed_top,
+                _ => true,
+            };
+            if needs_recompute {
+                let top = self.compute_column_top(pos.x, pos.z);
+                self.column_tops.insert(key, top);
+            }
+        }
+
+        self.dirty.insert((cpos.x, cpos.y, cpos.z));
+        if lx == 0 {
+            self.mark_neighbor_dirty(cpos - IVec3::X);
+        } else if lx == CHUNK_SIZE - 1 {
+            self.mark_neighbor_dirty(cpos + IVec3::X);
+        }
+        if ly == 0 {
+            self.mark_neighbor_dirty(cpos - IVec3::Y);
+        } else if ly == CHUNK_SIZE - 1 {
+            self.mark_neighbor_dirty(cpos + IVec3::Y);
+        }
+        if lz == 0 {
+            self.mark_neighbor_dirty(cpos - IVec3::Z);
+        } else if lz == CHUNK_SIZE - 1 {
+            self.mark_neighbor_dirty(cpos + IVec3::Z);
+        }
+        true
+    }
+
+    fn mark_neighbor_dirty(&mut self, npos: IVec3) {
+        self.dirty.insert((npos.x, npos.y, npos.z));
+    }
+
+    fn compute_column_top(&self, x: i32, z: i32) -> Option<i32> {
+        if self.max_y < self.min_y {
+            return None;
+        }
+        let mut y = self.max_y;
+        loop {
+            if self.is_solid_id(self.get_block(IVec3::new(x, y, z))) {
+                return Some(y.saturating_add(1));
+            }
+            if y == self.min_y {
+                break;
+            }
+            y -= 1;
+        }
+        None
     }
 
     /// 取出并清空所有脏 Chunk，按坐标升序返回。
     pub fn take_dirty_chunks(&mut self) -> Vec<IVec3> {
-        todo!("implement VoxelWorld::take_dirty_chunks")
+        std::mem::take(&mut self.dirty)
+            .into_iter()
+            .map(|(x, y, z)| IVec3::new(x, y, z))
+            .collect()
     }
 
     pub fn mark_all_dirty(&mut self) {
-        todo!("implement VoxelWorld::mark_all_dirty")
+        self.dirty.extend(
+            self.chunks
+                .keys()
+                .map(|p| (p.x, p.y, p.z)),
+        );
     }
 
     /// 指定列最高实心方块顶面的世界 Y（约定顶部 y = 方块 y + 1）。
-    pub fn surface_top(&self, _x: i32, _z: i32, _max_y: i32) -> Option<f32> {
-        todo!("implement VoxelWorld::surface_top")
+    pub fn surface_top(&self, x: i32, z: i32, max_y: i32) -> Option<f32> {
+        if max_y < 0 {
+            return None;
+        }
+        if let Some(cached) = self.column_tops.get(&(x, z)) {
+            let top = (*cached)?;
+            let block_y = top - 1;
+            if block_y >= 0 && block_y <= max_y {
+                return Some(top as f32);
+            }
+        }
+        let scan_top = max_y.min(self.max_y);
+        if scan_top < 0 {
+            return None;
+        }
+        let mut y = scan_top;
+        loop {
+            if self.is_solid_id(self.get_block(IVec3::new(x, y, z))) {
+                return Some(y as f32 + 1.0);
+            }
+            if y == 0 {
+                break;
+            }
+            y -= 1;
+        }
+        None
     }
 
     /// 为导航网格采样高度：在 `[x0, x0 + width*cell)` × `[z0, z0 + depth*cell)` 范围，
@@ -191,41 +554,108 @@ impl VoxelWorld {
     /// 返回长度 `width * depth`，行主序（`z * width + x`）。
     pub fn nav_heights(
         &self,
-        _x0: i32,
-        _z0: i32,
-        _width: usize,
-        _depth: usize,
-        _cell: i32,
-        _max_y: i32,
+        x0: i32,
+        z0: i32,
+        width: usize,
+        depth: usize,
+        cell: i32,
+        max_y: i32,
     ) -> Vec<Option<f32>> {
-        todo!("implement VoxelWorld::nav_heights")
+        let Some(len) = width.checked_mul(depth) else {
+            return Vec::new();
+        };
+        if cell <= 0 || len == 0 {
+            return vec![None; len];
+        }
+        let cell_i = i64::from(cell);
+        let half = cell_i / 2;
+        let mut out = Vec::with_capacity(len);
+        for dz in 0..depth {
+            let wz = i64::from(z0) + dz as i64 * cell_i + half;
+            for dx in 0..width {
+                let wx = i64::from(x0) + dx as i64 * cell_i + half;
+                let value = match (i32::try_from(wx), i32::try_from(wz)) {
+                    (Ok(wx), Ok(wz)) => self.surface_top(wx, wz, max_y),
+                    _ => None,
+                };
+                out.push(value);
+            }
+        }
+        out
     }
 
     /// 球形爆炸破坏：移除范围内满足抗爆条件的实心方块，标记脏块，返回被移除方块坐标（排序）。
-    pub fn explode(&mut self, _center: Vec3, _radius: f32) -> Vec<IVec3> {
-        todo!("implement VoxelWorld::explode")
+    pub fn explode(&mut self, center: Vec3, radius: f32) -> Vec<IVec3> {
+        if !radius.is_finite()
+            || radius <= 0.0
+            || !center.x.is_finite()
+            || !center.y.is_finite()
+            || !center.z.is_finite()
+        {
+            return Vec::new();
+        }
+        let min_x = (center.x - radius).floor() as i32 - 1;
+        let max_x = (center.x + radius).floor() as i32 + 1;
+        let min_y = (center.y - radius).floor() as i32 - 1;
+        let max_y = (center.y + radius).floor() as i32 + 1;
+        let min_z = (center.z - radius).floor() as i32 - 1;
+        let max_z = (center.z + radius).floor() as i32 + 1;
+        let r2 = radius * radius;
+        let mut removed = Vec::new();
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                for x in min_x..=max_x {
+                    let pos = IVec3::new(x, y, z);
+                    let id = self.get_block(pos);
+                    if id.is_air() {
+                        continue;
+                    }
+                    let Some(def) = self.registry.get(id) else {
+                        continue;
+                    };
+                    if !def.solid
+                        || def.blast_resistance.is_nan()
+                        || def.blast_resistance >= radius
+                    {
+                        continue;
+                    }
+                    let dx = x as f32 + 0.5 - center.x;
+                    let dy = y as f32 + 0.5 - center.y;
+                    let dz = z as f32 + 0.5 - center.z;
+                    if dx * dx + dy * dy + dz * dz <= r2 && self.set_block(pos, BlockId::AIR) {
+                        removed.push(pos);
+                    }
+                }
+            }
+        }
+        removed.sort_by_key(|p| (p.x, p.y, p.z));
+        removed
     }
 
     pub fn solid_count(&self) -> usize {
-        todo!("implement VoxelWorld::solid_count")
+        self.solid_count
     }
 
     pub fn chunk_count(&self) -> usize {
-        todo!("implement VoxelWorld::chunk_count")
+        self.chunks.len()
     }
 }
 
 impl TerrainQuery for VoxelWorld {
-    fn is_solid(&self, _x: i32, _y: i32, _z: i32) -> bool {
-        todo!("implement TerrainQuery::is_solid for VoxelWorld")
+    fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
+        let id = self.get_block(IVec3::new(x, y, z));
+        self.registry.get(id).is_some_and(|d| d.solid)
     }
 
-    fn surface_height(&self, _x: i32, _z: i32) -> Option<f32> {
-        todo!("implement TerrainQuery::surface_height for VoxelWorld")
+    fn surface_height(&self, x: i32, z: i32) -> Option<f32> {
+        if let Some(cached) = self.column_tops.get(&(x, z)) {
+            return cached.map(|top| top as f32);
+        }
+        self.compute_column_top(x, z).map(|top| top as f32)
     }
 
-    fn raycast(&self, _origin: Vec3, _dir: Vec3, _max_distance: f32) -> Option<RayHit> {
-        todo!("implement TerrainQuery::raycast for VoxelWorld")
+    fn raycast(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<RayHit> {
+        ray::raycast(self, origin, dir, max_distance)
     }
 }
 
@@ -246,12 +676,10 @@ impl MeshData {
 
 /// 为单个 Chunk 生成仅包含暴露面的网格（面剔除 + 贪心合并 + 顶点色/AO 可选）。
 /// 顶点坐标使用**世界坐标**（方块占据 [x,x+1] 等），渲染层直接以原点放置。
-pub fn mesh_chunk(_world: &VoxelWorld, _chunk_pos: IVec3) -> MeshData {
-    todo!("implement mesh_chunk")
+pub fn mesh_chunk(world: &VoxelWorld, chunk_pos: IVec3) -> MeshData {
+    mesh::mesh_chunk(world, chunk_pos)
 }
 
 /// 供集成/内部使用：标记当前世界脏块集合类型约定（保持有序）。
-#[allow(dead_code)]
-type DirtySet = BTreeSet<IVec3>;
-#[allow(dead_code)]
+type DirtySet = BTreeSet<(i32, i32, i32)>;
 type ChunkMap = HashMap<IVec3, Chunk>;
