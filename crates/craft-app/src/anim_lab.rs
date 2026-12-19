@@ -545,33 +545,41 @@ pub fn pack_lab_instances(
         return;
     }
     let start = std::time::Instant::now();
-    let aspect = windows
+    let (aspect, viewport_height) = windows
         .iter()
         .next()
         .map(|w| {
             let h = w.height();
-            if h > 0.0 { w.width() / h } else { 1.6 }
+            if h > 0.0 {
+                (w.width() / h, h)
+            } else {
+                (1.6, 900.0)
+            }
         })
-        .filter(|a| a.is_finite() && *a > 0.1)
-        .unwrap_or(1.6);
+        .filter(|(a, _)| a.is_finite() && *a > 0.1)
+        .unwrap_or((1.6, 900.0));
     let transform = cam.transform();
-    let render_camera = RenderCamera::from_transform(&transform, aspect);
+    let render_camera = RenderCamera::from_transform(&transform, aspect, viewport_height);
     let unit = lab.snapshot();
     let units = [unit];
     let mut counts = [0usize; 3];
-    let count = crate::instanced::pack_scene_into_lod(
-        &units,
-        &units,
-        1.0,
-        &[],
-        0.0,
-        &[],
-        // 使用回归台动作时钟，暂停时可冻结步态/肢体摆动。
-        lab.time,
-        Some(render_camera),
-        &mut counts,
-        &mut data.bytes,
-    );
+    let count = {
+        let target = data.writable_spare();
+        crate::instanced::pack_scene_into_lod(
+            &units,
+            &units,
+            1.0,
+            &[],
+            0.0,
+            &[],
+            // 使用回归台动作时钟，暂停时可冻结步态/肢体摆动。
+            lab.time,
+            Some(render_camera),
+            &mut counts,
+            target,
+        )
+    };
+    data.swap_buffers();
     data.count = count;
     data.lod_counts = counts;
     data.pack_ms = start.elapsed().as_secs_f32() * 1000.0;

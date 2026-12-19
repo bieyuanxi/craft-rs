@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bevy::camera::{MainPassResolutionOverride, Viewport};
 use bevy::core_pipeline::core_3d::{
@@ -77,15 +77,30 @@ impl RenderBackend {
     }
 }
 
-/// 主世界实例缓冲（每帧由 `pack_instances` 原地复用填充）。
+/// 主世界实例缓冲（双缓冲 Arc：`spare` 每帧原地复用填充，`bytes` 供 Extract 零拷贝交接）。
 #[derive(Resource, Default)]
 pub struct InstancedRenderData {
-    pub bytes: Vec<u8>,
+    /// 本帧打包完成的实例字节；Extract 阶段直接克隆 Arc，不再逐帧拷贝整块数据。
+    pub bytes: Arc<Vec<u8>>,
+    /// 下一帧写入的备用缓冲，与 `bytes` 交替使用。
+    spare: Arc<Vec<u8>>,
     pub count: u32,
     /// 本帧渲染 LOD 统计 `[近景完整模型, 中景简化模型, 远景代理盒]`。
     pub lod_counts: [usize; 3],
     /// 本帧实例打包耗时（毫秒）。
     pub pack_ms: f32,
+}
+
+impl InstancedRenderData {
+    /// 取得下一帧可写缓冲（与当前 `bytes` 交替）；若旧缓冲仍被渲染世界持有则自动回退克隆。
+    pub(crate) fn writable_spare(&mut self) -> &mut Vec<u8> {
+        Arc::make_mut(&mut self.spare)
+    }
+
+    /// 打包完成后交换前后缓冲，使 `bytes` 指向最新实例数据。
+    pub(crate) fn swap_buffers(&mut self) {
+        std::mem::swap(&mut self.bytes, &mut self.spare);
+    }
 }
 
 /// 主世界持有的实例化着色器资源。
@@ -927,6 +942,84 @@ pub(crate) fn part_rotation(euler: Vec3) -> Quat {
     }
 }
 
+/// 预计算的部件静态模板：避免每帧对每个部件重复做欧拉角转四元数与颜色索引映射。
+#[derive(Clone, Copy)]
+struct PartTemplate {
+    offset: Vec3,
+    size: Vec3,
+    rot: Quat,
+    color: usize,
+}
+
+fn kind_slot(kind: UnitKind) -> usize {
+    match kind {
+        UnitKind::Swordsman => 0,
+        UnitKind::Archer => 1,
+        UnitKind::Cavalry => 2,
+        UnitKind::Cannon => 3,
+        UnitKind::HighArcArcher => 4,
+        UnitKind::Spearman => 5,
+    }
+}
+
+fn build_part_templates(parts: &[ModelPart]) -> Vec<PartTemplate> {
+    parts
+        .iter()
+        .map(|part| PartTemplate {
+            offset: part.offset,
+            size: part.size,
+            rot: part_rotation(part.rot),
+            color: part_color_index(part.color),
+        })
+        .collect()
+}
+
+/// 按兵种返回 LOD0 完整模型的预计算模板。
+fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 6]> = OnceLock::new();
+    let all = TEMPLATES.get_or_init(|| {
+        std::array::from_fn(|slot| {
+            let kind = match slot {
+                0 => UnitKind::Swordsman,
+                1 => UnitKind::Archer,
+                2 => UnitKind::Cavalry,
+                3 => UnitKind::Cannon,
+                4 => UnitKind::HighArcArcher,
+                _ => UnitKind::Spearman,
+            };
+            build_part_templates(unit_parts(kind))
+        })
+    });
+    &all[kind_slot(kind)]
+}
+
+/// 按兵种返回 LOD1 简化模型的预计算模板。
+fn unit_lod1_templates(kind: UnitKind) -> &'static [PartTemplate] {
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 6]> = OnceLock::new();
+    let all = TEMPLATES.get_or_init(|| {
+        std::array::from_fn(|slot| {
+            let kind = match slot {
+                0 => UnitKind::Swordsman,
+                1 => UnitKind::Archer,
+                2 => UnitKind::Cavalry,
+                3 => UnitKind::Cannon,
+                4 => UnitKind::HighArcArcher,
+                _ => UnitKind::Spearman,
+            };
+            build_part_templates(unit_lod1_parts(kind))
+        })
+    });
+    &all[kind_slot(kind)]
+}
+
+fn unit_instance_count(s: &UnitSnapshot, lod: usize) -> usize {
+    match lod {
+        0 => unit_part_templates(s.kind).len(),
+        1 => unit_lod1_templates(s.kind).len(),
+        _ => 1,
+    }
+}
+
 fn projectile_color(kind: ProjectileKind) -> [f32; 4] {
     let srgb = match kind {
         ProjectileKind::Arrow => [0.98, 0.82, 0.32],
@@ -1004,13 +1097,16 @@ fn pack_arrow_instances(
     ARROW_MODEL_PARTS as u32
 }
 
-fn push_instance(
-    bytes: &mut Vec<u8>,
+/// 把单个实例编码为 64 字节（16 个 LE f32），供 Vec 追加与并行分块切片直写共用。
+#[inline]
+fn encode_instance(
+    dst: &mut [u8],
     pos: Vec3,
     rot: Quat,
     color: [f32; 4],
     shape: Vec3,
 ) {
+    debug_assert_eq!(dst.len(), INSTANCE_STRIDE);
     let values = [
         pos.x,
         pos.y,
@@ -1029,11 +1125,43 @@ fn push_instance(
         shape.z,
         0.0,
     ];
-    let mut raw = [0u8; INSTANCE_STRIDE];
-    for (chunk, v) in raw.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+    for (chunk, v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
         chunk.copy_from_slice(&v.to_le_bytes());
     }
+}
+
+fn push_instance(
+    bytes: &mut Vec<u8>,
+    pos: Vec3,
+    rot: Quat,
+    color: [f32; 4],
+    shape: Vec3,
+) {
+    let mut raw = [0u8; INSTANCE_STRIDE];
+    encode_instance(&mut raw, pos, rot, color, shape);
     bytes.extend_from_slice(&raw);
+}
+
+/// 直接向预分配的字节切片写入实例，避免并行打包时每个实例做 Vec 扩容检查与拷贝。
+struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    offset: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+    #[inline]
+    fn write_instance(
+        &mut self,
+        pos: Vec3,
+        rot: Quat,
+        color: [f32; 4],
+        shape: Vec3,
+    ) {
+        let end = self.offset + INSTANCE_STRIDE;
+        debug_assert!(end <= self.buf.len(), "实例写入超出预估字节范围");
+        encode_instance(&mut self.buf[self.offset..end], pos, rot, color, shape);
+        self.offset = end;
+    }
 }
 
 fn hash01(seed: u32, index: u32) -> f32 {
@@ -1784,11 +1912,12 @@ fn apply_walk_limbs(
     }
 }
 
-/// 渲染 LOD 的相机空间前向深度阈值（米）：单位屏幕尺寸与 1/深度 成正比。
-/// 170m 内保持完整模型（约 ≥10px），300m 内使用 2 盒简化模型（约 ≥5–6px），更远为单盒代理。
-/// 阈值特意取宽于近景可视范围，避免密集会战中在大而清晰的屏幕上出现精细/简化接缝。
-const RENDER_LOD0_DEPTH: f32 = 170.0;
-const RENDER_LOD1_DEPTH: f32 = 300.0;
+/// 渲染 LOD 的投影像素目标：单位屏幕高度与 `视口高度 / 前向深度` 成正比。
+/// 以约 1.4m 参考模型高度换算：完整模型目标 ≥9px，2 盒简化模型目标 ≥5px，更远为单盒代理。
+/// 在 1440×900 窗口下约对应 169m / 304m，与原固定阈值基本一致；窗口分辨率变化时自动伸缩。
+const RENDER_LOD0_TARGET_PX: f32 = 9.0;
+const RENDER_LOD1_TARGET_PX: f32 = 5.0;
+const RENDER_MODEL_REF_HEIGHT: f32 = 1.4;
 /// 渲染 LOD 安全上限（与模拟 LOD 配额无关）：仅在极端密集时按前向深度截断，
 /// 防止完整模型实例数失控；默认值远高于近景一屏可见单位数，不会切出可见接缝。
 const RENDER_L0_MAX_UNITS: usize = 20_000;
@@ -1810,18 +1939,33 @@ pub struct RenderCamera {
     pub up: Vec3,
     pub tan_half_v: f32,
     pub tan_half_h: f32,
+    /// 完整模型 / 简化模型的前向深度阈值（由视口高度与目标投影像素动态求得）。
+    pub lod0_depth: f32,
+    pub lod1_depth: f32,
 }
 
 impl RenderCamera {
-    /// 由相机变换与视口宽高比构造视图参数（默认垂直 FOV 45°）。
-    pub fn from_transform(transform: &Transform, aspect: f32) -> Self {
+    /// 由相机变换、视口宽高比与视口像素高度构造视图参数（默认垂直 FOV 45°）。
+    pub fn from_transform(transform: &Transform, aspect: f32, viewport_height: f32) -> Self {
         let rot = transform.rotation;
         let aspect = if aspect.is_finite() && aspect > 0.1 {
             aspect
         } else {
             1.6
         };
+        let viewport_height = if viewport_height.is_finite() && viewport_height > 0.0 {
+            viewport_height
+        } else {
+            900.0
+        };
         let tan_half_v = (std::f32::consts::FRAC_PI_4 * 0.5).tan();
+        // 投影像素高度 = 模型高度 * 视口高度 / (2 * 深度 * tan_half_v)。
+        let lod0_depth = (RENDER_MODEL_REF_HEIGHT * viewport_height
+            / (2.0 * RENDER_LOD0_TARGET_PX * tan_half_v))
+            .clamp(60.0, 600.0);
+        let lod1_depth = (RENDER_MODEL_REF_HEIGHT * viewport_height
+            / (2.0 * RENDER_LOD1_TARGET_PX * tan_half_v))
+            .clamp(lod0_depth, 1000.0);
         Self {
             eye: transform.translation,
             forward: rot * Vec3::NEG_Z,
@@ -1829,6 +1973,8 @@ impl RenderCamera {
             up: rot * Vec3::Y,
             tan_half_v,
             tan_half_h: tan_half_v * aspect,
+            lod0_depth,
+            lod1_depth,
         }
     }
 
@@ -1905,9 +2051,36 @@ fn min_cut(a: LodCut, b: LodCut) -> LodCut {
     }
 }
 
+/// 可见单位条目：保留原始单位下标以维持确定性输出顺序。
+#[derive(Clone, Copy)]
+struct VisibleUnit {
+    depth: f32,
+    id: u32,
+    idx: u32,
+    lod: u8,
+}
+
+impl VisibleUnit {
+    #[inline]
+    fn key(self) -> LodKey {
+        LodKey {
+            depth: self.depth,
+            id: self.id,
+        }
+    }
+
+    #[inline]
+    fn cmp_key(self, other: Self) -> std::cmp::Ordering {
+        self.depth
+            .total_cmp(&other.depth)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
 /// 用快速选择求出前 `k` 个最近（深度最小）单位对应的阈值，避免每帧完整排序。
-fn lod_cut_for_rank(keys: &mut [LodKey], k: usize) -> LodCut {
-    let n = keys.len();
+/// `order` 是可见单位下标的临时排列，不改变 `visible` 的原始顺序。
+fn lod_cut_for_rank_indices(order: &mut [u32], k: usize, visible: &[VisibleUnit]) -> LodCut {
+    let n = order.len();
     if k == 0 {
         return LodCut::None;
     }
@@ -1915,141 +2088,71 @@ fn lod_cut_for_rank(keys: &mut [LodKey], k: usize) -> LodCut {
         return LodCut::All;
     }
     let idx = k - 1;
-    keys.select_nth_unstable_by(idx, |a, b| a.cmp(*b));
-    LodCut::Key(keys[idx])
+    order.select_nth_unstable_by(idx, |a, b| {
+        visible[*a as usize].cmp_key(visible[*b as usize])
+    });
+    LodCut::Key(visible[order[idx] as usize].key())
 }
 
-/// 渲染插值打包核心：
-/// - 单位：在上一 tick 与当前 tick 快照间按 `alpha` 线性插值位置/朝向（固定步长到渲染帧平滑）；
-/// - 投射物：按当前速度向 `proj_advance` 秒外推，消除高速弹道固定步进阶跃；
-/// - 爆炸特效：沿用真实时间年龄动画。
-#[cfg(test)]
-pub fn pack_scene_into(
-    units: &[UnitSnapshot],
-    prev_units: &[UnitSnapshot],
+/// 打包上下文：各分块共享的只读数据。
+struct UnitPackContext<'a> {
+    units: &'a [UnitSnapshot],
+    prev_units: &'a [UnitSnapshot],
     alpha: f32,
-    projectiles: &[ProjectileSnapshot],
-    proj_advance: f32,
-    explosions: &[ExplosionFx],
     elapsed: f32,
-    bytes: &mut Vec<u8>,
-) -> u32 {
-    let mut counts = [0usize; 3];
-    pack_scene_into_lod(
-        units,
-        prev_units,
-        alpha,
-        projectiles,
-        proj_advance,
-        explosions,
-        elapsed,
-        None,
-        &mut counts,
-        bytes,
-    )
+    palette: &'a [[[f32; 3]; 10]; 2],
 }
 
-/// 带视锥剔除与屏幕空间 LOD 的实例打包：
-/// - 视锥外单位直接剔除，不生成实例、不占配额；
-/// - 可见单位按相机前向深度：`≤170m` 完整模型，`≤300m` 2 盒简化模型，其余单盒代理；
-/// - 极端密集时再按 `RENDER_L0_MAX_UNITS` / `RENDER_L1_MAX_UNITS` 从远到近截断，
-///   截断边界是等深度平面而非圆形，且默认上限高于近景一屏单位数，避免可见接缝。
-#[allow(clippy::too_many_arguments)]
-pub fn pack_scene_into_lod(
-    units: &[UnitSnapshot],
-    prev_units: &[UnitSnapshot],
-    alpha: f32,
-    projectiles: &[ProjectileSnapshot],
-    proj_advance: f32,
-    explosions: &[ExplosionFx],
-    elapsed: f32,
-    camera: Option<RenderCamera>,
-    lod_counts: &mut [usize; 3],
-    bytes: &mut Vec<u8>,
+/// 渲染线程/主线程共享的并行打包线程数（上限 8，避免过多线程在 10 万单位下反而增加调度开销）。
+fn pack_thread_count() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+    })
+}
+
+/// 仅当单位实例总数达到该阈值才启用并行分块打包：
+/// 远景 10 万实例左右时线程创建/零初始化/锁开销会抵消并行收益，保持串行更快；
+/// 近景 20 万+ 实例时并行收益显著。
+const PARALLEL_PACK_MIN_INSTANCES: usize = 120_000;
+
+/// 打包 `visible[start..end]` 区间的单位实例，写入精确长度的 `out` 切片。
+/// 与单线程版本使用同一套姿态/部件逻辑，仅输出目标不同，保证并行与串行字节完全一致。
+fn pack_visible_range(
+    ctx: &UnitPackContext<'_>,
+    visible: &[VisibleUnit],
+    start: usize,
+    end: usize,
+    out: &mut [u8],
 ) -> u32 {
-    let alpha = alpha.clamp(0.0, 1.0);
-    lod_counts[0] = 0;
-    lod_counts[1] = 0;
-    lod_counts[2] = 0;
-    bytes.clear();
-    let alive_units = units
-        .iter()
-        .filter(|s| s.state != UnitState::Dead)
-        .count();
-    let (full_cut, mid_cut, visible_units) = match camera {
-        None => (LodCut::All, LodCut::All, alive_units),
-        Some(cam) => {
-            let mut keys: Vec<LodKey> = Vec::with_capacity(alive_units);
-            for s in units {
-                if s.state == UnitState::Dead {
-                    continue;
-                }
-                if let Some(depth) = cam.visible_depth(s.pos) {
-                    keys.push(LodKey {
-                        depth,
-                        id: s.id.0,
-                    });
-                }
-            }
-            let visible = keys.len();
-            let l0 = RENDER_L0_MAX_UNITS.min(visible);
-            let l1 = RENDER_L1_MAX_UNITS.min(visible - l0);
-            let full_depth_cut = LodCut::Key(LodKey {
-                depth: RENDER_LOD0_DEPTH,
-                id: u32::MAX,
-            });
-            let mid_depth_cut = LodCut::Key(LodKey {
-                depth: RENDER_LOD1_DEPTH,
-                id: u32::MAX,
-            });
-            let full_quota_cut = lod_cut_for_rank(&mut keys, l0);
-            let mid_quota_cut = lod_cut_for_rank(&mut keys, l0 + l1);
-            (
-                min_cut(full_depth_cut, full_quota_cut),
-                min_cut(mid_depth_cut, mid_quota_cut),
-                visible,
-            )
-        }
+    let expected_len = out.len();
+    let mut writer = SliceWriter {
+        buf: out,
+        offset: 0,
     };
-    let reserve_units = if camera.is_some() {
-        let l0 = visible_units.min(RENDER_L0_MAX_UNITS);
-        let l1 = (visible_units - l0).min(RENDER_L1_MAX_UNITS);
-        let far = visible_units - l0 - l1;
-        // 完整模型最多约 10 个部件，按 12 预留避免频繁扩容。
-        l0 * 12 + l1 * 2 + far
-    } else {
-        units
-            .iter()
-            .filter(|s| s.state != UnitState::Dead)
-            .map(|s| unit_parts(s.kind).len())
-            .sum::<usize>()
-    };
-    let total_instances = reserve_units
-        + projectiles.len() * ARROW_MODEL_PARTS
-        + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
-    bytes.reserve(total_instances * INSTANCE_STRIDE);
-    let mut count = 0u32;
-    let mut prev_ptr = 0usize;
-    for s in units {
-        if s.state == UnitState::Dead {
-            continue;
-        }
-        let depth = match camera {
-            None => 0.0,
-            Some(cam) => match cam.visible_depth(s.pos) {
-                Some(depth) => depth,
-                None => continue,
-            },
-        };
-        // 快照按 id 升序，双指针匹配上一 tick 的同一单位。
-        while prev_ptr < prev_units.len() && prev_units[prev_ptr].id.0 < s.id.0 {
+    if start >= end {
+        return 0;
+    }
+    let first_id = ctx.units[visible[start].idx as usize].id.0;
+    let mut prev_ptr = ctx.prev_units.partition_point(|p| p.id.0 < first_id);
+    for v in &visible[start..end] {
+        let s = &ctx.units[v.idx as usize];
+        // 快照按 id 升序，双指针匹配上一 tick 的同一单位；分块起点用二分定位。
+        while prev_ptr < ctx.prev_units.len() && ctx.prev_units[prev_ptr].id.0 < s.id.0 {
             prev_ptr += 1;
         }
-        let prev = prev_units
+        let prev = ctx
+            .prev_units
             .get(prev_ptr)
             .filter(|p| p.id == s.id && p.state != UnitState::Dead);
         let (pos, yaw) = match prev {
-            Some(p) => (p.pos.lerp(s.pos, alpha), lerp_yaw(p.yaw, s.yaw, alpha)),
+            Some(p) => (
+                p.pos.lerp(s.pos, ctx.alpha),
+                lerp_yaw(p.yaw, s.yaw, ctx.alpha),
+            ),
             None => (s.pos, s.yaw),
         };
         // 溃逃单位同样在持续移动，应继续播放行走/奔跑摆动动画。
@@ -2062,7 +2165,7 @@ pub fn pack_scene_into_lod(
         };
         // 冲锋时步频加快、起伏加大，表现战马加速奔跑；静止单位无需计算三角摆动。
         let (walk_sin, walk_swing, bob) = if moving {
-            let phase = elapsed * (9.0 + 2.5 * charge) + s.id.0 as f32 * 0.37;
+            let phase = ctx.elapsed * (9.0 + 2.5 * charge) + s.id.0 as f32 * 0.37;
             let sin = phase.sin();
             (sin, sin, sin * (0.06 + 0.05 * charge))
         } else {
@@ -2082,29 +2185,12 @@ pub fn pack_scene_into_lod(
             yaw_q * Quat::from_rotation_x(lean)
         };
         let team = s.team.0.min(1) as usize;
-        let palette = &color_palette()[team];
-        let lod = match camera {
-            None => 0usize,
-            Some(_) => {
-                let key = LodKey {
-                    depth,
-                    id: s.id.0,
-                };
-                if full_cut.allows(key) {
-                    0
-                } else if mid_cut.allows(key) {
-                    1
-                } else {
-                    2
-                }
-            }
-        };
-        lod_counts[lod] += 1;
-        match lod {
+        let palette = &ctx.palette[team];
+        match v.lod {
             0 => {
-                for (index, part) in unit_parts(s.kind).iter().enumerate() {
+                for (index, part) in unit_part_templates(s.kind).iter().enumerate() {
                     let mut local_offset = part.offset;
-                    let mut local_rot = part_rotation(part.rot);
+                    let mut local_rot = part.rot;
                     let mut local_size = part.size;
                     if let Some(anim) = attack_env {
                         apply_part_attack(
@@ -2137,29 +2223,268 @@ pub fn pack_scene_into_lod(
                     );
                     let p = base + body_q * local_offset;
                     let rot = body_q * local_rot;
-                    let c = palette[part_color_index(part.color)];
-                    push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], local_size);
-                    count += 1;
+                    let c = palette[part.color];
+                    writer.write_instance(p, rot, [c[0], c[1], c[2], 0.0], local_size);
                 }
             }
             1 => {
-                for part in unit_lod1_parts(s.kind) {
+                for part in unit_lod1_templates(s.kind) {
                     let p = base + body_q * part.offset;
-                    let rot = body_q * part_rotation(part.rot);
-                    let c = palette[part_color_index(part.color)];
-                    push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
-                    count += 1;
+                    let rot = body_q * part.rot;
+                    let c = palette[part.color];
+                    writer.write_instance(p, rot, [c[0], c[1], c[2], 0.0], part.size);
                 }
             }
             _ => {
                 let (shape, offset) = unit_lod2_shape(s.kind);
-                let c = palette[part_color_index(PartColor::Team)];
+                let c = palette[0];
                 let p = base + yaw_q * offset;
-                push_instance(bytes, p, yaw_q, [c[0], c[1], c[2], 0.0], shape);
-                count += 1;
+                writer.write_instance(p, yaw_q, [c[0], c[1], c[2], 0.0], shape);
             }
         }
     }
+    debug_assert_eq!(
+        writer.offset, expected_len,
+        "实例分块写入字节数与预估不一致"
+    );
+    (writer.offset / INSTANCE_STRIDE) as u32
+}
+
+/// 分块并行打包单位实例：固定块顺序写入同一输出切片，结果顺序与串行完全一致。
+fn pack_visible_parallel(
+    ctx: &UnitPackContext<'_>,
+    visible: &[VisibleUnit],
+    out: &mut [u8],
+    threads: usize,
+) -> u32 {
+    let target_chunks = (threads * 4).max(1);
+    // 块过小会增加调度与锁开销；512 单位/块可让 10 万场景获得足够负载均衡。
+    let chunk_size = visible.len().div_ceil(target_chunks).max(512);
+    let chunk_count = visible.len().div_ceil(chunk_size);
+    let mut metas: Vec<(usize, usize, usize)> = Vec::with_capacity(chunk_count);
+    let mut byte_cursor = 0usize;
+    for ci in 0..chunk_count {
+        let start = ci * chunk_size;
+        let end = ((ci + 1) * chunk_size).min(visible.len());
+        let mut instances = 0usize;
+        for v in &visible[start..end] {
+            instances += unit_instance_count(&ctx.units[v.idx as usize], v.lod as usize);
+        }
+        let len = instances * INSTANCE_STRIDE;
+        metas.push((start, end, len));
+        byte_cursor += len;
+    }
+    debug_assert_eq!(byte_cursor, out.len(), "并行分块字节总数与预估不一致");
+    let mut slices: Vec<std::sync::Mutex<&mut [u8]>> = Vec::with_capacity(chunk_count);
+    let mut rest = out;
+    for &(_, _, len) in &metas {
+        let (head, tail) = rest.split_at_mut(len);
+        slices.push(std::sync::Mutex::new(head));
+        rest = tail;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::atomic::AtomicU32> = (0..chunk_count)
+        .map(|_| std::sync::atomic::AtomicU32::new(0))
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(chunk_count) {
+            let next = &next;
+            let metas = &metas;
+            let slices = &slices;
+            let results = &results;
+            scope.spawn(move || {
+                loop {
+                    let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ci >= chunk_count {
+                        break;
+                    }
+                    let (start, end, _) = metas[ci];
+                    let mut guard = slices[ci].lock().unwrap_or_else(|p| p.into_inner());
+                    let instances = pack_visible_range(ctx, visible, start, end, &mut guard);
+                    results[ci].store(instances, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    results
+        .iter()
+        .map(|r| r.load(std::sync::atomic::Ordering::Relaxed))
+        .sum()
+}
+
+/// 渲染插值打包核心：
+/// - 单位：在上一 tick 与当前 tick 快照间按 `alpha` 线性插值位置/朝向（固定步长到渲染帧平滑）；
+/// - 投射物：按当前速度向 `proj_advance` 秒外推，消除高速弹道固定步进阶跃；
+/// - 爆炸特效：沿用真实时间年龄动画。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn pack_scene_into(
+    units: &[UnitSnapshot],
+    prev_units: &[UnitSnapshot],
+    alpha: f32,
+    projectiles: &[ProjectileSnapshot],
+    proj_advance: f32,
+    explosions: &[ExplosionFx],
+    elapsed: f32,
+    bytes: &mut Vec<u8>,
+) -> u32 {
+    let mut counts = [0usize; 3];
+    pack_scene_into_lod(
+        units,
+        prev_units,
+        alpha,
+        projectiles,
+        proj_advance,
+        explosions,
+        elapsed,
+        None,
+        &mut counts,
+        bytes,
+    )
+}
+
+/// 带视锥剔除与动态投影像素 LOD 的实例打包：
+/// - 视锥外单位直接剔除，不生成实例、不占配额；
+/// - 可见单位按视口高度换算的像素目标深度：`≤lod0_depth` 完整模型，`≤lod1_depth` 2 盒简化模型，其余单盒代理；
+/// - 极端密集时再按 `RENDER_L0_MAX_UNITS` / `RENDER_L1_MAX_UNITS` 从远到近截断，
+///   截断边界是等深度平面而非圆形，且默认上限高于近景一屏单位数，避免可见接缝；
+/// - 单位实例按固定块顺序并行打包到同一字节缓冲，结果与串行逐字节一致。
+#[allow(clippy::too_many_arguments)]
+pub fn pack_scene_into_lod(
+    units: &[UnitSnapshot],
+    prev_units: &[UnitSnapshot],
+    alpha: f32,
+    projectiles: &[ProjectileSnapshot],
+    proj_advance: f32,
+    explosions: &[ExplosionFx],
+    elapsed: f32,
+    camera: Option<RenderCamera>,
+    lod_counts: &mut [usize; 3],
+    bytes: &mut Vec<u8>,
+) -> u32 {
+    pack_scene_into_lod_inner(
+        units,
+        prev_units,
+        alpha,
+        projectiles,
+        proj_advance,
+        explosions,
+        elapsed,
+        camera,
+        lod_counts,
+        bytes,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_scene_into_lod_inner(
+    units: &[UnitSnapshot],
+    prev_units: &[UnitSnapshot],
+    alpha: f32,
+    projectiles: &[ProjectileSnapshot],
+    proj_advance: f32,
+    explosions: &[ExplosionFx],
+    elapsed: f32,
+    camera: Option<RenderCamera>,
+    lod_counts: &mut [usize; 3],
+    bytes: &mut Vec<u8>,
+    threads_override: Option<usize>,
+) -> u32 {
+    let alpha = alpha.clamp(0.0, 1.0);
+    lod_counts[0] = 0;
+    lod_counts[1] = 0;
+    lod_counts[2] = 0;
+    bytes.clear();
+    let alive_units = units
+        .iter()
+        .filter(|s| s.state != UnitState::Dead)
+        .count();
+    let mut visible: Vec<VisibleUnit> = Vec::with_capacity(alive_units);
+    for (idx, s) in units.iter().enumerate() {
+        if s.state == UnitState::Dead {
+            continue;
+        }
+        let depth = match camera {
+            None => 0.0,
+            Some(cam) => match cam.visible_depth(s.pos) {
+                Some(depth) => depth,
+                None => continue,
+            },
+        };
+        visible.push(VisibleUnit {
+            depth,
+            id: s.id.0,
+            idx: idx as u32,
+            lod: 0,
+        });
+    }
+    let (full_cut, mid_cut) = match camera {
+        None => (LodCut::All, LodCut::All),
+        Some(cam) => {
+            let visible_count = visible.len();
+            let l0 = RENDER_L0_MAX_UNITS.min(visible_count);
+            let l1 = RENDER_L1_MAX_UNITS.min(visible_count - l0);
+            let mut order: Vec<u32> = (0..visible_count as u32).collect();
+            let full_depth_cut = LodCut::Key(LodKey {
+                depth: cam.lod0_depth,
+                id: u32::MAX,
+            });
+            let mid_depth_cut = LodCut::Key(LodKey {
+                depth: cam.lod1_depth,
+                id: u32::MAX,
+            });
+            let full_quota_cut = lod_cut_for_rank_indices(&mut order, l0, &visible);
+            let mid_quota_cut = lod_cut_for_rank_indices(&mut order, l0 + l1, &visible);
+            (
+                min_cut(full_depth_cut, full_quota_cut),
+                min_cut(mid_depth_cut, mid_quota_cut),
+            )
+        }
+    };
+    let mut total_unit_instances = 0usize;
+    for v in &mut visible {
+        let key = v.key();
+        v.lod = if full_cut.allows(key) {
+            0
+        } else if mid_cut.allows(key) {
+            1
+        } else {
+            2
+        };
+        lod_counts[v.lod as usize] += 1;
+        total_unit_instances += unit_instance_count(&units[v.idx as usize], v.lod as usize);
+    }
+    let unit_bytes = total_unit_instances * INSTANCE_STRIDE;
+    let projectile_instances = projectiles
+        .iter()
+        .map(|p| match p.kind {
+            ProjectileKind::Arrow | ProjectileKind::LongArrow => ARROW_MODEL_PARTS,
+            _ => 1,
+        })
+        .sum::<usize>();
+    let reserve_instances = total_unit_instances
+        + projectile_instances
+        + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
+    bytes.reserve(reserve_instances * INSTANCE_STRIDE);
+    bytes.resize(unit_bytes, 0);
+    let ctx = UnitPackContext {
+        units,
+        prev_units,
+        alpha,
+        elapsed,
+        palette: color_palette(),
+    };
+    let threads = if visible.len() >= 4096 && total_unit_instances >= PARALLEL_PACK_MIN_INSTANCES {
+        threads_override.unwrap_or_else(pack_thread_count)
+    } else {
+        1
+    };
+    let mut count = if threads <= 1 {
+        pack_visible_range(&ctx, &visible, 0, visible.len(), &mut bytes[..unit_bytes])
+    } else {
+        pack_visible_parallel(&ctx, &visible, &mut bytes[..unit_bytes], threads)
+    };
     for p in projectiles {
         let dir = p.velocity.normalize_or_zero();
         let rot = if dir.length_squared() > 0.0 {
@@ -2237,29 +2562,37 @@ pub fn pack_instances(
     // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在固定步长下跳动。
     let proj_advance = game.interp_time.clamp(0.0, tick_dt);
     let transform = camera.transform();
-    let aspect = windows
+    let (aspect, viewport_height) = windows
         .iter()
         .next()
         .map(|w| {
             let h = w.height();
-            if h > 0.0 { w.width() / h } else { 1.6 }
+            if h > 0.0 {
+                (w.width() / h, h)
+            } else {
+                (1.6, 900.0)
+            }
         })
-        .filter(|a| a.is_finite() && *a > 0.1)
-        .unwrap_or(1.6);
-    let render_camera = RenderCamera::from_transform(&transform, aspect);
+        .filter(|(a, _)| a.is_finite() && *a > 0.1)
+        .unwrap_or((1.6, 900.0));
+    let render_camera = RenderCamera::from_transform(&transform, aspect, viewport_height);
     let mut counts = [0usize; 3];
-    let count = pack_scene_into_lod(
-        &game.units,
-        &game.prev_units,
-        alpha,
-        &game.projectiles,
-        proj_advance,
-        &game.explosion_fx,
-        elapsed,
-        Some(render_camera),
-        &mut counts,
-        &mut data.bytes,
-    );
+    let count = {
+        let target = data.writable_spare();
+        pack_scene_into_lod(
+            &game.units,
+            &game.prev_units,
+            alpha,
+            &game.projectiles,
+            proj_advance,
+            &game.explosion_fx,
+            elapsed,
+            Some(render_camera),
+            &mut counts,
+            target,
+        )
+    };
+    data.swap_buffers();
     data.count = count;
     data.lod_counts = counts;
     data.pack_ms = start.elapsed().as_secs_f32() * 1000.0;
@@ -2271,7 +2604,7 @@ pub fn pack_instances(
 
 #[derive(Resource, Default)]
 struct RenderInstances {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     count: u32,
 }
 
@@ -2386,9 +2719,8 @@ fn extract_instanced(
     data: Extract<Res<InstancedRenderData>>,
     assets: Extract<Option<Res<InstancedAssets>>>,
 ) {
-    // 复用渲染世界缓冲容量，避免每帧 clone 分配。
-    render_data.bytes.clear();
-    render_data.bytes.extend_from_slice(&data.bytes);
+    // 主世界使用双缓冲 Arc：这里只克隆引用，避免每帧复制十几 MB 实例字节。
+    render_data.bytes = data.bytes.clone();
     render_data.count = data.count;
     shader_res.shader = assets.as_ref().map(|a| a.shader.clone());
 }
@@ -3257,6 +3589,8 @@ mod tests {
             up: Vec3::Y,
             tan_half_v: 1.0,
             tan_half_h: 1.0,
+            lod0_depth: 170.0,
+            lod1_depth: 300.0,
         };
         let units = [
             unit_at(0, 0.0, 0.0),   // 深度 50m：完整
@@ -3320,6 +3654,136 @@ mod tests {
         );
         assert_eq!(counts, [0, 0, 0]);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn parallel_pack_matches_sequential_output() {
+        let kinds = [
+            UnitKind::Swordsman,
+            UnitKind::Archer,
+            UnitKind::Cavalry,
+            UnitKind::Cannon,
+            UnitKind::HighArcArcher,
+            UnitKind::Spearman,
+        ];
+        let make_unit = |i: u32, prev: bool| UnitSnapshot {
+            id: UnitId(i),
+            team: TeamId((i % 2) as u8),
+            kind: kinds[(i as usize) % kinds.len()],
+            pos: Vec3::new(
+                (i % 50) as f32 * 1.6 - 40.0 + if prev { 0.1 } else { 0.0 },
+                10.0,
+                (i % 100) as f32 * 1.8 + if prev { 0.05 } else { 0.0 },
+            ),
+            yaw: (i as f32) * 0.01 + if prev { 0.02 } else { 0.0 },
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: match i % 17 {
+                0 => UnitState::Dead,
+                1..=5 => UnitState::Moving,
+                6..=8 => UnitState::Attacking,
+                9 => UnitState::Routing,
+                _ => UnitState::Idle,
+            },
+            attack_elapsed: if i % 17 >= 6 && i % 17 <= 8 {
+                (i as f32 * 0.013) % 0.34
+            } else {
+                f32::INFINITY
+            },
+            charge: if matches!(kinds[(i as usize) % kinds.len()], UnitKind::Cavalry | UnitKind::Spearman) {
+                (i % 10) as f32 / 10.0
+            } else {
+                0.0
+            },
+            aim_pitch: 0.0,
+        };
+        // 单位实例总数需超过 PARALLEL_PACK_MIN_INSTANCES，确保 Some(4) 真正走并行路径。
+        let units: Vec<UnitSnapshot> = (0..20_000).map(|i| make_unit(i, false)).collect();
+        let prev_units: Vec<UnitSnapshot> = (0..20_000).map(|i| make_unit(i, true)).collect();
+        let camera = RenderCamera {
+            eye: Vec3::new(0.0, 10.0, -50.0),
+            forward: Vec3::Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            tan_half_v: 1.0,
+            tan_half_h: 1.6,
+            lod0_depth: 170.0,
+            lod1_depth: 300.0,
+        };
+        let mut seq_bytes = Vec::new();
+        let mut seq_counts = [0usize; 3];
+        let seq = pack_scene_into_lod_inner(
+            &units,
+            &prev_units,
+            0.35,
+            &[],
+            0.0,
+            &[],
+            1.25,
+            Some(camera),
+            &mut seq_counts,
+            &mut seq_bytes,
+            Some(1),
+        );
+        let mut par_bytes = Vec::new();
+        let mut par_counts = [0usize; 3];
+        let par = pack_scene_into_lod_inner(
+            &units,
+            &prev_units,
+            0.35,
+            &[],
+            0.0,
+            &[],
+            1.25,
+            Some(camera),
+            &mut par_counts,
+            &mut par_bytes,
+            Some(4),
+        );
+        assert!(
+            seq_counts.iter().sum::<usize>() >= 4096,
+            "测试需覆盖并行阈值"
+        );
+        assert_eq!(par, seq);
+        assert_eq!(par_counts, seq_counts);
+        assert_eq!(par_bytes, seq_bytes, "并行打包必须与串行逐字节一致");
+        assert_eq!(par_bytes.len(), par as usize * INSTANCE_STRIDE);
+    }
+
+    #[test]
+    fn render_lod_thresholds_scale_with_viewport_height() {
+        let transform = Transform::from_xyz(0.0, 0.0, -50.0).looking_at(Vec3::ZERO, Vec3::Y);
+        let cam900 = RenderCamera::from_transform(&transform, 1.6, 900.0);
+        let cam1800 = RenderCamera::from_transform(&transform, 1.6, 1800.0);
+        assert!(
+            (cam900.lod0_depth - 169.0).abs() < 2.0,
+            "900p 下完整模型阈值应接近原 170m，实际 {}",
+            cam900.lod0_depth
+        );
+        assert!(
+            (cam900.lod1_depth - 304.0).abs() < 3.0,
+            "900p 下简化模型阈值应接近原 300m，实际 {}",
+            cam900.lod1_depth
+        );
+        assert!((cam1800.lod0_depth - 2.0 * cam900.lod0_depth).abs() < 0.1);
+        assert!((cam1800.lod1_depth - 2.0 * cam900.lod1_depth).abs() < 0.2);
+    }
+
+    #[test]
+    fn instanced_render_data_double_buffers_without_reallocation() {
+        let mut data = InstancedRenderData::default();
+        data.writable_spare().extend_from_slice(&[1u8; 128]);
+        data.swap_buffers();
+        assert_eq!(data.bytes.len(), 128);
+        let first_front_ptr = data.bytes.as_ptr();
+        data.writable_spare().extend_from_slice(&[2u8; 64]);
+        data.swap_buffers();
+        assert_eq!(data.bytes.as_slice(), &[2u8; 64]);
+        assert_ne!(data.bytes.as_ptr(), first_front_ptr);
+        assert!(
+            data.writable_spare().capacity() >= 128,
+            "切回备用缓冲时应复用原有 Vec 容量"
+        );
     }
 
     #[test]
