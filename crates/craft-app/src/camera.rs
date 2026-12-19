@@ -54,12 +54,19 @@ impl RtsCamera {
         Vec3::new(c, 0.0, -s)
     }
 
-    /// 按地图尺寸设置初始焦点与视距（192 内陆演示保持原构图，大场景拉远看全阵线）。
-    pub fn fit_to_map(&mut self, map_size: usize) {
-        let map = map_size as f32;
-        self.focus = Vec3::new(map * 0.5, 12.0, map * 0.5);
-        self.distance = if map_size > MAP_SIZE + 32 {
-            (map * 0.62).min(Self::MAX_DISTANCE)
+    /// 按当前对局地图重置初始焦点、视距与固定水平面：
+    /// 焦点 y 取地图中心地表高度 + 1.5，平移期间保持不变，避免镜头随体素地形起伏上下颠簸。
+    pub fn fit_to_game(&mut self, game: &GameState) {
+        let map = game.map_size;
+        let gx = (map / 2) as i32;
+        let gz = (map / 2) as i32;
+        let ground = game
+            .world
+            .surface_top(gx, gz, game.world_height as i32)
+            .unwrap_or(10.0);
+        self.focus = Vec3::new(map as f32 * 0.5, ground + 1.5, map as f32 * 0.5);
+        self.distance = if map > MAP_SIZE + 32 {
+            (map as f32 * 0.62).min(Self::MAX_DISTANCE)
         } else {
             108.0
         };
@@ -86,9 +93,9 @@ pub fn setup_camera_and_light(mut commands: Commands, camera: Res<RtsCamera>) {
     ));
 }
 
-/// 启动时按场景地图尺寸调整相机焦点与初始视距（大场景拉远看全阵线）。
+/// 启动时按场景地图尺寸与中心地表调整相机焦点与初始视距（大场景拉远看全阵线）。
 pub fn fit_camera_to_scene(game: Res<GameState>, mut cam: ResMut<RtsCamera>) {
-    cam.fit_to_map(game.map_size);
+    cam.fit_to_game(&game);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -147,13 +154,8 @@ pub fn camera_controls(
     let map = game.map_size as f32;
     cam.focus.x = cam.focus.x.clamp(2.0, map - 2.0);
     cam.focus.z = cam.focus.z.clamp(2.0, map - 2.0);
-    let gx = cam.focus.x.floor() as i32;
-    let gz = cam.focus.z.floor() as i32;
-    let ground = game
-        .world
-        .surface_top(gx, gz, game.world_height as i32)
-        .unwrap_or(10.0);
-    cam.focus.y = ground + 1.5;
+    // 注意：平移时不能按焦点所在地形实时改写 focus.y。体素地形高度是整数台阶，
+    // 且相机 eye() 以 focus 为基准等量平移，会导致整个画面随地形上下跳动。
 
     for mut transform in &mut cameras {
         let mut eye = cam.eye();
@@ -167,5 +169,53 @@ pub fn camera_controls(
             eye.y = eye_ground + 1.4;
         }
         *transform = Transform::from_translation(eye).looking_at(cam.focus, Vec3::Y);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_scene() -> craft_game::SceneConfig {
+        craft_game::parse_scene(
+            r#"SceneConfig(
+                name: "相机测试",
+                seed: 11,
+                tick_hz: 32,
+                map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 2.0),
+                teams: [
+                    TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                    TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+                ],
+                deployments: [
+                    DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 1, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (1.0, 1.0), order: Hold),
+                    DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 1, squads_x: 1, squads_z: 1, origin: (40.0, 40.0), stride: (1.0, 1.0), order: Hold),
+                ],
+            )"#,
+        )
+        .expect("测试场景应可解析")
+    }
+
+    #[test]
+    fn fit_to_game_freezes_focus_height_from_center_ground() {
+        let game = GameState::from_scene(&tiny_scene()).expect("测试对局应可构建");
+        let mut cam = RtsCamera::default();
+        cam.fit_to_game(&game);
+        let ground = game
+            .world
+            .surface_top(32, 32, game.world_height as i32)
+            .expect("地图中心应有地表");
+        assert!((cam.focus.y - (ground + 1.5)).abs() < 1e-5);
+        // 水平平移只改变焦点 x/z，eye 高度与朝向保持不变（不随地形上下颠簸）。
+        let eye_before = cam.eye();
+        let rot_before = cam.transform().rotation;
+        cam.focus.x += 12.0;
+        cam.focus.z -= 7.0;
+        let eye_after = cam.eye();
+        assert!((eye_after.y - eye_before.y).abs() < 1e-5);
+        assert!(
+            rot_before.dot(cam.transform().rotation).abs() > 0.999_999,
+            "水平平移不应改变相机朝向"
+        );
     }
 }

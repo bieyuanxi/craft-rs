@@ -140,7 +140,7 @@ pub fn handle_battle_input(
     if keys.just_pressed(KeyCode::KeyR) && game.winner.is_some() {
         restart_battle(&mut game);
         *rts_camera = RtsCamera::default();
-        rts_camera.fit_to_map(game.map_size);
+        rts_camera.fit_to_game(&game);
         input.drag_start = None;
     }
 }
