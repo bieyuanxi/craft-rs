@@ -1759,7 +1759,8 @@ pub fn pack_scene_into_lod(
             Some(p) => (p.pos.lerp(s.pos, alpha), lerp_yaw(p.yaw, s.yaw, alpha)),
             None => (s.pos, s.yaw),
         };
-        let moving = s.state == UnitState::Moving;
+        // 溃逃单位同样在持续移动，应继续播放行走/奔跑摆动动画。
+        let moving = matches!(s.state, UnitState::Moving | UnitState::Routing);
         let walk_phase = elapsed * 9.0 + s.id.0 as f32 * 0.37;
         let walk_sin = walk_phase.sin();
         let bob = if moving { walk_sin * 0.06 } else { 0.0 };
@@ -2764,6 +2765,9 @@ mod tests {
                 "剑士部件 {part} 应在行走时摆动"
             );
         }
+        // 溃逃也是持续移动状态，应保留同样的行走摆动动画。
+        let rout = pack(UnitKind::Swordsman, UnitState::Routing, phase_elapsed);
+        assert_eq!(rout, walk, "溃逃单位应播放移动动画而不是静止姿态");
         // 弓手：左腿 0、左臂 16 摆动，弓（部件 4）随右臂轻微联动。
         let rest = pack(UnitKind::Archer, UnitState::Idle, phase_elapsed);
         let walk = pack(UnitKind::Archer, UnitState::Moving, phase_elapsed);

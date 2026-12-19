@@ -291,7 +291,8 @@ pub fn sync_units(
                 ),
                 None => (s.pos, s.yaw),
             };
-            let bob = if s.state == UnitState::Moving {
+            let moving = matches!(s.state, UnitState::Moving | UnitState::Routing);
+            let bob = if moving {
                 (elapsed * 9.0 + s.id.0 as f32 * 0.37).sin() * 0.06
             } else {
                 0.0
