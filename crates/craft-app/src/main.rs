@@ -24,7 +24,11 @@ use ui::{UiFps, setup_hud, update_hud};
 
 fn main() {
     match cli::parse_args(std::env::args().skip(1)) {
-        Ok(Command::Gui { scene }) => run_gui(scene),
+        Ok(Command::Gui {
+            scene,
+            replay,
+            record_replay,
+        }) => run_gui(scene, replay, record_replay),
         Ok(Command::Help) => print!("{}", cli::USAGE),
         Ok(Command::Headless(args)) => {
             match cli::run_headless(&args) {
@@ -65,7 +69,11 @@ fn main() {
     }
 }
 
-fn run_gui(scene: Option<std::path::PathBuf>) {
+fn run_gui(
+    scene: Option<std::path::PathBuf>,
+    replay: Option<std::path::PathBuf>,
+    record_replay: Option<std::path::PathBuf>,
+) {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -77,7 +85,11 @@ fn run_gui(scene: Option<std::path::PathBuf>) {
         }))
         .add_plugins(InstancedRenderPlugin)
         .insert_resource(ClearColor(Color::srgb(0.56, 0.72, 0.88)))
-        .insert_resource(StartupScene(scene))
+        .insert_resource(StartupScene {
+            scene,
+            replay,
+            record_replay,
+        })
         .init_resource::<RtsCamera>()
         .init_resource::<InputState>()
         .init_resource::<UiFps>()

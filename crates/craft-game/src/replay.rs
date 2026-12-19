@@ -10,6 +10,9 @@ pub struct ReplayEntry {
     pub tick: u64,
     pub team: u8,
     pub order: OrderConfig,
+    /// 选区级指令选中的全局单位 id（`UnitId.0`，排序去重）；空表示对阵营全部存活单位下达。
+    #[serde(default)]
+    pub unit_ids: Vec<u32>,
 }
 
 /// 回放日志：场景标识 + 初始配置摘要 + 指令序列，可序列化为 RON 存档。
@@ -47,9 +50,38 @@ impl ReplayLog {
         }
     }
 
-    /// 追加一条指令记录。
+    /// 创建不绑定场景摘要的空回放日志（用于内嵌演示会战的录制/回放）。
+    pub fn new_basic(scene_name: impl Into<String>, seed: u64, tick_hz: u32) -> Self {
+        Self {
+            scene_name: scene_name.into(),
+            scene_seed: seed,
+            tick_hz,
+            scene_digest: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    /// 追加一条阵营整队指令记录（等价于空选区，兼容旧版回放日志）。
     pub fn record(&mut self, tick: u64, team: u8, order: OrderConfig) {
-        self.entries.push(ReplayEntry { tick, team, order });
+        self.record_units(tick, team, order, Vec::new());
+    }
+
+    /// 追加一条选区级指令记录：`unit_ids` 排序去重后保存，回放时仅作用于这些单位。
+    pub fn record_units(
+        &mut self,
+        tick: u64,
+        team: u8,
+        order: OrderConfig,
+        mut unit_ids: Vec<u32>,
+    ) {
+        unit_ids.sort_unstable();
+        unit_ids.dedup();
+        self.entries.push(ReplayEntry {
+            tick,
+            team,
+            order,
+            unit_ids,
+        });
     }
 
     /// 序列化为 RON 文本。
@@ -142,6 +174,16 @@ impl ReplayLog {
                 map_z,
                 total_units,
             )?;
+            for &unit_id in &entry.unit_ids {
+                if u64::from(unit_id) >= total_units {
+                    return Err(SceneError::new(
+                        format!("replay.entries[{i}].unit_ids"),
+                        format!(
+                            "回放指令选区单位 id {unit_id} 超出已生成单位总数 {total_units}"
+                        ),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -163,12 +205,29 @@ mod tests {
         log.record(0, 0, OrderConfig::AttackMove(10.0, 20.0));
         log.record(120, 0, OrderConfig::Hold);
         log.record(240, 1, OrderConfig::SetStance(crate::scene::StanceConfig::Defensive));
+        log.record_units(300, 1, OrderConfig::Move(30.0, 40.0), vec![5, 2, 5]);
         let text = log.to_ron().expect("serialize replay");
         let decoded = ReplayLog::from_ron(&text).expect("deserialize replay");
         assert_eq!(decoded, log);
-        assert_eq!(decoded.entries.len(), 3);
+        assert_eq!(decoded.entries.len(), 4);
         assert_eq!(decoded.scene_seed, 123);
         assert_eq!(decoded.entries[0].tick, 0);
+        assert!(decoded.entries[0].unit_ids.is_empty());
+        assert_eq!(decoded.entries[3].unit_ids, vec![2, 5]);
+
+        // 旧日志缺少 unit_ids 字段时按空选区（整队指令）兼容解析。
+        let legacy = r#"(
+            scene_name: "回放测试",
+            scene_seed: 123,
+            tick_hz: 32,
+            scene_digest: 0,
+            entries: [
+                (tick: 0, team: 0, order: Hold),
+            ],
+        )"#;
+        let decoded_legacy =
+            ReplayLog::from_ron(legacy).expect("legacy replay with default unit_ids");
+        assert!(decoded_legacy.entries[0].unit_ids.is_empty());
     }
 
     #[test]
@@ -220,6 +279,12 @@ SceneConfig(
         let mut bad = log.clone();
         bad.entries[0].order = OrderConfig::Move(999.0, 5.0);
         assert!(bad.validate(&scene).is_err());
+
+        let mut bad = log.clone();
+        bad.entries[0].unit_ids = vec![4];
+        assert!(bad.validate(&scene).unwrap_err().to_string().contains("选区单位"));
+        log.record_units(6, 0, OrderConfig::Hold, vec![0, 3]);
+        log.validate(&scene).expect("selection units in range");
 
         // 同名/同种子但初始配置变化必须被摘要校验拦截。
         let mut changed_scene = scene.clone();

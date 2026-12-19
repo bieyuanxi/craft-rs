@@ -7,7 +7,10 @@ use bevy::prelude::*;
 
 use craft_core::{TeamId, UnitId, Vec2};
 use craft_game::scene::MORALE_COLLAPSE_ALIVE_RATIO;
-use craft_game::{OrderConfig, SceneConfig, VictoryConfig, load_scene, validate_scene};
+use craft_game::{
+    FormationConfig, OrderConfig, ReplayLog, SceneConfig, StanceConfig, VictoryConfig,
+    load_scene, validate_scene,
+};
 use craft_nav::NavGrid;
 use craft_sim::{
     CampaignOrders, Formation, GroupRole, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld,
@@ -32,9 +35,15 @@ const NAV_NEIGHBORS: [(i32, i32); 8] = [
     (1, 1),
 ];
 
-/// 启动时加载的 RON 场景路径（None 使用内嵌演示会战）。
+/// 启动时加载的 RON 场景与回放选项（缺省使用内嵌演示会战）。
 #[derive(Resource, Default)]
-pub struct StartupScene(pub Option<std::path::PathBuf>);
+pub struct StartupScene {
+    pub scene: Option<std::path::PathBuf>,
+    /// 启动时加载的回放日志路径。
+    pub replay: Option<std::path::PathBuf>,
+    /// 选区指令录制输出路径。
+    pub record_replay: Option<std::path::PathBuf>,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MarkerKind {
@@ -102,6 +111,13 @@ pub struct GameState {
     victory: VictoryConfig,
     /// 由 RON 场景构建时保留配置，用于按 R 重开同一场景。
     scene_cfg: Option<SceneConfig>,
+    /// 回放源：按 tick 在模拟步开始前应用指令。
+    replay_log: Option<ReplayLog>,
+    /// 回放游标：已处理的日志条目下标。
+    replay_cursor: usize,
+    /// 录制中的回放日志与输出路径。
+    record_log: Option<ReplayLog>,
+    record_path: Option<std::path::PathBuf>,
     /// 事件缓冲复用，避免大规模伤亡每 tick 分配。
     events_buf: Vec<SimEvent>,
 }
@@ -150,6 +166,10 @@ impl GameState {
             teams: vec![PLAYER_TEAM, ENEMY_TEAM],
             victory: VictoryConfig::Annihilation,
             scene_cfg: None,
+            replay_log: None,
+            replay_cursor: 0,
+            record_log: None,
+            record_path: None,
             events_buf: Vec::new(),
         }
     }
@@ -272,6 +292,10 @@ impl GameState {
             teams,
             victory: scene.victory.clone(),
             scene_cfg: Some(scene.clone()),
+            replay_log: None,
+            replay_cursor: 0,
+            record_log: None,
+            record_path: None,
             events_buf: Vec::new(),
         })
     }
@@ -301,7 +325,18 @@ impl GameState {
             return;
         }
         let ids: Vec<UnitId> = self.selection.iter().copied().collect();
+        let order_cfg = self.record_log.is_some().then(|| order_to_config(&order));
         self.sim.issue_order(&ids, order);
+        if let Some(cfg) = order_cfg {
+            let tick = self.tick_count;
+            if let Some(log) = &mut self.record_log {
+                let unit_ids: Vec<u32> = ids.iter().map(|id| id.0).collect();
+                log.record_units(tick, PLAYER_TEAM.0, cfg, unit_ids);
+            }
+            if let Err(e) = self.flush_recording() {
+                eprintln!("错误: {e}");
+            }
+        }
         if let (Some(kind), Some(pos)) = (marker_kind, pos) {
             self.marker = Some(CommandMarker {
                 pos,
@@ -311,8 +346,116 @@ impl GameState {
         }
     }
 
+    /// 加载回放日志：绑定场景时校验场景名/种子/摘要与指令范围；演示模式仅校验步频。
+    pub fn load_replay(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("无法读取回放日志 `{}`: {e}", path.display()))?;
+        let log = ReplayLog::from_ron(&text)
+            .map_err(|e| format!("回放日志 `{}` 无效: {e}", path.display()))?;
+        match &self.scene_cfg {
+            Some(scene) => log
+                .validate(scene)
+                .map_err(|e| format!("回放日志 `{}` 与场景不匹配: {e}", path.display()))?,
+            None => {
+                let hz = self.sim.config().tick_hz;
+                if log.tick_hz != hz {
+                    return Err(format!(
+                        "回放日志 `{}` 步频 {}Hz 与当前演示 {}Hz 不一致",
+                        path.display(),
+                        log.tick_hz,
+                        hz
+                    ));
+                }
+            }
+        }
+        self.replay_log = Some(log);
+        self.replay_cursor = 0;
+        Ok(())
+    }
+
+    /// 开始将选区指令录制为 RON 回放日志并写入指定路径。
+    pub fn start_recording(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        let log = match &self.scene_cfg {
+            Some(scene) => ReplayLog::new(scene),
+            None => ReplayLog::new_basic(self.scene_name.clone(), 0, self.sim.config().tick_hz),
+        };
+        self.record_log = Some(log);
+        self.record_path = Some(path);
+        self.flush_recording()
+    }
+
+    /// 将录制中的回放日志写入文件（未录制时为空操作）。
+    fn flush_recording(&mut self) -> Result<(), String> {
+        let (Some(log), Some(path)) = (&self.record_log, &self.record_path) else {
+            return Ok(());
+        };
+        let text = log
+            .to_ron()
+            .map_err(|e| format!("回放日志序列化失败: {e}"))?;
+        std::fs::write(path, text)
+            .map_err(|e| format!("无法写入回放日志 `{}`: {e}", path.display()))
+    }
+
+    /// 应用落在当前 tick 的回放指令；返回本次是否应用了任意条目。
+    fn apply_replay_for_tick(&mut self) -> bool {
+        if self.replay_log.is_none() {
+            return false;
+        }
+        let mut applied = false;
+        loop {
+            let entry = {
+                let Some(log) = &self.replay_log else {
+                    return applied;
+                };
+                match log.entries.get(self.replay_cursor) {
+                    Some(e) if e.tick <= self.tick_count => e.clone(),
+                    _ => return applied,
+                }
+            };
+            self.replay_cursor += 1;
+            if entry.tick != self.tick_count {
+                continue;
+            }
+            let team = TeamId(entry.team);
+            let ids: Vec<UnitId> = if entry.unit_ids.is_empty() {
+                self.units
+                    .iter()
+                    .filter(|u| u.team == team)
+                    .map(|u| u.id)
+                    .collect()
+            } else {
+                entry
+                    .unit_ids
+                    .iter()
+                    .filter_map(|raw| {
+                        let id = UnitId(*raw);
+                        self.units
+                            .iter()
+                            .find(|u| u.id == id && u.team == team)
+                            .map(|u| u.id)
+                    })
+                    .collect()
+            };
+            if ids.is_empty() {
+                continue;
+            }
+            self.sim.issue_order(&ids, entry.order.to_sim());
+            if let Some(log) = &mut self.record_log {
+                log.record_units(entry.tick, entry.team, entry.order.clone(), entry.unit_ids);
+            }
+            applied = true;
+        }
+    }
+
     /// 推进一个固定模拟步，并处理爆炸对体素/导航的影响及胜负判定。
     pub fn step_tick(&mut self) {
+        let replayed = self.apply_replay_for_tick();
+        if replayed
+            && self.record_path.is_some()
+            && let Err(e) = self.flush_recording()
+        {
+            eprintln!("错误: {e}");
+        }
         self.sim.tick(&self.world);
         self.tick_count += 1;
         let mut events = std::mem::take(&mut self.events_buf);
@@ -476,6 +619,31 @@ fn order_target(order: &OrderConfig) -> Option<Vec2> {
         | OrderConfig::Charge(x, z)
         | OrderConfig::Retreat(x, z) => Some(Vec2::new(*x, *z)),
         _ => None,
+    }
+}
+
+/// 模拟指令 → 可序列化回放指令（GUI 选区录制用）。
+fn order_to_config(order: &Order) -> OrderConfig {
+    match order {
+        Order::Move { target } => OrderConfig::Move(target.x, target.y),
+        Order::AttackMove { target } => OrderConfig::AttackMove(target.x, target.y),
+        Order::AttackTarget { target } => OrderConfig::AttackTarget(target.0),
+        Order::Charge { target } => OrderConfig::Charge(target.x, target.y),
+        Order::Retreat { target } => OrderConfig::Retreat(target.x, target.y),
+        Order::Hold => OrderConfig::Hold,
+        Order::Stop => OrderConfig::Stop,
+        Order::SetFormation(formation) => OrderConfig::SetFormation(match formation {
+            Formation::Line => FormationConfig::Line,
+            Formation::Column => FormationConfig::Column,
+            Formation::Square => FormationConfig::Square,
+            Formation::Wedge => FormationConfig::Wedge,
+            Formation::Loose => FormationConfig::Loose,
+        }),
+        Order::SetStance(stance) => OrderConfig::SetStance(match stance {
+            Stance::Aggressive => StanceConfig::Aggressive,
+            Stance::Defensive => StanceConfig::Defensive,
+            Stance::HoldFire => StanceConfig::HoldFire,
+        }),
     }
 }
 
@@ -688,7 +856,7 @@ fn spawn_armies(sim: &mut SimWorld) {
 }
 
 pub fn setup_battle(mut commands: Commands, startup: Res<StartupScene>) {
-    let state = match &startup.0 {
+    let mut state = match &startup.scene {
         Some(path) => match GameState::from_scene_path(path) {
             Ok(state) => state,
             Err(e) => {
@@ -698,6 +866,18 @@ pub fn setup_battle(mut commands: Commands, startup: Res<StartupScene>) {
         },
         None => GameState::build(),
     };
+    if let Some(path) = &startup.replay
+        && let Err(e) = state.load_replay(path)
+    {
+        eprintln!("错误: {e}");
+        std::process::exit(1);
+    }
+    if let Some(path) = &startup.record_replay
+        && let Err(e) = state.start_recording(path.clone())
+    {
+        eprintln!("错误: {e}");
+        std::process::exit(1);
+    }
     commands.insert_resource(state);
 }
 
@@ -747,6 +927,19 @@ pub fn restart_battle(game: &mut GameState) {
         None => GameState::build(),
     };
     fresh.generation = generation;
+    // 重开时保留回放源从头应用；录制日志按同一输出路径重置，避免 tick 回退后序列非法。
+    fresh.replay_log = game.replay_log.take();
+    fresh.replay_cursor = 0;
+    if let Some(path) = game.record_path.take() {
+        fresh.record_log = Some(match &fresh.scene_cfg {
+            Some(scene) => ReplayLog::new(scene),
+            None => ReplayLog::new_basic(fresh.scene_name.clone(), 0, fresh.sim.config().tick_hz),
+        });
+        fresh.record_path = Some(path);
+        if let Err(e) = fresh.flush_recording() {
+            eprintln!("错误: {e}");
+        }
+    }
     *game = fresh;
 }
 
@@ -826,5 +1019,65 @@ mod tests {
         assert_eq!(game.sim.unit_count(), 8);
         assert_eq!(game.generation, 1);
         assert!(GameState::from_scene_path(std::path::Path::new("/nonexistent.ron")).is_err());
+    }
+
+    #[test]
+    fn records_selection_orders_and_replays_identically() {
+        let ron = r#"SceneConfig(
+            name: "选区回放测试",
+            seed: 11,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            lod: LodConfig(l0_quota: 100, l1_quota: 100),
+            victory: Annihilation,
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 4, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Archer, formation: Loose, count: 4, squads_x: 1, squads_z: 1, origin: (42.0, 42.0), stride: (6.0, 6.0), order: AttackMove(20.0, 20.0)),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut live = GameState::from_scene(&scene).expect("测试场景应可构建");
+        let record_path = std::env::temp_dir().join(format!(
+            "craft-rs-selection-replay-{}.ron",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&record_path);
+        live.start_recording(record_path.clone()).expect("开始录制");
+        let selected: Vec<UnitId> = live
+            .units
+            .iter()
+            .filter(|u| u.team == PLAYER_TEAM)
+            .take(2)
+            .map(|u| u.id)
+            .collect();
+        live.selection = selected.iter().copied().collect();
+        live.issue_to_selected(Order::Hold, None, None);
+        for _ in 0..40 {
+            live.step_tick();
+        }
+        let text = std::fs::read_to_string(&record_path).expect("录制文件已落盘");
+        let log = ReplayLog::from_ron(&text).expect("录制日志可解析");
+        log.validate(&scene).expect("录制日志与场景匹配");
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].tick, 0);
+        assert_eq!(log.entries[0].order, OrderConfig::Hold);
+        let mut expected_ids: Vec<u32> = selected.iter().map(|id| id.0).collect();
+        expected_ids.sort_unstable();
+        assert_eq!(log.entries[0].unit_ids, expected_ids);
+
+        let mut replay = GameState::from_scene(&scene).expect("回放场景应可构建");
+        replay.load_replay(&record_path).expect("加载回放");
+        for _ in 0..40 {
+            replay.step_tick();
+        }
+        assert_eq!(replay.tick_count, live.tick_count);
+        assert_eq!(replay.death_count, live.death_count);
+        assert_eq!(replay.units, live.units, "选区回放应与实时运行一致");
+
+        let _ = std::fs::remove_file(&record_path);
     }
 }

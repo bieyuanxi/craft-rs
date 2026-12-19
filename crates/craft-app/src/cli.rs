@@ -10,9 +10,13 @@ use serde::Serialize;
 
 pub const USAGE: &str = "\
 Craft-rs 命令行用法：
-  craft-app                                    启动图形界面（内嵌演示会战）
-  craft-app --scene <FILE>                     启动图形界面并加载 RON 场景
+  craft-app [图形界面选项]                     启动图形界面（默认内嵌演示会战）
   craft-app --headless --scene <FILE> [选项]   无头运行场景并输出 JSON 报告
+
+图形界面选项：
+  --scene <FILE>            加载 RON 场景（缺省使用内嵌演示会战）
+  --replay <FILE>           加载 RON 回放日志，在对应 tick 应用指令
+  --record-replay <FILE>    将选区指令录制为 RON 回放日志（含选中单位 id）
 
 无头模式选项：
   --scene <FILE>            场景配置文件（RON，必填）
@@ -30,7 +34,11 @@ Craft-rs 命令行用法：
 /// 解析后的命令行动作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    Gui { scene: Option<PathBuf> },
+    Gui {
+        scene: Option<PathBuf>,
+        replay: Option<PathBuf>,
+        record_replay: Option<PathBuf>,
+    },
     Headless(HeadlessArgs),
     Help,
 }
@@ -72,7 +80,11 @@ where
 {
     let args: Vec<String> = args.into_iter().collect();
     if args.is_empty() {
-        return Ok(Command::Gui { scene: None });
+        return Ok(Command::Gui {
+            scene: None,
+            replay: None,
+            record_replay: None,
+        });
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return Ok(Command::Help);
@@ -120,12 +132,8 @@ where
                 headless_opt_used = true;
                 report = Some(PathBuf::from(take_value("--report")?));
             }
-            "--replay" => {
-                headless_opt_used = true;
-                replay = Some(PathBuf::from(take_value("--replay")?));
-            }
+            "--replay" => replay = Some(PathBuf::from(take_value("--replay")?)),
             "--record-replay" => {
-                headless_opt_used = true;
                 record_replay = Some(PathBuf::from(take_value("--record-replay")?));
             }
             "--expect-hash" => {
@@ -159,7 +167,11 @@ where
         if headless_opt_used {
             return Err("检测到无头模式参数但缺少 --headless".into());
         }
-        return Ok(Command::Gui { scene });
+        return Ok(Command::Gui {
+            scene,
+            replay,
+            record_replay,
+        });
     }
     let scene = scene.ok_or_else(|| "无头模式必须指定 --scene <FILE>".to_string())?;
     if ticks == 0 {
@@ -346,7 +358,9 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
     // 限制预分配，避免超大 --ticks 直接占满内存；实际采样仍按 args.ticks 执行。
     let mut durations_ms: Vec<f64> = Vec::with_capacity(args.ticks.min(100_000) as usize);
     let mut replay_applied = 0usize;
-    let warmup_ticks = (args.ticks / 10).clamp(1, 100);
+    // 战斗前期会一次性填充共享流场缓存/导航/AI 工作集，内存基线取稳态起点（20%，最多 5000 步），
+    // 以检测后续持续增长而非一次性缓存扩容。
+    let warmup_ticks = (args.ticks / 5).clamp(1, 5_000);
     let mut soak_tracker = SoakTracker::new(args.sample_interval, warmup_ticks);
     if args.soak {
         soak_tracker.sample(&mut session);
@@ -359,11 +373,16 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         if let Some(log) = &replay_log {
             for entry in log.entries.iter().filter(|e| e.tick == tick) {
                 session
-                    .apply_order(entry.team, &entry.order)
+                    .apply_order_to_units(entry.team, &entry.order, &entry.unit_ids)
                     .map_err(|e| e.to_string())?;
                 replay_applied += 1;
                 if args.record_replay.is_some() {
-                    record_log.record(tick, entry.team, entry.order.clone());
+                    record_log.record_units(
+                        tick,
+                        entry.team,
+                        entry.order.clone(),
+                        entry.unit_ids.clone(),
+                    );
                 }
             }
         }
@@ -681,11 +700,35 @@ mod tests {
 
     #[test]
     fn parses_gui_by_default_and_help() {
-        assert_eq!(parse_args(s(&[])), Ok(Command::Gui { scene: None }));
+        assert_eq!(
+            parse_args(s(&[])),
+            Ok(Command::Gui {
+                scene: None,
+                replay: None,
+                record_replay: None,
+            })
+        );
         assert_eq!(
             parse_args(s(&["--scene", "scenes/alpha_100k.ron"])),
             Ok(Command::Gui {
                 scene: Some(PathBuf::from("scenes/alpha_100k.ron")),
+                replay: None,
+                record_replay: None,
+            })
+        );
+        assert_eq!(
+            parse_args(s(&[
+                "--scene",
+                "scenes/alpha_100k.ron",
+                "--replay",
+                "in.ron",
+                "--record-replay",
+                "out.ron",
+            ])),
+            Ok(Command::Gui {
+                scene: Some(PathBuf::from("scenes/alpha_100k.ron")),
+                replay: Some(PathBuf::from("in.ron")),
+                record_replay: Some(PathBuf::from("out.ron")),
             })
         );
         assert_eq!(parse_args(s(&["--help"])), Ok(Command::Help));

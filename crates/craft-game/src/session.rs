@@ -4,7 +4,7 @@ use craft_core::{TeamId, Vec2};
 use craft_nav::NavGrid;
 use craft_sim::{
     CampaignOrders, GroupRole, Order, ProjectileKind, SimConfig, SimEvent, SimWorld, SquadId,
-    TeamStats, UnitKind, UnitSnapshot, UnitState, default_group_role,
+    TeamStats, UnitId, UnitKind, UnitSnapshot, UnitState, default_group_role,
 };
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
@@ -240,13 +240,60 @@ impl GameSession {
         Ok(())
     }
 
+    /// 对指定阵营的选区单位下达指令（`unit_ids` 为全局 `UnitId.0`；空切片表示整队指令）。
+    ///
+    /// 已阵亡/不存在的选中单位会被跳过；选区单位属于其他阵营时报错（回放日志与场景不一致）。
+    pub fn apply_order_to_units(
+        &mut self,
+        team: u8,
+        order: &OrderConfig,
+        unit_ids: &[u32],
+    ) -> Result<(), SceneError> {
+        let team_id = TeamId(team);
+        if !self.teams.contains(&team_id) {
+            return Err(SceneError::new(
+                "order.team",
+                format!("指令引用未声明阵营 id {team}"),
+            ));
+        }
+        if unit_ids.is_empty() {
+            return self.apply_order(team, order);
+        }
+        let mut units = Vec::new();
+        self.sim.units_snapshot(&mut units);
+        let owners: std::collections::BTreeMap<UnitId, TeamId> =
+            units.iter().map(|u| (u.id, u.team)).collect();
+        let mut ids = Vec::with_capacity(unit_ids.len());
+        for &raw in unit_ids {
+            let id = UnitId(raw);
+            let Some(&owner) = owners.get(&id) else {
+                continue;
+            };
+            if owner != team_id {
+                return Err(SceneError::new(
+                    "order.unit_ids",
+                    format!(
+                        "回放指令选区单位 {raw} 属于阵营 {}，与指令阵营 {team} 不一致",
+                        owner.0
+                    ),
+                ));
+            }
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.sim.issue_order(&ids, order.to_sim());
+        Ok(())
+    }
+
     /// 应用回放日志中落在当前 tick 的全部指令；返回本次应用的条数。
     pub fn apply_replay_tick(&mut self, log: &crate::replay::ReplayLog) -> Result<usize, SceneError> {
         let tick = self.tick_count;
         let mut applied = 0usize;
         for entry in &log.entries {
             if entry.tick == tick {
-                self.apply_order(entry.team, &entry.order)?;
+                self.apply_order_to_units(entry.team, &entry.order, &entry.unit_ids)?;
                 applied += 1;
             }
         }
@@ -728,6 +775,75 @@ SceneConfig(
         session.step();
         assert_eq!(session.tick_count(), ticks_at_win + 1);
         assert!(session.check_invariants().is_empty());
+    }
+
+    #[test]
+    fn selection_replay_matches_live_order_and_skips_dead_units() {
+        let scene = small_scene();
+        let mut base = GameSession::from_scene(&scene).expect("build base");
+        let mut replay = GameSession::from_scene(&scene).expect("build replay");
+        let mut live = GameSession::from_scene(&scene).expect("build live");
+        let mut snapshot = Vec::new();
+        live.sim.units_snapshot(&mut snapshot);
+        let blue_ids: Vec<u32> = snapshot
+            .iter()
+            .filter(|u| u.team == TeamId(0))
+            .take(2)
+            .map(|u| u.id.0)
+            .collect();
+        assert_eq!(blue_ids.len(), 2);
+        let mut log = crate::replay::ReplayLog::new(&scene);
+        log.record_units(1, 0, OrderConfig::Hold, blue_ids.clone());
+        log.validate(&scene).expect("valid replay log");
+
+        for _ in 0..20 {
+            base.step();
+            let applied = replay.apply_replay_tick(&log).expect("apply replay tick");
+            if replay.tick_count() == 1 {
+                assert_eq!(applied, 1);
+            }
+            replay.step();
+            if live.tick_count() == 1 {
+                let ids: Vec<UnitId> = blue_ids.iter().map(|raw| UnitId(*raw)).collect();
+                live.sim.issue_order(&ids, Order::Hold);
+            }
+            live.step();
+        }
+        assert_eq!(
+            replay.state_hash(),
+            live.state_hash(),
+            "选区回放结果必须与实时指令一致"
+        );
+        assert_ne!(
+            base.state_hash(),
+            replay.state_hash(),
+            "仅选区单位应被指令影响"
+        );
+
+        // 已阵亡/不存在的选区单位跳过应用，不影响整体哈希。
+        let mut skip = GameSession::from_scene(&scene).expect("build skip");
+        let mut skip_log = crate::replay::ReplayLog::new(&scene);
+        skip_log.record_units(1, 0, OrderConfig::Hold, vec![9999]);
+        let mut base2 = GameSession::from_scene(&scene).expect("build base2");
+        for _ in 0..10 {
+            base2.step();
+            skip.apply_replay_tick(&skip_log).expect("skip missing unit");
+            skip.step();
+        }
+        assert_eq!(skip.state_hash(), base2.state_hash());
+
+        // 选区单位属于其他阵营时必须报错。
+        let red_id = snapshot
+            .iter()
+            .find(|u| u.team == TeamId(1))
+            .map(|u| u.id.0)
+            .expect("red unit exists");
+        let mut bad = crate::replay::ReplayLog::new(&scene);
+        bad.record_units(1, 0, OrderConfig::Hold, vec![red_id]);
+        let mut wrong = GameSession::from_scene(&scene).expect("build wrong");
+        wrong.step();
+        let err = wrong.apply_replay_tick(&bad).unwrap_err().to_string();
+        assert!(err.contains("选区单位"), "err={err}");
     }
 
     #[test]

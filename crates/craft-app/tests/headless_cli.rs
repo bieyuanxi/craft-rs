@@ -204,6 +204,124 @@ fn headless_cli_replay_and_hash_verification() {
     assert!(stderr.contains("种子"), "stderr={stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn headless_cli_selection_replay_preserves_unit_ids() {
+    let dir = temp_dir("selection_replay");
+    let scene_path = dir.join("tiny.ron");
+    // 蓝方两个独立小队（id 0,1 与 2,3），用于验证仅选中单位所属小队受影响。
+    const SELECTION_SCENE: &str = r#"
+SceneConfig(
+    name: "CLI 选区回放场景",
+    seed: 321,
+    tick_hz: 32,
+    map: MapConfig(
+        seed: 7,
+        size_x: 64,
+        size_z: 64,
+        max_height: 32,
+        base_height: 8.0,
+        hill_amplitude: 2.0,
+    ),
+    teams: [
+        TeamConfig(id: 0, name: "蓝方", color: (0.2, 0.4, 0.9)),
+        TeamConfig(id: 1, name: "红方", color: (0.9, 0.2, 0.2)),
+    ],
+    deployments: [
+        DeploymentConfig(
+            team: 0,
+            kind: Swordsman,
+            formation: Square,
+            count: 2,
+            squads_x: 1,
+            squads_z: 1,
+            origin: (20.0, 20.0),
+            stride: (8.0, 8.0),
+            order: AttackMove(28.0, 40.0),
+        ),
+        DeploymentConfig(
+            team: 0,
+            kind: Swordsman,
+            formation: Square,
+            count: 2,
+            squads_x: 1,
+            squads_z: 1,
+            origin: (20.0, 36.0),
+            stride: (8.0, 8.0),
+            order: AttackMove(28.0, 40.0),
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Swordsman,
+            formation: Square,
+            count: 2,
+            squads_x: 1,
+            squads_z: 1,
+            origin: (50.0, 50.0),
+            stride: (8.0, 8.0),
+            order: Hold,
+        ),
+    ],
+)
+"#;
+    std::fs::write(&scene_path, SELECTION_SCENE).unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_craft-app"))
+            .arg("--headless")
+            .arg("--scene")
+            .arg(&scene_path)
+            .args(extra)
+            .output()
+            .expect("run craft-app headless")
+    };
+    let scene_cfg = craft_game::load_scene(&scene_path).expect("load scene");
+
+    // 选区回放：tick 2 仅让蓝方单位 [0, 1] 移动到 (8, 8)。
+    let replay_path = dir.join("selection.ron");
+    let mut log = craft_game::ReplayLog::new(&scene_cfg);
+    log.record_units(2, 0, craft_game::OrderConfig::Move(8.0, 8.0), vec![0, 1]);
+    std::fs::write(&replay_path, log.to_ron().unwrap()).unwrap();
+    let recorded_path = dir.join("selection_recorded.ron");
+    let out = run(&[
+        "--ticks",
+        "20",
+        "--replay",
+        replay_path.to_str().unwrap(),
+        "--record-replay",
+        recorded_path.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(report["replay_applied"], 1);
+    let selection_hash = report["state_hash"].as_str().unwrap().to_string();
+
+    // 录制出的日志必须保留选区单位 id，并可再次回放得到相同哈希。
+    let recorded = craft_game::ReplayLog::from_ron(
+        &std::fs::read_to_string(&recorded_path).unwrap(),
+    )
+    .expect("parse recorded selection log");
+    assert_eq!(recorded.entries[0].unit_ids, vec![0, 1]);
+    let again = run(&["--ticks", "20", "--replay", recorded_path.to_str().unwrap()]);
+    assert!(again.status.success(), "stderr={}", String::from_utf8_lossy(&again.stderr));
+    let again_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&again.stdout)).unwrap();
+    assert_eq!(again_report["state_hash"].as_str().unwrap(), selection_hash);
+
+    // 整队指令与选区指令语义不同：同一 Move 作用于全阵营应产生不同哈希。
+    let whole_path = dir.join("whole.ron");
+    let mut whole = craft_game::ReplayLog::new(&scene_cfg);
+    whole.record(2, 0, craft_game::OrderConfig::Move(8.0, 8.0));
+    std::fs::write(&whole_path, whole.to_ron().unwrap()).unwrap();
+    let whole_out = run(&["--ticks", "20", "--replay", whole_path.to_str().unwrap()]);
+    assert!(whole_out.status.success(), "stderr={}", String::from_utf8_lossy(&whole_out.stderr));
+    let whole_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&whole_out.stdout)).unwrap();
+    assert_ne!(whole_report["state_hash"].as_str().unwrap(), selection_hash);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn headless_cli_soak_mode_samples_memory_and_invariants() {
     let dir = temp_dir("soak");
