@@ -162,7 +162,7 @@ impl GameState {
             explosion_fx: Vec::new(),
             map_size: MAP_SIZE,
             world_height: WORLD_HEIGHT,
-            scene_name: "Built-in Demo".into(),
+            scene_name: "内置演示会战".into(),
             teams: vec![PLAYER_TEAM, ENEMY_TEAM],
             victory: VictoryConfig::Annihilation,
             scene_cfg: None,
@@ -288,7 +288,7 @@ impl GameState {
             explosion_fx: Vec::new(),
             map_size: map.size_x.max(map.size_z),
             world_height: map.max_height,
-            scene_name: hud_scene_label(&scene.name),
+            scene_name: scene.name.clone(),
             teams,
             victory: scene.victory.clone(),
             scene_cfg: Some(scene.clone()),
@@ -597,18 +597,6 @@ impl GameState {
                 }
             }
         }
-    }
-}
-
-/// HUD 默认字体不含中文字形：取场景名的 ASCII 前缀（如 "Alpha 100k 阵线对抗" → "Alpha 100k"），
-/// 纯中文名回退到 "Custom Scene"，避免界面出现缺字方块。
-fn hud_scene_label(name: &str) -> String {
-    let prefix: String = name.chars().take_while(|c| c.is_ascii()).collect();
-    let prefix = prefix.trim();
-    if prefix.is_empty() {
-        "Custom Scene".into()
-    } else {
-        prefix.into()
     }
 }
 
@@ -1008,7 +996,7 @@ mod tests {
         let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
         assert_eq!(game.map_size, 64);
         assert_eq!(game.world_height, 24);
-        assert_eq!(game.scene_name, "Custom Scene");
+        assert_eq!(game.scene_name, "小场景测试");
         assert_eq!(game.sim.unit_count(), 8);
         game.step_tick();
         assert_eq!(game.tick_count, 1);

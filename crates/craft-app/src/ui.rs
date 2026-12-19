@@ -1,7 +1,9 @@
 //! HUD：战况、性能与操作提示。
 
+use std::path::PathBuf;
+
 use bevy::prelude::*;
-use bevy::text::FontSize;
+use bevy::text::{FontSize, FontSource};
 
 use craft_core::TeamId;
 
@@ -16,10 +18,92 @@ pub struct UiFps {
     smooth: f32,
 }
 
-pub fn setup_hud(mut commands: Commands) {
+/// 界面字体：优先使用系统中文字体，缺失时退回引擎默认字体。
+#[derive(Resource)]
+pub struct UiFont(pub Handle<Font>);
+
+/// 中文字体候选路径：环境变量 `CRAFT_UI_FONT` 优先，其次各平台常见系统中文字体。
+fn cjk_font_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("CRAFT_UI_FONT") {
+        candidates.push(PathBuf::from(path));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for path in [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let root = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        for name in ["msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc", "Deng.ttf"] {
+            candidates.push(root.join("Fonts").join(name));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for path in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    candidates
+}
+
+/// 读取系统中文字体并注册到字体资源；找不到时退回默认字体并提示。
+pub fn setup_ui_font(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
+    let mut loaded = None;
+    for path in cjk_font_candidates() {
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                loaded = Some(bytes);
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("警告: 读取界面字体 `{}` 失败: {e}", path.display());
+            }
+        }
+    }
+    let handle = match loaded {
+        Some(bytes) => fonts.add(Font::from_bytes(bytes)),
+        None => {
+            eprintln!(
+                "警告: 未找到可用的系统中文字体，界面中文可能无法显示（可设置 CRAFT_UI_FONT 指定字体文件）"
+            );
+            Handle::default()
+        }
+    };
+    commands.insert_resource(UiFont(handle));
+}
+
+pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFont>) {
     commands.spawn((
-        Text::new("Loading..."),
+        Text::new("加载中..."),
         TextFont {
+            font: FontSource::Handle(ui_font.0.clone()),
             font_size: FontSize::Px(13.0),
             ..default()
         },
@@ -55,39 +139,39 @@ pub fn update_hud(
     let blue = game.sim.team_stats(PLAYER_TEAM);
     let red = game.sim.team_stats(ENEMY_TEAM);
     let formation = match game.current_formation {
-        craft_sim::Formation::Line => "Line",
-        craft_sim::Formation::Column => "Column",
-        craft_sim::Formation::Square => "Square",
-        craft_sim::Formation::Wedge => "Wedge",
-        craft_sim::Formation::Loose => "Loose",
+        craft_sim::Formation::Line => "横线",
+        craft_sim::Formation::Column => "纵队",
+        craft_sim::Formation::Square => "方阵",
+        craft_sim::Formation::Wedge => "楔形",
+        craft_sim::Formation::Loose => "散兵",
     };
     let stance = match game.current_stance {
-        craft_sim::Stance::Aggressive => "Aggressive",
-        craft_sim::Stance::Defensive => "Defensive",
-        craft_sim::Stance::HoldFire => "HoldFire",
+        craft_sim::Stance::Aggressive => "进攻",
+        craft_sim::Stance::Defensive => "防守",
+        craft_sim::Stance::HoldFire => "停火",
     };
     let winner_line = match game.winner {
-        Some(t) if t == TeamId(0) => "*** BLUE VICTORY *** (R: restart)",
-        Some(_) => "*** RED VICTORY *** (R: restart)",
+        Some(t) if t == TeamId(0) => "*** 蓝方胜利 ***（按 R 重开）",
+        Some(_) => "*** 红方胜利 ***（按 R 重开）",
         None => "",
     };
-    let pause_line = if game.paused { " [PAUSED]" } else { "" };
+    let pause_line = if game.paused { " [已暂停]" } else { "" };
     let ai = game.sim.ai_stats();
     let text = format!(
-        "CRAFT-RS  |  Voxel War Simulator  |  M2 Alpha  |  {scene}\n\
+        "CRAFT-RS  |  体素战争模拟器  |  M2 Alpha  |  {scene}\n\
          {winner_line}\n\
-         Blue: {blue_alive:>5} / {blue_init:<5} (casualties {blue_dead})    Red: {red_alive:>5} / {red_init:<5} (casualties {red_dead})\n\
-         Tick: {tick}   Speed: {speed:.2}x{pause_line}   FPS: {fps:.0}   Sim step: {sim_ms:.2} ms\n\
-         Units: {units}   Projectiles: {proj}   Selected: {sel}   Formation: {formation}   Stance: {stance}\n\
-         Render LOD: full {l0} / mid {l1} / far {l2}   Instances: {inst}   Pack: {pack_ms:.2} ms\n\
-         AI: {ai_ms:.2} ms (max {ai_max:.2})   Decisions: {ai_dec}   AI Orders: {ai_ord}   Groups: {groups}\n\
-         Explosions: {expl}   Deaths: {deaths}\n\
+         蓝方：{blue_alive:>5} / {blue_init:<5}（伤亡 {blue_dead}）    红方：{red_alive:>5} / {red_init:<5}（伤亡 {red_dead}）\n\
+         步数：{tick}   速度：{speed:.2}x{pause_line}   FPS：{fps:.0}   模拟步耗时：{sim_ms:.2} ms\n\
+         单位：{units}   投射物：{proj}   已选：{sel}   阵型：{formation}   姿态：{stance}\n\
+         渲染 LOD：精细 {l0} / 简化 {l1} / 远景 {l2}   实例：{inst}   打包：{pack_ms:.2} ms\n\
+         AI：{ai_ms:.2} ms（最大 {ai_max:.2}）   决策：{ai_dec}   指令：{ai_ord}   战斗群：{groups}\n\
+         爆炸：{expl}   阵亡：{deaths}\n\
          \n\
-         LEFT click / drag : select blue units (Shift add / box add)\n\
-         RIGHT click       : attack-move | on enemy: focus fire | Shift+RIGHT: move\n\
-         C / V             : charge / retreat to cursor      X: stop   H: hold\n\
-         F / G             : cycle formation / stance\n\
-         WASD pan   Q/E rotate   ,/. pitch   Wheel zoom   SPACE pause   [ ] speed",
+         左键点击 / 拖拽：选择蓝方单位（Shift 加选 / 框选加选）\n\
+         右键：攻击移动 | 点击敌军：集火 | Shift+右键：移动\n\
+         C / V：冲锋 / 撤退到光标位置      X：停止   H：坚守\n\
+         F / G：切换阵型 / 姿态\n\
+         WASD 平移   Q/E 旋转   ,/. 俯仰   滚轮缩放   SPACE 暂停   [ ] 速度",
         scene = game.scene_name,
         blue_alive = blue.alive,
         blue_init = blue.initial,

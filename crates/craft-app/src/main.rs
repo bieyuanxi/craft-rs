@@ -20,7 +20,7 @@ use instanced::{InstancedRenderData, InstancedRenderPlugin, pack_instances};
 use render::{
     draw_markers, setup_visuals, sync_projectiles, sync_units, sync_voxel,
 };
-use ui::{UiFps, setup_hud, update_hud};
+use ui::{UiFps, setup_hud, setup_ui_font, update_hud};
 
 fn main() {
     match cli::parse_args(std::env::args().skip(1)) {
@@ -77,7 +77,7 @@ fn run_gui(
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Craft-rs | Voxel War Simulator (M2 Alpha)".into(),
+                title: "Craft-rs | 体素战争模拟器（M2 Alpha）".into(),
                 resolution: WindowResolution::new(1440, 900),
                 ..default()
             }),
@@ -100,6 +100,7 @@ fn run_gui(
                 fit_camera_to_scene,
                 setup_camera_and_light,
                 setup_visuals,
+                setup_ui_font,
                 setup_hud,
             )
                 .chain(),
