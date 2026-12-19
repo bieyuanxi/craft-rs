@@ -2114,6 +2114,11 @@ fn pack_thread_count() -> usize {
     })
 }
 
+/// 仅当单位实例总数达到该阈值才启用并行分块打包：
+/// 远景 10 万实例左右时线程创建/零初始化/锁开销会抵消并行收益，保持串行更快；
+/// 近景 20 万+ 实例时并行收益显著。
+const PARALLEL_PACK_MIN_INSTANCES: usize = 120_000;
+
 /// 打包 `visible[start..end]` 区间的单位实例，写入精确长度的 `out` 切片。
 /// 与单线程版本使用同一套姿态/部件逻辑，仅输出目标不同，保证并行与串行字节完全一致。
 fn pack_visible_range(
@@ -2470,12 +2475,12 @@ fn pack_scene_into_lod_inner(
         elapsed,
         palette: color_palette(),
     };
-    let threads = if visible.len() >= 4096 {
+    let threads = if visible.len() >= 4096 && total_unit_instances >= PARALLEL_PACK_MIN_INSTANCES {
         threads_override.unwrap_or_else(pack_thread_count)
     } else {
         1
     };
-    let mut count = if threads <= 1 || visible.len() < 1024 {
+    let mut count = if threads <= 1 {
         pack_visible_range(&ctx, &visible, 0, visible.len(), &mut bytes[..unit_bytes])
     } else {
         pack_visible_parallel(&ctx, &visible, &mut bytes[..unit_bytes], threads)
@@ -3692,8 +3697,9 @@ mod tests {
             },
             aim_pitch: 0.0,
         };
-        let units: Vec<UnitSnapshot> = (0..5000).map(|i| make_unit(i, false)).collect();
-        let prev_units: Vec<UnitSnapshot> = (0..5000).map(|i| make_unit(i, true)).collect();
+        // 单位实例总数需超过 PARALLEL_PACK_MIN_INSTANCES，确保 Some(4) 真正走并行路径。
+        let units: Vec<UnitSnapshot> = (0..20_000).map(|i| make_unit(i, false)).collect();
+        let prev_units: Vec<UnitSnapshot> = (0..20_000).map(|i| make_unit(i, true)).collect();
         let camera = RenderCamera {
             eye: Vec3::new(0.0, 10.0, -50.0),
             forward: Vec3::Z,
@@ -3734,7 +3740,10 @@ mod tests {
             &mut par_bytes,
             Some(4),
         );
-        assert!(seq_counts.iter().sum::<usize>() >= 4096, "测试需覆盖并行阈值");
+        assert!(
+            seq_counts.iter().sum::<usize>() >= 4096,
+            "测试需覆盖并行阈值"
+        );
         assert_eq!(par, seq);
         assert_eq!(par_counts, seq_counts);
         assert_eq!(par_bytes, seq_bytes, "并行打包必须与串行逐字节一致");
