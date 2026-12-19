@@ -985,6 +985,25 @@ pub struct RenderCamera {
 }
 
 impl RenderCamera {
+    /// 由相机变换与视口宽高比构造视图参数（默认垂直 FOV 45°）。
+    pub fn from_transform(transform: &Transform, aspect: f32) -> Self {
+        let rot = transform.rotation;
+        let aspect = if aspect.is_finite() && aspect > 0.1 {
+            aspect
+        } else {
+            1.6
+        };
+        let tan_half_v = (std::f32::consts::FRAC_PI_4 * 0.5).tan();
+        Self {
+            eye: transform.translation,
+            forward: rot * Vec3::NEG_Z,
+            right: rot * Vec3::X,
+            up: rot * Vec3::Y,
+            tan_half_v,
+            tan_half_h: tan_half_v * aspect,
+        }
+    }
+
     /// 返回单位在视锥内的相机空间前向深度；位于屏幕外或相机后方时返回 `None`。
     fn visible_depth(&self, pos: Vec3) -> Option<f32> {
         let rel = pos - self.eye;
@@ -1343,7 +1362,6 @@ pub fn pack_instances(
     // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在固定步长下跳动。
     let proj_advance = game.interp_time.clamp(0.0, tick_dt);
     let transform = camera.transform();
-    let rot = transform.rotation;
     let aspect = windows
         .iter()
         .next()
@@ -1353,16 +1371,7 @@ pub fn pack_instances(
         })
         .filter(|a| a.is_finite() && *a > 0.1)
         .unwrap_or(1.6);
-    // Bevy 默认透视相机垂直 FOV 为 45°。
-    let tan_half_v = (std::f32::consts::FRAC_PI_4 * 0.5).tan();
-    let render_camera = RenderCamera {
-        eye: transform.translation,
-        forward: rot * Vec3::NEG_Z,
-        right: rot * Vec3::X,
-        up: rot * Vec3::Y,
-        tan_half_v,
-        tan_half_h: tan_half_v * aspect,
-    };
+    let render_camera = RenderCamera::from_transform(&transform, aspect);
     let mut counts = [0usize; 3];
     let count = pack_scene_into_lod(
         &game.units,

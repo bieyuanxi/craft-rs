@@ -1,5 +1,6 @@
 //! Craft-rs：基于 Bevy 的体素风格大规模战争模拟沙盒（M2 Alpha）。
 
+mod anim_lab;
 mod camera;
 mod cli;
 mod game;
@@ -30,6 +31,7 @@ fn main() {
             replay,
             record_replay,
         }) => run_gui(scene, replay, record_replay),
+        Ok(Command::AnimLab) => run_anim_lab(),
         Ok(Command::Help) => print!("{}", cli::USAGE),
         Ok(Command::Headless(args)) => {
             match cli::run_headless(&args) {
@@ -119,6 +121,43 @@ fn run_gui(
                 draw_markers,
                 update_hud,
                 perf_log,
+                dev_screenshot,
+            )
+                .chain(),
+        )
+        .run();
+}
+
+/// 独立兵种动作回归台：不启动战斗模拟，仅渲染单个选中兵种的当前动作。
+fn run_anim_lab() {
+    use anim_lab::{
+        LabCamera, lab_controls, lab_from_env, pack_lab_instances, setup_lab_hud,
+        setup_lab_scene, update_lab_camera, update_lab_hud,
+    };
+    App::new()
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Craft-rs | 兵种动作回归台".into(),
+                resolution: WindowResolution::new(1280, 800),
+                ..default()
+            }),
+            ..default()
+        }))
+        .add_plugins(InstancedRenderPlugin)
+        .insert_resource(ClearColor(Color::srgb(0.56, 0.72, 0.88)))
+        .insert_resource(lab_from_env())
+        .init_resource::<LabCamera>()
+        .add_systems(
+            Startup,
+            (setup_lab_scene, setup_ui_font, setup_lab_hud).chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                lab_controls,
+                update_lab_camera,
+                pack_lab_instances,
+                update_lab_hud,
                 dev_screenshot,
             )
                 .chain(),

@@ -1,0 +1,631 @@
+//! 兵种动作回归台（`craft-app --anim-lab`）：
+//! 独立于战斗模拟，切换兵种并单独播放待机/移动/转向/攻击动作，用于动作调试与视觉回归。
+
+use std::f32::consts::TAU;
+
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::prelude::*;
+use bevy::text::{FontSize, FontSource};
+use bevy::window::PrimaryWindow;
+
+use craft_core::{TeamId, UnitId};
+use craft_sim::{UnitKind, UnitSnapshot, UnitState};
+
+use crate::instanced::{InstancedRenderData, RenderBackend, RenderCamera};
+use crate::ui::UiFont;
+
+/// 动作循环周期（秒）：攻击动作结束后间隔一段时间再次出手。
+const ATTACK_CYCLE: f32 = 1.6;
+/// 移动动作绕圈半径与角速度（米、弧度/秒）。
+const MOVE_RADIUS: f32 = 2.4;
+const MOVE_ANGULAR_SPEED: f32 = 0.85;
+/// 转向动作角速度（弧度/秒）。
+const TURN_RATE: f32 = 1.5;
+
+/// 回归台可切换的兵种顺序。
+pub const LAB_KINDS: [UnitKind; 5] = [
+    UnitKind::Swordsman,
+    UnitKind::Archer,
+    UnitKind::Cavalry,
+    UnitKind::Cannon,
+    UnitKind::HighArcArcher,
+];
+
+/// 回归台可播放的独立动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabAction {
+    Idle,
+    Move,
+    Turn,
+    Attack,
+}
+
+impl LabAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "待机",
+            Self::Move => "移动",
+            Self::Turn => "转向",
+            Self::Attack => "攻击",
+        }
+    }
+}
+
+pub fn kind_label(kind: UnitKind) -> &'static str {
+    match kind {
+        UnitKind::Swordsman => "剑士",
+        UnitKind::Archer => "弓手",
+        UnitKind::Cavalry => "骑兵",
+        UnitKind::Cannon => "炮兵",
+        UnitKind::HighArcArcher => "高抛弓手",
+    }
+}
+
+fn state_label(state: UnitState) -> &'static str {
+    match state {
+        UnitState::Idle => "待机",
+        UnitState::Moving => "移动",
+        UnitState::Attacking => "攻击",
+        UnitState::Routing => "溃逃",
+        UnitState::Dead => "阵亡",
+    }
+}
+
+/// 回归台状态：当前兵种、动作与连续动作时间。
+#[derive(Resource)]
+pub struct AnimLab {
+    pub kind: UnitKind,
+    pub action: LabAction,
+    /// 当前动作已经播放的时间（秒，受速度倍率影响）。
+    pub time: f32,
+    pub paused: bool,
+    pub speed: f32,
+    /// 由动作推导出的姿态（写入渲染快照）。
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub state: UnitState,
+    pub attack_elapsed: f32,
+}
+
+impl Default for AnimLab {
+    fn default() -> Self {
+        Self {
+            kind: UnitKind::Swordsman,
+            action: LabAction::Idle,
+            time: 0.0,
+            paused: false,
+            speed: 1.0,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            state: UnitState::Idle,
+            attack_elapsed: f32::INFINITY,
+        }
+    }
+}
+
+/// 从环境变量构造初始回归台状态，便于脚本化截图回归：
+/// `CRAFT_LAB_KIND=1..5`（或 swordsman/archer/cavalry/cannon/higharc）、
+/// `CRAFT_LAB_ACTION=1..4`（或 idle/move/turn/attack）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
+pub fn lab_from_env() -> AnimLab {
+    let mut lab = AnimLab::default();
+    if let Ok(raw) = std::env::var("CRAFT_LAB_KIND") {
+        let key = raw.trim().to_ascii_lowercase();
+        lab.kind = match key.as_str() {
+            "1" | "swordsman" => UnitKind::Swordsman,
+            "2" | "archer" => UnitKind::Archer,
+            "3" | "cavalry" => UnitKind::Cavalry,
+            "4" | "cannon" => UnitKind::Cannon,
+            "5" | "higharc" | "higharcher" => UnitKind::HighArcArcher,
+            _ => lab.kind,
+        };
+    }
+    if let Ok(raw) = std::env::var("CRAFT_LAB_ACTION") {
+        let key = raw.trim().to_ascii_lowercase();
+        let action = match key.as_str() {
+            "1" | "idle" => Some(LabAction::Idle),
+            "2" | "move" => Some(LabAction::Move),
+            "3" | "turn" => Some(LabAction::Turn),
+            "4" | "attack" => Some(LabAction::Attack),
+            _ => None,
+        };
+        if let Some(action) = action {
+            lab.set_action(action);
+        }
+    }
+    if let Ok(raw) = std::env::var("CRAFT_LAB_TIME") {
+        if let Ok(t) = raw.trim().parse::<f32>() {
+            if t.is_finite() && t >= 0.0 {
+                lab.time = t;
+                lab.paused = true;
+                lab.update_pose();
+            }
+        }
+    }
+    lab
+}
+
+impl AnimLab {
+    /// 切换动作并从动作起始帧重新播放。
+    pub fn set_action(&mut self, action: LabAction) {
+        self.action = action;
+        self.reset_action();
+    }
+
+    /// 重置当前动作时间与姿态。
+    pub fn reset_action(&mut self) {
+        self.time = 0.0;
+        self.update_pose();
+    }
+
+    /// 切换到相邻兵种并重置当前动作，便于对比不同兵种同一动作。
+    pub fn cycle_kind(&mut self, delta: i32) {
+        let cur = LAB_KINDS
+            .iter()
+            .position(|k| *k == self.kind)
+            .unwrap_or(0) as i32;
+        let n = LAB_KINDS.len() as i32;
+        let next = (cur + delta).rem_euclid(n) as usize;
+        self.kind = LAB_KINDS[next];
+        self.reset_action();
+    }
+
+    /// 推进动作时间（暂停时不推进）。
+    pub fn advance(&mut self, dt: f32) {
+        if self.paused {
+            return;
+        }
+        self.time += dt.max(0.0) * self.speed;
+        self.update_pose();
+    }
+
+    /// 根据当前动作与时间计算单位姿态。
+    pub fn update_pose(&mut self) {
+        match self.action {
+            LabAction::Idle => {
+                self.pos = Vec3::ZERO;
+                self.yaw = 0.0;
+                self.state = UnitState::Idle;
+                self.attack_elapsed = f32::INFINITY;
+            }
+            LabAction::Move => {
+                let angle = self.time * MOVE_ANGULAR_SPEED;
+                self.pos = Vec3::new(angle.cos() * MOVE_RADIUS, 0.0, angle.sin() * MOVE_RADIUS);
+                // 切线方向 (-sin, cos) 对应前向 (sin(yaw), cos(yaw)) → yaw = -angle。
+                self.yaw = -angle;
+                self.state = UnitState::Moving;
+                self.attack_elapsed = f32::INFINITY;
+            }
+            LabAction::Turn => {
+                self.pos = Vec3::ZERO;
+                self.yaw = self.time * TURN_RATE;
+                self.state = UnitState::Idle;
+                self.attack_elapsed = f32::INFINITY;
+            }
+            LabAction::Attack => {
+                self.pos = Vec3::ZERO;
+                self.yaw = 0.0;
+                let cycle = self.time.rem_euclid(ATTACK_CYCLE);
+                self.attack_elapsed = cycle;
+                self.state = if cycle < 0.5 {
+                    UnitState::Attacking
+                } else {
+                    UnitState::Idle
+                };
+            }
+        }
+    }
+
+    /// 构造当前单帧渲染快照（固定蓝方、满血）。
+    pub fn snapshot(&self) -> UnitSnapshot {
+        UnitSnapshot {
+            id: UnitId(0),
+            team: TeamId(0),
+            kind: self.kind,
+            pos: self.pos,
+            yaw: self.yaw,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: self.state,
+            attack_elapsed: self.attack_elapsed,
+        }
+    }
+
+    /// 当前动作进度（0..=1），用于 HUD 显示。
+    pub fn action_progress(&self) -> f32 {
+        match self.action {
+            LabAction::Attack => self.time.rem_euclid(ATTACK_CYCLE) / ATTACK_CYCLE,
+            LabAction::Turn => (self.time * TURN_RATE).rem_euclid(TAU) / TAU,
+            LabAction::Move => (self.time * MOVE_ANGULAR_SPEED).rem_euclid(TAU) / TAU,
+            LabAction::Idle => 0.0,
+        }
+    }
+}
+
+/// 回归台相机（独立于主对局 RTS 相机，固定围绕原点观察动作）。
+#[derive(Resource)]
+pub struct LabCamera {
+    pub focus: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+}
+
+impl Default for LabCamera {
+    fn default() -> Self {
+        Self {
+            focus: Vec3::new(0.0, 0.85, 0.0),
+            // 从前方偏右观察，可同时看清 +X 侧武器（剑/弓/骑枪）与正面轮廓。
+            yaw: 0.55,
+            pitch: 0.40,
+            distance: 5.2,
+        }
+    }
+}
+
+impl LabCamera {
+    pub fn eye(&self) -> Vec3 {
+        let cp = self.pitch.cos();
+        let offset = Vec3::new(self.yaw.sin() * cp, self.pitch.sin(), self.yaw.cos() * cp);
+        self.focus + offset * self.distance
+    }
+
+    pub fn transform(&self) -> Transform {
+        Transform::from_translation(self.eye()).looking_at(self.focus, Vec3::Y)
+    }
+}
+
+#[derive(Component)]
+pub(crate) struct LabCameraTag;
+
+#[derive(Component)]
+pub(crate) struct LabHudText;
+
+/// 回归台场景：地面、中央台座、前向（+Z）参考箭头、相机与光照。
+pub fn setup_lab_scene(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    camera: Res<LabCamera>,
+) {
+    let ground_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.40, 0.58, 0.34),
+        perceptual_roughness: 0.95,
+        metallic: 0.0,
+        ..default()
+    });
+    let pad_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.30, 0.36, 0.32),
+        perceptual_roughness: 0.90,
+        metallic: 0.0,
+        ..default()
+    });
+    let marker_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.95, 0.78, 0.25),
+        perceptual_roughness: 0.80,
+        metallic: 0.0,
+        ..default()
+    });
+
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(40.0, 0.2, 40.0))),
+        MeshMaterial3d(ground_mat),
+        Transform::from_xyz(0.0, -0.15, 0.0),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(6.6, 0.06, 6.6))),
+        MeshMaterial3d(pad_mat),
+        Transform::from_xyz(0.0, -0.03, 0.0),
+    ));
+    // 前向参考箭头（世界 +Z）：移动/转向动作时用于对照单位朝向。
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(0.10, 0.02, 1.10))),
+        MeshMaterial3d(marker_mat.clone()),
+        Transform::from_xyz(0.0, 0.02, 1.45),
+    ));
+    for side in [-1.0_f32, 1.0] {
+        commands.spawn((
+            Mesh3d(meshes.add(Cuboid::new(0.10, 0.02, 0.42))),
+            MeshMaterial3d(marker_mat.clone()),
+            Transform::from_xyz(side * 0.15, 0.02, 0.98)
+                .with_rotation(Quat::from_rotation_y(side * 0.65)),
+        ));
+    }
+
+    commands.spawn((
+        Camera3d::default(),
+        LabCameraTag,
+        camera.transform(),
+    ));
+    commands.insert_resource(GlobalAmbientLight {
+        color: Color::srgb(0.72, 0.78, 0.9),
+        brightness: 420.0,
+        ..default()
+    });
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 11_000.0,
+            ..default()
+        },
+        Transform::from_xyz(-56.0, 90.0, -76.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+}
+
+pub fn setup_lab_hud(mut commands: Commands, ui_font: Res<UiFont>) {
+    commands.spawn((
+        Text::new("动作回归台加载中..."),
+        TextFont {
+            font: FontSource::Handle(ui_font.0.clone()),
+            font_size: FontSize::Px(14.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.93, 0.96, 0.92)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(8),
+            left: px(8),
+            padding: px(10).all(),
+            max_width: px(900),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.02, 0.03, 0.05, 0.72)),
+        LabHudText,
+    ));
+}
+
+/// 键盘/滚轮输入：切换兵种与动作、暂停/重置、镜头旋转缩放。
+pub fn lab_controls(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut wheel: MessageReader<MouseWheel>,
+    mut lab: ResMut<AnimLab>,
+    mut cam: ResMut<LabCamera>,
+) {
+    if keys.just_pressed(KeyCode::Digit1) {
+        lab.set_action(LabAction::Idle);
+    }
+    if keys.just_pressed(KeyCode::Digit2) {
+        lab.set_action(LabAction::Move);
+    }
+    if keys.just_pressed(KeyCode::Digit3) {
+        lab.set_action(LabAction::Turn);
+    }
+    if keys.just_pressed(KeyCode::Digit4) {
+        lab.set_action(LabAction::Attack);
+    }
+    if keys.just_pressed(KeyCode::KeyA) || keys.just_pressed(KeyCode::ArrowLeft) {
+        lab.cycle_kind(-1);
+    }
+    if keys.just_pressed(KeyCode::KeyD) || keys.just_pressed(KeyCode::ArrowRight) {
+        lab.cycle_kind(1);
+    }
+    if keys.just_pressed(KeyCode::Space) {
+        lab.paused = !lab.paused;
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        lab.reset_action();
+    }
+    if keys.just_pressed(KeyCode::BracketLeft) {
+        lab.speed = (lab.speed * 0.5).max(0.25);
+    }
+    if keys.just_pressed(KeyCode::BracketRight) {
+        lab.speed = (lab.speed * 2.0).min(4.0);
+    }
+
+    let dt = time.delta_secs().min(0.1);
+    if keys.pressed(KeyCode::KeyQ) {
+        cam.yaw += 1.6 * dt;
+    }
+    if keys.pressed(KeyCode::KeyE) {
+        cam.yaw -= 1.6 * dt;
+    }
+    if keys.pressed(KeyCode::KeyW) {
+        cam.pitch = (cam.pitch + 0.8 * dt).clamp(0.10, 1.35);
+    }
+    if keys.pressed(KeyCode::KeyS) {
+        cam.pitch = (cam.pitch - 0.8 * dt).clamp(0.10, 1.35);
+    }
+    for ev in wheel.read() {
+        let dy = match ev.unit {
+            MouseScrollUnit::Line => ev.y,
+            MouseScrollUnit::Pixel => ev.y / 40.0,
+        };
+        cam.distance = (cam.distance * (1.0 - dy * 0.1)).clamp(2.8, 14.0);
+    }
+
+    lab.advance(dt);
+}
+
+pub fn update_lab_camera(
+    cam: Res<LabCamera>,
+    mut cameras: Query<&mut Transform, With<LabCameraTag>>,
+) {
+    for mut transform in &mut cameras {
+        *transform = cam.transform();
+    }
+}
+
+/// 将当前动作快照打包为 GPU 实例（复用主渲染管线的 LOD 与着色器）。
+pub fn pack_lab_instances(
+    backend: Res<RenderBackend>,
+    lab: Res<AnimLab>,
+    cam: Res<LabCamera>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    time: Res<Time>,
+    mut data: ResMut<InstancedRenderData>,
+) {
+    if *backend != RenderBackend::GpuInstanced {
+        data.count = 0;
+        return;
+    }
+    let start = std::time::Instant::now();
+    let aspect = windows
+        .iter()
+        .next()
+        .map(|w| {
+            let h = w.height();
+            if h > 0.0 { w.width() / h } else { 1.6 }
+        })
+        .filter(|a| a.is_finite() && *a > 0.1)
+        .unwrap_or(1.6);
+    let transform = cam.transform();
+    let render_camera = RenderCamera::from_transform(&transform, aspect);
+    let unit = lab.snapshot();
+    let units = [unit];
+    let mut counts = [0usize; 3];
+    let count = crate::instanced::pack_scene_into_lod(
+        &units,
+        &units,
+        1.0,
+        &[],
+        0.0,
+        &[],
+        time.elapsed_secs(),
+        Some(render_camera),
+        &mut counts,
+        &mut data.bytes,
+    );
+    data.count = count;
+    data.lod_counts = counts;
+    data.pack_ms = start.elapsed().as_secs_f32() * 1000.0;
+}
+
+pub fn update_lab_hud(
+    lab: Res<AnimLab>,
+    render: Res<InstancedRenderData>,
+    time: Res<Time>,
+    mut fps_state: Local<f32>,
+    mut hud_q: Query<&mut Text, With<LabHudText>>,
+) {
+    let dt = time.delta_secs().max(1e-4);
+    let inst_fps = 1.0 / dt;
+    *fps_state = if *fps_state <= 0.0 {
+        inst_fps
+    } else {
+        *fps_state * 0.92 + inst_fps * 0.08
+    };
+    let kind_idx = LAB_KINDS
+        .iter()
+        .position(|k| *k == lab.kind)
+        .map(|i| i + 1)
+        .unwrap_or(1);
+    let yaw_deg = lab.yaw.to_degrees().rem_euclid(360.0);
+    let pause = if lab.paused { " [已暂停]" } else { "" };
+    let attack_text = if lab.attack_elapsed.is_finite() {
+        format!("{:.2}s", lab.attack_elapsed)
+    } else {
+        "—".to_string()
+    };
+    let text = format!(
+        "CRAFT-RS  |  兵种动作回归台\n\
+         兵种：{kind}（{kind_idx}/5，A/D 切换）    动作：{action}{pause}\n\
+         动作时间：{time:.2}s   进度：{progress:.0}%   速度：{speed:.2}x（[ ] 调速）\n\
+         朝向：{yaw:.0}°   位置：({x:.2}, {z:.2})   状态：{state}   攻击计时：{attack}\n\
+         渲染：实例 {inst}   LOD [{l0}/{l1}/{l2}]   打包 {pack:.2} ms   FPS {fps:.0}\n\
+         \n\
+         1 待机   2 移动   3 转向   4 攻击（当前：{action}）\n\
+         A / D：切换兵种    Space：暂停/继续    R：重置动作\n\
+         Q / E：旋转镜头   W / S：俯仰   滚轮：缩放\n\
+         地面黄色箭头指向世界 +Z（单位默认正面朝向）",
+        kind = kind_label(lab.kind),
+        kind_idx = kind_idx,
+        action = lab.action.label(),
+        pause = pause,
+        time = lab.time,
+        progress = lab.action_progress() * 100.0,
+        speed = lab.speed,
+        yaw = yaw_deg,
+        x = lab.pos.x,
+        z = lab.pos.z,
+        state = state_label(lab.state),
+        attack = attack_text,
+        inst = render.count,
+        l0 = render.lod_counts[0],
+        l1 = render.lod_counts[1],
+        l2 = render.lod_counts[2],
+        pack = render.pack_ms,
+        fps = *fps_state,
+    );
+    for mut t in &mut hud_q {
+        t.0 = text.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_cycling_wraps_all_five_kinds() {
+        let mut lab = AnimLab::default();
+        assert_eq!(lab.kind, UnitKind::Swordsman);
+        lab.cycle_kind(-1);
+        assert_eq!(lab.kind, UnitKind::HighArcArcher);
+        lab.cycle_kind(1);
+        assert_eq!(lab.kind, UnitKind::Swordsman);
+        for _ in 0..5 {
+            lab.cycle_kind(1);
+        }
+        assert_eq!(lab.kind, UnitKind::Swordsman);
+    }
+
+    #[test]
+    fn move_action_traces_circle_and_faces_tangent() {
+        let mut lab = AnimLab::default();
+        lab.set_action(LabAction::Move);
+        lab.advance(MOVE_ANGULAR_SPEED.recip() * 0.5);
+        let snap = lab.snapshot();
+        assert_eq!(snap.state, UnitState::Moving);
+        let r = (snap.pos.x * snap.pos.x + snap.pos.z * snap.pos.z).sqrt();
+        assert!((r - MOVE_RADIUS).abs() < 1e-4, "移动轨迹应保持圆周半径");
+        let angle = lab.time * MOVE_ANGULAR_SPEED;
+        assert!((snap.pos.x - angle.cos() * MOVE_RADIUS).abs() < 1e-4);
+        assert!((snap.pos.z - angle.sin() * MOVE_RADIUS).abs() < 1e-4);
+        assert!((snap.yaw + angle).abs() < 1e-4, "移动朝向应对齐圆周切线");
+        assert!(snap.attack_elapsed.is_infinite());
+    }
+
+    #[test]
+    fn turn_action_rotates_in_place() {
+        let mut lab = AnimLab::default();
+        lab.set_action(LabAction::Turn);
+        lab.advance(0.5);
+        let snap = lab.snapshot();
+        assert_eq!(snap.state, UnitState::Idle);
+        assert_eq!(snap.pos, Vec3::ZERO);
+        assert!((snap.yaw - TURN_RATE * 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn attack_action_loops_and_exposes_attack_timer() {
+        let mut lab = AnimLab::default();
+        lab.set_action(LabAction::Attack);
+        lab.advance(0.12);
+        let snap = lab.snapshot();
+        assert_eq!(snap.state, UnitState::Attacking);
+        assert!((snap.attack_elapsed - 0.12).abs() < 1e-4);
+        // 超过攻击展示阶段进入待机，但随后周期循环重新开始攻击。
+        lab.advance(0.8);
+        assert_eq!(lab.snapshot().state, UnitState::Idle);
+        lab.advance(ATTACK_CYCLE);
+        let snap = lab.snapshot();
+        assert_eq!(snap.state, UnitState::Attacking);
+        assert!(snap.attack_elapsed < 0.5);
+    }
+
+    #[test]
+    fn idle_action_resets_pose_and_pause_freezes_time() {
+        let mut lab = AnimLab::default();
+        lab.set_action(LabAction::Turn);
+        lab.advance(0.4);
+        lab.set_action(LabAction::Idle);
+        let snap = lab.snapshot();
+        assert_eq!(snap.pos, Vec3::ZERO);
+        assert_eq!(snap.yaw, 0.0);
+        assert_eq!(snap.state, UnitState::Idle);
+        lab.set_action(LabAction::Move);
+        lab.paused = true;
+        lab.advance(1.0);
+        assert_eq!(lab.time, 0.0);
+        assert_eq!(lab.snapshot().pos.x, MOVE_RADIUS);
+    }
+}

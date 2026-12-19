@@ -11,9 +11,11 @@ use serde::Serialize;
 pub const USAGE: &str = "\
 Craft-rs 命令行用法：
   craft-app [图形界面选项]                     启动图形界面（默认内嵌演示会战）
+  craft-app --anim-lab                         启动兵种动作回归台（单兵动作查看/回归）
   craft-app --headless --scene <FILE> [选项]   无头运行场景并输出 JSON 报告
 
 图形界面选项：
+  --anim-lab                启动兵种动作回归台：A/D 切兵种，1-4 播放待机/移动/转向/攻击
   --scene <FILE>            加载 RON 场景（缺省使用内嵌演示会战）
   --replay <FILE>           加载 RON 回放日志，在对应 tick 应用指令
   --record-replay <FILE>    将选区指令录制为 RON 回放日志（含选中单位 id）
@@ -39,6 +41,8 @@ pub enum Command {
         replay: Option<PathBuf>,
         record_replay: Option<PathBuf>,
     },
+    /// 独立兵种动作回归台（不启动战斗模拟）。
+    AnimLab,
     Headless(HeadlessArgs),
     Help,
 }
@@ -91,6 +95,7 @@ where
     }
 
     let mut headless = false;
+    let mut anim_lab = false;
     let mut scene: Option<PathBuf> = None;
     let mut ticks: u64 = 1000;
     let mut seed: Option<u64> = None;
@@ -113,6 +118,7 @@ where
         };
         match arg.as_str() {
             "--headless" => headless = true,
+            "--anim-lab" => anim_lab = true,
             "--scene" => scene = Some(PathBuf::from(take_value("--scene")?)),
             "--ticks" => {
                 headless_opt_used = true;
@@ -164,6 +170,12 @@ where
     }
 
     if !headless {
+        if anim_lab {
+            if scene.is_some() || replay.is_some() || record_replay.is_some() {
+                return Err("--anim-lab 不能与 --scene / --replay / --record-replay 同时使用".into());
+            }
+            return Ok(Command::AnimLab);
+        }
         if headless_opt_used {
             return Err("检测到无头模式参数但缺少 --headless".into());
         }
@@ -172,6 +184,9 @@ where
             replay,
             record_replay,
         });
+    }
+    if anim_lab {
+        return Err("--anim-lab 仅用于图形界面，不能与 --headless 同时使用".into());
     }
     let scene = scene.ok_or_else(|| "无头模式必须指定 --scene <FILE>".to_string())?;
     if ticks == 0 {
@@ -731,6 +746,7 @@ mod tests {
                 record_replay: Some(PathBuf::from("out.ron")),
             })
         );
+        assert_eq!(parse_args(s(&["--anim-lab"])), Ok(Command::AnimLab));
         assert_eq!(parse_args(s(&["--help"])), Ok(Command::Help));
         assert_eq!(parse_args(s(&["-h"])), Ok(Command::Help));
     }
@@ -822,5 +838,7 @@ mod tests {
         assert!(
             parse_args(s(&["--headless", "--scene", "a.ron", "--sample-interval", "5"])).is_err()
         );
+        assert!(parse_args(s(&["--anim-lab", "--scene", "a.ron"])).is_err());
+        assert!(parse_args(s(&["--anim-lab", "--headless", "--scene", "a.ron"])).is_err());
     }
 }
