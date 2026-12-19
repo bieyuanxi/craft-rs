@@ -8,7 +8,7 @@ use bevy::text::{FontSize, FontSource};
 use craft_core::TeamId;
 
 use crate::game::{GameState, PLAYER_TEAM, ENEMY_TEAM};
-use crate::instanced::InstancedRenderData;
+use crate::render::InstancedRenderData;
 
 #[derive(Component)]
 pub struct HudText;

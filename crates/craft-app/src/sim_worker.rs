@@ -6,11 +6,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use crate::presentation::UnitSnapshot;
 use crate::snapshot_projection::SnapshotProjector;
 use craft_core::{TeamId, UnitId};
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch, apply_explosion_events};
 use craft_sim::{
-    AiStats, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, TeamStats, UnitSnapshot,
+    AiStats, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, TeamStats,
 };
 use craft_voxel::VoxelWorld;
 

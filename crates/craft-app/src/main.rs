@@ -5,7 +5,7 @@ mod camera;
 mod cli;
 mod game;
 mod input;
-mod instanced;
+mod presentation;
 mod render;
 mod sim_worker;
 mod snapshot_projection;
@@ -19,11 +19,19 @@ use camera::{RtsCamera, camera_controls, fit_camera_to_scene, setup_camera_and_l
 use cli::Command;
 use game::{GameState, StartupScene, advance_simulation, setup_battle};
 use input::{InputState, handle_battle_input};
-use instanced::{InstancedRenderData, InstancedRenderPlugin, pack_instances};
 use render::{
-    draw_markers, setup_visuals, sync_projectiles, sync_units, sync_voxel,
+    InstancedRenderData, InstancedRenderPlugin, draw_markers, pack_instances, setup_visuals,
+    sync_projectiles, sync_units, sync_voxel,
 };
 use ui::{UiFps, setup_hud, setup_ui_font, update_hud};
+
+/// 主战斗循环的更新阶段：输入/相机 → 模拟推进 → 渲染打包与同步。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BattleUpdateSet {
+    Input,
+    Sim,
+    Render,
+}
 
 fn main() {
     match cli::parse_args(std::env::args().skip(1)) {
@@ -109,12 +117,26 @@ fn run_gui(
             )
                 .chain(),
         )
+        .configure_sets(
+            Update,
+            (
+                BattleUpdateSet::Input,
+                BattleUpdateSet::Sim,
+                BattleUpdateSet::Render,
+            )
+                .chain(),
+        )
+        .add_systems(
+            Update,
+            (camera_controls, handle_battle_input).in_set(BattleUpdateSet::Input),
+        )
+        .add_systems(
+            Update,
+            advance_simulation.in_set(BattleUpdateSet::Sim),
+        )
         .add_systems(
             Update,
             (
-                camera_controls,
-                handle_battle_input,
-                advance_simulation,
                 pack_instances,
                 sync_voxel,
                 sync_units,
@@ -124,7 +146,7 @@ fn run_gui(
                 perf_log,
                 dev_screenshot,
             )
-                .chain(),
+                .in_set(BattleUpdateSet::Render),
         )
         .run();
 }
