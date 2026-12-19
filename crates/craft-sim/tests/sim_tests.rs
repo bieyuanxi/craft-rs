@@ -2043,6 +2043,85 @@ fn opposing_attack_moves_resolve_after_reaching_goals() {
 }
 
 #[test]
+fn attack_move_marching_preserves_formation_instead_of_chasing_shared_target() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let blue = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(16.0, 8.0),
+        32,
+        Formation::Square,
+    );
+    let red = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(16.0, 56.0),
+        32,
+        Formation::Square,
+    );
+    let blue_ids = w.squad_members(blue);
+    let red_ids = w.squad_members(red);
+    let centroid_offsets = |w: &SimWorld, ids: &[UnitId]| -> Vec<Vec2> {
+        let positions: Vec<Vec2> = ids
+            .iter()
+            .map(|&id| {
+                let p = w.unit_position(id).expect("成员应存活");
+                Vec2::new(p.x, p.z)
+            })
+            .collect();
+        let n = positions.len().max(1) as f32;
+        let mut center = Vec2::ZERO;
+        for p in &positions {
+            center += *p;
+        }
+        center /= n;
+        positions.iter().map(|p| *p - center).collect()
+    };
+    let base_blue = centroid_offsets(&w, &blue_ids);
+    let base_red = centroid_offsets(&w, &red_ids);
+    w.issue_squad_order(
+        blue,
+        Order::AttackMove {
+            target: Vec2::new(16.0, 56.0),
+        },
+    );
+    w.issue_squad_order(
+        red,
+        Order::AttackMove {
+            target: Vec2::new(16.0, 8.0),
+        },
+    );
+
+    // 175 tick：双方已在 18m 视野内、但尚未进入 1.6m 近战接触。
+    // 修复前全体成员会脱离阵型追向小队共享的同一个敌人坐标，导致阵型压缩/拉成长队。
+    run_ticks(&mut w, &terrain, 175);
+    let cur_blue = centroid_offsets(&w, &blue_ids);
+    let cur_red = centroid_offsets(&w, &red_ids);
+    let max_dev = |base: &[Vec2], cur: &[Vec2]| -> f32 {
+        base.iter()
+            .zip(cur)
+            .map(|(a, b)| (*a - *b).length())
+            .fold(0.0f32, f32::max)
+    };
+    let blue_dev = max_dev(&base_blue, &cur_blue);
+    let red_dev = max_dev(&base_red, &cur_red);
+    assert!(
+        blue_dev < 0.8 && red_dev < 0.8,
+        "攻击移动行军阶段应保持阵型相对站位: blue_dev={blue_dev}, red_dev={red_dev}"
+    );
+
+    // 继续推进后应正常接触并交战，而不是因为保持队形而停滞。
+    run_ticks(&mut w, &terrain, 800);
+    let blue_alive = w.squad_members(blue).len();
+    let red_alive = w.squad_members(red).len();
+    assert!(
+        blue_alive < 32 || red_alive < 32,
+        "保持阵型推进后仍应在接触时交战: blue={blue_alive}, red={red_alive}"
+    );
+}
+
+#[test]
 fn player_order_interrupts_rout_and_restores_morale() {
     let mut w = flat_world();
     let terrain = MockTerrain::flat();
@@ -2541,6 +2620,51 @@ fn stance_change_does_not_interrupt_rout() {
         Some(true),
         "non-movement order must not cancel rout"
     );
+}
+
+#[test]
+fn hierarchy_group_orders_preserve_relative_squad_layout() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let left = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(12.0, 10.0),
+        8,
+        Formation::Square,
+    );
+    let right = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(28.0, 10.0),
+        8,
+        Formation::Square,
+    );
+    w.set_campaign_orders(TeamId(0), CampaignOrders::advance(Vec2::new(20.0, 45.0)));
+    w.create_battle_group(TeamId(0), GroupRole::Assault, vec![left, right]);
+    let centroid = |w: &SimWorld, sq: SquadId| -> Vec2 {
+        let mut sum = Vec2::ZERO;
+        let mut n = 0u32;
+        for id in w.squad_members(sq) {
+            if let Some(p) = w.unit_position(id) {
+                sum += Vec2::new(p.x, p.z);
+                n += 1;
+            }
+        }
+        if n > 0 { sum / n as f32 } else { Vec2::ZERO }
+    };
+    run_ticks(&mut w, &terrain, 150);
+    let cl = centroid(&w, left);
+    let cr = centroid(&w, right);
+    assert!(
+        (cl.x - 12.0).abs() < 1.0 && (cr.x - 28.0).abs() < 1.0,
+        "同群小队共享目标点时应保持初始横向站位: left={cl:?}, right={cr:?}"
+    );
+    assert!(
+        (cr.x - cl.x - 16.0).abs() < 1.5,
+        "同群小队间距不应向同一点收敛: left={cl:?}, right={cr:?}"
+    );
+    assert!(cl.y > 20.0 && cr.y > 20.0, "两队应共同推进: {cl:?} {cr:?}");
 }
 
 #[test]
