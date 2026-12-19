@@ -136,8 +136,8 @@ pub fn update_hud(
         fps.smooth * 0.92 + inst * 0.08
     };
 
-    let blue = game.sim.team_stats(PLAYER_TEAM);
-    let red = game.sim.team_stats(ENEMY_TEAM);
+    let blue = game.team_stats(PLAYER_TEAM);
+    let red = game.team_stats(ENEMY_TEAM);
     let formation = match game.current_formation {
         craft_sim::Formation::Line => "横线",
         craft_sim::Formation::Column => "纵队",
@@ -156,7 +156,7 @@ pub fn update_hud(
         None => "",
     };
     let pause_line = if game.paused { " [已暂停]" } else { "" };
-    let ai = game.sim.ai_stats();
+    let ai = game.ai_stats();
     let text = format!(
         "CRAFT-RS  |  体素战争模拟器  |  M2 Alpha  |  {scene}\n\
          {winner_line}\n\
@@ -197,7 +197,7 @@ pub fn update_hud(
         ai_max = f64::from(ai.max_us) / 1000.0,
         ai_dec = ai.decisions,
         ai_ord = ai.orders_issued,
-        groups = game.sim.battle_groups().len(),
+        groups = game.battle_group_count(),
     );
     for mut t in &mut hud_q {
         t.0 = text.clone();

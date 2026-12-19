@@ -6,6 +6,7 @@ mod game;
 mod input;
 mod instanced;
 mod render;
+mod sim_worker;
 mod ui;
 
 use bevy::prelude::*;

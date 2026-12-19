@@ -280,6 +280,7 @@ impl Default for WorldGenConfig {
 }
 
 /// 世界生成与体素修改。
+#[derive(Clone)]
 pub struct VoxelWorld {
     registry: BlockRegistry,
     chunks: ChunkMap,

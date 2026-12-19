@@ -1,7 +1,6 @@
 //! 对局状态、场景初始化与模拟推进。
 
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use bevy::prelude::*;
 
@@ -13,27 +12,28 @@ use craft_game::{
 };
 use craft_nav::NavGrid;
 use craft_sim::{
-    CampaignOrders, Formation, GroupRole, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld,
-    SquadId, Stance, UnitKind, UnitSnapshot, default_group_role,
+    AiStats, CampaignOrders, Formation, GroupRole, Order, ProjectileSnapshot, SimConfig, SimEvent,
+    SimWorld, SquadId, Stance, TeamStats, UnitKind, UnitSnapshot, default_group_role,
 };
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
+
+use crate::sim_worker::{SimWorker, StepOutput, WorkerOrder};
 
 pub const MAP_SIZE: usize = 192;
 pub const WORLD_HEIGHT: usize = 48;
 pub const PLAYER_TEAM: TeamId = TeamId(0);
 pub const ENEMY_TEAM: TeamId = TeamId(1);
 
-/// 8 邻域偏移（与 craft-game 场景导航增量同步一致）。
-const NAV_NEIGHBORS: [(i32, i32); 8] = [
-    (-1, 0),
-    (1, 0),
-    (0, -1),
-    (0, 1),
-    (-1, -1),
-    (1, -1),
-    (-1, 1),
-    (1, 1),
-];
+/// 允许同时在后台线程排队/计算的最大模拟步数：限制高速率 + 大场景时结果积压。
+const MAX_IN_FLIGHT_STEPS: u32 = 4;
+
+/// 主线程缓冲的玩家选区指令：在下一个模拟步派发时提交 worker 并同步录制回放。
+struct PendingOrder {
+    team: u8,
+    ids: Vec<UnitId>,
+    order: Order,
+    record_cfg: Option<OrderConfig>,
+}
 
 /// 启动时加载的 RON 场景与回放选项（缺省使用内嵌演示会战）。
 #[derive(Resource, Default)]
@@ -79,7 +79,8 @@ pub const EXPLOSION_FX_LIFE: f32 = 0.8;
 #[derive(Resource)]
 pub struct GameState {
     pub world: VoxelWorld,
-    pub sim: SimWorld,
+    /// 后台模拟线程（持有 `SimWorld` 与独立地形副本）。
+    worker: SimWorker,
     pub units: Vec<UnitSnapshot>,
     /// 上一模拟 tick 的单位快照，用于相邻 tick 间渲染插值（消除固定步进卡顿）。
     pub prev_units: Vec<UnitSnapshot>,
@@ -89,7 +90,20 @@ pub struct GameState {
     pub paused: bool,
     pub speed: f32,
     pub winner: Option<TeamId>,
+    /// 已确认完成的模拟步数。
     pub tick_count: u64,
+    /// 下一个待派发模拟步的 tick 序号（含已派发未回收的步）。
+    next_dispatch_tick: u64,
+    /// 已派发但尚未回收结果的模拟步数。
+    in_flight_steps: u32,
+    /// 下一个模拟步派发时随步提交的玩家指令。
+    pending_orders: Vec<PendingOrder>,
+    /// 模拟步频（Hz，供 UI / 渲染插值使用）。
+    tick_hz: u32,
+    /// 随模拟步结果更新的缓存统计（避免主线程访问 worker）。
+    cached_ai_stats: AiStats,
+    cached_battle_groups: usize,
+    cached_team_stats: Vec<(TeamId, TeamStats)>,
     pub last_sim_ms: f32,
     pub current_formation: Formation,
     pub current_stance: Stance,
@@ -118,8 +132,6 @@ pub struct GameState {
     /// 录制中的回放日志与输出路径。
     record_log: Option<ReplayLog>,
     record_path: Option<std::path::PathBuf>,
-    /// 事件缓冲复用，避免大规模伤亡每 tick 分配。
-    events_buf: Vec<SimEvent>,
 }
 
 impl GameState {
@@ -140,9 +152,14 @@ impl GameState {
         let mut units = Vec::new();
         sim.units_snapshot(&mut units);
         let prev_units = units.clone();
+        let tick_hz = sim.config().tick_hz.max(1);
+        let cached_ai_stats = sim.ai_stats();
+        let cached_battle_groups = sim.battle_groups().len();
+        let cached_team_stats = sim.all_team_stats();
+        let worker = SimWorker::spawn(sim, world.clone(), WORLD_HEIGHT);
         Self {
             world,
-            sim,
+            worker,
             units,
             prev_units,
             projectiles: Vec::new(),
@@ -152,6 +169,13 @@ impl GameState {
             speed: 1.0,
             winner: None,
             tick_count: 0,
+            next_dispatch_tick: 0,
+            in_flight_steps: 0,
+            pending_orders: Vec::new(),
+            tick_hz,
+            cached_ai_stats,
+            cached_battle_groups,
+            cached_team_stats,
             last_sim_ms: 0.0,
             current_formation: Formation::Line,
             current_stance: Stance::Aggressive,
@@ -170,7 +194,6 @@ impl GameState {
             replay_cursor: 0,
             record_log: None,
             record_path: None,
-            events_buf: Vec::new(),
         }
     }
 
@@ -265,10 +288,15 @@ impl GameState {
         let mut units = Vec::new();
         sim.units_snapshot(&mut units);
         let prev_units = units.clone();
+        let tick_hz = sim.config().tick_hz.max(1);
+        let cached_ai_stats = sim.ai_stats();
+        let cached_battle_groups = sim.battle_groups().len();
+        let cached_team_stats = sim.all_team_stats();
+        let worker = SimWorker::spawn(sim, world.clone(), map.max_height);
         let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
         Ok(Self {
             world,
-            sim,
+            worker,
             units,
             prev_units,
             projectiles: Vec::new(),
@@ -278,6 +306,13 @@ impl GameState {
             speed: 1.0,
             winner: None,
             tick_count: 0,
+            next_dispatch_tick: 0,
+            in_flight_steps: 0,
+            pending_orders: Vec::new(),
+            tick_hz,
+            cached_ai_stats,
+            cached_battle_groups,
+            cached_team_stats,
             last_sim_ms: 0.0,
             current_formation: Formation::Line,
             current_stance: Stance::Aggressive,
@@ -296,7 +331,6 @@ impl GameState {
             replay_cursor: 0,
             record_log: None,
             record_path: None,
-            events_buf: Vec::new(),
         })
     }
 
@@ -325,18 +359,13 @@ impl GameState {
             return;
         }
         let ids: Vec<UnitId> = self.selection.iter().copied().collect();
-        let order_cfg = self.record_log.is_some().then(|| order_to_config(&order));
-        self.sim.issue_order(&ids, order);
-        if let Some(cfg) = order_cfg {
-            let tick = self.tick_count;
-            if let Some(log) = &mut self.record_log {
-                let unit_ids: Vec<u32> = ids.iter().map(|id| id.0).collect();
-                log.record_units(tick, PLAYER_TEAM.0, cfg, unit_ids);
-            }
-            if let Err(e) = self.flush_recording() {
-                eprintln!("错误: {e}");
-            }
-        }
+        let record_cfg = self.record_log.is_some().then(|| order_to_config(&order));
+        self.pending_orders.push(PendingOrder {
+            team: PLAYER_TEAM.0,
+            ids,
+            order,
+            record_cfg,
+        });
         if let (Some(kind), Some(pos)) = (marker_kind, pos) {
             self.marker = Some(CommandMarker {
                 pos,
@@ -357,7 +386,7 @@ impl GameState {
                 .validate(scene)
                 .map_err(|e| format!("回放日志 `{}` 与场景不匹配: {e}", path.display()))?,
             None => {
-                let hz = self.sim.config().tick_hz;
+                let hz = self.tick_hz;
                 if log.tick_hz != hz {
                     return Err(format!(
                         "回放日志 `{}` 步频 {}Hz 与当前演示 {}Hz 不一致",
@@ -377,7 +406,7 @@ impl GameState {
     pub fn start_recording(&mut self, path: std::path::PathBuf) -> Result<(), String> {
         let log = match &self.scene_cfg {
             Some(scene) => ReplayLog::new(scene),
-            None => ReplayLog::new_basic(self.scene_name.clone(), 0, self.sim.config().tick_hz),
+            None => ReplayLog::new_basic(self.scene_name.clone(), 0, self.tick_hz),
         };
         self.record_log = Some(log);
         self.record_path = Some(path);
@@ -396,81 +425,116 @@ impl GameState {
             .map_err(|e| format!("无法写入回放日志 `{}`: {e}", path.display()))
     }
 
-    /// 应用落在当前 tick 的回放指令；返回本次是否应用了任意条目。
-    fn apply_replay_for_tick(&mut self) -> bool {
-        if self.replay_log.is_none() {
-            return false;
-        }
-        let mut applied = false;
-        loop {
-            let entry = {
-                let Some(log) = &self.replay_log else {
-                    return applied;
-                };
-                match log.entries.get(self.replay_cursor) {
-                    Some(e) if e.tick <= self.tick_count => e.clone(),
-                    _ => return applied,
-                }
-            };
-            self.replay_cursor += 1;
-            if entry.tick != self.tick_count {
-                continue;
-            }
-            let team = TeamId(entry.team);
-            let ids: Vec<UnitId> = if entry.unit_ids.is_empty() {
-                self.units
-                    .iter()
-                    .filter(|u| u.team == team)
-                    .map(|u| u.id)
-                    .collect()
-            } else {
-                entry
-                    .unit_ids
-                    .iter()
-                    .filter_map(|raw| {
-                        let id = UnitId(*raw);
-                        self.units
-                            .iter()
-                            .find(|u| u.id == id && u.team == team)
-                            .map(|u| u.id)
-                    })
-                    .collect()
-            };
-            if ids.is_empty() {
-                continue;
-            }
-            self.sim.issue_order(&ids, entry.order.to_sim());
-            if let Some(log) = &mut self.record_log {
-                log.record_units(entry.tick, entry.team, entry.order.clone(), entry.unit_ids);
-            }
-            applied = true;
-        }
+    pub fn tick_hz(&self) -> u32 {
+        self.tick_hz
     }
 
-    /// 推进一个固定模拟步，并处理爆炸对体素/导航的影响及胜负判定。
-    pub fn step_tick(&mut self) {
-        let replayed = self.apply_replay_for_tick();
-        if replayed
-            && self.record_path.is_some()
+    pub fn ai_stats(&self) -> AiStats {
+        self.cached_ai_stats
+    }
+
+    pub fn battle_group_count(&self) -> usize {
+        self.cached_battle_groups
+    }
+
+    pub fn team_stats(&self, team: TeamId) -> TeamStats {
+        self.cached_team_stats
+            .iter()
+            .find(|(t, _)| *t == team)
+            .map(|(_, stats)| *stats)
+            .unwrap_or_default()
+    }
+
+    /// 是否还能向后台模拟线程派发新的一步。
+    pub(crate) fn can_dispatch_step(&self) -> bool {
+        self.in_flight_steps < MAX_IN_FLIGHT_STEPS
+    }
+
+    /// 将当前待派发 tick 的回放指令与玩家缓冲指令提交后台模拟线程（非阻塞）。
+    pub(crate) fn dispatch_step(&mut self) -> bool {
+        if !self.can_dispatch_step() {
+            return false;
+        }
+        let tick = self.next_dispatch_tick;
+        let mut orders: Vec<WorkerOrder> = Vec::new();
+        let mut recorded = false;
+
+        // 回放日志：收集落在当前 tick 的条目；整队指令交给 worker 在该 tick 执行前按存活单位展开。
+        if self.replay_log.is_some() {
+            loop {
+                let entry = {
+                    let Some(log) = &self.replay_log else {
+                        break;
+                    };
+                    match log.entries.get(self.replay_cursor) {
+                        Some(e) if e.tick <= tick => e.clone(),
+                        _ => break,
+                    }
+                };
+                self.replay_cursor += 1;
+                if entry.tick != tick {
+                    continue;
+                }
+                orders.push(WorkerOrder {
+                    team: entry.team,
+                    whole_team: entry.unit_ids.is_empty(),
+                    unit_ids: entry.unit_ids.clone(),
+                    order: entry.order.to_sim(),
+                });
+                if let Some(log) = &mut self.record_log {
+                    log.record_units(entry.tick, entry.team, entry.order, entry.unit_ids);
+                    recorded = true;
+                }
+            }
+        }
+
+        // 玩家缓冲区指令：随下一个模拟步提交，并按该步 tick 写入录制日志。
+        for pending in std::mem::take(&mut self.pending_orders) {
+            if let Some(cfg) = pending.record_cfg
+                && let Some(log) = &mut self.record_log
+            {
+                let unit_ids: Vec<u32> = pending.ids.iter().map(|id| id.0).collect();
+                log.record_units(tick, pending.team, cfg, unit_ids);
+                recorded = true;
+            }
+            let unit_ids: Vec<u32> = pending.ids.iter().map(|id| id.0).collect();
+            orders.push(WorkerOrder {
+                team: pending.team,
+                whole_team: false,
+                unit_ids,
+                order: pending.order,
+            });
+        }
+        if recorded
             && let Err(e) = self.flush_recording()
         {
             eprintln!("错误: {e}");
         }
-        self.sim.tick(&self.world);
-        self.tick_count += 1;
-        let mut events = std::mem::take(&mut self.events_buf);
-        self.sim.drain_events(&mut events);
-        let mut removed_columns: Vec<(i32, i32)> = Vec::new();
-        for ev in &events {
+
+        if !self.worker.send_step(orders) {
+            return false;
+        }
+        self.next_dispatch_tick += 1;
+        self.in_flight_steps += 1;
+        true
+    }
+
+    fn apply_step_output(&mut self, out: StepOutput) {
+        self.in_flight_steps = self.in_flight_steps.saturating_sub(1);
+        self.last_sim_ms = out.elapsed_ms;
+        self.tick_count = out.tick_count;
+        self.cached_ai_stats = out.ai_stats;
+        self.cached_battle_groups = out.battle_groups;
+        self.cached_team_stats = out.team_stats;
+        for ev in &out.events {
             match ev {
                 SimEvent::Explosion { pos, radius } => {
                     self.explosion_count += 1;
                     self.spawn_explosion_fx(*pos, *radius);
-                    // 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板。
+                    // 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板；
+                    // worker 持有独立地形副本并已执行相同开坑以同步导航。
                     let carve_radius = (radius * 0.25).clamp(0.6, 1.2);
-                    for p in self.world.explode(*pos, carve_radius) {
-                        removed_columns.push((p.x, p.z));
-                    }
+                    self.world.explode(*pos, carve_radius);
                 }
                 SimEvent::UnitDied { .. } => {
                     self.death_count += 1;
@@ -478,74 +542,39 @@ impl GameState {
                 SimEvent::Impact { .. } => {}
             }
         }
-        self.events_buf = events;
-        if !removed_columns.is_empty() {
-            // 增量同步受影响列到导航，避免大场景每次爆炸重建整张 512² 导航网格。
-            self.apply_terrain_nav_updates(&mut removed_columns);
-        }
         if self.winner.is_none() {
             self.update_victory();
         }
-        // 交换缓冲复用内存：prev_units 保存上一 tick，units 写入当前 tick。
-        std::mem::swap(&mut self.prev_units, &mut self.units);
-        self.sim.units_snapshot(&mut self.units);
-        self.sim.projectiles_snapshot(&mut self.projectiles);
-        let sim = &self.sim;
-        self.selection.retain(|id| sim.unit_position(*id).is_some());
+        // 旧快照转为 prev_units，供渲染插值使用。
+        self.prev_units = std::mem::replace(&mut self.units, out.units);
+        self.projectiles = out.projectiles;
+        let units = &self.units;
+        self.selection.retain(|id| units.iter().any(|u| u.id == *id));
     }
 
-    /// 将爆炸破坏的列增量同步到导航网格（与 GameSession 语义一致）。
-    fn apply_terrain_nav_updates(&mut self, removed_columns: &mut Vec<(i32, i32)>) {
-        removed_columns.sort_unstable();
-        removed_columns.dedup();
-        let mut updates: Vec<(i32, i32, Option<f32>)> =
-            Vec::with_capacity(removed_columns.len());
-        let mut topology_changed = false;
-        {
-            let old_nav = self.sim.nav_grid();
-            let mut new_nav = old_nav.clone();
-            let max_y = self.world_height as i32;
-            for &(x, z) in removed_columns.iter() {
-                let Some((cx, cz)) =
-                    old_nav.world_to_cell(Vec2::new(x as f32 + 0.5, z as f32 + 0.5))
-                else {
-                    continue;
-                };
-                let new_h = self.world.surface_top(x, z, max_y);
-                if old_nav.height(cx, cz) != new_h {
-                    new_nav.set_surface(cx, cz, new_h);
-                    updates.push((cx, cz, new_h));
-                }
-            }
-            if !updates.is_empty() {
-                let mut region: Vec<(i32, i32)> = Vec::with_capacity(updates.len() * 9);
-                for &(cx, cz, _) in &updates {
-                    for dz in -1..=1 {
-                        for dx in -1..=1 {
-                            region.push((cx + dx, cz + dz));
-                        }
-                    }
-                }
-                region.sort_unstable();
-                region.dedup();
-                'outer: for &(ax, az) in &region {
-                    for &(dx, dz) in &NAV_NEIGHBORS {
-                        let bx = ax + dx;
-                        let bz = az + dz;
-                        if old_nav.can_step((ax, az), (bx, bz))
-                            != new_nav.can_step((ax, az), (bx, bz))
-                        {
-                            topology_changed = true;
-                            break 'outer;
-                        }
-                    }
-                }
-            }
+    /// 回收所有已完成的模拟步结果（非阻塞）。
+    pub(crate) fn poll_worker_results(&mut self) {
+        while let Some(out) = self.worker.try_recv() {
+            self.apply_step_output(out);
         }
-        if updates.is_empty() {
+    }
+
+    /// 阻塞等待并应用一个模拟步结果（同步测试路径使用）。
+    #[allow(dead_code)]
+    fn wait_worker_step(&mut self) {
+        if let Some(out) = self.worker.recv() {
+            self.apply_step_output(out);
+        }
+    }
+
+    /// 推进一个固定模拟步（测试/同步调用路径）；GUI 主循环使用异步派发 + 轮询。
+    #[allow(dead_code)]
+    pub fn step_tick(&mut self) {
+        self.poll_worker_results();
+        if !self.dispatch_step() {
             return;
         }
-        self.sim.patch_nav_cells(&updates, topology_changed);
+        self.wait_worker_step();
     }
 
     /// 按当前胜负规则更新 winner（歼灭 / 士气崩溃）。
@@ -556,7 +585,7 @@ impl GameState {
                     .teams
                     .iter()
                     .copied()
-                    .filter(|t| self.sim.team_stats(*t).alive > 0)
+                    .filter(|t| self.team_stats(*t).alive > 0)
                     .collect();
                 if alive_teams.is_empty() {
                     self.winner = self.teams.first().copied();
@@ -569,7 +598,7 @@ impl GameState {
                 let mut surviving: Vec<TeamId> = Vec::new();
                 let mut best: Option<(TeamId, f32)> = None;
                 for &team in &self.teams {
-                    let stats = self.sim.team_stats(team);
+                    let stats = self.team_stats(team);
                     if stats.alive == 0 {
                         continue;
                     }
@@ -884,24 +913,29 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
         }
     }
 
+    // 先回收后台已完成模拟步的结果，再按固定步频派发新步（模拟不阻塞渲染主线程）。
+    game.poll_worker_results();
     if !game.paused && game.winner.is_none() {
         let state = &mut *game;
-        let tick_dt = 1.0 / state.sim.config().tick_hz.max(1) as f32;
+        let tick_dt = 1.0 / state.tick_hz().max(1) as f32;
         state.accumulator += real_dt * state.speed;
         let max_steps = 12;
-        let start = Instant::now();
         let mut steps = 0u32;
-        while state.accumulator >= tick_dt && steps < max_steps && state.winner.is_none() {
-            state.step_tick();
+        while state.accumulator >= tick_dt
+            && steps < max_steps
+            && state.winner.is_none()
+            && state.can_dispatch_step()
+        {
+            if !state.dispatch_step() {
+                break;
+            }
             state.accumulator -= tick_dt;
             steps += 1;
         }
         if state.accumulator > tick_dt * 4.0 {
             state.accumulator = tick_dt * 4.0;
         }
-        if steps > 0 {
-            state.last_sim_ms = start.elapsed().as_secs_f32() * 1000.0;
-        }
+        state.poll_worker_results();
     }
 }
 
@@ -921,7 +955,7 @@ pub fn restart_battle(game: &mut GameState) {
     if let Some(path) = game.record_path.take() {
         fresh.record_log = Some(match &fresh.scene_cfg {
             Some(scene) => ReplayLog::new(scene),
-            None => ReplayLog::new_basic(fresh.scene_name.clone(), 0, fresh.sim.config().tick_hz),
+            None => ReplayLog::new_basic(fresh.scene_name.clone(), 0, fresh.tick_hz()),
         });
         fresh.record_path = Some(path);
         if let Err(e) = fresh.flush_recording() {
@@ -947,9 +981,9 @@ mod tests {
             max_projectiles = max_projectiles.max(game.projectiles.len());
             max_deaths = max_deaths.max(game.death_count as usize);
         }
-        let blue = game.sim.team_stats(PLAYER_TEAM);
-        let red = game.sim.team_stats(ENEMY_TEAM);
-        let tick_hz = game.sim.config().tick_hz.max(1) as u64;
+        let blue = game.team_stats(PLAYER_TEAM);
+        let red = game.team_stats(ENEMY_TEAM);
+        let tick_hz = game.tick_hz().max(1) as u64;
         eprintln!(
             "battle resolved at tick {} ({}s): winner={:?}, blue={}/{} red={}/{}, deaths={}, max_projectiles={}, explosions={}",
             game.tick_count,
@@ -997,14 +1031,14 @@ mod tests {
         assert_eq!(game.map_size, 64);
         assert_eq!(game.world_height, 24);
         assert_eq!(game.scene_name, "小场景测试");
-        assert_eq!(game.sim.unit_count(), 8);
+        assert_eq!(game.units.len(), 8);
         game.step_tick();
         assert_eq!(game.tick_count, 1);
         assert_eq!(game.units.len(), 8);
         restart_battle(&mut game);
         assert_eq!(game.map_size, 64);
         assert_eq!(game.tick_count, 0);
-        assert_eq!(game.sim.unit_count(), 8);
+        assert_eq!(game.units.len(), 8);
         assert_eq!(game.generation, 1);
         assert!(GameState::from_scene_path(std::path::Path::new("/nonexistent.ron")).is_err());
     }

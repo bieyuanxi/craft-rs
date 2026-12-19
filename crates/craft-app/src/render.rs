@@ -268,7 +268,7 @@ pub fn sync_units(
     let mut ptr = 0usize;
     let elapsed = time.elapsed_secs();
     // 与 GPU 实例化路径一致的 tick 间插值，CPU 回退路径同样平滑。
-    let tick_dt = 1.0 / game.sim.config().tick_hz.max(1) as f32;
+    let tick_dt = 1.0 / game.tick_hz().max(1) as f32;
     let alpha = (game.accumulator / tick_dt).clamp(0.0, 1.0);
     let mut prev_ptr = 0usize;
     for i in 0..state.by_id.len() {

@@ -1001,7 +1001,7 @@ pub fn pack_instances(
     }
     let start = std::time::Instant::now();
     let elapsed = time.elapsed_secs();
-    let tick_dt = 1.0 / game.sim.config().tick_hz.max(1) as f32;
+    let tick_dt = 1.0 / game.tick_hz().max(1) as f32;
     let alpha = (game.accumulator / tick_dt).clamp(0.0, 1.0);
     // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在固定步长下跳动。
     let proj_advance = game.accumulator.clamp(0.0, tick_dt);

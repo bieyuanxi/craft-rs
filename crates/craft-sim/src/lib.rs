@@ -12,10 +12,8 @@ mod ai;
 mod ballistic;
 mod formation;
 
-use ai::{AiStats, BattleGroup, CampaignRuntime};
-pub use ai::{
-    BattleGroupId, CampaignOrders, GroupRole, default_group_role,
-};
+use ai::{BattleGroup, CampaignRuntime};
+pub use ai::{AiStats, BattleGroupId, CampaignOrders, GroupRole, default_group_role};
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -573,8 +571,10 @@ impl SepGrid {
         } else {
             Vec2::ZERO
         };
-        let mut cs = (max_radius * 2.0 + 0.05).max(1.0);
-        let max_cells = 262_144usize;
+        // 分离网格边长取略大于最大单位半径：最大单位对间距 2*max_radius 仍在 2 格邻域内，
+        // 相比原先 2*max_radius 的格宽可显著减少稠密战团中的候选对数量。
+        let mut cs = (max_radius + 0.05).max(0.5);
+        let max_cells = 1_048_576usize;
         let mut cols = 1usize;
         let mut rows = 1usize;
         if width_m.is_finite() && depth_m.is_finite() && width_m > 0.0 && depth_m > 0.0 {
@@ -1286,6 +1286,23 @@ impl SimWorld {
             return None;
         }
         Some(u.pos)
+    }
+
+    /// 指定阵营的全部存活单位 id（按 UnitId 升序），供后台模拟线程展开整队指令。
+    pub fn alive_unit_ids_for_team(&self, team: TeamId) -> Vec<UnitId> {
+        self.units
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, u)| {
+                (u.alive && u.team == team).then_some(UnitId(idx as u32))
+            })
+            .collect()
+    }
+
+    /// 查询存活单位所属阵营（已阵亡/不存在返回 None）。
+    pub fn unit_team(&self, id: UnitId) -> Option<TeamId> {
+        let u = self.units.get(id.0 as usize)?;
+        if u.alive { Some(u.team) } else { None }
     }
 
     pub fn team_stats(&self, team: TeamId) -> TeamStats {
@@ -4337,8 +4354,22 @@ fn wrap_angle(angle: f32) -> f32 {
 }
 
 /// 两个 id 重合时的确定性推开方向（单位向量）。
-/// 分离网格只处理四个正向邻格，保证每对相邻单元恰好配对一次。
-const SEP_NEIGHBOR_DIRS: [(i32, i32); 4] = [(1, 0), (0, 1), (1, 1), (-1, 1)];
+/// 分离网格格宽略大于最大单位半径，最大单位对间距 2*max_radius 需覆盖 ±2 格邻域；
+/// 取规范半平面（dx>0 或 dx==0&&dz>0）的 12 个方向，保证每个无序对恰好配对一次。
+const SEP_NEIGHBOR_DIRS: [(i32, i32); 12] = [
+    (0, 1),
+    (0, 2),
+    (1, -2),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (1, 2),
+    (2, -2),
+    (2, -1),
+    (2, 0),
+    (2, 1),
+    (2, 2),
+];
 
 /// 邻边通行性检查记录：(起点单元, 终点单元, 旧可通行性)。
 type NavEdgeCheck = ((i32, i32), (i32, i32), bool);
