@@ -18,7 +18,7 @@ use crate::game::GameState;
 pub struct VisualAssets {
     pub voxel_material: Handle<StandardMaterial>,
     /// CPU 回退路径的单位网格：`[阵营][兵种]`，顶点色已烘焙阵营配色。
-    pub unit_meshes: [[Handle<Mesh>; 5]; 2],
+    pub unit_meshes: [[Handle<Mesh>; 6]; 2],
     pub unit_material: Handle<StandardMaterial>,
     pub projectile_meshes: [Handle<Mesh>; 5],
     pub projectile_materials: [Handle<StandardMaterial>; 5],
@@ -64,6 +64,7 @@ pub fn setup_visuals(
         UnitKind::Cavalry,
         UnitKind::Cannon,
         UnitKind::HighArcArcher,
+        UnitKind::Spearman,
     ];
     let unit_meshes = [
         kinds.map(|kind| meshes.add(build_unit_mesh(0, kind))),
@@ -219,6 +220,7 @@ pub(crate) fn kind_index(kind: UnitKind) -> usize {
         UnitKind::Cavalry => 2,
         UnitKind::Cannon => 3,
         UnitKind::HighArcArcher => 4,
+        UnitKind::Spearman => 5,
     }
 }
 

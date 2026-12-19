@@ -5,7 +5,7 @@ use craft_nav::NavGrid;
 use craft_sim::{
     CampaignOrders, Formation, GroupRole, Order, ProjectileKind, ProjectileSnapshot, SimConfig,
     SimEvent, SimWorld, SquadId, Stance, TeamId, TeamStats, UnitId, UnitKind, UnitSnapshot,
-    UnitState,
+    UnitState, effective_damage,
 };
 
 const GRID: usize = 64;
@@ -2465,6 +2465,63 @@ fn archer_snapshot_aim_pitch_matches_actual_launch() {
         high_pitch > low_pitch + 0.5,
         "高抛/低伸弓手仰角应显著区分: high={high_pitch}, low={low_pitch}"
     );
+}
+
+#[test]
+fn counter_matrix_and_armor_mitigation() {
+    // “马叉弓”克制：长矛克骑兵、骑兵克弓兵、弓兵克长矛兵。
+    assert_eq!(UnitKind::Spearman.counter_multiplier(UnitKind::Cavalry), 2.5);
+    assert_eq!(UnitKind::Cavalry.counter_multiplier(UnitKind::Archer), 1.6);
+    assert_eq!(
+        UnitKind::Cavalry.counter_multiplier(UnitKind::HighArcArcher),
+        1.6
+    );
+    assert_eq!(UnitKind::Archer.counter_multiplier(UnitKind::Spearman), 1.35);
+    assert_eq!(
+        UnitKind::HighArcArcher.counter_multiplier(UnitKind::Spearman),
+        1.35
+    );
+    assert_eq!(UnitKind::Swordsman.counter_multiplier(UnitKind::Cavalry), 1.0);
+
+    // 先乘克制倍率，再按目标护甲减伤。
+    let spear_vs_cav = effective_damage(UnitKind::Spearman, UnitKind::Cavalry, 14.0, false);
+    let expected = 14.0 * 2.5 * (1.0 - UnitKind::Cavalry.default_stats().melee_armor);
+    assert!((spear_vs_cav - expected).abs() < 1e-4);
+
+    let arrow_vs_spear = effective_damage(UnitKind::Archer, UnitKind::Spearman, 12.0, true);
+    let expected = 12.0 * 1.35 * (1.0 - UnitKind::Spearman.default_stats().ranged_armor);
+    assert!((arrow_vs_spear - expected).abs() < 1e-4);
+
+    // 长矛兵远程护甲低于近战护甲，体现“近战反骑、怕远程”。
+    let spear = UnitKind::Spearman.default_stats();
+    assert!(spear.melee_armor > spear.ranged_armor);
+}
+
+#[test]
+fn spearman_beats_cavalry_in_melee() {
+    let terrain = MockTerrain::flat();
+    let mut w = flat_world();
+    let spear = w.spawn_unit(UnitKind::Spearman, TeamId(0), Vec2::new(20.0, 20.0));
+    let cav = w.spawn_unit(UnitKind::Cavalry, TeamId(1), Vec2::new(22.0, 20.0));
+    w.issue_order(&[spear], Order::Hold);
+    w.issue_order(
+        &[cav],
+        Order::AttackMove {
+            target: Vec2::new(20.0, 20.0),
+        },
+    );
+    for _ in 0..400 {
+        w.tick(&terrain);
+        if w.team_stats(TeamId(1)).alive == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        w.team_stats(TeamId(1)).alive,
+        0,
+        "长矛兵应在近战中克制并击杀骑兵"
+    );
+    assert_eq!(w.team_stats(TeamId(0)).alive, 1, "长矛兵应存活");
 }
 
 #[test]

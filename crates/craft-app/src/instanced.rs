@@ -219,6 +219,85 @@ const SWORDSMAN_PARTS: [ModelPart; 11] = [
     },
 ];
 
+/// 长矛兵（“叉”）：长矛 + 小圆盾 + 头盔羽饰，轮廓区别于剑士/弓手/骑兵。
+const SPEARMAN_PARTS: [ModelPart; 12] = [
+    ModelPart {
+        offset: Vec3::new(-0.09, 0.23, 0.0),
+        size: Vec3::new(0.15, 0.46, 0.22),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.72, 0.0),
+        size: Vec3::new(0.46, 0.50, 0.32),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.08, 0.01),
+        size: Vec3::new(0.25, 0.25, 0.25),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.21, 0.0),
+        size: Vec3::new(0.30, 0.14, 0.30),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.30, 0.78, 0.10),
+        size: Vec3::new(0.08, 0.40, 0.34),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.35, 0.78, 0.10),
+        size: Vec3::new(0.05, 0.14, 0.14),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    // 长矛：枪身与枪尖，攻击时绕双手枢轴向前平刺。
+    ModelPart {
+        offset: Vec3::new(0.30, 1.30, 0.10),
+        size: Vec3::new(0.055, 2.30, 0.055),
+        rot: Vec3::new(0.12, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 2.50, 0.245),
+        size: Vec3::new(0.10, 0.28, 0.07),
+        rot: Vec3::new(0.12, 0.0, 0.0),
+        color: PartColor::Metal,
+    },
+    // 右腿、左臂、右臂（行走摆动）。
+    ModelPart {
+        offset: Vec3::new(0.09, 0.23, 0.0),
+        size: Vec3::new(0.15, 0.46, 0.22),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.26, 0.78, 0.0),
+        size: Vec3::new(0.12, 0.38, 0.15),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.26, 0.78, 0.0),
+        size: Vec3::new(0.12, 0.38, 0.15),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    // 头盔羽饰。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.33, 0.0),
+        size: Vec3::new(0.10, 0.12, 0.34),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+];
+
 const ARCHER_PARTS: [ModelPart; 18] = [
     ModelPart {
         offset: Vec3::new(-0.08, 0.21, 0.0),
@@ -468,6 +547,27 @@ const SWORDSMAN_LOD1: [ModelPart; 2] = [
     },
 ];
 
+const SPEARMAN_LOD1: [ModelPart; 3] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.62, 0.0),
+        size: Vec3::new(0.50, 1.05, 0.38),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.05, 0.0),
+        size: Vec3::new(0.26, 0.26, 0.26),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 1.25, 0.10),
+        size: Vec3::new(0.055, 2.10, 0.055),
+        rot: Vec3::new(0.12, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+];
+
 const ARCHER_LOD1: [ModelPart; 3] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.60, 0.0),
@@ -553,6 +653,7 @@ fn unit_lod1_parts(kind: UnitKind) -> &'static [ModelPart] {
         UnitKind::Cavalry => &CAVALRY_LOD1,
         UnitKind::Cannon => &CANNON_LOD1,
         UnitKind::HighArcArcher => &HIGH_ARC_LOD1,
+        UnitKind::Spearman => &SPEARMAN_LOD1,
     }
 }
 
@@ -578,6 +679,10 @@ fn unit_lod2_shape(kind: UnitKind) -> (Vec3, Vec3) {
         UnitKind::HighArcArcher => (
             Vec3::new(0.50, 1.25, 0.46),
             Vec3::new(0.0, 0.63, 0.0),
+        ),
+        UnitKind::Spearman => (
+            Vec3::new(0.55, 1.35, 0.46),
+            Vec3::new(0.0, 0.68, 0.0),
         ),
     }
 }
@@ -753,6 +858,7 @@ pub(crate) fn unit_parts(kind: UnitKind) -> &'static [ModelPart] {
         UnitKind::Cavalry => &CAVALRY_PARTS,
         UnitKind::Cannon => &CANNON_PARTS,
         UnitKind::HighArcArcher => &HIGH_ARC_ARCHER_PARTS,
+        UnitKind::Spearman => &SPEARMAN_PARTS,
     }
 }
 
@@ -1072,6 +1178,7 @@ struct AttackAnim {
 fn attack_duration(kind: UnitKind) -> f32 {
     match kind {
         UnitKind::Swordsman => 0.30,
+        UnitKind::Spearman => 0.34,
         UnitKind::Cavalry => 0.32,
         UnitKind::Cannon => 0.38,
         UnitKind::Archer | UnitKind::HighArcArcher => {
@@ -1141,6 +1248,7 @@ pub(crate) fn attack_body_pose(kind: UnitKind, attack_elapsed: f32) -> (f32, f32
     let env = anim.envelope;
     match kind {
         UnitKind::Swordsman => (0.10 * env, 0.10 * env),
+        UnitKind::Spearman => (0.14 * env, 0.08 * env),
         UnitKind::Archer | UnitKind::HighArcArcher => (0.03 * env, 0.04 * env),
         UnitKind::Cavalry => (0.16 * env, 0.06 * env),
         UnitKind::Cannon => (-0.05 * env, -0.03 * env),
@@ -1199,6 +1307,30 @@ fn apply_part_attack(
             if (index == 6 || index == 7) && env > 0.0 {
                 let delta = Quat::from_rotation_x(env * 1.35);
                 rotate_part_about(offset, rot, Vec3::new(0.30, 0.72, 0.05), delta);
+            }
+        }
+        UnitKind::Spearman => {
+            // 长矛（6/7）绕双手枢轴向前平刺，双臂（9/10）同步前推。
+            if (index == 6 || index == 7) && env > 0.0 {
+                let delta = Quat::from_rotation_x(1.15 * env);
+                rotate_part_about(offset, rot, Vec3::new(0.30, 1.05, 0.10), delta);
+                offset.z += 0.28 * env;
+                offset.y -= 0.04 * env;
+            }
+            match index {
+                9 if env > 0.0 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(-0.26, 0.94, 0.0),
+                    Quat::from_rotation_x(-0.85 * env),
+                ),
+                10 if env > 0.0 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(0.26, 0.94, 0.0),
+                    Quat::from_rotation_x(-0.95 * env),
+                ),
+                _ => {}
             }
         }
         UnitKind::Archer => {
@@ -1423,6 +1555,45 @@ fn apply_walk_limbs(
                 rot,
                 Vec3::new(0.27, 0.94, 0.0),
                 Quat::from_rotation_x(swing * 0.42),
+            ),
+            _ => {}
+        },
+        UnitKind::Spearman => match index {
+            0 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.09, 0.46, 0.0),
+                Quat::from_rotation_x(swing * 0.52),
+            ),
+            8 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.09, 0.46, 0.0),
+                Quat::from_rotation_x(-swing * 0.52),
+            ),
+            9 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.26, 0.94, 0.0),
+                Quat::from_rotation_x(-swing * 0.32),
+            ),
+            10 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.26, 0.94, 0.0),
+                Quat::from_rotation_x(swing * 0.32),
+            ),
+            4 | 5 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.26, 0.94, 0.0),
+                Quat::from_rotation_x(-swing * 0.30),
+            ),
+            6 | 7 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.26, 0.94, 0.0),
+                Quat::from_rotation_x(swing * 0.12),
             ),
             _ => {}
         },
@@ -2519,6 +2690,7 @@ mod tests {
             UnitKind::Cavalry,
             UnitKind::Cannon,
             UnitKind::HighArcArcher,
+            UnitKind::Spearman,
         ];
         let mut signatures = Vec::new();
         for kind in kinds {
@@ -2526,8 +2698,8 @@ mod tests {
             assert!(parts.len() >= 7, "{kind:?} 模型部件过少");
             for part in parts {
                 assert!(part.size.x > 0.0 && part.size.y > 0.0 && part.size.z > 0.0);
-                // 模型整体应位于合理尺寸范围（脚底原点向上）。
-                assert!(part.offset.y + part.size.y * 0.5 <= 2.2);
+                // 模型整体应位于合理尺寸范围（脚底原点向上；长矛兵长矛允许更高）。
+                assert!(part.offset.y + part.size.y * 0.5 <= 2.8);
             }
             let height = parts
                 .iter()
@@ -2541,7 +2713,7 @@ mod tests {
         }
         signatures.sort_unstable();
         signatures.dedup();
-        assert_eq!(signatures.len(), 5, "各兵种模型轮廓应互不相同: {signatures:?}");
+        assert_eq!(signatures.len(), 6, "各兵种模型轮廓应互不相同: {signatures:?}");
         // 部件配色解析对两个阵营均有效且不产生非法值。
         for team in 0..2 {
             for kind in kinds {
@@ -2770,6 +2942,13 @@ mod tests {
         assert!(
             z_of(&hit, 12) > z_of(&rest, 12) + 0.25,
             "骑兵攻击应将骑枪前刺"
+        );
+        // 长矛兵：长矛（部件 6）向前平刺，双臂（9/10）同步前推。
+        let rest = pack_one(UnitKind::Spearman, f32::INFINITY);
+        let hit = pack_one(UnitKind::Spearman, 0.12);
+        assert!(
+            z_of(&hit, 6) > z_of(&rest, 6) + 0.25,
+            "长矛兵攻击应将长矛向前刺出"
         );
         // 火炮：炮管（部件 3）向后后坐。
         let rest = pack_one(UnitKind::Cannon, f32::INFINITY);

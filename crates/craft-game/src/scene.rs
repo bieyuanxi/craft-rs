@@ -135,6 +135,7 @@ pub enum UnitKindConfig {
     Cavalry,
     Cannon,
     HighArcArcher,
+    Spearman,
 }
 
 impl UnitKindConfig {
@@ -145,6 +146,7 @@ impl UnitKindConfig {
             Self::Cavalry => UnitKind::Cavalry,
             Self::Cannon => UnitKind::Cannon,
             Self::HighArcArcher => UnitKind::HighArcArcher,
+            Self::Spearman => UnitKind::Spearman,
         }
     }
 }

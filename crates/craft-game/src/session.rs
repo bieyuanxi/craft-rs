@@ -575,6 +575,7 @@ fn kind_tag(kind: UnitKind) -> u8 {
         UnitKind::Cavalry => 2,
         UnitKind::Cannon => 3,
         UnitKind::HighArcArcher => 4,
+        UnitKind::Spearman => 5,
     }
 }
 
