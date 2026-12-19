@@ -129,6 +129,7 @@ impl Default for AnimLab {
 /// 从环境变量构造初始回归台状态，便于脚本化截图回归：
 /// `CRAFT_LAB_KIND=1..5`（或 swordsman/archer/cavalry/cannon/higharc）、
 /// `CRAFT_LAB_ACTION=1..5`（或 idle/move/turn/attack/charge）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
+/// 相机角度可用 `CRAFT_LAB_CAM_YAW` / `CRAFT_LAB_CAM_PITCH` / `CRAFT_LAB_CAM_DIST` 覆盖（等价于 Q/E/W/S/滚轮）。
 pub fn lab_from_env() -> AnimLab {
     let mut lab = AnimLab::default();
     if let Ok(raw) = std::env::var("CRAFT_LAB_KIND") {
@@ -311,6 +312,30 @@ impl Default for LabCamera {
             distance: 5.2,
         }
     }
+}
+
+/// 从环境变量覆盖回归台相机角度/距离，便于脚本化多角度截图回归。
+pub fn lab_camera_from_env() -> LabCamera {
+    let mut cam = LabCamera::default();
+    if let Ok(raw) = std::env::var("CRAFT_LAB_CAM_YAW")
+        && let Ok(v) = raw.trim().parse::<f32>()
+        && v.is_finite()
+    {
+        cam.yaw = v;
+    }
+    if let Ok(raw) = std::env::var("CRAFT_LAB_CAM_PITCH")
+        && let Ok(v) = raw.trim().parse::<f32>()
+        && v.is_finite()
+    {
+        cam.pitch = v.clamp(0.10, 1.35);
+    }
+    if let Ok(raw) = std::env::var("CRAFT_LAB_CAM_DIST")
+        && let Ok(v) = raw.trim().parse::<f32>()
+        && v.is_finite()
+    {
+        cam.distance = v.clamp(2.0, 12.0);
+    }
+    cam
 }
 
 impl LabCamera {
