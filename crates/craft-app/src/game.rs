@@ -91,6 +91,10 @@ pub struct GameState {
     /// 渲染插值时钟：距最近一次应用新快照的模拟时间（秒）。
     /// 与派发累加器解耦，避免后台模拟结果异步到达时插值相位前后跳动。
     pub interp_time: f32,
+    /// 当前快照对的插值时长（秒，与 `interp_time` 同一时钟尺度）：
+    /// 正常情况下为一个模拟 tick；后台模拟慢于实时（如低配 Windows 运行 10 万单位）时
+    /// 按实际单步耗时延长，避免插值提前打满后冻结再跳变。
+    pub interp_span: f32,
     pub paused: bool,
     pub speed: f32,
     pub winner: Option<TeamId>,
@@ -170,6 +174,7 @@ impl GameState {
             selection: BTreeSet::new(),
             accumulator: 0.0,
             interp_time: 0.0,
+            interp_span: 1.0 / tick_hz as f32,
             paused: false,
             speed: 1.0,
             winner: None,
@@ -308,6 +313,7 @@ impl GameState {
             selection: BTreeSet::new(),
             accumulator: 0.0,
             interp_time: 0.0,
+            interp_span: 1.0 / tick_hz as f32,
             paused: false,
             speed: 1.0,
             winner: None,
@@ -435,6 +441,16 @@ impl GameState {
         self.tick_hz
     }
 
+    /// 渲染插值进度（0..=1）：基于当前快照对与插值时长归一化。
+    pub fn interp_alpha(&self) -> f32 {
+        let span = if self.interp_span.is_finite() && self.interp_span > 0.0 {
+            self.interp_span
+        } else {
+            1.0 / self.tick_hz.max(1) as f32
+        };
+        (self.interp_time / span).clamp(0.0, 1.0)
+    }
+
     pub fn ai_stats(&self) -> AiStats {
         self.cached_ai_stats
     }
@@ -555,9 +571,19 @@ impl GameState {
         // 使 prev → units 的过渡从 0 开始，独立于派发累加器与 worker 到达延迟。
         self.prev_units = std::mem::replace(&mut self.units, out.units);
         self.projectiles = out.projectiles;
+        let tick_dt = 1.0 / self.tick_hz.max(1) as f32;
+        // 以单步实际耗时（× 模拟倍速）估计快照到达间隔：后台模拟慢于 32Hz 时
+        // 将插值拉长到实际间隔，保证画面匀速推进而非冻结后跳变。
+        let worker_span = (out.elapsed_ms.max(0.0) / 1000.0) * self.speed.max(0.0);
+        self.interp_span = if worker_span.is_finite() {
+            worker_span.max(tick_dt)
+        } else {
+            tick_dt
+        };
         self.interp_time = if self.winner.is_some() {
             // 对局结束后不再推进插值，直接展示最终快照。
-            1.0 / self.tick_hz.max(1) as f32
+            self.interp_span = tick_dt;
+            tick_dt
         } else {
             0.0
         };
@@ -1149,6 +1175,44 @@ mod tests {
         assert!(
             game.interp_time.abs() < 1e-6,
             "新快照应用后 interp_time 应归零，避免沿用派发累加器导致相位倒退"
+        );
+    }
+
+    #[test]
+    fn slow_worker_extends_interp_span_for_smooth_motion() {
+        let ron = r#"SceneConfig(
+            name: "慢速模拟插值测试",
+            seed: 13,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (50.0, 50.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        let tick_dt = 1.0 / game.tick_hz() as f32;
+        assert!(game.dispatch_step());
+        let mut out = game.worker.recv().expect("worker 应返回一步结果");
+        // 模拟单步耗时大于一个 tick 周期（如低配 Windows 运行 10 万单位）。
+        out.elapsed_ms = tick_dt * 2000.0;
+        game.apply_step_output(out);
+        assert!(
+            (game.interp_span - tick_dt * 2.0).abs() < 1e-4,
+            "慢速模拟应将插值时长延长到实际单步耗时: {}",
+            game.interp_span
+        );
+        // 经过一个 tick 的插值时钟后只应走到一半，而非提前打满并冻结。
+        game.interp_time = tick_dt;
+        let alpha = game.interp_alpha();
+        assert!(
+            (alpha - 0.5).abs() < 1e-3,
+            "慢速模拟下插值进度应保持匀速: alpha={alpha}"
         );
     }
 }

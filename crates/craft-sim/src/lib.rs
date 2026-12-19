@@ -538,6 +538,14 @@ struct Unit {
     charge: f32,
     /// 最近一次弹道发射的实际俯仰角（弧度，向上为正），用于表现层弓手仰俯动作。
     aim_pitch: f32,
+    /// 本单位的模拟 LOD 更新步长与错峰相位（由 `assign_simulation_lod` 同步维护）。
+    lod_stride: u8,
+    lod_phase: u8,
+    /// 渲染快照平滑：上一条/当前 LOD 更新边界的位置与朝向（仅 stride > 1 使用）。
+    lod_prev_pos: Vec3,
+    lod_cur_pos: Vec3,
+    lod_prev_yaw: f32,
+    lod_cur_yaw: f32,
     /// 动量向量（质量 × 速度的等效值）：由实际移动持续跟踪，并在碰撞中按冲量守恒交换。
     momentum: Vec2,
     /// 撞击后的击退残余速度（m/s）：在分离阶段积分位移并随摩擦衰减。
@@ -1071,6 +1079,7 @@ impl SimWorld {
     /// 配额按阵营均分（各阵营独立累计 L0/L1 名额）并整队分配，保证双方配额公平且结果确定；
     /// 未设置配额（默认 u32::MAX）时全部保持 L0。部署完成后调用，并随伤亡周期重平衡。
     pub fn assign_simulation_lod(&mut self) {
+        let old_strides: Vec<u8> = self.squads.iter().map(|sq| sq.lod_stride).collect();
         for sq in &mut self.squads {
             sq.lod_stride = 1;
         }
@@ -1112,6 +1121,31 @@ impl SimWorld {
                     LOD_L2_STRIDE
                 };
                 self.squads[sid].lod_stride = stride;
+            }
+        }
+        let new_strides: Vec<u8> = self.squads.iter().map(|sq| sq.lod_stride.max(1)).collect();
+        let new_phases: Vec<u8> = self
+            .squads
+            .iter()
+            .enumerate()
+            .map(|(sid, sq)| {
+                squad_lod_phase(SquadId(sid as u32), sq.lod_stride.max(1) as u64) as u8
+            })
+            .collect();
+        for u in &mut self.units {
+            let Some(sid) = u.squad else {
+                continue;
+            };
+            let idx = sid.0 as usize;
+            let old = old_strides.get(idx).copied().unwrap_or(1).max(1);
+            let new = new_strides.get(idx).copied().unwrap_or(1).max(1);
+            u.lod_stride = new;
+            u.lod_phase = new_phases.get(idx).copied().unwrap_or(0);
+            if old != new {
+                u.lod_prev_pos = u.pos;
+                u.lod_cur_pos = u.pos;
+                u.lod_prev_yaw = u.yaw;
+                u.lod_cur_yaw = u.yaw;
             }
         }
     }
@@ -1195,7 +1229,32 @@ impl SimWorld {
             self.update_projectiles(terrain, dt, &mut scratch);
         }
 
+        self.update_lod_snapshot_bounds();
         self.scratch_ids = scratch;
+    }
+
+    /// 在 LOD 活跃 tick 末尾记录单位本步的渲染平滑边界（供 `units_snapshot` 跨 stride 插值）。
+    fn update_lod_snapshot_bounds(&mut self) {
+        let elapsed = self.tick_index;
+        if elapsed == 0 {
+            return;
+        }
+        let processed_tick = elapsed - 1;
+        for idx in 0..self.units.len() {
+            let u = &self.units[idx];
+            if !u.alive {
+                continue;
+            }
+            let stride = u.lod_stride.max(1) as u64;
+            if stride <= 1 || processed_tick % stride != u.lod_phase as u64 {
+                continue;
+            }
+            let u = &mut self.units[idx];
+            u.lod_prev_pos = u.lod_cur_pos;
+            u.lod_prev_yaw = u.lod_cur_yaw;
+            u.lod_cur_pos = u.pos;
+            u.lod_cur_yaw = u.yaw;
+        }
     }
 
     /// 在地面生成单个单位；`pos` 为世界 XZ。
@@ -1483,12 +1542,31 @@ impl SimWorld {
             } else {
                 f32::INFINITY
             };
+            // LOD 降频单位按 stride 周期的更新边界做线性插值，使渲染快照每 tick 平滑推进，
+            // 避免移动在 L2 档每 4 tick 才更新一次导致画面阶梯式卡顿。
+            let (pos, yaw) = if u.lod_stride > 1 {
+                let stride = u.lod_stride as u64;
+                let elapsed = self.tick_index;
+                let first_update = u.lod_phase as u64 + 1;
+                if elapsed < first_update {
+                    (u.lod_cur_pos, u.lod_cur_yaw)
+                } else {
+                    let age = (elapsed - first_update) % stride;
+                    let t = age as f32 / stride as f32;
+                    (
+                        u.lod_prev_pos.lerp(u.lod_cur_pos, t),
+                        lerp_angle(u.lod_prev_yaw, u.lod_cur_yaw, t),
+                    )
+                }
+            } else {
+                (u.pos, u.yaw)
+            };
             out.push(UnitSnapshot {
                 id: UnitId(idx as u32),
                 team: u.team,
                 kind: u.kind,
-                pos: u.pos,
-                yaw: u.yaw,
+                pos,
+                yaw,
                 hp_ratio,
                 morale,
                 state: u.state,
@@ -1741,11 +1819,12 @@ impl SimWorld {
         let (pos, y) = self.resolve_spawn_position(pos);
         let id = UnitId(self.units.len() as u32);
         let rng = derive_unit_rng(self.seed, id.0, kind);
+        let spawn_pos = Vec3::new(pos.x, y, pos.y);
         self.units.push(Unit {
             team,
             kind,
             stats,
-            pos: Vec3::new(pos.x, y, pos.y),
+            pos: spawn_pos,
             yaw: 0.0,
             hp: stats.max_hp,
             state: UnitState::Idle,
@@ -1758,6 +1837,12 @@ impl SimWorld {
             attack_cooldown: 0.0,
             charge: 0.0,
             aim_pitch: 0.0,
+            lod_stride: 1,
+            lod_phase: 0,
+            lod_prev_pos: spawn_pos,
+            lod_cur_pos: spawn_pos,
+            lod_prev_yaw: 0.0,
+            lod_cur_yaw: 0.0,
             momentum: Vec2::ZERO,
             knockback: Vec2::ZERO,
             stagger: 0.0,
@@ -2941,22 +3026,8 @@ impl SimWorld {
             }
             // 模拟 LOD：L1/L2 小队按 SquadId 哈希相位错峰降频更新，移动步长按 dt 倍乘补偿；
             // 攻击冷却在 update_combat 中每 tick 统一递减，避免 LOD 量化攻击间隔。
-            let (stride, phase) = match self.units[idx].squad {
-                Some(sid) => {
-                    let s = self
-                        .squads
-                        .get(sid.0 as usize)
-                        .map(|sq| sq.lod_stride.max(1) as u64)
-                        .unwrap_or(1);
-                    let phase = if s > 1 {
-                        ((sid.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % s
-                    } else {
-                        0
-                    };
-                    (s, phase)
-                }
-                None => (1, 0),
-            };
+            let stride = self.units[idx].lod_stride.max(1) as u64;
+            let phase = self.units[idx].lod_phase as u64;
             if stride > 1 && tick_index % stride != phase {
                 continue;
             }
@@ -4722,6 +4793,20 @@ fn wrap_angle(angle: f32) -> f32 {
     }
     let tau = std::f32::consts::TAU;
     (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+}
+
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    wrap_angle(a + wrap_angle(b - a) * t)
+}
+
+/// 小队模拟 LOD 错峰相位（按 SquadId 哈希，与 `update_ai_and_movement` 保持一致）。
+#[inline]
+fn squad_lod_phase(sid: SquadId, stride: u64) -> u64 {
+    if stride <= 1 {
+        0
+    } else {
+        ((sid.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % stride
+    }
 }
 
 /// 两个 id 重合时的确定性推开方向（单位向量）。

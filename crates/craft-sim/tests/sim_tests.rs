@@ -2160,6 +2160,55 @@ fn simulation_lod_quotas_assign_deterministic_strides_and_preserve_speed() {
 }
 
 #[test]
+fn l2_unit_snapshot_advances_smoothly_every_tick() {
+    let cfg = SimConfig {
+        l0_quota: 0,
+        l1_quota: 0,
+        separation_strength: 0.0,
+        ..SimConfig::default()
+    };
+    let mut w = SimWorld::new(flat_grid(), cfg);
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(32.0, 10.0),
+        1,
+        Formation::Line,
+    );
+    w.issue_squad_order(
+        sq,
+        Order::Move {
+            target: Vec2::new(32.0, 60.0),
+        },
+    );
+    w.assign_simulation_lod();
+    assert_eq!(w.sim_lod_counts(), [0, 0, 1], "unit must be L2");
+
+    let mut snap = Vec::new();
+    let mut prev_z: Option<f32> = None;
+    let mut steps = Vec::new();
+    for _ in 0..28 {
+        w.tick(&terrain);
+        w.units_snapshot(&mut snap);
+        let z = snap[0].pos.z;
+        if let Some(pz) = prev_z {
+            steps.push(z - pz);
+        }
+        prev_z = Some(z);
+    }
+    let expected = UnitKind::Swordsman.default_stats().speed / 32.0;
+    // 跳过启动前几 tick 的边界建立期，之后每 tick 位移应接近匀速步长，
+    // 不应出现原实现“3 tick 静止 + 1 tick 跳 4 倍”的阶梯式推进。
+    for (i, &d) in steps.iter().enumerate().skip(10) {
+        assert!(
+            (d - expected).abs() < expected * 0.25,
+            "L2 快照应每 tick 平滑推进: step[{i}]={d}, expected≈{expected}, all={steps:?}"
+        );
+    }
+}
+
+#[test]
 fn l2_unit_routes_around_wall_gap() {
     let cfg = SimConfig {
         l0_quota: 0,

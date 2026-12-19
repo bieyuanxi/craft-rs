@@ -1928,8 +1928,8 @@ pub fn pack_instances(
     let start = std::time::Instant::now();
     let elapsed = time.elapsed_secs();
     let tick_dt = 1.0 / game.tick_hz().max(1) as f32;
-    // 使用快照到达后独立推进的插值时钟，避免异步模拟结果到达抖动导致单位前后跳动。
-    let alpha = (game.interp_time / tick_dt).clamp(0.0, 1.0);
+    // 使用快照到达后独立推进的插值时钟，并按实际单步耗时自适应插值时长。
+    let alpha = game.interp_alpha();
     // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在固定步长下跳动。
     let proj_advance = game.interp_time.clamp(0.0, tick_dt);
     let transform = camera.transform();
