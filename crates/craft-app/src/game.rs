@@ -86,7 +86,11 @@ pub struct GameState {
     pub prev_units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
     pub selection: BTreeSet<UnitId>,
+    /// 固定步长派发累加器（只负责决定何时派发下一模拟步）。
     pub accumulator: f32,
+    /// 渲染插值时钟：距最近一次应用新快照的模拟时间（秒）。
+    /// 与派发累加器解耦，避免后台模拟结果异步到达时插值相位前后跳动。
+    pub interp_time: f32,
     pub paused: bool,
     pub speed: f32,
     pub winner: Option<TeamId>,
@@ -165,6 +169,7 @@ impl GameState {
             projectiles: Vec::new(),
             selection: BTreeSet::new(),
             accumulator: 0.0,
+            interp_time: 0.0,
             paused: false,
             speed: 1.0,
             winner: None,
@@ -302,6 +307,7 @@ impl GameState {
             projectiles: Vec::new(),
             selection: BTreeSet::new(),
             accumulator: 0.0,
+            interp_time: 0.0,
             paused: false,
             speed: 1.0,
             winner: None,
@@ -545,9 +551,16 @@ impl GameState {
         if self.winner.is_none() {
             self.update_victory();
         }
-        // 旧快照转为 prev_units，供渲染插值使用。
+        // 旧快照转为 prev_units，供渲染插值使用；新快照到达即重置插值时钟，
+        // 使 prev → units 的过渡从 0 开始，独立于派发累加器与 worker 到达延迟。
         self.prev_units = std::mem::replace(&mut self.units, out.units);
         self.projectiles = out.projectiles;
+        self.interp_time = if self.winner.is_some() {
+            // 对局结束后不再推进插值，直接展示最终快照。
+            1.0 / self.tick_hz.max(1) as f32
+        } else {
+            0.0
+        };
         let units = &self.units;
         self.selection.retain(|id| units.iter().any(|u| u.id == *id));
     }
@@ -913,7 +926,11 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
         }
     }
 
-    // 先回收后台已完成模拟步的结果，再按固定步频派发新步（模拟不阻塞渲染主线程）。
+    // 先按真实时间推进“最近快照”的插值进度，再回收后台已完成模拟步的结果；
+    // 新结果应用时会把 interp_time 重置为 0，从本帧开始重新插值，不产生相位跳动。
+    if !game.paused && game.winner.is_none() {
+        game.interp_time += real_dt * game.speed;
+    }
     game.poll_worker_results();
     if !game.paused && game.winner.is_none() {
         let state = &mut *game;
@@ -1101,5 +1118,37 @@ mod tests {
         assert_eq!(replay.units, live.units, "选区回放应与实时运行一致");
 
         let _ = std::fs::remove_file(&record_path);
+    }
+
+    #[test]
+    fn async_snapshot_application_resets_render_interpolation_clock() {
+        let ron = r#"SceneConfig(
+            name: "异步插值测试",
+            seed: 12,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (50.0, 50.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        game.interp_time = 0.02;
+        assert!(game.dispatch_step());
+        // 模拟 worker 计算期间主线程继续推进渲染插值时钟。
+        game.interp_time += 0.025;
+        assert!(game.interp_time > 0.04);
+        // 结果到达并应用新快照后，插值时钟从 0 重新计时，等待下一帧推进。
+        game.wait_worker_step();
+        assert_eq!(game.tick_count, 1);
+        assert!(
+            game.interp_time.abs() < 1e-6,
+            "新快照应用后 interp_time 应归零，避免沿用派发累加器导致相位倒退"
+        );
     }
 }
