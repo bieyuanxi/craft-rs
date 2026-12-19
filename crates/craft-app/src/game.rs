@@ -27,6 +27,15 @@ pub const ENEMY_TEAM: TeamId = TeamId(1);
 /// 允许同时在后台线程排队/计算的最大模拟步数：限制高速率 + 大场景时结果积压。
 const MAX_IN_FLIGHT_STEPS: u32 = 4;
 
+/// 快照到达间隔指数滑动平均：间隔变大时快速上调（减少后续冻结），
+/// 变小时缓慢下调（避免单次抖动导致插值时长骤降）。
+const ARRIVAL_INTERVAL_ATTACK: f32 = 0.65;
+const ARRIVAL_INTERVAL_RELEASE: f32 = 0.2;
+/// 到达间隔超过预期间隔该倍数时视为窗口拖动/系统卡顿，不纳入 EMA 估计。
+const MAX_ARRIVAL_GAP_FACTOR: f32 = 2.0;
+/// 同一帧内连续应用的多个结果到达间隔过小，不纳入估计。
+const MIN_ARRIVAL_INTERVAL_FACTOR: f32 = 0.25;
+
 /// 主线程缓冲的玩家选区指令：在下一个模拟步派发时提交 worker 并同步录制回放。
 struct PendingOrder {
     team: u8,
@@ -93,8 +102,15 @@ pub struct GameState {
     pub interp_time: f32,
     /// 当前快照对的插值时长（秒，与 `interp_time` 同一时钟尺度）：
     /// 正常情况下为一个模拟 tick；后台模拟慢于实时（如低配 Windows 运行 10 万单位）时
-    /// 按实际单步耗时延长，避免插值提前打满后冻结再跳变。
+    /// 按实际快照到达间隔延长，避免插值提前打满后冻结再跳变。
     pub interp_span: f32,
+    /// 连续渲染时钟（秒，实时×倍速，暂停/对局结束停止推进）：
+    /// 与 `interp_time` 使用同一时间基准测量快照到达间隔，避免帧卡顿截断时尺度不一致。
+    render_clock: f32,
+    /// 上一次应用后台快照时的 `render_clock` 值。
+    last_snapshot_clock: Option<f32>,
+    /// 最近快照到达间隔的指数滑动平均（秒，已换算到渲染插值时钟尺度）。
+    arrival_interval: f32,
     pub paused: bool,
     pub speed: f32,
     pub winner: Option<TeamId>,
@@ -175,6 +191,9 @@ impl GameState {
             accumulator: 0.0,
             interp_time: 0.0,
             interp_span: 1.0 / tick_hz as f32,
+            render_clock: 0.0,
+            last_snapshot_clock: None,
+            arrival_interval: 0.0,
             paused: false,
             speed: 1.0,
             winner: None,
@@ -314,6 +333,9 @@ impl GameState {
             accumulator: 0.0,
             interp_time: 0.0,
             interp_span: 1.0 / tick_hz as f32,
+            render_clock: 0.0,
+            last_snapshot_clock: None,
+            arrival_interval: 0.0,
             paused: false,
             speed: 1.0,
             winner: None,
@@ -451,6 +473,40 @@ impl GameState {
         (self.interp_time / span).clamp(0.0, 1.0)
     }
 
+    /// 估计当前快照对的插值时长：取后台单步耗时与实测快照到达间隔（非对称 EMA）
+    /// 的较大值（均按模拟倍速换算到插值时钟），并至少为一个模拟 tick。
+    /// 到达间隔 `clock_dt` 与 `interp_time` 使用同一渲染时钟尺度，避免帧卡顿截断导致失配。
+    fn update_interp_span(&mut self, elapsed_ms: f32, clock_dt: Option<f32>) {
+        let tick_dt = 1.0 / self.tick_hz.max(1) as f32;
+        let speed_scale = self.speed.max(0.0);
+        let worker_span = (elapsed_ms.max(0.0) / 1000.0) * speed_scale;
+        let expected = tick_dt.max(worker_span).max(self.arrival_interval);
+        if let Some(dt) = clock_dt
+            && dt.is_finite()
+            && dt >= tick_dt * MIN_ARRIVAL_INTERVAL_FACTOR
+            && dt <= expected * MAX_ARRIVAL_GAP_FACTOR
+        {
+            if self.arrival_interval > 0.0 {
+                // 变慢时快速上调，减少后续快照在 EMA 追赶期间冻结；
+                // 变快时缓慢下调，避免单次抖动导致插值时长骤降并产生跳变。
+                let alpha = if dt > self.arrival_interval {
+                    ARRIVAL_INTERVAL_ATTACK
+                } else {
+                    ARRIVAL_INTERVAL_RELEASE
+                };
+                self.arrival_interval += (dt - self.arrival_interval) * alpha;
+            } else {
+                self.arrival_interval = dt;
+            }
+        }
+        let span = worker_span.max(self.arrival_interval);
+        self.interp_span = if span.is_finite() {
+            span.max(tick_dt)
+        } else {
+            tick_dt
+        };
+    }
+
     pub fn ai_stats(&self) -> AiStats {
         self.cached_ai_stats
     }
@@ -572,14 +628,11 @@ impl GameState {
         self.prev_units = std::mem::replace(&mut self.units, out.units);
         self.projectiles = out.projectiles;
         let tick_dt = 1.0 / self.tick_hz.max(1) as f32;
-        // 以单步实际耗时（× 模拟倍速）估计快照到达间隔：后台模拟慢于 32Hz 时
-        // 将插值拉长到实际间隔，保证画面匀速推进而非冻结后跳变。
-        let worker_span = (out.elapsed_ms.max(0.0) / 1000.0) * self.speed.max(0.0);
-        self.interp_span = if worker_span.is_finite() {
-            worker_span.max(tick_dt)
-        } else {
-            tick_dt
-        };
+        let clock_dt = self.last_snapshot_clock.map(|t| self.render_clock - t);
+        self.last_snapshot_clock = Some(self.render_clock);
+        // 同时参考单步耗时与实测到达间隔：后台慢于 32Hz 或存在调度抖动时
+        // 将插值拉长到真实间隔，保证画面匀速推进而非冻结后跳变。
+        self.update_interp_span(out.elapsed_ms, clock_dt);
         self.interp_time = if self.winner.is_some() {
             // 对局结束后不再推进插值，直接展示最终快照。
             self.interp_span = tick_dt;
@@ -951,11 +1004,18 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
             game.marker = None;
         }
     }
+    if game.paused {
+        // 暂停期间不估计快照到达间隔，避免恢复后首步插值时长被暂停时长拉长。
+        game.last_snapshot_clock = None;
+    }
 
     // 先按真实时间推进“最近快照”的插值进度，再回收后台已完成模拟步的结果；
     // 新结果应用时会把 interp_time 重置为 0，从本帧开始重新插值，不产生相位跳动。
+    // 连续渲染时钟与 interp_time 使用同一截断后的时间步长，保证到达间隔测量尺度一致。
     if !game.paused && game.winner.is_none() {
-        game.interp_time += real_dt * game.speed;
+        let advance = real_dt * game.speed;
+        game.interp_time += advance;
+        game.render_clock += advance;
     }
     game.poll_worker_results();
     if !game.paused && game.winner.is_none() {
@@ -1214,5 +1274,116 @@ mod tests {
             (alpha - 0.5).abs() < 1e-3,
             "慢速模拟下插值进度应保持匀速: alpha={alpha}"
         );
+    }
+
+    #[test]
+    fn interp_span_tracks_measured_snapshot_arrival_interval() {
+        let ron = r#"SceneConfig(
+            name: "到达间隔插值测试",
+            seed: 14,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (50.0, 50.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        let tick_dt = 1.0 / game.tick_hz() as f32;
+        // 单步耗时很短，但实际到达间隔 45ms 大于 32Hz 周期：应按到达间隔插值。
+        game.update_interp_span(5.0, Some(0.045));
+        assert!(
+            (game.interp_span - 0.045).abs() < 1e-4,
+            "应按实测到达间隔设置插值时长: {}",
+            game.interp_span
+        );
+        // 单步耗时变长（如后台负载升高）时取较大值，不缩短插值时长。
+        game.update_interp_span(tick_dt * 3000.0, Some(0.030));
+        assert!(
+            (game.interp_span - tick_dt * 3.0).abs() < 1e-4,
+            "单步耗时更长时应采用单步耗时: {}",
+            game.interp_span
+        );
+        // 暂停/切后台后的超长间隔不纳入估计，避免恢复时插值时长突增。
+        let before = game.arrival_interval;
+        game.update_interp_span(5.0, Some(5.0));
+        assert!(
+            (game.arrival_interval - before).abs() < 1e-6,
+            "超长暂停间隔应被忽略: {}",
+            game.arrival_interval
+        );
+        // 窗口拖动/系统卡顿（明显超过预期间隔）也不应污染 EMA。
+        game.arrival_interval = 0.045;
+        game.update_interp_span(5.0, Some(0.20));
+        assert!(
+            (game.arrival_interval - 0.045).abs() < 1e-6,
+            "长卡顿间隔应被过滤: {}",
+            game.arrival_interval
+        );
+        // 到达间隔突增时应快速上调，减少后续快照在 EMA 追赶期间冻结。
+        game.arrival_interval = 0.040;
+        game.update_interp_span(5.0, Some(0.052));
+        assert!(
+            game.arrival_interval > 0.045,
+            "间隔突增应快速上调 EMA: {}",
+            game.arrival_interval
+        );
+        game.interp_time = 0.045;
+        assert!(
+            game.interp_alpha() < 1.0,
+            "快速上调后不应立即打满冻结: alpha={}",
+            game.interp_alpha()
+        );
+        // 单步与到达间隔都低于一个 tick 时，插值时长至少为一个 tick。
+        game.arrival_interval = 0.005;
+        game.update_interp_span(5.0, None);
+        assert!((game.interp_span - tick_dt).abs() < 1e-5);
+    }
+
+    #[test]
+    fn interp_span_uses_unified_render_clock_and_ignores_hitches() {
+        let ron = r#"SceneConfig(
+            name: "统一时钟测试",
+            seed: 15,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (50.0, 50.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        let step_at = |game: &mut GameState, clock: f32| {
+            game.render_clock = clock;
+            assert!(game.dispatch_step());
+            let mut out = game.worker.recv().expect("worker 应返回一步结果");
+            out.elapsed_ms = 5.0;
+            game.apply_step_output(out);
+        };
+        step_at(&mut game, 0.0);
+        step_at(&mut game, 0.040);
+        assert!(
+            (game.arrival_interval - 0.040).abs() < 1e-4,
+            "应按统一渲染时钟测量到达间隔: {}",
+            game.arrival_interval
+        );
+        // 200ms 的卡顿间隔超过预期间隔 2 倍，应被过滤，不拉长后续插值。
+        step_at(&mut game, 0.240);
+        assert!(
+            (game.arrival_interval - 0.040).abs() < 1e-4,
+            "长卡顿间隔不应污染到达间隔估计: {}",
+            game.arrival_interval
+        );
+        assert!((game.interp_span - 0.040).abs() < 1e-4);
     }
 }
