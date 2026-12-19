@@ -863,6 +863,99 @@ pub(crate) fn lerp_yaw(a: f32, b: f32, t: f32) -> f32 {
     a + delta * t
 }
 
+/// 攻击动作包络：返回 0..=1 的动作强度；不在攻击动作时间内返回 None。
+/// 近战/弓手/骑兵使用正弦包络（起手→峰值→收势），火炮使用瞬时后坐衰减。
+fn attack_anim(kind: UnitKind, attack_elapsed: f32) -> Option<f32> {
+    let duration = match kind {
+        UnitKind::Swordsman => 0.30,
+        UnitKind::Archer | UnitKind::HighArcArcher => 0.34,
+        UnitKind::Cavalry => 0.32,
+        UnitKind::Cannon => 0.38,
+    };
+    if !attack_elapsed.is_finite() || attack_elapsed < 0.0 || attack_elapsed >= duration {
+        return None;
+    }
+    let p = attack_elapsed / duration;
+    let env = if matches!(kind, UnitKind::Cannon) {
+        (1.0 - p).powi(2)
+    } else {
+        (std::f32::consts::PI * p).sin()
+    };
+    Some(env)
+}
+
+/// 攻击时躯干整体前冲/后坐距离与前倾弧度 `(forward_lunge, pitch_lean)`，同时供 GPU 与 CPU 渲染使用。
+pub(crate) fn attack_body_pose(kind: UnitKind, attack_elapsed: f32) -> (f32, f32) {
+    let Some(env) = attack_anim(kind, attack_elapsed) else {
+        return (0.0, 0.0);
+    };
+    match kind {
+        UnitKind::Swordsman => (0.10 * env, 0.10 * env),
+        UnitKind::Archer | UnitKind::HighArcArcher => (0.03 * env, 0.04 * env),
+        UnitKind::Cavalry => (0.16 * env, 0.06 * env),
+        UnitKind::Cannon => (-0.05 * env, -0.03 * env),
+    }
+}
+
+/// 绕枢轴旋转部件：同时更新局部偏移与朝向。
+fn rotate_part_about(offset: &mut Vec3, rot: &mut Quat, pivot: Vec3, delta: Quat) {
+    *offset = pivot + delta * (*offset - pivot);
+    *rot = delta * *rot;
+}
+
+/// 按兵种对武器/炮管等部件叠加攻击动作。
+fn apply_part_attack(
+    kind: UnitKind,
+    index: usize,
+    offset: &mut Vec3,
+    rot: &mut Quat,
+    env: f32,
+) {
+    if env <= 0.0 {
+        return;
+    }
+    match kind {
+        UnitKind::Swordsman => {
+            // 剑刃与剑柄绕右肩前挥下劈。
+            if index >= 6 {
+                let delta = Quat::from_rotation_x(env * 1.35);
+                rotate_part_about(offset, rot, Vec3::new(0.30, 0.72, 0.05), delta);
+            }
+        }
+        UnitKind::Archer => {
+            // 弓向前上方抬举，模拟张弓放箭。
+            if index == 4 {
+                offset.y += 0.10 * env;
+                offset.z += 0.14 * env;
+                *rot = Quat::from_rotation_x(-0.40 * env) * *rot;
+            }
+        }
+        UnitKind::HighArcArcher => {
+            if index == 5 || index == 6 {
+                offset.y += 0.09 * env;
+                offset.z += 0.13 * env;
+                *rot = Quat::from_rotation_x(-0.35 * env) * *rot;
+            }
+        }
+        UnitKind::Cavalry => {
+            // 骑枪与枪尖向前突刺并略压低。
+            if index == 12 || index == 13 {
+                offset.z += 0.38 * env;
+                offset.y -= 0.06 * env;
+                *rot = Quat::from_rotation_x(0.25 * env) * *rot;
+            }
+        }
+        UnitKind::Cannon => {
+            // 炮管、炮口与炮尾整体后坐并轻微上抬。
+            if (3..=5).contains(&index) {
+                offset.z -= 0.24 * env;
+                offset.y += 0.015 * env;
+                *rot = Quat::from_rotation_x(-0.06 * env) * *rot;
+            }
+        }
+    }
+}
+
 /// 渲染 LOD 的相机空间前向深度阈值（米）：单位屏幕尺寸与 1/深度 成正比。
 /// 170m 内保持完整模型（约 ≥10px），300m 内使用 2 盒简化模型（约 ≥5–6px），更远为单盒代理。
 /// 阈值特意取宽于近景可视范围，避免密集会战中在大而清晰的屏幕上出现精细/简化接缝。
@@ -1117,8 +1210,11 @@ pub fn pack_scene_into_lod(
         } else {
             0.0
         };
-        let base = pos + Vec3::new(0.0, bob, 0.0);
+        let attack_env = attack_anim(s.kind, s.attack_elapsed);
+        let (lunge, lean) = attack_body_pose(s.kind, s.attack_elapsed);
         let yaw_q = Quat::from_rotation_y(yaw);
+        let base = pos + Vec3::new(0.0, bob, 0.0) + yaw_q * Vec3::new(0.0, 0.0, lunge);
+        let body_q = yaw_q * Quat::from_rotation_x(lean);
         let team = s.team.0 as usize;
         let lod = match camera {
             None => 0usize,
@@ -1139,9 +1235,14 @@ pub fn pack_scene_into_lod(
         lod_counts[lod] += 1;
         match lod {
             0 => {
-                for part in unit_parts(s.kind) {
-                    let p = base + yaw_q * part.offset;
-                    let rot = yaw_q * part_rotation(part.rot);
+                for (index, part) in unit_parts(s.kind).iter().enumerate() {
+                    let mut local_offset = part.offset;
+                    let mut local_rot = part_rotation(part.rot);
+                    if let Some(env) = attack_env {
+                        apply_part_attack(s.kind, index, &mut local_offset, &mut local_rot, env);
+                    }
+                    let p = base + body_q * local_offset;
+                    let rot = body_q * local_rot;
                     let c = part_color_linear(team, part.color);
                     push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
                     count += 1;
@@ -1149,8 +1250,8 @@ pub fn pack_scene_into_lod(
             }
             1 => {
                 for part in unit_lod1_parts(s.kind) {
-                    let p = base + yaw_q * part.offset;
-                    let rot = yaw_q * part_rotation(part.rot);
+                    let p = base + body_q * part.offset;
+                    let rot = body_q * part_rotation(part.rot);
                     let c = part_color_linear(team, part.color);
                     push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
                     count += 1;
@@ -1642,6 +1743,7 @@ mod tests {
                 hp_ratio: 1.0,
                 morale: 1.0,
                 state: UnitState::Moving,
+                attack_elapsed: f32::INFINITY,
             },
             UnitSnapshot {
                 id: UnitId(1),
@@ -1652,6 +1754,7 @@ mod tests {
                 hp_ratio: 1.0,
                 morale: 1.0,
                 state: UnitState::Idle,
+                attack_elapsed: f32::INFINITY,
             },
             UnitSnapshot {
                 id: UnitId(2),
@@ -1662,6 +1765,7 @@ mod tests {
                 hp_ratio: 0.0,
                 morale: 0.0,
                 state: UnitState::Dead,
+                attack_elapsed: f32::INFINITY,
             },
         ];
         let projectiles = [ProjectileSnapshot {
@@ -1868,6 +1972,7 @@ mod tests {
             hp_ratio: 1.0,
             morale: 1.0,
             state: UnitState::Moving,
+            attack_elapsed: f32::INFINITY,
         }];
         let cur = [UnitSnapshot {
             pos: Vec3::new(4.0, 10.0, 0.0),
@@ -1912,6 +2017,62 @@ mod tests {
     }
 
     #[test]
+    fn attack_animations_move_weapons_per_kind() {
+        let pack_one = |kind: UnitKind, attack_elapsed: f32| -> Vec<u8> {
+            let unit = [UnitSnapshot {
+                id: UnitId(0),
+                team: TeamId(0),
+                kind,
+                pos: Vec3::new(0.0, 10.0, 0.0),
+                yaw: 0.0,
+                hp_ratio: 1.0,
+                morale: 1.0,
+                state: UnitState::Attacking,
+                attack_elapsed,
+            }];
+            let mut bytes = Vec::new();
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+            bytes
+        };
+        let z_of = |bytes: &[u8], part: usize| f32_at(bytes, part, 2);
+        // 挥剑：剑刃（部件 6）绕肩向前下方挥出。
+        let rest = pack_one(UnitKind::Swordsman, f32::INFINITY);
+        let hit = pack_one(UnitKind::Swordsman, 0.12);
+        assert!(
+            z_of(&hit, 6) > z_of(&rest, 6) + 0.08,
+            "挥剑应把剑刃向前挥出"
+        );
+        // 弓手：弓（部件 4）向前上方抬起。
+        let rest = pack_one(UnitKind::Archer, f32::INFINITY);
+        let hit = pack_one(UnitKind::Archer, 0.12);
+        assert!(
+            z_of(&hit, 4) > z_of(&rest, 4) + 0.08,
+            "弓手放箭应把弓向前上方抬起"
+        );
+        // 高抛弓手：长弓（部件 5）同样抬举。
+        let rest = pack_one(UnitKind::HighArcArcher, f32::INFINITY);
+        let hit = pack_one(UnitKind::HighArcArcher, 0.12);
+        assert!(
+            z_of(&hit, 5) > z_of(&rest, 5) + 0.08,
+            "高抛弓手放箭应抬举长弓"
+        );
+        // 骑兵：骑枪（部件 12）向前突刺。
+        let rest = pack_one(UnitKind::Cavalry, f32::INFINITY);
+        let hit = pack_one(UnitKind::Cavalry, 0.12);
+        assert!(
+            z_of(&hit, 12) > z_of(&rest, 12) + 0.25,
+            "骑兵攻击应将骑枪前刺"
+        );
+        // 火炮：炮管（部件 3）向后后坐。
+        let rest = pack_one(UnitKind::Cannon, f32::INFINITY);
+        let hit = pack_one(UnitKind::Cannon, 0.12);
+        assert!(
+            z_of(&hit, 3) < z_of(&rest, 3) - 0.05,
+            "火炮开火应出现炮管后坐"
+        );
+    }
+
+    #[test]
     fn render_lod_uses_view_depth_quotas_and_frustum_culling() {
         let unit_at = |id: u32, x: f32, z: f32| UnitSnapshot {
             id: UnitId(id),
@@ -1922,6 +2083,7 @@ mod tests {
             hp_ratio: 1.0,
             morale: 1.0,
             state: UnitState::Idle,
+            attack_elapsed: f32::INFINITY,
         };
         // 相机位于 z=-50 沿 +Z 观察，单位 z=0/10/20/30 对应前向深度 50/60/70/80。
         let camera = RenderCamera {

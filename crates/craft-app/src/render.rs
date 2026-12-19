@@ -297,9 +297,13 @@ pub fn sync_units(
             } else {
                 0.0
             };
+            let (lunge, lean) = crate::instanced::attack_body_pose(s.kind, s.attack_elapsed);
+            let forward = Vec3::new(yaw.sin(), 0.0, yaw.cos());
             // 模型以脚底为局部原点（与 GPU 实例化部件坐标一致）。
-            let transform = Transform::from_translation(pos + Vec3::new(0.0, bob, 0.0))
-                .with_rotation(Quat::from_rotation_y(yaw));
+            let transform = Transform::from_translation(
+                pos + Vec3::new(0.0, bob, 0.0) + forward * lunge,
+            )
+            .with_rotation(Quat::from_rotation_y(yaw) * Quat::from_rotation_x(lean));
 
             if let Some(entity) = state.by_id[i] {
                 commands.entity(entity).insert(transform);

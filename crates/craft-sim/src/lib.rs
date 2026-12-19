@@ -269,6 +269,8 @@ pub struct UnitSnapshot {
     /// 士气（0..=1，独立单位为 1）。
     pub morale: f32,
     pub state: UnitState,
+    /// 距上次攻击经过的秒数（仅用于表现层攻击动作；冷却结束/未攻击时为 +∞）。
+    pub attack_elapsed: f32,
 }
 
 /// 渲染快照：投射物。
@@ -1339,6 +1341,13 @@ impl SimWorld {
                     .clamp(0.0, 1.0),
                 None => 1.0,
             };
+            let interval = u.stats.attack_interval;
+            let attack_elapsed = if u.attack_cooldown > 0.0 && interval.is_finite() && interval > 0.0
+            {
+                (interval - u.attack_cooldown).clamp(0.0, interval)
+            } else {
+                f32::INFINITY
+            };
             out.push(UnitSnapshot {
                 id: UnitId(idx as u32),
                 team: u.team,
@@ -1348,6 +1357,7 @@ impl SimWorld {
                 hp_ratio,
                 morale,
                 state: u.state,
+                attack_elapsed,
             });
         }
     }
