@@ -15,6 +15,8 @@ pub struct RtsCamera {
     /// 俯仰角（相机相对水平面的仰角，弧度）。
     pub pitch: f32,
     pub distance: f32,
+    /// 滚轮缩放的目标视距；`distance` 每帧向该值平滑过渡，避免滚轮逐格跳变。
+    pub target_distance: f32,
 }
 
 impl Default for RtsCamera {
@@ -24,7 +26,20 @@ impl Default for RtsCamera {
             yaw: std::f32::consts::PI,
             pitch: 0.95,
             distance: 108.0,
+            target_distance: 108.0,
         }
+    }
+}
+
+/// 相机缩放平滑速率（1/s）：指数逼近目标视距。
+const ZOOM_SMOOTH_RATE: f32 = 12.0;
+
+/// 将当前视距以指数缓动逼近目标视距，消除滚轮逐格缩放造成的阶梯感。
+pub(crate) fn smooth_zoom_distance(current: &mut f32, target: f32, dt: f32) {
+    let t = 1.0 - (-ZOOM_SMOOTH_RATE * dt.max(0.0)).exp();
+    *current += (target - *current) * t;
+    if (*current - target).abs() < 0.005 {
+        *current = target;
     }
 }
 
@@ -70,6 +85,7 @@ impl RtsCamera {
         } else {
             108.0
         };
+        self.target_distance = self.distance;
     }
 }
 
@@ -147,9 +163,11 @@ pub fn camera_controls(
             MouseScrollUnit::Line => ev.y,
             MouseScrollUnit::Pixel => ev.y / 40.0,
         };
-        cam.distance = (cam.distance * (1.0 - dy * 0.1))
+        cam.target_distance = (cam.target_distance * (1.0 - dy * 0.1))
             .clamp(RtsCamera::MIN_DISTANCE, RtsCamera::MAX_DISTANCE);
     }
+    let zoom_target = cam.target_distance;
+    smooth_zoom_distance(&mut cam.distance, zoom_target, dt);
 
     let map = game.map_size as f32;
     cam.focus.x = cam.focus.x.clamp(2.0, map - 2.0);
@@ -216,6 +234,30 @@ mod tests {
         assert!(
             rot_before.dot(cam.transform().rotation).abs() > 0.999_999,
             "水平平移不应改变相机朝向"
+        );
+        assert!(
+            (cam.target_distance - cam.distance).abs() < 1e-5,
+            "重置镜头后目标视距应与当前视距同步"
+        );
+    }
+
+    #[test]
+    fn smooth_zoom_eases_toward_target_without_steps() {
+        let dt = 1.0 / 60.0;
+        let mut distance = 100.0;
+        let target = 50.0;
+        smooth_zoom_distance(&mut distance, target, dt);
+        // 单帧只逼近一部分，不应直接跳到目标值。
+        assert!(
+            distance < 100.0 && distance > 80.0,
+            "单帧缩放应平滑过渡: {distance}"
+        );
+        for _ in 0..120 {
+            smooth_zoom_distance(&mut distance, target, dt);
+        }
+        assert!(
+            (distance - target).abs() < 0.01,
+            "持续若干帧后应收敛到目标视距: {distance}"
         );
     }
 }
