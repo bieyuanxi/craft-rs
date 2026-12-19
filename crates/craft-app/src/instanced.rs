@@ -1142,6 +1142,12 @@ fn push_instance(
     bytes.extend_from_slice(&raw);
 }
 
+/// 实例写入目标：串行路径直接追加到 Vec，避免整块输出缓冲预先零初始化；
+/// 并行路径写入预先切分好的字节切片。
+trait InstanceWriter {
+    fn write_instance(&mut self, pos: Vec3, rot: Quat, color: [f32; 4], shape: Vec3);
+}
+
 /// 直接向预分配的字节切片写入实例，避免并行打包时每个实例做 Vec 扩容检查与拷贝。
 struct SliceWriter<'a> {
     buf: &'a mut [u8],
@@ -1161,6 +1167,25 @@ impl<'a> SliceWriter<'a> {
         debug_assert!(end <= self.buf.len(), "实例写入超出预估字节范围");
         encode_instance(&mut self.buf[self.offset..end], pos, rot, color, shape);
         self.offset = end;
+    }
+}
+
+impl InstanceWriter for SliceWriter<'_> {
+    #[inline]
+    fn write_instance(&mut self, pos: Vec3, rot: Quat, color: [f32; 4], shape: Vec3) {
+        SliceWriter::write_instance(self, pos, rot, color, shape);
+    }
+}
+
+/// 串行打包使用：在已有的 `Vec<u8>` 容量上直接追加，无需先将目标长度整体清零。
+struct VecWriter<'a> {
+    bytes: &'a mut Vec<u8>,
+}
+
+impl InstanceWriter for VecWriter<'_> {
+    #[inline]
+    fn write_instance(&mut self, pos: Vec3, rot: Quat, color: [f32; 4], shape: Vec3) {
+        push_instance(self.bytes, pos, rot, color, shape);
     }
 }
 
@@ -2119,23 +2144,19 @@ fn pack_thread_count() -> usize {
 /// 近景 20 万+ 实例时并行收益显著。
 const PARALLEL_PACK_MIN_INSTANCES: usize = 120_000;
 
-/// 打包 `visible[start..end]` 区间的单位实例，写入精确长度的 `out` 切片。
+/// 打包 `visible[start..end]` 区间的单位实例，通过 `writer` 输出。
 /// 与单线程版本使用同一套姿态/部件逻辑，仅输出目标不同，保证并行与串行字节完全一致。
-fn pack_visible_range(
+fn pack_visible_range<W: InstanceWriter>(
     ctx: &UnitPackContext<'_>,
     visible: &[VisibleUnit],
     start: usize,
     end: usize,
-    out: &mut [u8],
+    writer: &mut W,
 ) -> u32 {
-    let expected_len = out.len();
-    let mut writer = SliceWriter {
-        buf: out,
-        offset: 0,
-    };
     if start >= end {
         return 0;
     }
+    let mut written = 0u32;
     let first_id = ctx.units[visible[start].idx as usize].id.0;
     let mut prev_ptr = ctx.prev_units.partition_point(|p| p.id.0 < first_id);
     for v in &visible[start..end] {
@@ -2225,6 +2246,7 @@ fn pack_visible_range(
                     let rot = body_q * local_rot;
                     let c = palette[part.color];
                     writer.write_instance(p, rot, [c[0], c[1], c[2], 0.0], local_size);
+                    written += 1;
                 }
             }
             1 => {
@@ -2233,6 +2255,7 @@ fn pack_visible_range(
                     let rot = body_q * part.rot;
                     let c = palette[part.color];
                     writer.write_instance(p, rot, [c[0], c[1], c[2], 0.0], part.size);
+                    written += 1;
                 }
             }
             _ => {
@@ -2240,14 +2263,11 @@ fn pack_visible_range(
                 let c = palette[0];
                 let p = base + yaw_q * offset;
                 writer.write_instance(p, yaw_q, [c[0], c[1], c[2], 0.0], shape);
+                written += 1;
             }
         }
     }
-    debug_assert_eq!(
-        writer.offset, expected_len,
-        "实例分块写入字节数与预估不一致"
-    );
-    (writer.offset / INSTANCE_STRIDE) as u32
+    written
 }
 
 /// 分块并行打包单位实例：固定块顺序写入同一输出切片，结果顺序与串行完全一致。
@@ -2298,9 +2318,17 @@ fn pack_visible_parallel(
                     if ci >= chunk_count {
                         break;
                     }
-                    let (start, end, _) = metas[ci];
+                    let (start, end, expected_len) = metas[ci];
                     let mut guard = slices[ci].lock().unwrap_or_else(|p| p.into_inner());
-                    let instances = pack_visible_range(ctx, visible, start, end, &mut guard);
+                    let mut writer = SliceWriter {
+                        buf: &mut **guard,
+                        offset: 0,
+                    };
+                    let instances = pack_visible_range(ctx, visible, start, end, &mut writer);
+                    debug_assert_eq!(
+                        writer.offset, expected_len,
+                        "实例分块写入字节数与预估不一致"
+                    );
                     results[ci].store(instances, std::sync::atomic::Ordering::Relaxed);
                 }
             });
@@ -2467,7 +2495,6 @@ fn pack_scene_into_lod_inner(
         + projectile_instances
         + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
     bytes.reserve(reserve_instances * INSTANCE_STRIDE);
-    bytes.resize(unit_bytes, 0);
     let ctx = UnitPackContext {
         units,
         prev_units,
@@ -2481,10 +2508,14 @@ fn pack_scene_into_lod_inner(
         1
     };
     let mut count = if threads <= 1 {
-        pack_visible_range(&ctx, &visible, 0, visible.len(), &mut bytes[..unit_bytes])
+        // 串行路径直接追加实例，避免对整块缓冲执行一次无意义的零初始化。
+        let mut writer = VecWriter { bytes: &mut *bytes };
+        pack_visible_range(&ctx, &visible, 0, visible.len(), &mut writer)
     } else {
+        bytes.resize(unit_bytes, 0);
         pack_visible_parallel(&ctx, &visible, &mut bytes[..unit_bytes], threads)
     };
+    debug_assert_eq!(bytes.len(), unit_bytes, "单位实例写入字节数与预估不一致");
     for p in projectiles {
         let dir = p.velocity.normalize_or_zero();
         let rot = if dir.length_squared() > 0.0 {
