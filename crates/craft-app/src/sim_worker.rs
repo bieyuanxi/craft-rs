@@ -235,7 +235,7 @@ fn worker_main(
                 }
                 sim.units_snapshot(&mut sim_snapshots);
                 sim.projectiles_snapshot(&mut projectiles);
-                projector.project(tick_count, &sim_snapshots, &projectiles, &mut units);
+                projector.project(tick_count, &sim_snapshots, &projectiles, &events, &mut units);
                 let out = StepOutput {
                     tick_count,
                     units,

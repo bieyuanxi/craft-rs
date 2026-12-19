@@ -367,7 +367,7 @@ impl GameSession {
                     }
                 }
                 SimEvent::UnitDied { .. } => self.deaths += 1,
-                SimEvent::Impact { .. } => {}
+                SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
             }
         }
         if !removed_columns.is_empty() {

@@ -658,7 +658,7 @@ impl GameState {
                 SimEvent::UnitDied { .. } => {
                     self.death_count += 1;
                 }
-                SimEvent::Impact { .. } => {}
+                SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
             }
         }
         if self.winner.is_none() {

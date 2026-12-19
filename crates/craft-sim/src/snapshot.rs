@@ -53,11 +53,14 @@ pub struct UnitSnapshot {
 pub struct ProjectileSnapshot {
     pub kind: ProjectileKind,
     pub team: TeamId,
-    /// 发射者单位 id 与兵种（供投影层推导瞄准角提示）。
+    /// 发射者单位 id 与兵种（供投影层关联瞄准角提示与调试）。
     pub owner: UnitId,
     pub attacker: UnitKind,
     pub pos: Vec3,
     pub velocity: Vec3,
+    /// 发射瞬间的权威俯仰角（弧度，向上为正，向下为负；已包含散布扰动后的实际方向）。
+    /// 投影层直接使用该值，避免从飞行中的速度反推时丢失下射符号。
+    pub launch_pitch: f32,
 }
 
 /// 模拟向玩法/表现层发出的事件。
@@ -76,6 +79,12 @@ pub enum SimEvent {
     Explosion {
         pos: Vec3,
         radius: f32,
+    },
+    /// 单位开火事件：携带发射者与权威发射俯仰角（含符号）。
+    /// 用于覆盖弹丸在发射同一 tick 即命中/销毁、未出现在投射物快照中的场景。
+    Shot {
+        owner: UnitId,
+        launch_pitch: f32,
     },
 }
 
@@ -421,6 +430,7 @@ impl SimWorld {
                 attacker: p.attacker,
                 pos: p.pos,
                 velocity: p.velocity,
+                launch_pitch: p.launch_pitch,
             });
         }
     }

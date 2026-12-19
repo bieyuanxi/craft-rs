@@ -96,7 +96,7 @@ lto = "thin"
 codegen-units = 1
 ```
 
-评估结论（Windows 11 / i5-12490F 6 核 12 线程 / 16 GB，release，headless 200 tick）：
+评估结论（Windows 11 / i5-12490F 6 核 12 线程 / 16 GB，release，headless 200 tick；表中 `state_hash` 为 #12 之前的历史数据，当前基线见下方最新记录）：
 
 | 指标 | 默认 release | thin LTO + codegen-units=1 | 变化 |
 | --- | ---: | ---: | ---: |

@@ -2410,7 +2410,7 @@ fn high_arc_archer_lobs_long_arrows_with_high_trajectory() {
 #[test]
 fn archer_projectile_snapshot_carries_owner_and_launch_arc() {
     let terrain = MockTerrain::flat();
-    let measure = |kind: UnitKind| -> (UnitId, UnitKind, Vec3) {
+    let measure = |kind: UnitKind| -> (UnitId, UnitKind, Vec3, f32) {
         let mut w = flat_world();
         let archer = w.spawn_unit(kind, TeamId(0), Vec2::new(10.0, 10.0));
         let target = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(26.0, 10.0));
@@ -2421,7 +2421,7 @@ fn archer_projectile_snapshot_carries_owner_and_launch_arc() {
             w.tick(&terrain);
             w.projectiles_snapshot(&mut psnap);
             if let Some(p) = psnap.first().copied() {
-                return (p.owner, p.attacker, p.velocity);
+                return (p.owner, p.attacker, p.velocity, p.launch_pitch);
             }
         }
         panic!("{kind:?} 应在射程内开火");
@@ -2434,19 +2434,27 @@ fn archer_projectile_snapshot_carries_owner_and_launch_arc() {
         let vy0 = (speed * speed - h * h).max(0.0).sqrt();
         vy0.atan2(h)
     };
-    let (low_owner, low_attacker, low_v) = measure(UnitKind::Archer);
+    let (low_owner, low_attacker, low_v, low_launch_pitch) = measure(UnitKind::Archer);
     assert_eq!(low_attacker, UnitKind::Archer);
     let low_pitch = launch_pitch_from_velocity(low_attacker, low_v);
     assert!(low_owner.0 == 0, "弹丸快照应携带发射者 UnitId");
+    assert!(
+        (low_launch_pitch - low_pitch).abs() < 1e-3,
+        "投射物快照应携带权威发射仰角: got={low_launch_pitch}, derived={low_pitch}"
+    );
     assert!(
         low_pitch > 0.0 && low_pitch < 0.5,
         "低伸弓手实际仰角应较小: {low_pitch}"
     );
 
-    let (high_owner, high_attacker, high_v) = measure(UnitKind::HighArcArcher);
+    let (high_owner, high_attacker, high_v, high_launch_pitch) = measure(UnitKind::HighArcArcher);
     assert_eq!(high_attacker, UnitKind::HighArcArcher);
     assert!(high_owner.0 == 0, "弹丸快照应携带发射者 UnitId");
     let high_pitch = launch_pitch_from_velocity(high_attacker, high_v);
+    assert!(
+        (high_launch_pitch - high_pitch).abs() < 1e-3,
+        "投射物快照应携带权威发射仰角: got={high_launch_pitch}, derived={high_pitch}"
+    );
     assert!(high_pitch > 1.0, "高抛弓手应有明显大仰角: {high_pitch}");
     assert!(
         high_pitch > low_pitch + 0.5,
