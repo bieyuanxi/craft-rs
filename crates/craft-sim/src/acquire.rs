@@ -127,20 +127,49 @@ impl AcquireGrid {
                 cell.clear();
             }
         }
-        self.total = 0;
+        let cols = self.cols.max(1);
+        let rows = self.rows.max(1);
+        let inv = 1.0 / self.cell_size;
+        let ox = self.origin.x;
+        let oz = self.origin.y;
+        let max_cx = (cols - 1) as f32;
+        let max_cz = (rows - 1) as f32;
+        // 单位通常按阵营集中排列，缓存上一个阵营下标避免逐单位线性查表。
+        let mut last_team: Option<(TeamId, usize)> = None;
+        let mut total = 0usize;
         for (id, team, pos) in items {
             if !pos.is_finite() {
                 continue;
             }
-            let team_idx = self.team_index(team);
-            let (cx, cz) = self.cell_of(pos);
-            let cell_idx = cz * self.cols + cx;
-            self.teams[team_idx].cells[cell_idx].push((id, pos));
-            self.total += 1;
+            let team_idx = match last_team {
+                Some((t, idx)) if t == team => idx,
+                _ => {
+                    let idx = self.team_index(team);
+                    last_team = Some((team, idx));
+                    idx
+                }
+            };
+            let fx = ((pos.x - ox) * inv).floor();
+            let fz = ((pos.y - oz) * inv).floor();
+            let cx = if fx.is_nan() || fx <= 0.0 {
+                0
+            } else if fx >= max_cx {
+                cols - 1
+            } else {
+                fx as usize
+            };
+            let cz = if fz.is_nan() || fz <= 0.0 {
+                0
+            } else if fz >= max_cz {
+                rows - 1
+            } else {
+                fz as usize
+            };
+            self.teams[team_idx].cells[cz * cols + cx].push((id, pos));
+            total += 1;
         }
+        self.total = total;
 
-        let cols = self.cols;
-        let rows = self.rows;
         let stride = cols + 1;
         for team in &mut self.teams {
             team.prefix.clear();
