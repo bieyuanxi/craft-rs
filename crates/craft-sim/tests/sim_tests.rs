@@ -177,7 +177,7 @@ fn default_stats_are_self_consistent() {
     );
     assert_eq!(
         (ar.projectile_speed, ar.projectile_gravity, ar.spread),
-        (22.0, 1.0, 0.03)
+        (32.0, 1.0, 0.03)
     );
     assert_eq!((ar.splash_radius, ar.vision_range), (0.0, 42.0));
 
@@ -2276,6 +2276,80 @@ fn high_arc_archer_lobs_long_arrows_with_high_trajectory() {
     assert!(
         w.team_stats(TeamId(1)).casualties > 0,
         "高抛箭应能命中静止目标方阵"
+    );
+}
+
+#[test]
+fn cavalry_charge_builds_speed_and_boosts_melee_damage() {
+    let terrain = MockTerrain::flat();
+    // 1) 持续直行积累冲锋值并显著提速：比较前 8 tick 与满冲锋后的 8 tick 位移。
+    let mut w = flat_world();
+    let cav = w.spawn_unit(UnitKind::Cavalry, TeamId(0), Vec2::new(10.0, 20.0));
+    w.issue_order(
+        &[cav],
+        Order::AttackMove {
+            target: Vec2::new(10.0, 100.0),
+        },
+    );
+    let snap_pos = |w: &SimWorld| -> (Vec3, f32) {
+        let mut snap = Vec::new();
+        w.units_snapshot(&mut snap);
+        (snap[0].pos, snap[0].charge)
+    };
+    run_ticks(&mut w, &terrain, 8);
+    let (p_early, c_early) = snap_pos(&w);
+    run_ticks(&mut w, &terrain, 32);
+    let (p_mid, _) = snap_pos(&w);
+    run_ticks(&mut w, &terrain, 8);
+    let (p_late, c_late) = snap_pos(&w);
+    let early_dist = xz_distance(Vec3::new(10.0, 0.0, 20.0), p_early);
+    let late_dist = xz_distance(p_mid, p_late);
+    assert!(c_late > 0.99, "持续移动应积累满冲锋值: {c_late}");
+    assert!(
+        late_dist > early_dist * 1.2,
+        "满冲锋移速应明显高于起步: early={early_dist:.2} late={late_dist:.2} c_early={c_early:.2}"
+    );
+
+    let first_hit_loss = |cav_pos: Vec<f32>, target_pos: Vec<f32>| -> f32 {
+        let mut w = flat_world();
+        let mut snap = Vec::new();
+        let _cav = w.spawn_unit(
+            UnitKind::Cavalry,
+            TeamId(0),
+            Vec2::new(cav_pos[0], cav_pos[1]),
+        );
+        let enemy = w.spawn_unit(
+            UnitKind::Swordsman,
+            TeamId(1),
+            Vec2::new(target_pos[0], target_pos[1]),
+        );
+        w.issue_order(&[_cav], Order::AttackMove {
+            target: Vec2::new(target_pos[0], target_pos[1]),
+        });
+        w.issue_order(&[enemy], Order::Hold);
+        for _ in 0..400 {
+            w.tick(&terrain);
+            w.units_snapshot(&mut snap);
+            if let Some(e) = snap.iter().find(|s| s.id == enemy) {
+                let loss = (1.0 - e.hp_ratio) * 100.0;
+                if loss > 0.0 {
+                    return loss;
+                }
+            }
+        }
+        panic!("骑兵未能在限定时间内命中目标");
+    };
+    // 2) 近身静止开局（无冲锋）首击为基础伤害 20。
+    let normal = first_hit_loss(vec![20.0, 20.0], vec![20.0, 21.5]);
+    // 3) 冲锋接敌首击应获得满冲锋伤害加成（约 40）。
+    let charged = first_hit_loss(vec![20.0, 5.0], vec![20.0, 25.0]);
+    assert!(
+        (normal - 20.0).abs() < 1.0,
+        "无冲锋首击应为基础伤害 20，实际 {normal}"
+    );
+    assert!(
+        charged > normal * 1.6,
+        "冲锋首击应显著提高伤害: normal={normal} charged={charged}"
     );
 }
 

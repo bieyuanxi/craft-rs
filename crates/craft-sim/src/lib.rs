@@ -126,7 +126,7 @@ impl UnitKind {
                 attack_range: 28.0,
                 attack_damage: 12.0,
                 attack_interval: 2.2,
-                projectile_speed: 22.0,
+                projectile_speed: 32.0,
                 projectile_gravity: 1.0,
                 spread: 0.03,
                 splash_radius: 0.0,
@@ -168,7 +168,7 @@ impl UnitKind {
                 attack_range: 34.0,
                 attack_damage: 15.0,
                 attack_interval: 2.5,
-                projectile_speed: 20.0,
+                projectile_speed: 28.0,
                 projectile_gravity: 1.0,
                 spread: 0.04,
                 splash_radius: 0.0,
@@ -271,6 +271,8 @@ pub struct UnitSnapshot {
     pub state: UnitState,
     /// 距上次攻击经过的秒数（仅用于表现层攻击动作；冷却结束/未攻击时为 +∞）。
     pub attack_elapsed: f32,
+    /// 骑兵冲锋值（0..=1；非骑兵恒为 0），用于表现层冲锋前倾/压枪姿态。
+    pub charge: f32,
 }
 
 /// 渲染快照：投射物。
@@ -410,6 +412,14 @@ const MORALE_RALLY_VALUE: f32 = 0.55;
 const ROUT_CALM_TICKS: u32 = 96;
 /// 溃逃移动速度倍率。
 const ROUT_SPEED_MULT: f32 = 1.15;
+/// 骑兵冲锋：连续移动积累到满冲锋值所需秒数。
+const CAVALRY_CHARGE_BUILD_TIME: f32 = 1.2;
+/// 骑兵冲锋：停止移动后冲锋值衰减到 0 的秒数。
+const CAVALRY_CHARGE_DECAY_TIME: f32 = 0.7;
+/// 骑兵冲锋：满冲锋时的移动速度加成（+35%）。
+const CAVALRY_CHARGE_SPEED_BONUS: f32 = 0.35;
+/// 骑兵冲锋：满冲锋时的近战伤害加成（+100%，即 2 倍伤害）。
+const CAVALRY_CHARGE_DAMAGE_BONUS: f32 = 1.0;
 /// 溃逃远离最近敌人的距离（m）。
 const ROUT_FLEE_DISTANCE: f32 = 80.0;
 /// 溃逃中重新选择撤离方向的间隔（tick，32Hz 下 2 秒），避免在敌群中来回折返。
@@ -462,6 +472,8 @@ struct Unit {
     target: Option<UnitId>,
     /// 攻击冷却剩余秒数。
     attack_cooldown: f32,
+    /// 骑兵冲锋值（0..=1）：连续移动积累，提供移速与下次近战伤害加成。
+    charge: f32,
     /// 本单位的独立随机流（用于武器散布）。
     rng: Rng,
     /// 暂时避开的目标及过期 tick（不可达 / LOS 受阻）。
@@ -1358,6 +1370,11 @@ impl SimWorld {
                 morale,
                 state: u.state,
                 attack_elapsed,
+                charge: if u.kind == UnitKind::Cavalry {
+                    u.charge.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             });
         }
     }
@@ -1600,6 +1617,7 @@ impl SimWorld {
             stance: Stance::Aggressive,
             target: None,
             attack_cooldown: 0.0,
+            charge: 0.0,
             rng,
             avoid_targets: Vec::new(),
             stuck_ticks: 0,
@@ -2796,6 +2814,7 @@ impl SimWorld {
             let dt = dt * stride as f32;
             if self.escape_unwalkable(idx, dt) {
                 self.units[idx].state = UnitState::Moving;
+                self.units[idx].charge = 0.0;
                 continue;
             }
 
@@ -2807,9 +2826,11 @@ impl SimWorld {
                 rout_target,
                 slot,
                 team,
-                stats,
+                mut stats,
                 cur_pos,
                 cur_target,
+                charge,
+                kind,
             ) = {
                 let u = &self.units[idx];
                 let (order, stance, formation_radius, routing, rout_target) = match u.squad {
@@ -2836,8 +2857,14 @@ impl SimWorld {
                     u.stats,
                     u.pos,
                     u.target,
+                    u.charge,
+                    u.kind,
                 )
             };
+            // 骑兵连续移动积累冲锋值：按当前冲锋值提升移动速度（溃逃不享受加成）。
+            if !routing && kind == UnitKind::Cavalry {
+                stats.speed *= 1.0 + CAVALRY_CHARGE_SPEED_BONUS * charge.clamp(0.0, 1.0);
+            }
             let pos2 = Vec2::new(cur_pos.x, cur_pos.z);
             if routing {
                 // 溃逃：只向撤离点移动，不索敌、不执行原进攻指令。
@@ -2855,6 +2882,7 @@ impl SimWorld {
                 let u = &mut self.units[idx];
                 u.target = None;
                 u.state = UnitState::Routing;
+                u.charge = 0.0;
                 continue;
             }
             // 以该单位的“活跃更新序号”计算索敌/LOS 刷新相位：stride=1 时等价于原 tick_index 节奏，
@@ -3183,6 +3211,15 @@ impl SimWorld {
             } else {
                 UnitState::Idle
             };
+            if u.kind == UnitKind::Cavalry {
+                if moved {
+                    u.charge = (u.charge + dt / CAVALRY_CHARGE_BUILD_TIME).min(1.0);
+                } else {
+                    u.charge = (u.charge - dt / CAVALRY_CHARGE_DECAY_TIME).max(0.0);
+                }
+            } else {
+                u.charge = 0.0;
+            }
         }
     }
 
@@ -3671,7 +3708,7 @@ impl SimWorld {
             }
             // 攻击冷却对全部存活单位按真实 tick dt 递减（不随 LOD 降频），保证攻击频率准确。
             self.units[idx].attack_cooldown = (self.units[idx].attack_cooldown - dt).max(0.0);
-            let (stance, routing, team, kind, stats, pos, yaw, target, cooldown) = {
+            let (stance, routing, team, kind, stats, pos, yaw, target, cooldown, charge) = {
                 let u = &self.units[idx];
                 let (stance, routing) = match u.squad {
                     Some(sid) => self
@@ -3691,6 +3728,7 @@ impl SimWorld {
                     u.yaw,
                     u.target,
                     u.attack_cooldown,
+                    u.charge,
                 )
             };
             if stance == Stance::HoldFire || routing {
@@ -3743,7 +3781,16 @@ impl SimWorld {
                     let scale = 8.0 / initial.max(8) as f32;
                     self.apply_morale_damage_to_unit(tid.0, FLANK_MORALE_DAMAGE * scale);
                 }
-                self.apply_damage_to_unit(tid.0, stats.attack_damage);
+                let charge_mult = if kind == UnitKind::Cavalry {
+                    1.0 + CAVALRY_CHARGE_DAMAGE_BONUS * charge.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                self.apply_damage_to_unit(tid.0, stats.attack_damage * charge_mult);
+                if kind == UnitKind::Cavalry {
+                    // 冲锋撞击结算后消耗积累的冲锋值，需要重新加速才能再次获得加成。
+                    self.units[idx].charge = 0.0;
+                }
             } else {
                 let origin = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
                 let aim = Vec3::new(target_pos.x, target_pos.y + EYE_HEIGHT, target_pos.z);

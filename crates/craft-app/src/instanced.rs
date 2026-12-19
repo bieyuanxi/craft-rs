@@ -199,7 +199,7 @@ const SWORDSMAN_PARTS: [ModelPart; 8] = [
     },
 ];
 
-const ARCHER_PARTS: [ModelPart; 7] = [
+const ARCHER_PARTS: [ModelPart; 14] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.22, 0.0),
         size: Vec3::new(0.28, 0.44, 0.24),
@@ -224,11 +224,54 @@ const ARCHER_PARTS: [ModelPart; 7] = [
         rot: ZERO_ROT,
         color: PartColor::TeamDark,
     },
+    // 短弓：握把 + 上下各两段折线弓臂 + 弓弦 + 搭箭，组成可辨识的弧线轮廓。
     ModelPart {
-        offset: Vec3::new(0.27, 0.70, 0.16),
-        size: Vec3::new(0.05, 0.54, 0.06),
-        rot: Vec3::new(0.12, 0.0, -0.10),
+        offset: Vec3::new(0.30, 0.84, 0.26),
+        size: Vec3::new(0.06, 0.16, 0.08),
+        rot: ZERO_ROT,
+        color: PartColor::Leather,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.84, 0.12),
+        size: Vec3::new(0.018, 0.98, 0.018),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 1.035, 0.225),
+        size: Vec3::new(0.045, 0.22, 0.06),
+        rot: Vec3::new(-0.234, 0.0, 0.0),
         color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 1.235, 0.16),
+        size: Vec3::new(0.04, 0.21, 0.055),
+        rot: Vec3::new(-0.398, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.645, 0.225),
+        size: Vec3::new(0.045, 0.22, 0.06),
+        rot: Vec3::new(0.234, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.445, 0.16),
+        size: Vec3::new(0.04, 0.21, 0.055),
+        rot: Vec3::new(0.398, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.86, 0.48),
+        size: Vec3::new(0.028, 0.028, 0.64),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.86, 0.83),
+        size: Vec3::new(0.06, 0.06, 0.14),
+        rot: Vec3::new(0.0, 0.0, std::f32::consts::FRAC_PI_4),
+        color: PartColor::Metal,
     },
     ModelPart {
         offset: Vec3::new(-0.17, 0.84, -0.15),
@@ -244,8 +287,8 @@ const ARCHER_PARTS: [ModelPart; 7] = [
     },
 ];
 
-/// 抛射弓手：宽檐软帽 + 长弓 + 高箭袋，轮廓明显区别于普通弓手。
-const HIGH_ARC_ARCHER_PARTS: [ModelPart; 9] = [
+/// 抛射弓手：宽檐软帽 + 长弓（更长弓臂/弓弦/搭箭）+ 高箭袋，轮廓明显区别于普通弓手。
+const HIGH_ARC_ARCHER_PARTS: [ModelPart; 15] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.22, 0.0),
         size: Vec3::new(0.28, 0.44, 0.24),
@@ -276,17 +319,54 @@ const HIGH_ARC_ARCHER_PARTS: [ModelPart; 9] = [
         rot: ZERO_ROT,
         color: PartColor::TeamDark,
     },
+    // 长弓：金色握把 + 四段弓臂 + 长弓弦 + 搭箭。
     ModelPart {
-        offset: Vec3::new(0.29, 0.76, 0.22),
-        size: Vec3::new(0.05, 0.86, 0.06),
-        rot: Vec3::new(0.28, 0.0, -0.08),
+        offset: Vec3::new(0.30, 0.84, 0.28),
+        size: Vec3::new(0.065, 0.18, 0.08),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.84, 0.10),
+        size: Vec3::new(0.018, 1.28, 0.018),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 1.075, 0.23),
+        size: Vec3::new(0.045, 0.30, 0.058),
+        rot: Vec3::new(-0.332, 0.0, 0.0),
         color: PartColor::Wood,
     },
     ModelPart {
-        offset: Vec3::new(0.29, 0.70, 0.18),
-        size: Vec3::new(0.07, 0.18, 0.08),
+        offset: Vec3::new(0.30, 1.35, 0.14),
+        size: Vec3::new(0.04, 0.27, 0.052),
+        rot: Vec3::new(-0.298, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.605, 0.23),
+        size: Vec3::new(0.045, 0.30, 0.058),
+        rot: Vec3::new(0.332, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.33, 0.14),
+        size: Vec3::new(0.04, 0.27, 0.052),
+        rot: Vec3::new(0.298, 0.0, 0.0),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.88, 0.50),
+        size: Vec3::new(0.028, 0.028, 0.78),
         rot: ZERO_ROT,
-        color: PartColor::Gold,
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.88, 0.93),
+        size: Vec3::new(0.065, 0.065, 0.15),
+        rot: Vec3::new(0.0, 0.0, std::f32::consts::FRAC_PI_4),
+        color: PartColor::Metal,
     },
     ModelPart {
         offset: Vec3::new(-0.17, 0.86, -0.16),
@@ -318,7 +398,7 @@ const SWORDSMAN_LOD1: [ModelPart; 2] = [
     },
 ];
 
-const ARCHER_LOD1: [ModelPart; 2] = [
+const ARCHER_LOD1: [ModelPart; 3] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.60, 0.0),
         size: Vec3::new(0.45, 1.05, 0.40),
@@ -331,9 +411,15 @@ const ARCHER_LOD1: [ModelPart; 2] = [
         rot: ZERO_ROT,
         color: PartColor::Skin,
     },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.84, 0.14),
+        size: Vec3::new(0.05, 0.95, 0.06),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
 ];
 
-const HIGH_ARC_LOD1: [ModelPart; 2] = [
+const HIGH_ARC_LOD1: [ModelPart; 4] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.62, 0.0),
         size: Vec3::new(0.38, 1.10, 0.30),
@@ -341,10 +427,22 @@ const HIGH_ARC_LOD1: [ModelPart; 2] = [
         color: PartColor::Team,
     },
     ModelPart {
-        offset: Vec3::new(0.0, 1.08, 0.0),
-        size: Vec3::new(0.42, 0.16, 0.42),
+        offset: Vec3::new(0.0, 1.02, 0.0),
+        size: Vec3::new(0.24, 0.24, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.12, 0.0),
+        size: Vec3::new(0.42, 0.10, 0.42),
         rot: ZERO_ROT,
         color: PartColor::TeamLight,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.84, 0.12),
+        size: Vec3::new(0.05, 1.24, 0.06),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
     },
 ];
 
@@ -607,6 +705,9 @@ fn projectile_color(kind: ProjectileKind) -> [f32; 4] {
 
 /// 精细箭矢模型的实例部件数：木箭杆 + 阶梯金属箭头（2 段）+ 三片尾羽。
 const ARROW_MODEL_PARTS: usize = 6;
+/// 箭矢模型整体缩放：箭矢本体缩小，提升高速箭雨的视觉密度与清晰度。
+const ARROW_MODEL_SCALE: f32 = 0.62;
+const ARROW_LONG_MODEL_SCALE: f32 = 0.72;
 /// 箭杆与箭头线性空间配色（自发光，保证战场远距离仍可辨认轮廓）。
 const ARROW_SHAFT_COLOR: [f32; 4] = [0.42, 0.18, 0.045, 1.0];
 const ARROW_HEAD_COLOR: [f32; 4] = [0.67, 0.75, 0.86, 1.0];
@@ -619,11 +720,11 @@ fn pack_arrow_instances(
     rot: Quat,
     kind: ProjectileKind,
 ) -> u32 {
-    // 高抛箭整体略长、尾羽和箭头随比例放大，与普通箭矢区分。
+    // 高抛箭仍略长于普通箭矢，但两者整体都比旧版缩小。
     let scale = if matches!(kind, ProjectileKind::LongArrow) {
-        1.18
+        ARROW_LONG_MODEL_SCALE
     } else {
-        1.0
+        ARROW_MODEL_SCALE
     };
     let fletch_color = projectile_color(kind);
     // 木箭杆：尾端约 -0.43s，前端插入箭头内部。
@@ -923,18 +1024,20 @@ fn apply_part_attack(
             }
         }
         UnitKind::Archer => {
-            // 弓向前上方抬举，模拟张弓放箭。
-            if index == 4 {
-                offset.y += 0.10 * env;
-                offset.z += 0.14 * env;
-                *rot = Quat::from_rotation_x(-0.40 * env) * *rot;
+            // 弓（握把/弓臂/弓弦）与搭箭整体绕握把抬起并前送，模拟举弓放箭。
+            if (4..=11).contains(&index) {
+                let delta = Quat::from_rotation_x(-0.28 * env);
+                rotate_part_about(offset, rot, Vec3::new(0.30, 0.84, 0.26), delta);
+                offset.y += 0.08 * env;
+                offset.z += 0.10 * env;
             }
         }
         UnitKind::HighArcArcher => {
-            if index == 5 || index == 6 {
-                offset.y += 0.09 * env;
-                offset.z += 0.13 * env;
-                *rot = Quat::from_rotation_x(-0.35 * env) * *rot;
+            if (5..=12).contains(&index) {
+                let delta = Quat::from_rotation_x(-0.26 * env);
+                rotate_part_about(offset, rot, Vec3::new(0.30, 0.84, 0.28), delta);
+                offset.y += 0.08 * env;
+                offset.z += 0.10 * env;
             }
         }
         UnitKind::Cavalry => {
@@ -953,6 +1056,24 @@ fn apply_part_attack(
                 *rot = Quat::from_rotation_x(-0.06 * env) * *rot;
             }
         }
+    }
+}
+
+/// 骑兵冲锋姿态：随冲锋值增加，骑枪/枪尖压低前指，强化冲锋状态辨识度。
+fn apply_charge_pose(
+    kind: UnitKind,
+    index: usize,
+    offset: &mut Vec3,
+    rot: &mut Quat,
+    charge: f32,
+) {
+    if charge <= 0.0 || kind != UnitKind::Cavalry {
+        return;
+    }
+    if index == 12 || index == 13 {
+        offset.z += 0.18 * charge;
+        offset.y -= 0.08 * charge;
+        *rot = Quat::from_rotation_x(0.18 * charge) * *rot;
     }
 }
 
@@ -1230,7 +1351,17 @@ pub fn pack_scene_into_lod(
             0.0
         };
         let attack_env = attack_anim(s.kind, s.attack_elapsed);
-        let (lunge, lean) = attack_body_pose(s.kind, s.attack_elapsed);
+        let (mut lunge, mut lean) = attack_body_pose(s.kind, s.attack_elapsed);
+        // 骑兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
+        let charge = if s.kind == UnitKind::Cavalry && s.state == UnitState::Moving {
+            s.charge.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if charge > 0.0 {
+            lunge += 0.10 * charge;
+            lean += 0.14 * charge;
+        }
         let yaw_q = Quat::from_rotation_y(yaw);
         let base = pos + Vec3::new(0.0, bob, 0.0) + yaw_q * Vec3::new(0.0, 0.0, lunge);
         let body_q = yaw_q * Quat::from_rotation_x(lean);
@@ -1260,6 +1391,7 @@ pub fn pack_scene_into_lod(
                     if let Some(env) = attack_env {
                         apply_part_attack(s.kind, index, &mut local_offset, &mut local_rot, env);
                     }
+                    apply_charge_pose(s.kind, index, &mut local_offset, &mut local_rot, charge);
                     let p = base + body_q * local_offset;
                     let rot = body_q * local_rot;
                     let c = part_color_linear(team, part.color);
@@ -1753,6 +1885,7 @@ mod tests {
                 morale: 1.0,
                 state: UnitState::Moving,
                 attack_elapsed: f32::INFINITY,
+                charge: 0.0,
             },
             UnitSnapshot {
                 id: UnitId(1),
@@ -1764,6 +1897,7 @@ mod tests {
                 morale: 1.0,
                 state: UnitState::Idle,
                 attack_elapsed: f32::INFINITY,
+                charge: 0.0,
             },
             UnitSnapshot {
                 id: UnitId(2),
@@ -1775,6 +1909,7 @@ mod tests {
                 morale: 0.0,
                 state: UnitState::Dead,
                 attack_elapsed: f32::INFINITY,
+                charge: 0.0,
             },
         ];
         let projectiles = [ProjectileSnapshot {
@@ -1840,10 +1975,13 @@ mod tests {
         // 箭矢精细模型（沿 +X 飞行）：箭杆、金属箭头两段、三片尾羽。
         let arrow = count as usize - ARROW_MODEL_PARTS;
         assert_eq!(arrow, sword_parts + archer_parts);
-        // 箭杆中心位于箭体中心后方 0.04，长度 0.78，木色自发光。
-        assert!((f32_at(&bytes, arrow, 0) - 9.96).abs() < 1e-5);
+        // 箭杆中心位于箭体中心后方 0.04*scale，长度 0.78*scale，木色自发光。
+        let arrow_scale = ARROW_MODEL_SCALE;
+        assert!(
+            (f32_at(&bytes, arrow, 0) - (10.0 - 0.04 * arrow_scale)).abs() < 1e-5
+        );
         assert!((f32_at(&bytes, arrow, 11) - 1.0).abs() < 1e-6, "投射物应自发光");
-        assert!((f32_at(&bytes, arrow, 14) - 0.78).abs() < 1e-6);
+        assert!((f32_at(&bytes, arrow, 14) - 0.78 * arrow_scale).abs() < 1e-6);
         assert!((f32_at(&bytes, arrow, 5) - inv_sqrt2).abs() < 1e-6);
         assert!((f32_at(&bytes, arrow, 8) - ARROW_SHAFT_COLOR[0]).abs() < 1e-6);
         // 箭头部件使用金属色，且两段箭头沿飞行方向逐级收窄。
@@ -1982,6 +2120,7 @@ mod tests {
             morale: 1.0,
             state: UnitState::Moving,
             attack_elapsed: f32::INFINITY,
+            charge: 0.0,
         }];
         let cur = [UnitSnapshot {
             pos: Vec3::new(4.0, 10.0, 0.0),
@@ -2018,9 +2157,10 @@ mod tests {
         let mut bytes = Vec::new();
         let count = pack_scene_into(&[], &[], 0.0, &proj, 0.025, &[], 0.0, &mut bytes);
         assert_eq!(count, ARROW_MODEL_PARTS as u32);
-        // 箭杆中心位于弹丸中心后方 0.04，x 应外推 5*0.025 后再减 0.04。
+        // 箭杆中心位于弹丸中心后方 0.04*scale，x 应外推 5*0.025 后再减该偏移。
+        let expected_x = 2.0 + 5.0 * 0.025 - 0.04 * ARROW_MODEL_SCALE;
         assert!(
-            (f32_at(&bytes, 0, 0) - 2.085).abs() < 1e-5,
+            (f32_at(&bytes, 0, 0) - expected_x).abs() < 1e-5,
             "x 应外推 5*0.025 并叠加箭杆局部偏移"
         );
     }
@@ -2038,6 +2178,7 @@ mod tests {
                 morale: 1.0,
                 state: UnitState::Attacking,
                 attack_elapsed,
+                charge: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -2093,6 +2234,7 @@ mod tests {
             morale: 1.0,
             state: UnitState::Idle,
             attack_elapsed: f32::INFINITY,
+            charge: 0.0,
         };
         // 相机位于 z=-50 沿 +Z 观察，单位 z=0/10/20/30 对应前向深度 50/60/70/80。
         let camera = RenderCamera {

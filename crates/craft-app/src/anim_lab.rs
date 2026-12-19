@@ -17,7 +17,7 @@ use crate::ui::UiFont;
 /// 动作循环周期（秒）：攻击动作结束后间隔一段时间再次出手。
 const ATTACK_CYCLE: f32 = 1.6;
 /// 移动动作绕圈半径与角速度（米、弧度/秒）。
-const MOVE_RADIUS: f32 = 2.4;
+const MOVE_RADIUS: f32 = 1.8;
 const MOVE_ANGULAR_SPEED: f32 = 0.85;
 /// 转向动作角速度（弧度/秒）。
 const TURN_RATE: f32 = 1.5;
@@ -38,6 +38,8 @@ pub enum LabAction {
     Move,
     Turn,
     Attack,
+    /// 骑兵冲锋演示：以提速后的步频绕圈并保持冲锋值 1.0。
+    Charge,
 }
 
 impl LabAction {
@@ -47,6 +49,7 @@ impl LabAction {
             Self::Move => "移动",
             Self::Turn => "转向",
             Self::Attack => "攻击",
+            Self::Charge => "冲锋",
         }
     }
 }
@@ -85,6 +88,8 @@ pub struct AnimLab {
     pub yaw: f32,
     pub state: UnitState,
     pub attack_elapsed: f32,
+    /// 骑兵冲锋值（0..=1），由冲锋动作或正常动作设为 0。
+    pub charge: f32,
 }
 
 impl Default for AnimLab {
@@ -99,13 +104,14 @@ impl Default for AnimLab {
             yaw: 0.0,
             state: UnitState::Idle,
             attack_elapsed: f32::INFINITY,
+            charge: 0.0,
         }
     }
 }
 
 /// 从环境变量构造初始回归台状态，便于脚本化截图回归：
 /// `CRAFT_LAB_KIND=1..5`（或 swordsman/archer/cavalry/cannon/higharc）、
-/// `CRAFT_LAB_ACTION=1..4`（或 idle/move/turn/attack）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
+/// `CRAFT_LAB_ACTION=1..5`（或 idle/move/turn/attack/charge）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
 pub fn lab_from_env() -> AnimLab {
     let mut lab = AnimLab::default();
     if let Ok(raw) = std::env::var("CRAFT_LAB_KIND") {
@@ -126,6 +132,7 @@ pub fn lab_from_env() -> AnimLab {
             "2" | "move" => Some(LabAction::Move),
             "3" | "turn" => Some(LabAction::Turn),
             "4" | "attack" => Some(LabAction::Attack),
+            "5" | "charge" => Some(LabAction::Charge),
             _ => None,
         };
         if let Some(action) = action {
@@ -180,6 +187,7 @@ impl AnimLab {
 
     /// 根据当前动作与时间计算单位姿态。
     pub fn update_pose(&mut self) {
+        self.charge = 0.0;
         match self.action {
             LabAction::Idle => {
                 self.pos = Vec3::ZERO;
@@ -212,6 +220,19 @@ impl AnimLab {
                     UnitState::Idle
                 };
             }
+            LabAction::Charge => {
+                // 与模拟侧满冲锋 +35% 移速近似：更快绕圈展示前倾与压枪姿态。
+                let angle = self.time * MOVE_ANGULAR_SPEED * 1.35;
+                self.pos = Vec3::new(angle.cos() * MOVE_RADIUS, 0.0, angle.sin() * MOVE_RADIUS);
+                self.yaw = -angle;
+                self.state = UnitState::Moving;
+                self.attack_elapsed = f32::INFINITY;
+                self.charge = if self.kind == UnitKind::Cavalry {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
         }
     }
 
@@ -227,6 +248,7 @@ impl AnimLab {
             morale: 1.0,
             state: self.state,
             attack_elapsed: self.attack_elapsed,
+            charge: self.charge,
         }
     }
 
@@ -236,6 +258,7 @@ impl AnimLab {
             LabAction::Attack => self.time.rem_euclid(ATTACK_CYCLE) / ATTACK_CYCLE,
             LabAction::Turn => (self.time * TURN_RATE).rem_euclid(TAU) / TAU,
             LabAction::Move => (self.time * MOVE_ANGULAR_SPEED).rem_euclid(TAU) / TAU,
+            LabAction::Charge => (self.time * MOVE_ANGULAR_SPEED * 1.35).rem_euclid(TAU) / TAU,
             LabAction::Idle => 0.0,
         }
     }
@@ -392,6 +415,9 @@ pub fn lab_controls(
     if keys.just_pressed(KeyCode::Digit4) {
         lab.set_action(LabAction::Attack);
     }
+    if keys.just_pressed(KeyCode::Digit5) {
+        lab.set_action(LabAction::Charge);
+    }
     if keys.just_pressed(KeyCode::KeyA) || keys.just_pressed(KeyCode::ArrowLeft) {
         lab.cycle_kind(-1);
     }
@@ -519,10 +545,10 @@ pub fn update_lab_hud(
         "CRAFT-RS  |  兵种动作回归台\n\
          兵种：{kind}（{kind_idx}/5，A/D 切换）    动作：{action}{pause}\n\
          动作时间：{time:.2}s   进度：{progress:.0}%   速度：{speed:.2}x（[ ] 调速）\n\
-         朝向：{yaw:.0}°   位置：({x:.2}, {z:.2})   状态：{state}   攻击计时：{attack}\n\
+         朝向：{yaw:.0}°   位置：({x:.2}, {z:.2})   状态：{state}   攻击计时：{attack}   冲锋：{charge:.0}%\n\
          渲染：实例 {inst}   LOD [{l0}/{l1}/{l2}]   打包 {pack:.2} ms   FPS {fps:.0}\n\
          \n\
-         1 待机   2 移动   3 转向   4 攻击（当前：{action}）\n\
+         1 待机   2 移动   3 转向   4 攻击   5 冲锋（当前：{action}）\n\
          A / D：切换兵种    Space：暂停/继续    R：重置动作\n\
          Q / E：旋转镜头   W / S：俯仰   滚轮：缩放\n\
          地面黄色箭头指向世界 +Z（单位默认正面朝向）",
@@ -538,6 +564,7 @@ pub fn update_lab_hud(
         z = lab.pos.z,
         state = state_label(lab.state),
         attack = attack_text,
+        charge = lab.charge * 100.0,
         inst = render.count,
         l0 = render.lod_counts[0],
         l1 = render.lod_counts[1],
@@ -611,6 +638,32 @@ mod tests {
         let snap = lab.snapshot();
         assert_eq!(snap.state, UnitState::Attacking);
         assert!(snap.attack_elapsed < 0.5);
+    }
+
+    #[test]
+    fn charge_action_speeds_up_cavalry_and_sets_charge() {
+        let mut lab = AnimLab::default();
+        lab.kind = UnitKind::Cavalry;
+        lab.set_action(LabAction::Move);
+        lab.advance(1.0);
+        let move_angle = lab.time * MOVE_ANGULAR_SPEED;
+        assert_eq!(lab.snapshot().charge, 0.0);
+
+        lab.set_action(LabAction::Charge);
+        lab.advance(1.0);
+        let charge_angle = lab.time * MOVE_ANGULAR_SPEED * 1.35;
+        let snap = lab.snapshot();
+        assert_eq!(snap.state, UnitState::Moving);
+        assert_eq!(snap.charge, 1.0);
+        assert!(
+            (snap.pos.x - charge_angle.cos() * MOVE_RADIUS).abs() < 1e-4,
+            "冲锋动作应按提速后的角速度绕圈"
+        );
+        assert!(charge_angle > move_angle);
+        // 非骑兵播放冲锋动作时不会获得冲锋值。
+        lab.kind = UnitKind::Archer;
+        lab.set_action(LabAction::Charge);
+        assert_eq!(lab.snapshot().charge, 0.0);
     }
 
     #[test]
