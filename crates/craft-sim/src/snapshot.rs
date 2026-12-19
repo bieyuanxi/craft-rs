@@ -26,28 +26,6 @@ pub struct SimSnapshot {
     pub lod_phase: u8,
 }
 
-/// 渲染快照：单位（由 craft-app 投影层根据权威 `SimSnapshot` 历史生成，字段布局兼容现有渲染器）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct UnitSnapshot {
-    pub id: UnitId,
-    pub team: TeamId,
-    pub kind: UnitKind,
-    /// 脚底中心世界坐标（Y 为地表高度）；LOD 降频单位已由投影层跨 tick 平滑。
-    pub pos: Vec3,
-    /// 水平朝向弧度：前向 = (sin(yaw), 0, cos(yaw))。
-    pub yaw: f32,
-    pub hp_ratio: f32,
-    /// 士气（0..=1，独立单位为 1）。
-    pub morale: f32,
-    pub state: UnitState,
-    /// 距上次攻击经过的秒数（仅用于表现层攻击动作；冷却结束/未攻击时为 +∞）。
-    pub attack_elapsed: f32,
-    /// 骑兵/长矛兵冲锋值（0..=1；其他兵种恒为 0），用于表现层冲锋前倾/压枪姿态。
-    pub charge: f32,
-    /// 最近一次弹道发射的实际俯仰角（弧度，向上为正；未发射/近战为 0）。
-    pub aim_pitch: f32,
-}
-
 /// 渲染快照：投射物。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectileSnapshot {

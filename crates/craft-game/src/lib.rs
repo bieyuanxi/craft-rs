@@ -6,14 +6,21 @@
 //! - 不依赖 Bevy/渲染，可独立单测与无头基准。
 
 pub mod replay;
+pub mod rules;
+pub mod scenario;
 pub mod scene;
 pub mod session;
 pub mod terrain;
 
 pub use replay::{ReplayEntry, ReplayLog};
+pub use rules::{order_target, order_to_config, resolve_winner};
+pub use scenario::{
+    DEMO_ENEMY_TEAM, DEMO_MAP_SIZE, DEMO_PLAYER_TEAM, DEMO_WORLD_HEIGHT, demo_world_config,
+    spawn_demo_armies,
+};
 pub use scene::{
     DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig, SceneError,
     StanceConfig, TeamConfig, UnitKindConfig, VictoryConfig, load_scene, parse_scene,
     validate_scene,
 };
-pub use session::GameSession;
+pub use session::{GameSession, SceneSetup, build_scene};

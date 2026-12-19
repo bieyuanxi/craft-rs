@@ -7,7 +7,9 @@
 //! - 输出字段布局兼容现有渲染器与动作回归台的 `UnitSnapshot`。
 
 use craft_core::Vec3;
-use craft_sim::{ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, UnitKind, UnitSnapshot};
+use craft_sim::{ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, UnitKind};
+
+use crate::presentation::UnitSnapshot;
 
 /// 表现层提示：由投影层根据权威快照派生，不写回模拟状态。
 #[derive(Clone, Copy, Debug, PartialEq)]

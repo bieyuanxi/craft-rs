@@ -8,8 +8,122 @@ use craft_sim::{
 };
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
+use crate::rules::{order_target, resolve_winner};
 use crate::scene::{OrderConfig, SceneConfig, SceneError, VictoryConfig, validate_scene};
 use crate::terrain::{INITIAL_TERRAIN_VERSION, apply_explosion_events};
+
+/// 场景构建产物：体素世界、导航/模拟、地图高度与阵营列表。
+pub struct SceneSetup {
+    pub world: VoxelWorld,
+    pub sim: SimWorld,
+    pub world_height: usize,
+    pub teams: Vec<TeamId>,
+}
+
+/// 校验并构建场景运行时（体素世界 + 导航 + 模拟 + 初始部署/指令）。
+///
+/// 无头 `GameSession` 与窗口 `craft-app` 共用本函数，保证两侧初始局面与玩法规则一致。
+pub fn build_scene(scene: &SceneConfig) -> Result<SceneSetup, SceneError> {
+    validate_scene(scene)?;
+    let map = &scene.map;
+    let world_cfg = WorldGenConfig {
+        seed: map.seed,
+        size_x: map.size_x,
+        size_z: map.size_z,
+        max_height: map.max_height,
+        base_height: map.base_height,
+        hill_amplitude: map.hill_amplitude,
+    };
+    let mut world = VoxelWorld::generate(BlockRegistry::default_blocks(), &world_cfg);
+    world.mark_all_dirty();
+    let nav = build_nav(&world, map.size_x, map.size_z, map.max_height);
+    let sim_cfg = SimConfig {
+        tick_hz: scene.tick_hz,
+        l0_quota: scene.lod.l0_quota,
+        l1_quota: scene.lod.l1_quota,
+        ..SimConfig::default()
+    };
+    let mut sim = SimWorld::with_seed(nav, sim_cfg, scene.seed);
+
+    // 每个部署块编为一个战斗群；按部署目标生成阵营战役推进目标。
+    struct PendingGroup {
+        team: TeamId,
+        role: GroupRole,
+        squads: Vec<SquadId>,
+    }
+    let mut pending_groups: Vec<PendingGroup> = Vec::new();
+    let mut order_weight: std::collections::BTreeMap<u8, (Vec2, f32)> =
+        std::collections::BTreeMap::new();
+    for dep in &scene.deployments {
+        let team = TeamId(dep.team);
+        let kind = dep.kind.to_sim();
+        let formation = dep.formation.to_sim();
+        let order = dep.order.to_sim();
+        let mut squads = Vec::new();
+        for iz in 0..dep.squads_z {
+            for ix in 0..dep.squads_x {
+                let center = Vec2::new(
+                    dep.origin.0 + ix as f32 * dep.stride.0,
+                    dep.origin.1 + iz as f32 * dep.stride.1,
+                );
+                let squad = sim.spawn_squad(kind, team, center, dep.count as usize, formation);
+                if dep.stance != crate::scene::StanceConfig::default() {
+                    sim.issue_squad_order(squad, Order::SetStance(dep.stance.to_sim()));
+                }
+                squads.push(squad);
+            }
+        }
+        // 同部署块共享同一指令目标点（共享流场缓存），各小队按初始站位偏移保持阵列。
+        sim.issue_squad_group_order(&squads, order.clone(), true);
+        // 场景显式坚守/停止/撤退指令保持人工接管语义，不编入进攻性 AI 战斗群。
+        let ai_managed = matches!(
+            dep.order,
+            OrderConfig::AttackMove(..) | OrderConfig::Charge(..) | OrderConfig::Move(..)
+        );
+        if ai_managed {
+            if let Some(target) = order_target(&dep.order) {
+                let weight = squads.len() as f32;
+                let entry = order_weight.entry(dep.team).or_insert((Vec2::ZERO, 0.0));
+                entry.0 += target * weight;
+                entry.1 += weight;
+            }
+            pending_groups.push(PendingGroup {
+                team,
+                role: default_group_role(kind),
+                squads,
+            });
+        }
+    }
+    // 阵营指挥官：主推进目标取各部署目标按小队数加权平均；先设战役目标再编战斗群。
+    for team_cfg in &scene.teams {
+        let team = TeamId(team_cfg.id);
+        let advance = order_weight
+            .get(&team_cfg.id)
+            .filter(|(_, w)| *w > 0.0)
+            .map(|(sum, w)| *sum / *w)
+            .unwrap_or(Vec2::ZERO);
+        sim.set_campaign_orders(team, CampaignOrders::advance(advance));
+    }
+    for pg in pending_groups {
+        sim.create_battle_group(pg.team, pg.role, pg.squads);
+    }
+
+    sim.assign_simulation_lod();
+    // 预热初始指令目标的共享流场：把整图流场计算移出模拟步，避免首个 tick 尖峰。
+    for dep in &scene.deployments {
+        if let Some(target) = order_target(&dep.order) {
+            sim.precompute_flow_at(target);
+        }
+    }
+
+    let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
+    Ok(SceneSetup {
+        world,
+        sim,
+        world_height: map.max_height,
+        teams,
+    })
+}
 
 /// 一个场景的对局运行时（无窗口/无渲染依赖，窗口与无头模式共用）。
 pub struct GameSession {
@@ -37,107 +151,15 @@ pub struct GameSession {
 impl GameSession {
     /// 校验场景并构建完整对局（体素世界 + 导航 + 模拟 + 初始部署与指令）。
     pub fn from_scene(scene: &SceneConfig) -> Result<Self, SceneError> {
-        validate_scene(scene)?;
-        let map = &scene.map;
-        let world_cfg = WorldGenConfig {
-            seed: map.seed,
-            size_x: map.size_x,
-            size_z: map.size_z,
-            max_height: map.max_height,
-            base_height: map.base_height,
-            hill_amplitude: map.hill_amplitude,
-        };
-        let mut world = VoxelWorld::generate(BlockRegistry::default_blocks(), &world_cfg);
-        world.mark_all_dirty();
-        let nav = build_nav(&world, map.size_x, map.size_z, map.max_height);
-        let sim_cfg = SimConfig {
-            tick_hz: scene.tick_hz,
-            l0_quota: scene.lod.l0_quota,
-            l1_quota: scene.lod.l1_quota,
-            ..SimConfig::default()
-        };
-        let mut sim = SimWorld::with_seed(nav, sim_cfg, scene.seed);
-
-        // 每个部署块编为一个战斗群；按部署目标生成阵营战役推进目标。
-        struct PendingGroup {
-            team: TeamId,
-            role: GroupRole,
-            squads: Vec<SquadId>,
-        }
-        let mut pending_groups: Vec<PendingGroup> = Vec::new();
-        let mut order_weight: std::collections::BTreeMap<u8, (Vec2, f32)> =
-            std::collections::BTreeMap::new();
-        for dep in &scene.deployments {
-            let team = TeamId(dep.team);
-            let kind = dep.kind.to_sim();
-            let formation = dep.formation.to_sim();
-            let order = dep.order.to_sim();
-            let mut squads = Vec::new();
-            for iz in 0..dep.squads_z {
-                for ix in 0..dep.squads_x {
-                    let center = Vec2::new(
-                        dep.origin.0 + ix as f32 * dep.stride.0,
-                        dep.origin.1 + iz as f32 * dep.stride.1,
-                    );
-                    let squad = sim.spawn_squad(kind, team, center, dep.count as usize, formation);
-                    if dep.stance != crate::scene::StanceConfig::default() {
-                        sim.issue_squad_order(squad, Order::SetStance(dep.stance.to_sim()));
-                    }
-                    squads.push(squad);
-                }
-            }
-            // 同部署块共享同一指令目标点（共享流场缓存），各小队按初始站位偏移保持阵列。
-            sim.issue_squad_group_order(&squads, order.clone(), true);
-            // 场景显式坚守/停止/撤退指令保持人工接管语义，不编入进攻性 AI 战斗群。
-            let ai_managed = matches!(
-                dep.order,
-                OrderConfig::AttackMove(..) | OrderConfig::Charge(..) | OrderConfig::Move(..)
-            );
-            if ai_managed {
-                if let Some(target) = order_target(&dep.order) {
-                    let weight = squads.len() as f32;
-                    let entry = order_weight.entry(dep.team).or_insert((Vec2::ZERO, 0.0));
-                    entry.0 += target * weight;
-                    entry.1 += weight;
-                }
-                pending_groups.push(PendingGroup {
-                    team,
-                    role: default_group_role(kind),
-                    squads,
-                });
-            }
-        }
-        // 阵营指挥官：主推进目标取各部署目标按小队数加权平均；先设战役目标再编战斗群。
-        for team_cfg in &scene.teams {
-            let team = TeamId(team_cfg.id);
-            let advance = order_weight
-                .get(&team_cfg.id)
-                .filter(|(_, w)| *w > 0.0)
-                .map(|(sum, w)| *sum / *w)
-                .unwrap_or(Vec2::ZERO);
-            sim.set_campaign_orders(team, CampaignOrders::advance(advance));
-        }
-        for pg in pending_groups {
-            sim.create_battle_group(pg.team, pg.role, pg.squads);
-        }
-
-        sim.assign_simulation_lod();
-        // 预热初始指令目标的共享流场：把整图流场计算移出模拟步，避免首个 tick 尖峰。
-        for dep in &scene.deployments {
-            if let Some(target) = order_target(&dep.order) {
-                sim.precompute_flow_at(target);
-            }
-        }
-
-        let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
+        let setup = build_scene(scene)?;
         let mut session = Self {
             scene_name: scene.name.clone(),
             seed: scene.seed,
             tick_hz: scene.tick_hz,
-            world,
-            sim,
-            world_height: map.max_height,
-            teams,
+            world: setup.world,
+            sim: setup.sim,
+            world_height: setup.world_height,
+            teams: setup.teams,
             victory: scene.victory.clone(),
             winner: None,
             tick_count: 0,
@@ -438,65 +460,7 @@ impl GameSession {
         if self.winner.is_some() {
             return;
         }
-        match self.victory {
-            VictoryConfig::Annihilation => {
-                let alive_teams: Vec<TeamId> = self
-                    .teams
-                    .iter()
-                    .copied()
-                    .filter(|t| self.sim.team_stats(*t).alive > 0)
-                    .collect();
-                if alive_teams.is_empty() {
-                    // 同归于尽判首个阵营胜，与 M1 语义保持一致。
-                    self.winner = self.teams.first().copied();
-                } else if alive_teams.len() == 1 {
-                    self.winner = Some(alive_teams[0]);
-                }
-            }
-            VictoryConfig::MoraleCollapse => {
-                // 一方兵力崩溃即结束；双方同时崩溃时比较存活比例（同比例判首个阵营）。
-                let mut standing: Vec<TeamId> = Vec::new();
-                let mut surviving: Vec<TeamId> = Vec::new();
-                let mut best: Option<(TeamId, f32)> = None;
-                for &team in &self.teams {
-                    let stats = self.sim.team_stats(team);
-                    if stats.alive == 0 {
-                        continue;
-                    }
-                    surviving.push(team);
-                    let ratio = if stats.initial == 0 {
-                        0.0
-                    } else {
-                        stats.alive as f32 / stats.initial as f32
-                    };
-                    if ratio > crate::scene::MORALE_COLLAPSE_ALIVE_RATIO {
-                        standing.push(team);
-                    }
-                    if best.is_none_or(|(_, r)| ratio > r) {
-                        best = Some((team, ratio));
-                    }
-                }
-                if standing.len() == 1 {
-                    self.winner = Some(standing[0]);
-                } else if standing.is_empty() {
-                    self.winner = match surviving.as_slice() {
-                        [] => self.teams.first().copied(),
-                        [only] => Some(*only),
-                        _ => best.map(|(team, _)| team),
-                    };
-                }
-            }
-        }
-    }
-}
-
-fn order_target(order: &OrderConfig) -> Option<Vec2> {
-    match order {
-        OrderConfig::Move(x, z)
-        | OrderConfig::AttackMove(x, z)
-        | OrderConfig::Charge(x, z)
-        | OrderConfig::Retreat(x, z) => Some(Vec2::new(*x, *z)),
-        _ => None,
+        self.winner = resolve_winner(&self.victory, &self.teams, |team| self.sim.team_stats(team));
     }
 }
 

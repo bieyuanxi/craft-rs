@@ -9,9 +9,11 @@ use bevy::text::{FontSize, FontSource};
 use bevy::window::PrimaryWindow;
 
 use craft_core::{TeamId, UnitId};
-use craft_sim::{UnitKind, UnitSnapshot, UnitState, typical_launch_pitch};
+use craft_sim::{UnitKind, UnitState, typical_launch_pitch};
 
-use crate::instanced::{InstancedRenderData, RenderBackend, RenderCamera};
+use crate::presentation::UnitSnapshot;
+
+use crate::render::{InstancedRenderData, RenderBackend, RenderCamera};
 use crate::ui::UiFont;
 
 /// 近战/火炮动作循环周期（秒）：攻击动作结束后间隔一段时间再次出手。
@@ -565,7 +567,7 @@ pub fn pack_lab_instances(
     let mut counts = [0usize; 3];
     let count = {
         let target = data.writable_spare();
-        crate::instanced::pack_scene_into_lod(
+        crate::render::pack_scene_into_lod(
             &units,
             &units,
             1.0,
