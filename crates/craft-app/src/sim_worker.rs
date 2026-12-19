@@ -39,6 +39,31 @@ enum WorkerCommand {
     Shutdown,
 }
 
+/// 主线程处理完一步后归还给模拟线程复用的缓冲集合。
+#[derive(Default)]
+pub(crate) struct RecycledBuffers {
+    pub units: Vec<UnitSnapshot>,
+    pub projectiles: Vec<ProjectileSnapshot>,
+    pub events: Vec<SimEvent>,
+}
+
+/// 模拟线程侧的缓冲池：优先消费主线程归还的 Vec 容量，避免每 tick 重新分配整块快照。
+#[derive(Default)]
+struct BufferPool {
+    free: Vec<RecycledBuffers>,
+}
+
+impl BufferPool {
+    fn take(&mut self, recycle_rx: &Receiver<RecycledBuffers>) -> RecycledBuffers {
+        self.free.extend(recycle_rx.try_iter());
+        self.free.pop().unwrap_or_default()
+    }
+
+    fn put(&mut self, buffers: RecycledBuffers) {
+        self.free.push(buffers);
+    }
+}
+
 /// 一步模拟完成后回传主线程的快照与统计。
 pub struct StepOutput {
     pub tick_count: u64,
@@ -54,6 +79,7 @@ pub struct StepOutput {
 struct WorkerInner {
     tx: Sender<WorkerCommand>,
     rx: Receiver<StepOutput>,
+    recycle_tx: Sender<RecycledBuffers>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -66,17 +92,43 @@ impl SimWorker {
     pub fn spawn(sim: SimWorld, world: VoxelWorld, world_height: usize) -> Self {
         let (tx, cmd_rx) = channel::<WorkerCommand>();
         let (res_tx, rx) = channel::<StepOutput>();
+        let (recycle_tx, recycle_rx) = channel::<RecycledBuffers>();
         let handle = thread::Builder::new()
             .name("craft-sim".into())
-            .spawn(move || worker_main(sim, world, world_height, cmd_rx, res_tx))
+            .spawn(move || {
+                worker_main(
+                    sim,
+                    world,
+                    world_height,
+                    cmd_rx,
+                    res_tx,
+                    recycle_rx,
+                )
+            })
             .expect("启动模拟工作线程失败");
         Self {
             inner: Mutex::new(WorkerInner {
                 tx,
                 rx,
+                recycle_tx,
                 handle: Some(handle),
             }),
         }
+    }
+
+    /// 归还主线程不再使用的快照/事件缓冲，供后台下一步复用。
+    pub(crate) fn recycle(
+        &self,
+        units: Vec<UnitSnapshot>,
+        projectiles: Vec<ProjectileSnapshot>,
+        events: Vec<SimEvent>,
+    ) {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = inner.recycle_tx.send(RecycledBuffers {
+            units,
+            projectiles,
+            events,
+        });
     }
 
     /// 提交一个模拟步（非阻塞）；工作线程已退出时返回 false。
@@ -115,8 +167,10 @@ fn worker_main(
     world_height: usize,
     cmd_rx: Receiver<WorkerCommand>,
     res_tx: Sender<StepOutput>,
+    recycle_rx: Receiver<RecycledBuffers>,
 ) {
     let mut tick_count = 0u64;
+    let mut pool = BufferPool::default();
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Shutdown => break,
@@ -141,7 +195,11 @@ fn worker_main(
                 }
                 sim.tick(&world);
                 tick_count += 1;
-                let mut events = Vec::new();
+                let RecycledBuffers {
+                    mut units,
+                    mut projectiles,
+                    mut events,
+                } = pool.take(&recycle_rx);
                 sim.drain_events(&mut events);
                 let mut removed_columns: Vec<(i32, i32)> = Vec::new();
                 for ev in &events {
@@ -161,9 +219,7 @@ fn worker_main(
                         world_height,
                     );
                 }
-                let mut units = Vec::new();
                 sim.units_snapshot(&mut units);
-                let mut projectiles = Vec::new();
                 sim.projectiles_snapshot(&mut projectiles);
                 let out = StepOutput {
                     tick_count,
@@ -175,7 +231,14 @@ fn worker_main(
                     battle_groups: sim.battle_groups().len(),
                     elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
                 };
-                if res_tx.send(out).is_err() {
+                if let Err(err) = res_tx.send(out) {
+                    // 主线程已退出时回收缓冲并结束线程，避免无意义分配。
+                    let out = err.0;
+                    pool.put(RecycledBuffers {
+                        units: out.units,
+                        projectiles: out.projectiles,
+                        events: out.events,
+                    });
                     break;
                 }
             }
@@ -237,4 +300,51 @@ fn apply_terrain_nav_updates(
         return;
     }
     sim.patch_nav_cells(&updates, topology_changed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_core::Vec3;
+    use craft_sim::{UnitKind, UnitState};
+
+    #[test]
+    fn buffer_pool_reuses_recycled_snapshot_capacities() {
+        let (tx, rx) = std::sync::mpsc::channel::<RecycledBuffers>();
+        let mut pool = BufferPool::default();
+        let mut first = pool.take(&rx);
+        first.units.reserve(256);
+        first.units.push(UnitSnapshot {
+            id: UnitId(0),
+            team: TeamId(0),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: UnitState::Idle,
+            attack_elapsed: f32::INFINITY,
+            charge: 0.0,
+            aim_pitch: 0.0,
+        });
+        first.projectiles.reserve(64);
+        first.events.reserve(32);
+        let units_ptr = first.units.as_ptr();
+        let units_cap = first.units.capacity();
+        let projectiles_cap = first.projectiles.capacity();
+        let events_cap = first.events.capacity();
+
+        tx.send(first).unwrap();
+        let mut second = pool.take(&rx);
+        assert_eq!(second.units.as_ptr(), units_ptr);
+        assert_eq!(second.units.capacity(), units_cap);
+        assert_eq!(second.projectiles.capacity(), projectiles_cap);
+        assert_eq!(second.events.capacity(), events_cap);
+
+        second.units.clear();
+        pool.put(second);
+        let third = pool.take(&rx);
+        assert_eq!(third.units.as_ptr(), units_ptr);
+        assert!(third.units.is_empty());
+    }
 }

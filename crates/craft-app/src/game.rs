@@ -19,6 +19,32 @@ use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
 use crate::sim_worker::{SimWorker, StepOutput, WorkerOrder};
 
+/// 仅保留仍存活的选区单位。
+///
+/// `units_snapshot` 按 `UnitId` 升序输出，`BTreeSet` 也按 id 升序遍历，
+/// 因此用双指针线性合并即可完成过滤，避免对每个选中单位线性扫描全部单位（O(N×S)）。
+fn retain_alive_selection(
+    selection: &mut BTreeSet<UnitId>,
+    units: &[UnitSnapshot],
+) {
+    let mut alive = units.iter().peekable();
+    selection.retain(|id| {
+        while let Some(u) = alive.peek() {
+            match u.id.cmp(id) {
+                std::cmp::Ordering::Less => {
+                    alive.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    alive.next();
+                    return true;
+                }
+                std::cmp::Ordering::Greater => return false,
+            }
+        }
+        false
+    });
+}
+
 pub const MAP_SIZE: usize = 192;
 pub const WORLD_HEIGHT: usize = 48;
 pub const PLAYER_TEAM: TeamId = TeamId(0);
@@ -598,13 +624,23 @@ impl GameState {
     }
 
     fn apply_step_output(&mut self, out: StepOutput) {
+        let StepOutput {
+            tick_count,
+            units: new_units,
+            projectiles: new_projectiles,
+            events,
+            team_stats,
+            ai_stats,
+            battle_groups,
+            elapsed_ms,
+        } = out;
         self.in_flight_steps = self.in_flight_steps.saturating_sub(1);
-        self.last_sim_ms = out.elapsed_ms;
-        self.tick_count = out.tick_count;
-        self.cached_ai_stats = out.ai_stats;
-        self.cached_battle_groups = out.battle_groups;
-        self.cached_team_stats = out.team_stats;
-        for ev in &out.events {
+        self.last_sim_ms = elapsed_ms;
+        self.tick_count = tick_count;
+        self.cached_ai_stats = ai_stats;
+        self.cached_battle_groups = battle_groups;
+        self.cached_team_stats = team_stats;
+        for ev in &events {
             match ev {
                 SimEvent::Explosion { pos, radius } => {
                     self.explosion_count += 1;
@@ -623,16 +659,17 @@ impl GameState {
         if self.winner.is_none() {
             self.update_victory();
         }
-        // 旧快照转为 prev_units，供渲染插值使用；新快照到达即重置插值时钟，
-        // 使 prev → units 的过渡从 0 开始，独立于派发累加器与 worker 到达延迟。
-        self.prev_units = std::mem::replace(&mut self.units, out.units);
-        self.projectiles = out.projectiles;
+        // 旧快照转为 prev_units，供渲染插值使用；最旧的一份 prev_units 与旧投射物/事件
+        // 缓冲归还后台线程复用，避免每 tick 重新分配整块 Vec。
+        let old_units = std::mem::replace(&mut self.units, new_units);
+        let recycled_units = std::mem::replace(&mut self.prev_units, old_units);
+        let recycled_projectiles = std::mem::replace(&mut self.projectiles, new_projectiles);
         let tick_dt = 1.0 / self.tick_hz.max(1) as f32;
         let clock_dt = self.last_snapshot_clock.map(|t| self.render_clock - t);
         self.last_snapshot_clock = Some(self.render_clock);
         // 同时参考单步耗时与实测到达间隔：后台慢于 32Hz 或存在调度抖动时
         // 将插值拉长到真实间隔，保证画面匀速推进而非冻结后跳变。
-        self.update_interp_span(out.elapsed_ms, clock_dt);
+        self.update_interp_span(elapsed_ms, clock_dt);
         self.interp_time = if self.winner.is_some() {
             // 对局结束后不再推进插值，直接展示最终快照。
             self.interp_span = tick_dt;
@@ -640,8 +677,9 @@ impl GameState {
         } else {
             0.0
         };
-        let units = &self.units;
-        self.selection.retain(|id| units.iter().any(|u| u.id == *id));
+        retain_alive_selection(&mut self.selection, &self.units);
+        self.worker
+            .recycle(recycled_units, recycled_projectiles, events);
     }
 
     /// 回收所有已完成的模拟步结果（非阻塞）。
@@ -1364,6 +1402,88 @@ mod tests {
         game.arrival_interval = 0.005;
         game.update_interp_span(5.0, None);
         assert!((game.interp_span - tick_dt).abs() < 1e-5);
+    }
+
+    #[test]
+    fn large_selection_filter_keeps_only_alive_units() {
+        let snapshot = |id: u32| UnitSnapshot {
+            id: UnitId(id),
+            team: TeamId(0),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: craft_sim::UnitState::Idle,
+            attack_elapsed: f32::INFINITY,
+            charge: 0.0,
+            aim_pitch: 0.0,
+        };
+        let units: Vec<UnitSnapshot> = (0..100_000u32).map(snapshot).collect();
+        let mut selection: BTreeSet<UnitId> = (0..100_000u32).map(UnitId).collect();
+        selection.insert(UnitId(200_000));
+        retain_alive_selection(&mut selection, &units);
+        assert_eq!(selection.len(), 100_000);
+        assert!(selection.contains(&UnitId(0)));
+        assert!(selection.contains(&UnitId(99_999)));
+        assert!(!selection.contains(&UnitId(200_000)));
+
+        let odd_units: Vec<UnitSnapshot> = units
+            .iter()
+            .copied()
+            .filter(|u| u.id.0 % 2 == 1)
+            .collect();
+        retain_alive_selection(&mut selection, &odd_units);
+        assert_eq!(selection.len(), 50_000);
+        assert!(selection.iter().all(|id| id.0 % 2 == 1));
+    }
+
+    #[test]
+    fn step_snapshots_recycle_previous_buffers_and_filter_selection() {
+        let ron = r#"SceneConfig(
+            name: "缓冲复用测试",
+            seed: 16,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 4, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 4, squads_x: 1, squads_z: 1, origin: (50.0, 50.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        let initial_units_ptr = game.units.as_ptr();
+        let initial_prev_ptr = game.prev_units.as_ptr();
+
+        assert!(game.dispatch_step());
+        let out1 = game.worker.recv().expect("worker 应返回第 1 步");
+        game.apply_step_output(out1);
+        game.selection = game.units.iter().map(|u| u.id).collect();
+        game.selection.insert(UnitId(999_999));
+
+        assert!(game.dispatch_step());
+        let out2 = game.worker.recv().expect("worker 应返回第 2 步");
+        assert_eq!(
+            out2.units.as_ptr(),
+            initial_prev_ptr,
+            "第 2 步应复用主线程归还的 prev_units 缓冲"
+        );
+        game.apply_step_output(out2);
+        assert_eq!(game.selection.len(), game.units.len());
+        assert!(game.units.iter().all(|u| game.selection.contains(&u.id)));
+        assert!(!game.selection.contains(&UnitId(999_999)));
+
+        assert!(game.dispatch_step());
+        let out3 = game.worker.recv().expect("worker 应返回第 3 步");
+        assert_eq!(
+            out3.units.as_ptr(),
+            initial_units_ptr,
+            "第 3 步应复用第 2 步归还的旧 units 缓冲"
+        );
     }
 
     #[test]
