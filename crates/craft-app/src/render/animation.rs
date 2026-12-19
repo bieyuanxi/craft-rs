@@ -1,7 +1,7 @@
 //! 单位姿态与动作计算：GPU 实例化与 CPU 回退路径共用同一套公式。
 
 use bevy::prelude::*;
-use craft_sim::{UnitKind, UnitState};
+use craft_sim::{AttackEnvelope, UnitArchetype, UnitKind, UnitState};
 
 use crate::presentation::UnitSnapshot;
 
@@ -32,19 +32,15 @@ pub(crate) struct AttackAnim {
 
 /// 各兵种攻击动作周期（秒）：弓手与真实攻击间隔对齐，放箭时刻正好在周期回绕处。
 fn attack_duration(kind: UnitKind) -> f32 {
-    match kind {
-        UnitKind::Swordsman => 0.30,
-        UnitKind::Spearman => 0.34,
-        UnitKind::Cavalry => 0.32,
-        UnitKind::Cannon => 0.38,
-        UnitKind::Archer | UnitKind::HighArcArcher => {
-            let interval = kind.default_stats().attack_interval;
-            if interval.is_finite() && interval > 0.0 {
-                interval
-            } else {
-                2.2
-            }
-        }
+    let def = kind.def();
+    if let Some(duration) = def.action.fixed_attack_duration {
+        return duration;
+    }
+    let interval = def.stats.attack_interval;
+    if interval.is_finite() && interval > 0.0 {
+        interval
+    } else {
+        2.2
     }
 }
 
@@ -55,7 +51,7 @@ pub(crate) fn attack_anim(kind: UnitKind, attack_elapsed: f32) -> Option<AttackA
         return None;
     }
     let progress = (attack_elapsed / duration).clamp(0.0, 1.0);
-    let envelope = if matches!(kind, UnitKind::Cannon) {
+    let envelope = if kind.def().action.envelope == AttackEnvelope::Decay {
         (1.0 - progress).powi(2)
     } else {
         (std::f32::consts::PI * progress).sin()
@@ -102,13 +98,8 @@ pub(crate) fn attack_body_pose_from_anim(kind: UnitKind, anim: Option<AttackAnim
         return (0.0, 0.0);
     };
     let env = anim.envelope;
-    match kind {
-        UnitKind::Swordsman => (0.10 * env, 0.10 * env),
-        UnitKind::Spearman => (0.14 * env, 0.08 * env),
-        UnitKind::Archer | UnitKind::HighArcArcher => (0.03 * env, 0.04 * env),
-        UnitKind::Cavalry => (0.16 * env, 0.06 * env),
-        UnitKind::Cannon => (-0.05 * env, -0.03 * env),
-    }
+    let action = kind.def().action;
+    (action.body_lunge * env, action.body_lean * env)
 }
 
 /// 绕枢轴旋转部件：同时更新局部偏移与朝向。
@@ -161,8 +152,8 @@ pub(crate) fn apply_part_attack(
     } else {
         0.0
     };
-    match kind {
-        UnitKind::Swordsman => {
+    match kind.def().archetype {
+        UnitArchetype::InfantrySword => {
             // 仅剑刃（6）与剑柄（7）绕右肩前挥下劈；腿/臂由步态逻辑控制，
             // 不能随剑一起旋转，否则会出现腿向后甩、双臂乱摆。
             if (index == 6 || index == 7) && env > 0.0 {
@@ -170,7 +161,7 @@ pub(crate) fn apply_part_attack(
                 rotate_part_about(offset, rot, Vec3::new(0.30, 0.72, 0.05), delta);
             }
         }
-        UnitKind::Spearman => {
+        UnitArchetype::InfantrySpear => {
             // 竖持长矛（4/5）快速前倒至接近水平并向前戳刺，末段收回竖持；
             // 双臂（7/8）以肩为支点随握点前伸，保持双手贴矛且不穿入躯干。
             let level = {
@@ -207,7 +198,7 @@ pub(crate) fn apply_part_attack(
                 _ => {}
             }
         }
-        UnitKind::Archer => {
+        UnitArchetype::RangedBow => {
             // 握把 4、上/下弓弦 5/6、弓臂 7..=10、搭箭 11/12；手臂 16/17。
             let (aim, draw, recoil) = archer_pose(p);
             if (4..=12).contains(&index) {
@@ -270,7 +261,7 @@ pub(crate) fn apply_part_attack(
                 _ => {}
             }
         }
-        UnitKind::HighArcArcher => {
+        UnitArchetype::RangedHighArc => {
             // 握把 5、上/下弓弦 6/7、弓臂 8..=11、搭箭 12/13；手臂 17/18。
             let (aim, draw, recoil) = archer_pose(p);
             if (5..=13).contains(&index) {
@@ -332,7 +323,7 @@ pub(crate) fn apply_part_attack(
                 _ => {}
             }
         }
-        UnitKind::Cavalry => {
+        UnitArchetype::Cavalry => {
             // 骑枪与枪尖：先由竖直持枪转为接近水平前指，再向前突刺。
             if (index == 12 || index == 13) && env > 0.0 {
                 let c0 = Vec3::new(0.30, 1.20, 0.06);
@@ -345,7 +336,7 @@ pub(crate) fn apply_part_attack(
                 *rot = delta * *rot;
             }
         }
-        UnitKind::Cannon => {
+        UnitArchetype::Artillery => {
             // 炮管、炮口与炮尾整体后坐并轻微上抬。
             if (3..=5).contains(&index) && env > 0.0 {
                 offset.z -= 0.24 * env;
@@ -370,8 +361,8 @@ pub(crate) fn apply_charge_pose(
         return;
     }
     let c = charge.clamp(0.0, 1.0);
-    match kind {
-        UnitKind::Cavalry => {
+    match kind.def().archetype {
+        UnitArchetype::Cavalry => {
             if index == 12 || index == 13 {
                 let c0 = Vec3::new(0.30, 1.20, 0.06);
                 // 冲锋时压低并前移枪身，长枪几乎水平略向下压，形成平端冲锋姿态。
@@ -381,7 +372,7 @@ pub(crate) fn apply_charge_pose(
                 *rot = delta * *rot;
             }
         }
-        UnitKind::Spearman => {
+        UnitArchetype::InfantrySpear => {
             // 冲锋时把竖持长矛前倒至高于戳刺角度的前指姿态（叠加身体前倾后仍高于水平），
             // 同时略向前送矛；双臂随握点前伸贴矛。
             let delta = Quat::from_rotation_x(SPEAR_CHARGE_TILT * c);
@@ -427,8 +418,8 @@ pub(crate) fn apply_walk_limbs(
     if swing.abs() < 1e-5 {
         return;
     }
-    match kind {
-        UnitKind::Swordsman => match index {
+    match kind.def().archetype {
+        UnitArchetype::InfantrySword => match index {
             0 => rotate_part_about(
                 offset,
                 rot,
@@ -467,7 +458,7 @@ pub(crate) fn apply_walk_limbs(
             ),
             _ => {}
         },
-        UnitKind::Spearman => match index {
+        UnitArchetype::InfantrySpear => match index {
             // 仅双腿交替迈步；长矛与双臂保持前置持握，不随步态摆动。
             0 => rotate_part_about(
                 offset,
@@ -483,7 +474,7 @@ pub(crate) fn apply_walk_limbs(
             ),
             _ => {}
         },
-        UnitKind::Archer => match index {
+        UnitArchetype::RangedBow => match index {
             0 => rotate_part_about(
                 offset,
                 rot,
@@ -516,7 +507,7 @@ pub(crate) fn apply_walk_limbs(
             ),
             _ => {}
         },
-        UnitKind::HighArcArcher => match index {
+        UnitArchetype::RangedHighArc => match index {
             0 => rotate_part_about(
                 offset,
                 rot,
@@ -549,7 +540,7 @@ pub(crate) fn apply_walk_limbs(
             ),
             _ => {}
         },
-        UnitKind::Cavalry => {
+        UnitArchetype::Cavalry => {
             let horse_amp = 0.72 * (1.0 + 0.35 * charge);
             let steady = (1.0 - 0.7 * charge).max(0.15);
             match index {
@@ -594,7 +585,7 @@ pub(crate) fn apply_walk_limbs(
                 _ => {}
             }
         }
-        UnitKind::Cannon => {}
+        UnitArchetype::Artillery => {}
     }
 }
 /// 单位本 tick 的共享姿态结果：GPU 实例化与 CPU 回退都由此读取，
@@ -625,7 +616,7 @@ pub(crate) fn compute_unit_pose(
     // 溃逃单位同样在持续移动，应继续播放行走/奔跑摆动动画。
     let moving = matches!(s.state, UnitState::Moving | UnitState::Routing);
     // 骑兵/长矛兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
-    let charge = if matches!(s.kind, UnitKind::Cavalry | UnitKind::Spearman) && moving {
+    let charge = if s.kind.def().can_charge && moving {
         s.charge.clamp(0.0, 1.0)
     } else {
         0.0
@@ -700,6 +691,24 @@ mod tests {
         let idle_pose = compute_unit_pose(&idle, None, 0.5, 1.0);
         assert_eq!(idle_pose.charge, 0.0, "静止单位不应应用冲锋姿态");
         assert_eq!(idle_pose.bob, 0.0);
+    }
+
+    #[test]
+    fn pose_and_attack_cover_all_catalog_kinds() {
+        for kind in UnitKind::ALL {
+            let attacking = snapshot(kind, 0.0, UnitState::Attacking, 0.5, 0.05);
+            let pose = compute_unit_pose(&attacking, None, 0.0, 0.0);
+            assert!(
+                pose.attack.is_some(),
+                "{kind:?} 攻击计时应产生攻击动作包络"
+            );
+            let idle = snapshot(kind, 0.0, UnitState::Idle, 0.0, f32::INFINITY);
+            let idle_pose = compute_unit_pose(&idle, None, 0.0, 0.0);
+            assert!(
+                idle_pose.attack.is_none(),
+                "{kind:?} 未攻击时不应产生攻击动作包络"
+            );
+        }
     }
 
     #[test]

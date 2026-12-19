@@ -654,3 +654,15 @@ flowchart TB
 
 - 每条 FR/NFR 在实现与测试中保留编号引用（提交说明、测试名、基准报告用例名），形成“需求 → 设计 → 代码 → 测试 → 基准”的追踪链。
 - 任何需求新增/变更需更新本文档版本与变更记录；V1 冻结后变更需评审确认优先级与里程碑影响。
+
+---
+
+## 12. 新增兵种开发指引（当前实现）
+
+兵种定义已收敛为数据目录，新增兵种优先按以下步骤进行：
+
+1. **模拟目录（单一事实源）**：在 `crates/craft-sim/src/unit_def.rs` 的 `UNIT_DEFS` 中追加 `UnitDef`（`id`/别名、显示名、定位、克制说明与 `counters`、`UnitStats`、`mass`、`rng_salt`、`can_charge`、`projectile_kind`、`group_role`、`action` 动作参数），并在 `UnitKind` 枚举中按顺序追加变体（`#[repr(u8)]` 判别值即场景/回放 tag；`UnitKind::ALL` 需同步）。
+2. **表现层模型目录**：在 `crates/craft-app/src/render/models.rs` 的 `UNIT_VISUALS` 中登记模型部件、LOD1 简化部件与 LOD2 代形尺寸；模型部件与配色由 GPU 实例化与 CPU 回退共用。
+3. **动作类型**：优先复用 `UnitArchetype`（剑/矛/骑/炮/弓/高抛弓）与 `UnitActionDef`；仅当确有新动作策略时在 `render/animation.rs` 增加对应分支。
+4. **场景/回放/回归台**：场景 RON 的 `kind` 直接使用目录 `id`（serde 变体名）；CLI/动作回归台通过 `UnitKind::ALL` 与 `UnitKind::from_id` 自动获得序号、别名与显示名，无需再改多处映射。
+5. **完整性校验**：`craft-sim` 的 `catalog_covers_all_kinds_and_is_consistent`、`craft-game` 的 `scene_kind_ids_cover_full_catalog`、`craft-app` 的 `visual_catalog_covers_all_unit_kinds` / `pose_and_attack_cover_all_catalog_kinds` 会自动覆盖新兵种；运行 `cargo test --offline --workspace` 确认全部通过。

@@ -231,15 +231,7 @@ impl SimWorld {
             if !u.alive {
                 continue;
             }
-            let idx = match u.kind {
-                UnitKind::Swordsman => 0,
-                UnitKind::Archer => 1,
-                UnitKind::Cavalry => 2,
-                UnitKind::Cannon => 3,
-                UnitKind::HighArcArcher => 4,
-                UnitKind::Spearman => 5,
-            };
-            counts[idx] += 1;
+            counts[u.kind.index()] += 1;
         }
         counts
     }

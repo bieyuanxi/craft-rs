@@ -2404,6 +2404,7 @@ dependencies = [
  "craft-core",
  "craft-nav",
  "craft-spatial",
+ "serde",
 ]
 
 [[package]]

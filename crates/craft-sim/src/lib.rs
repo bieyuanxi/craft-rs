@@ -18,6 +18,7 @@ mod projectile;
 mod separation;
 mod snapshot;
 mod unit;
+mod unit_def;
 mod util;
 mod world;
 
@@ -29,6 +30,9 @@ pub use snapshot::{
     ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot, TeamStats,
 };
 pub use unit::{UnitKind, UnitStats, effective_damage, typical_launch_pitch};
+pub use unit_def::{
+    AttackEnvelope, UNIT_DEFS, UnitActionDef, UnitArchetype, UnitDef,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};

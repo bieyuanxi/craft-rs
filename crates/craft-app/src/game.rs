@@ -1177,6 +1177,54 @@ mod tests {
     }
 
     #[test]
+    fn window_and_headless_scene_setup_agree() {
+        let ron = r#"SceneConfig(
+            name: "初始化一致性测试",
+            seed: 23,
+            tick_hz: 32,
+            map: MapConfig(seed: 9, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 0, kind: Archer, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (16.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Spearman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (50.0, 50.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let game = GameState::from_scene(&scene).expect("窗口场景应可构建");
+        let session = craft_game::GameSession::from_scene(&scene).expect("无头场景应可构建");
+
+        assert_eq!(game.tick_hz, session.tick_hz());
+        assert_eq!(game.teams, session.teams());
+        assert_eq!(game.world_height, scene.map.max_height);
+        assert_eq!(game.world.solid_count(), session.world().solid_count());
+        assert_eq!(
+            game.world.content_hash(),
+            session.world().content_hash(),
+            "窗口与无头会话的初始体素世界应一致"
+        );
+        assert_eq!(game.cached_team_stats, session.sim().all_team_stats());
+        assert_eq!(
+            game.cached_battle_groups,
+            session.sim().battle_groups().len()
+        );
+
+        let mut auth = Vec::new();
+        session.sim().units_snapshot(&mut auth);
+        assert_eq!(game.units.len(), auth.len(), "初始单位数量应一致");
+        for (render_unit, sim_unit) in game.units.iter().zip(auth.iter()) {
+            assert_eq!(render_unit.id, sim_unit.id);
+            assert_eq!(render_unit.kind, sim_unit.kind);
+            assert_eq!(render_unit.team, sim_unit.team);
+            assert_eq!(render_unit.pos, sim_unit.pos);
+            assert_eq!(render_unit.yaw, sim_unit.yaw);
+        }
+    }
+
+    #[test]
     fn main_world_only_mutates_from_worker_terrain_patch() {
         use craft_game::terrain::apply_explosion_events;
         let ron = r#"SceneConfig(

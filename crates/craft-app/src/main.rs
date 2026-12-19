@@ -128,7 +128,13 @@ fn run_gui(
         )
         .add_systems(
             Update,
-            (camera_controls, handle_battle_input).in_set(BattleUpdateSet::Input),
+            camera_controls.in_set(BattleUpdateSet::Input),
+        )
+        .add_systems(
+            Update,
+            handle_battle_input
+                .after(camera_controls)
+                .in_set(BattleUpdateSet::Input),
         )
         .add_systems(
             Update,
@@ -142,8 +148,8 @@ fn run_gui(
                 sync_units,
                 sync_projectiles,
                 draw_markers,
-                update_hud,
-                perf_log,
+                update_hud.after(pack_instances),
+                perf_log.after(pack_instances),
                 dev_screenshot,
             )
                 .in_set(BattleUpdateSet::Render),

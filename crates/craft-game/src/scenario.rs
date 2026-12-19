@@ -215,16 +215,7 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
         sim.set_campaign_orders(team, CampaignOrders::advance(advance));
     }
     // 分组键：(阵营, 角色编号, 列坐标, 是否预备队)。
-    let kind_tag = |k: UnitKind| -> u8 {
-        match k {
-            UnitKind::Swordsman => 0,
-            UnitKind::Archer => 1,
-            UnitKind::Cavalry => 2,
-            UnitKind::Cannon => 3,
-            UnitKind::HighArcArcher => 4,
-            UnitKind::Spearman => 5,
-        }
-    };
+    let kind_tag = |k: UnitKind| -> u8 { k.tag() };
     let mut groups: std::collections::BTreeMap<(u8, u8, i32, bool), (TeamId, GroupRole, Vec<SquadId>)> =
         std::collections::BTreeMap::new();
     for u in spawned {
@@ -244,4 +235,3 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
         sim.create_battle_group(team, role, squads);
     }
 }
-

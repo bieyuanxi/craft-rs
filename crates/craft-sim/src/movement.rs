@@ -1830,7 +1830,7 @@ impl SimWorld {
                 UnitState::Idle
             };
             // 骑兵冲锋值同时驱动冲锋移速/伤害加成；长矛兵只借用该值表现平端长矛冲锋姿态。
-            if matches!(u.kind, UnitKind::Cavalry | UnitKind::Spearman) {
+            if u.kind.def().can_charge {
                 if moved {
                     u.charge = (u.charge + dt / CAVALRY_CHARGE_BUILD_TIME).min(1.0);
                 } else {

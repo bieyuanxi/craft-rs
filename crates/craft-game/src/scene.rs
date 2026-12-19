@@ -127,29 +127,9 @@ pub enum VictoryConfig {
 /// 士气崩溃胜利条件的兵力保留阈值：存活比例 ≤ 该值即视为全军士气崩溃。
 pub const MORALE_COLLAPSE_ALIVE_RATIO: f32 = 0.10;
 
-/// 兵种配置枚举（与 `craft_sim::UnitKind` 一一对应）。
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum UnitKindConfig {
-    Swordsman,
-    Archer,
-    Cavalry,
-    Cannon,
-    HighArcArcher,
-    Spearman,
-}
-
-impl UnitKindConfig {
-    pub fn to_sim(self) -> UnitKind {
-        match self {
-            Self::Swordsman => UnitKind::Swordsman,
-            Self::Archer => UnitKind::Archer,
-            Self::Cavalry => UnitKind::Cavalry,
-            Self::Cannon => UnitKind::Cannon,
-            Self::HighArcArcher => UnitKind::HighArcArcher,
-            Self::Spearman => UnitKind::Spearman,
-        }
-    }
-}
+/// 兵种配置类型：直接复用 `craft_sim::UnitKind`（serde 变体名与兵种目录 id 一致），
+/// 不再维护镜像枚举与转换映射。
+pub type UnitKindConfig = UnitKind;
 
 /// 阵型配置枚举。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -623,13 +603,20 @@ SceneConfig(
     }
 
     #[test]
-    fn high_arc_archer_config_maps_to_sim_kind() {
-        let ron = VALID_SCENE.replacen("kind: Swordsman", "kind: HighArcArcher", 1);
-        let scene = parse_scene(&ron).expect("high arc archer scene parses");
-        assert_eq!(
-            scene.deployments[0].kind.to_sim(),
-            UnitKind::HighArcArcher
-        );
+    fn scene_kind_ids_cover_full_catalog() {
+        for kind in UnitKind::ALL {
+            let ron = VALID_SCENE.replacen(
+                "kind: Swordsman",
+                &format!("kind: {}", kind.def().id),
+                1,
+            );
+            let scene = parse_scene(&ron)
+                .unwrap_or_else(|e| panic!("目录兵种 {} 场景解析失败: {e}", kind.def().id));
+            assert_eq!(
+                scene.deployments[0].kind, kind,
+                "场景 RON id 应直接映射到目录兵种"
+            );
+        }
     }
 
     #[test]
