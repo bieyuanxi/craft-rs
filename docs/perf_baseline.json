@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-19",
+  "platform": "Windows 11 (NT 10.0.26200)",
+  "cpu": "Intel Core i5-12490F (6C/12T)",
+  "memory_gb": 16,
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "ticks": 200,
+  "scenes": {
+    "10k": {
+      "scene_file": "scenes/alpha_10k.ron",
+      "tick_avg_ms": 3.16,
+      "tick_p50_ms": 2.98,
+      "tick_p95_ms": 4.02,
+      "tick_p99_ms": 6.67,
+      "tick_max_ms": 7.46,
+      "rss_kb": 44340,
+      "state_hash": "0x7e0632700be8c312"
+    },
+    "100k": {
+      "scene_file": "scenes/alpha_100k.ron",
+      "tick_avg_ms": 21.48,
+      "tick_p50_ms": 20.14,
+      "tick_p95_ms": 34.34,
+      "tick_p99_ms": 36.66,
+      "tick_max_ms": 43.84,
+      "rss_kb": 218112,
+      "state_hash": "0xe56fb501eea7f2a8"
+    }
+  },
+  "gui": {
+    "scene_file": "scenes/alpha_100k.ron",
+    "frames": 180,
+    "fps": 84.3,
+    "sim_ms": 29.24,
+    "pack_ms": 4.23,
+    "instances": 100514,
+    "lod": [0, 24785, 49892]
+  },
+  "thresholds": {
+    "max_10k_avg_ms": 8.0,
+    "max_100k_avg_ms": 40.0,
+    "max_100k_p95_ms": 55.0,
+    "max_gui_pack_ms": 50.0,
+    "min_gui_fps": 20.0
+  }
+}
