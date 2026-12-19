@@ -53,7 +53,7 @@ pub enum LabAction {
     Move,
     Turn,
     Attack,
-    /// 骑兵冲锋演示：以提速后的步频绕圈并保持冲锋值 1.0。
+    /// 骑兵/长矛兵冲锋演示：以提速后的步频原地播放并保持冲锋值 1.0。
     Charge,
 }
 
@@ -104,7 +104,7 @@ pub struct AnimLab {
     pub yaw: f32,
     pub state: UnitState,
     pub attack_elapsed: f32,
-    /// 骑兵冲锋值（0..=1），由冲锋动作或正常动作设为 0。
+    /// 冲锋值（0..=1，骑兵/长矛兵），由冲锋动作或正常动作设为 0。
     pub charge: f32,
     /// 弓手攻击演示时的实际发射俯仰角（弧度，向上为正），由兵种默认弹道在典型交战距离求得。
     pub aim_pitch: f32,
@@ -250,12 +250,12 @@ impl AnimLab {
                 };
             }
             LabAction::Charge => {
-                // 原地播放冲锋姿态（前倾、压枪、马腿大幅摆动），不实际移动位置。
+                // 原地播放冲锋姿态（骑兵前倾压枪、长矛兵平端长矛前指），不实际移动位置。
                 self.pos = Vec3::ZERO;
                 self.yaw = 0.0;
                 self.state = UnitState::Moving;
                 self.attack_elapsed = f32::INFINITY;
-                self.charge = if self.kind == UnitKind::Cavalry {
+                self.charge = if matches!(self.kind, UnitKind::Cavalry | UnitKind::Spearman) {
                     1.0
                 } else {
                     0.0
@@ -754,7 +754,15 @@ mod tests {
             lab.action_progress() > move_progress,
             "冲锋步态周期应快于普通移动"
         );
-        // 非骑兵播放冲锋动作时不会获得冲锋值。
+        // 长矛兵冲锋动作同样获得冲锋值并原地播放。
+        lab.kind = UnitKind::Spearman;
+        lab.set_action(LabAction::Charge);
+        lab.advance(1.0);
+        let snap = lab.snapshot();
+        assert_eq!(snap.state, UnitState::Moving);
+        assert_eq!(snap.charge, 1.0);
+        assert_eq!(snap.pos, Vec3::ZERO);
+        // 非骑兵/长矛兵播放冲锋动作时不会获得冲锋值。
         lab.kind = UnitKind::Archer;
         lab.set_action(LabAction::Charge);
         assert_eq!(lab.snapshot().charge, 0.0);

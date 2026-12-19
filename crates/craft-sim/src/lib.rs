@@ -1721,7 +1721,7 @@ impl SimWorld {
                 morale,
                 state: u.state,
                 attack_elapsed,
-                charge: if u.kind == UnitKind::Cavalry {
+                charge: if matches!(u.kind, UnitKind::Cavalry | UnitKind::Spearman) {
                     u.charge.clamp(0.0, 1.0)
                 } else {
                     0.0
@@ -3784,7 +3784,8 @@ impl SimWorld {
             } else {
                 UnitState::Idle
             };
-            if u.kind == UnitKind::Cavalry {
+            // 骑兵冲锋值同时驱动冲锋移速/伤害加成；长矛兵只借用该值表现平端长矛冲锋姿态。
+            if matches!(u.kind, UnitKind::Cavalry | UnitKind::Spearman) {
                 if moved {
                     u.charge = (u.charge + dt / CAVALRY_CHARGE_BUILD_TIME).min(1.0);
                 } else {

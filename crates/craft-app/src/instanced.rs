@@ -219,8 +219,15 @@ const SWORDSMAN_PARTS: [ModelPart; 11] = [
     },
 ];
 
-/// 长矛兵（“叉”）：长矛 + 小圆盾 + 头盔羽饰，轮廓区别于剑士/弓手/骑兵。
-const SPEARMAN_PARTS: [ModelPart; 12] = [
+/// 长矛兵持矛基准姿态：矛杆向 +Z 前倾角（弧度，距竖直方向），矛身中心与前后握点沿矛轴偏移。
+const SPEAR_REST_TILT: f32 = 1.25;
+const SPEAR_REST_CENTER: Vec3 = Vec3::new(0.0, 0.98, 0.30);
+const SPEAR_GRIP_FRONT: f32 = 0.34;
+const SPEAR_GRIP_REAR: f32 = -0.34;
+
+/// 长矛兵（“叉”）：双手持长矛前置（斜指前方，无盾牌）+ 头盔羽饰，轮廓区别于剑士/弓手/骑兵。
+/// 部件索引：0 左腿、1 躯干、2 头、3 头盔、4 矛杆、5 矛尖、6 右腿、7 左臂、8 右臂、9 羽饰。
+const SPEARMAN_PARTS: [ModelPart; 10] = [
     ModelPart {
         offset: Vec3::new(-0.09, 0.23, 0.0),
         size: Vec3::new(0.15, 0.46, 0.22),
@@ -245,48 +252,38 @@ const SPEARMAN_PARTS: [ModelPart; 12] = [
         rot: ZERO_ROT,
         color: PartColor::Metal,
     },
+    // 长矛前置：矛杆与矛尖斜指前方（约 18° 仰角），由双手握持；攻击时沿矛轴向前戳刺。
     ModelPart {
-        offset: Vec3::new(-0.30, 0.78, 0.10),
-        size: Vec3::new(0.08, 0.40, 0.34),
-        rot: ZERO_ROT,
-        color: PartColor::TeamLight,
-    },
-    ModelPart {
-        offset: Vec3::new(-0.35, 0.78, 0.10),
-        size: Vec3::new(0.05, 0.14, 0.14),
-        rot: ZERO_ROT,
-        color: PartColor::Metal,
-    },
-    // 长矛：枪身与枪尖，攻击时绕双手枢轴向前平刺。
-    ModelPart {
-        offset: Vec3::new(0.30, 1.30, 0.10),
+        offset: SPEAR_REST_CENTER,
         size: Vec3::new(0.055, 2.30, 0.055),
-        rot: Vec3::new(0.12, 0.0, 0.0),
+        rot: Vec3::new(SPEAR_REST_TILT, 0.0, 0.0),
         color: PartColor::Wood,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 2.50, 0.245),
+        offset: Vec3::new(0.0, 1.3584, 1.4388),
         size: Vec3::new(0.10, 0.28, 0.07),
-        rot: Vec3::new(0.12, 0.0, 0.0),
+        rot: Vec3::new(SPEAR_REST_TILT, 0.0, 0.0),
         color: PartColor::Metal,
     },
-    // 右腿、左臂、右臂（行走摆动）。
+    // 右腿。
     ModelPart {
         offset: Vec3::new(0.09, 0.23, 0.0),
         size: Vec3::new(0.15, 0.46, 0.22),
         rot: ZERO_ROT,
         color: PartColor::TeamDark,
     },
+    // 左臂前伸握矛（左肩 → 前握点）。
     ModelPart {
-        offset: Vec3::new(-0.26, 0.78, 0.0),
-        size: Vec3::new(0.12, 0.38, 0.15),
-        rot: ZERO_ROT,
+        offset: Vec3::new(-0.13, 1.0136, 0.3113),
+        size: Vec3::new(0.11, 0.6906, 0.11),
+        rot: Vec3::new(1.2199, -0.2836, -0.4029),
         color: PartColor::TeamDark,
     },
+    // 右臂后握矛（右肩 → 后握点）。
     ModelPart {
-        offset: Vec3::new(0.26, 0.78, 0.0),
-        size: Vec3::new(0.12, 0.38, 0.15),
-        rot: ZERO_ROT,
+        offset: Vec3::new(0.13, 0.9064, -0.0113),
+        size: Vec3::new(0.11, 0.2695, 0.11),
+        rot: Vec3::new(-0.0847, -0.1083, 1.8146),
         color: PartColor::TeamDark,
     },
     // 头盔羽饰。
@@ -561,9 +558,9 @@ const SPEARMAN_LOD1: [ModelPart; 3] = [
         color: PartColor::Skin,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 1.25, 0.10),
+        offset: SPEAR_REST_CENTER,
         size: Vec3::new(0.055, 2.10, 0.055),
-        rot: Vec3::new(0.12, 0.0, 0.0),
+        rot: Vec3::new(SPEAR_REST_TILT, 0.0, 0.0),
         color: PartColor::Wood,
     },
 ];
@@ -1261,6 +1258,16 @@ fn rotate_part_about(offset: &mut Vec3, rot: &mut Quat, pivot: Vec3, delta: Quat
     *rot = delta * *rot;
 }
 
+/// 长矛兵持矛基准轴向（单位向量，向 +Z 前倾）。
+fn spear_rest_axis() -> Vec3 {
+    Vec3::new(0.0, SPEAR_REST_TILT.cos(), SPEAR_REST_TILT.sin())
+}
+
+/// 沿长矛基准轴向取点（正值朝矛尖方向，负值朝矛尾方向）。
+fn spear_rest_point(along: f32) -> Vec3 {
+    SPEAR_REST_CENTER + spear_rest_axis() * along
+}
+
 /// 弓手肩部俯仰枢轴（局部空间）：弓与持弓/拉弦手臂绕此点随实际发射俯仰角转动。
 const ARCHER_AIM_PIVOT: Vec3 = Vec3::new(0.0, 0.93, 0.0);
 /// 弓手表现层仰俯角下限/上限（弧度）：高抛弓手实际弹道可接近垂直，
@@ -1310,27 +1317,27 @@ fn apply_part_attack(
             }
         }
         UnitKind::Spearman => {
-            // 长矛（6/7）绕双手枢轴向前平刺，双臂（9/10）同步前推。
-            if (index == 6 || index == 7) && env > 0.0 {
-                let delta = Quat::from_rotation_x(1.15 * env);
-                rotate_part_about(offset, rot, Vec3::new(0.30, 1.05, 0.10), delta);
-                offset.z += 0.28 * env;
-                offset.y -= 0.04 * env;
-            }
-            match index {
-                9 if env > 0.0 => rotate_part_about(
-                    offset,
-                    rot,
-                    Vec3::new(-0.26, 0.94, 0.0),
-                    Quat::from_rotation_x(-0.85 * env),
-                ),
-                10 if env > 0.0 => rotate_part_about(
-                    offset,
-                    rot,
-                    Vec3::new(0.26, 0.94, 0.0),
-                    Quat::from_rotation_x(-0.95 * env),
-                ),
-                _ => {}
+            // 长矛（4/5）保持前置并沿矛轴向前戳刺；双臂（7/8）以肩为支点随握点前伸，保持双手贴矛。
+            if env > 0.0 {
+                let delta = spear_rest_axis() * (0.56 * env);
+                match index {
+                    4 | 5 => *offset += delta,
+                    7 => place_segment_between(
+                        offset,
+                        rot,
+                        size,
+                        Vec3::new(-0.26, 0.94, 0.0),
+                        spear_rest_point(SPEAR_GRIP_FRONT) + delta,
+                    ),
+                    8 => place_segment_between(
+                        offset,
+                        rot,
+                        size,
+                        Vec3::new(0.26, 0.94, 0.0),
+                        spear_rest_point(SPEAR_GRIP_REAR) + delta,
+                    ),
+                    _ => {}
+                }
             }
         }
         UnitKind::Archer => {
@@ -1482,25 +1489,58 @@ fn apply_part_attack(
     }
 }
 
-/// 骑兵冲锋姿态：随冲锋值增加把骑枪/枪尖从竖直持握转到水平前指（枪尖朝向移动前方）。
+/// 冲锋姿态：随冲锋值增加，骑兵把骑枪/枪尖从竖直持握转到水平前指；
+/// 长矛兵把前置长矛进一步压低至接近水平，双臂随握点前移，形成平端长矛冲锋姿态。
 fn apply_charge_pose(
     kind: UnitKind,
     index: usize,
     offset: &mut Vec3,
     rot: &mut Quat,
+    size: &mut Vec3,
     charge: f32,
 ) {
-    if charge <= 0.0 || kind != UnitKind::Cavalry {
+    if charge <= 0.0 {
         return;
     }
-    if index == 12 || index == 13 {
-        let c = charge.clamp(0.0, 1.0);
-        let c0 = Vec3::new(0.30, 1.20, 0.06);
-        // 冲锋时压低并前移枪身，长枪几乎水平略向下压，形成平端冲锋姿态。
-        let c1 = Vec3::new(0.30, 1.16, 0.34);
-        let delta = Quat::from_rotation_x(1.30 * c);
-        *offset = c0 + (c1 - c0) * c + delta * (*offset - c0);
-        *rot = delta * *rot;
+    let c = charge.clamp(0.0, 1.0);
+    match kind {
+        UnitKind::Cavalry => {
+            if index == 12 || index == 13 {
+                let c0 = Vec3::new(0.30, 1.20, 0.06);
+                // 冲锋时压低并前移枪身，长枪几乎水平略向下压，形成平端冲锋姿态。
+                let c1 = Vec3::new(0.30, 1.16, 0.34);
+                let delta = Quat::from_rotation_x(1.30 * c);
+                *offset = c0 + (c1 - c0) * c + delta * (*offset - c0);
+                *rot = delta * *rot;
+            }
+        }
+        UnitKind::Spearman => {
+            let delta = Quat::from_rotation_x(0.22 * c);
+            let shift = Vec3::new(0.0, -0.04, 0.18) * c;
+            let point = |p: Vec3| SPEAR_REST_CENTER + shift + delta * (p - SPEAR_REST_CENTER);
+            match index {
+                4 | 5 => {
+                    *offset = point(*offset);
+                    *rot = delta * *rot;
+                }
+                7 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    Vec3::new(-0.26, 0.94, 0.0),
+                    point(spear_rest_point(SPEAR_GRIP_FRONT)),
+                ),
+                8 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    Vec3::new(0.26, 0.94, 0.0),
+                    point(spear_rest_point(SPEAR_GRIP_REAR)),
+                ),
+                _ => {}
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1559,41 +1599,18 @@ fn apply_walk_limbs(
             _ => {}
         },
         UnitKind::Spearman => match index {
+            // 仅双腿交替迈步；长矛与双臂保持前置持握，不随步态摆动。
             0 => rotate_part_about(
                 offset,
                 rot,
                 Vec3::new(-0.09, 0.46, 0.0),
                 Quat::from_rotation_x(swing * 0.52),
             ),
-            8 => rotate_part_about(
+            6 => rotate_part_about(
                 offset,
                 rot,
                 Vec3::new(0.09, 0.46, 0.0),
                 Quat::from_rotation_x(-swing * 0.52),
-            ),
-            9 if !attacking => rotate_part_about(
-                offset,
-                rot,
-                Vec3::new(-0.26, 0.94, 0.0),
-                Quat::from_rotation_x(-swing * 0.32),
-            ),
-            10 if !attacking => rotate_part_about(
-                offset,
-                rot,
-                Vec3::new(0.26, 0.94, 0.0),
-                Quat::from_rotation_x(swing * 0.32),
-            ),
-            4 | 5 if !attacking => rotate_part_about(
-                offset,
-                rot,
-                Vec3::new(-0.26, 0.94, 0.0),
-                Quat::from_rotation_x(-swing * 0.30),
-            ),
-            6 | 7 if !attacking => rotate_part_about(
-                offset,
-                rot,
-                Vec3::new(0.26, 0.94, 0.0),
-                Quat::from_rotation_x(swing * 0.12),
             ),
             _ => {}
         },
@@ -1982,8 +1999,8 @@ pub fn pack_scene_into_lod(
         };
         // 溃逃单位同样在持续移动，应继续播放行走/奔跑摆动动画。
         let moving = matches!(s.state, UnitState::Moving | UnitState::Routing);
-        // 骑兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
-        let charge = if s.kind == UnitKind::Cavalry && moving {
+        // 骑兵/长矛兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
+        let charge = if matches!(s.kind, UnitKind::Cavalry | UnitKind::Spearman) && moving {
             s.charge.clamp(0.0, 1.0)
         } else {
             0.0
@@ -2046,6 +2063,7 @@ pub fn pack_scene_into_lod(
                             index,
                             &mut local_offset,
                             &mut local_rot,
+                            &mut local_size,
                             charge,
                         );
                     }
@@ -2943,13 +2961,27 @@ mod tests {
             z_of(&hit, 12) > z_of(&rest, 12) + 0.25,
             "骑兵攻击应将骑枪前刺"
         );
-        // 长矛兵：长矛（部件 6）向前平刺，双臂（9/10）同步前推。
+        // 长矛兵：待机即双手持矛前置；攻击时沿矛轴向前戳刺，双臂（7/8）随握点前伸。
         let rest = pack_one(UnitKind::Spearman, f32::INFINITY);
         let hit = pack_one(UnitKind::Spearman, 0.12);
         assert!(
-            z_of(&hit, 6) > z_of(&rest, 6) + 0.25,
-            "长矛兵攻击应将长矛向前刺出"
+            z_of(&rest, 5) > z_of(&rest, 1) + 1.0,
+            "长矛兵待机应把长矛前置"
         );
+        assert!(
+            z_of(&hit, 4) > z_of(&rest, 4) + 0.25,
+            "长矛兵攻击应将长矛沿矛轴向前戳出"
+        );
+        assert!(
+            z_of(&hit, 5) > z_of(&rest, 5) + 0.35,
+            "长矛兵攻击时矛尖应明显前刺"
+        );
+        for part in [7usize, 8] {
+            assert!(
+                z_of(&hit, part) > z_of(&rest, part) + 0.25,
+                "长矛兵戳刺时双臂部件 {part} 应随握点前伸"
+            );
+        }
         // 火炮：炮管（部件 3）向后后坐。
         let rest = pack_one(UnitKind::Cannon, f32::INFINITY);
         let hit = pack_one(UnitKind::Cannon, 0.12);
@@ -3096,6 +3128,39 @@ mod tests {
         assert!(
             f32_at(&charge, 13, 2) > f32_at(&rest, 13, 2) + 0.55,
             "骑兵冲锋时枪尖应大幅向前"
+        );
+    }
+
+    #[test]
+    fn spearman_charge_levels_spear_forward() {
+        let pack_spear = |charge: f32, state: UnitState| -> Vec<u8> {
+            let unit = [UnitSnapshot {
+                id: UnitId(0),
+                team: TeamId(0),
+                kind: UnitKind::Spearman,
+                pos: Vec3::new(0.0, 10.0, 0.0),
+                yaw: 0.0,
+                hp_ratio: 1.0,
+                morale: 1.0,
+                state,
+                attack_elapsed: f32::INFINITY,
+                charge,
+                aim_pitch: 0.0,
+            }];
+            let mut bytes = Vec::new();
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+            bytes
+        };
+        let rest = pack_spear(0.0, UnitState::Idle);
+        let charge = pack_spear(1.0, UnitState::Moving);
+        // 长矛兵冲锋时矛尖（部件 5）应进一步前指并压低至接近水平。
+        assert!(
+            f32_at(&charge, 5, 2) > f32_at(&rest, 5, 2) + 0.30,
+            "长矛兵冲锋应将长矛进一步前指"
+        );
+        assert!(
+            f32_at(&charge, 5, 1) < f32_at(&rest, 5, 1) - 0.30,
+            "长矛兵冲锋应将长矛压低至接近水平"
         );
     }
 
