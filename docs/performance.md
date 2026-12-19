@@ -40,7 +40,7 @@ target\release\craft-app.exe --headless --scene scenes\alpha_100k.ron --ticks 20
 ### 用法
 
 ```powershell
-# Windows 默认：构建 release → headless 10k/100k（各 200 tick）→ GUI 100k 采样（360 帧且至少 2.5 秒）→ 阈值校验
+# Windows 默认：构建 release → headless 10k/100k（各 200 tick）→ GUI 100k 默认/固定近景采样（360 帧且至少 2.5 秒）→ 阈值校验
 powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1
 
 # 跳过构建 / 跳过 GUI 采样 / 自定义 tick
@@ -59,14 +59,17 @@ TICKS=400 SKIP_BUILD=1 SKIP_GUI=1 scripts/perf_bench.sh
 | --- | --- |
 | `target/perf-bench/10k.json` | `scenes/alpha_10k.ron` 的 headless 原始报告 |
 | `target/perf-bench/100k.json` | `scenes/alpha_100k.ron` 的 headless 原始报告 |
-| `target/perf-bench/gui_perf.log` | GUI `CRAFT_PERF_LOG=1` 采样日志（可选） |
+| `target/perf-bench/gui_default_perf.log` | 默认远景 GUI `CRAFT_PERF_LOG=1` 采样日志（可选） |
+| `target/perf-bench/gui_closeup_perf.log` | 固定近景 GUI `CRAFT_PERF_LOG=1` 采样日志（可选） |
 | `target/perf-bench/summary.json` | 汇总指标、阈值与通过/失败结果 |
 
 `summary.json` 汇总字段：
 
 - `scenes.10k` / `scenes.100k`：`tick_avg_ms`、`tick_p50_ms`、`tick_p95_ms`、`tick_p99_ms`、`tick_max_ms`、`rss_kb`、`state_hash`、`alive_units`、`build_ms`、`wall_ms`、`ai_max_ms`；
-- `gui`：`fps`、`sim_ms`、`pack_ms`、`instances`、`lod`、全部原始采样 `samples`；
+- `gui`（默认远景）与 `gui_closeup`（固定近景）：`fps`、`sim_ms`、`pack_ms`、`instances`、`lod`、全部原始采样 `samples`；
 - `thresholds` / `passed` / `failures`：性能烟测阈值校验结果。
+
+固定近景视角通过 `CRAFT_CAM_*` 环境变量设置：`CRAFT_CAM_FOCUS_X=256`、`CRAFT_CAM_FOCUS_Z=110`、`CRAFT_CAM_YAW=3.14159265`、`CRAFT_CAM_PITCH=0.45`、`CRAFT_CAM_DIST=70`（焦点 y 自动取该处地表高度 +1.5）。该机位聚焦蓝方主战线，约 23 万实例且同时包含 LOD0/LOD1/LOD2，用于覆盖密集会战下实例打包的高负载；默认远景视角（约 10 万实例）保留作为常规基线。
 
 ### 默认阈值（宽松，用于发现明显回退）
 
@@ -75,8 +78,9 @@ TICKS=400 SKIP_BUILD=1 SKIP_GUI=1 scripts/perf_bench.sh
 | 10k `tick_avg_ms` | ≤ 8.0 ms | 快速烟测，防止小场景明显退化 |
 | 100k `tick_avg_ms` | ≤ 40.0 ms | 32 Hz 预算 31.25 ms，留出 Windows 波动余量 |
 | 100k `tick_p95_ms` | ≤ 55.0 ms | 防止偶发长帧恶化 |
-| GUI `pack_ms` | ≤ 50.0 ms | 主线程实例打包耗时 |
-| GUI `fps` | ≥ 20.0 | 10 万规模 + 近景 LOD 的宽松下限 |
+| GUI 默认远景 `pack_ms` | ≤ 50.0 ms | 主线程实例打包耗时 |
+| GUI 固定近景 `pack_ms` | ≤ 30.0 ms | 约 23 万实例密集会战下防止打包明显回退 |
+| GUI `fps` | ≥ 20.0 | 10 万规模 + 近景 LOD 的宽松下限（默认/近景均校验） |
 
 可用脚本参数（PowerShell）或环境变量（bash）覆盖，例如 `-Max100kAvgMs 35`、`MAX_100K_AVG_MS=35`。脚本失败时返回非零退出码并打印 `[perf][FAIL]` 原因，可直接接入本地预检或 CI 烟测。未显式跳过 GUI 采样时，若未采集到任何 `[perf]` 日志会直接判定失败，避免 GUI 阈值被静默跳过；GUI 通过 `CRAFT_SCREENSHOT_MIN_SECONDS=2.5` 保证至少运行 2.5 秒（覆盖 `perf_log` 的 2 秒输出周期）。
 
@@ -126,18 +130,19 @@ codegen-units = 1
 
 | 场景 | avg | p50 | p95 | p99 | max | RSS | state_hash |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 10k（`scenes/alpha_10k.ron`） | 2.92 ms | 2.77 ms | 3.83 ms | 5.87 ms | 7.30 ms | 44,104 KB | `0x7e0632700be8c312` |
-| 100k（`scenes/alpha_100k.ron`） | 20.21 ms | 18.80 ms | 31.86 ms | 34.35 ms | 44.36 ms | 217,692 KB | `0xe56fb501eea7f2a8` |
+| 10k（`scenes/alpha_10k.ron`） | 2.72 ms | 2.57 ms | 3.24 ms | 5.40 ms | 6.13 ms | 44,416 KB | `0x7e0632700be8c312` |
+| 100k（`scenes/alpha_100k.ron`） | 18.31 ms | 17.20 ms | 29.85 ms | 33.16 ms | 38.06 ms | 218,248 KB | `0xe56fb501eea7f2a8` |
 
-GUI 采样（`scenes/alpha_100k.ron`，`CRAFT_PERF_LOG=1`，360 帧且至少 2.5 秒，1 条采样）：
+GUI 采样（`scenes/alpha_100k.ron`，`CRAFT_PERF_LOG=1`，360 帧且至少 2.5 秒）：
 
-| 指标 | 基线值 |
-| --- | ---: |
-| FPS | 96.9 |
-| 模拟步 `sim_ms` | 49.13 ms |
-| 实例打包 `pack_ms` | 4.20 ms |
-| 实例数 `inst` | 100,220 |
-| LOD 分布 `[L0, L1, L2]` | `[0, 24760, 49866]` |
+| 指标 | 默认远景 | 固定近景 |
+| --- | ---: | ---: |
+| FPS | 97.8 | 70.5 |
+| 模拟步 `sim_ms` | 26.94 ms | 22.65 ms |
+| 实例打包 `pack_ms` | 4.29 ms | 13.71 ms |
+| 实例数 `inst` | 100,594 | 234,734 |
+| LOD 分布 `[L0, L1, L2]` | `[0, 24707, 50028]` | `[14930, 22717, 25070]` |
+| 采样条数 | 1 | 2 |
 
 > 基线受硬件、驱动、后台负载影响；同一机器重复运行会有波动，应关注趋势和阈值，不要用单次绝对值判定回归。基线数据同时保存在 `docs/perf_baseline.json`。
 

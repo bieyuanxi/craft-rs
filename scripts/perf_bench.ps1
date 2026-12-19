@@ -7,7 +7,8 @@
 #
 # 输出：
 #   target/perf-bench/10k.json / 100k.json      headless 原始报告（含 tick_ms/state_hash/rss_kb）
-#   target/perf-bench/gui_perf.log              GUI CRAFT_PERF_LOG=1 采样日志（可选）
+#   target/perf-bench/gui_default_perf.log      默认远景 GUI 采样日志（可选）
+#   target/perf-bench/gui_closeup_perf.log      固定近景 GUI 采样日志（可选）
 #   target/perf-bench/summary.json              汇总报告（含阈值校验结果）
 param(
     [int]$Ticks = 200,
@@ -19,6 +20,7 @@ param(
     [double]$Max100kAvgMs = 40.0,
     [double]$Max100kP95Ms = 55.0,
     [double]$MaxGuiPackMs = 50.0,
+    [double]$MaxGuiCloseupPackMs = 30.0,
     [double]$MinGuiFps = 20.0
 )
 
@@ -77,31 +79,46 @@ function Invoke-HeadlessBench {
 }
 
 function Invoke-GuiPerf {
-    $scene = Join-Path $root "scenes/alpha_100k.ron"
-    $shot = Join-Path $OutDir "gui_100k.png"
-    $log = Join-Path $OutDir "gui_perf.log"
+    param([string]$Label, [string]$SceneRel, [hashtable]$CameraEnv = @{})
+    $scene = Join-Path $root $SceneRel
+    $shot = Join-Path $OutDir "gui_${Label}.png"
+    $log = Join-Path $OutDir "gui_${Label}_perf.log"
     Remove-Item $shot, $log -ErrorAction SilentlyContinue
-    $oldPerf = $env:CRAFT_PERF_LOG
-    $oldShot = $env:CRAFT_SCREENSHOT
-    $oldFrame = $env:CRAFT_SCREENSHOT_FRAME
-    $oldMin = $env:CRAFT_SCREENSHOT_MIN_SECONDS
+    $envKeys = @(
+        "CRAFT_PERF_LOG", "CRAFT_SCREENSHOT", "CRAFT_SCREENSHOT_FRAME", "CRAFT_SCREENSHOT_MIN_SECONDS",
+        "CRAFT_CAM_FOCUS_X", "CRAFT_CAM_FOCUS_Y", "CRAFT_CAM_FOCUS_Z",
+        "CRAFT_CAM_YAW", "CRAFT_CAM_PITCH", "CRAFT_CAM_DIST"
+    )
+    $saved = @{}
+    foreach ($key in $envKeys) {
+        $saved[$key] = [System.Environment]::GetEnvironmentVariable($key, "Process")
+    }
     try {
+        foreach ($key in $envKeys) {
+            Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+        }
         $env:CRAFT_PERF_LOG = "1"
         $env:CRAFT_SCREENSHOT = $shot
         $env:CRAFT_SCREENSHOT_FRAME = "$GuiFrames"
         # 保证至少运行 2.5 秒（perf_log 每 2 秒输出一次），避免高帧率下按帧数过早退出无采样。
         $env:CRAFT_SCREENSHOT_MIN_SECONDS = "2.5"
-        Write-Host "[perf] GUI 采样 alpha_100k frames=$GuiFrames min_seconds=2.5（CRAFT_PERF_LOG=1）"
+        foreach ($k in $CameraEnv.Keys) {
+            Set-Item -Path "Env:$k" -Value ([string]$CameraEnv[$k])
+        }
+        Write-Host "[perf] GUI 采样 $Label alpha_100k frames=$GuiFrames min_seconds=2.5（CRAFT_PERF_LOG=1）"
         $p = Start-Process -FilePath $exe -ArgumentList @("--scene", $scene) `
             -RedirectStandardError $log -PassThru -NoNewWindow
         if (-not $p.WaitForExit(120000)) {
             try { $p.Kill() } catch {}
         }
     } finally {
-        if ($null -eq $oldPerf) { Remove-Item Env:CRAFT_PERF_LOG -ErrorAction SilentlyContinue } else { $env:CRAFT_PERF_LOG = $oldPerf }
-        if ($null -eq $oldShot) { Remove-Item Env:CRAFT_SCREENSHOT -ErrorAction SilentlyContinue } else { $env:CRAFT_SCREENSHOT = $oldShot }
-        if ($null -eq $oldFrame) { Remove-Item Env:CRAFT_SCREENSHOT_FRAME -ErrorAction SilentlyContinue } else { $env:CRAFT_SCREENSHOT_FRAME = $oldFrame }
-        if ($null -eq $oldMin) { Remove-Item Env:CRAFT_SCREENSHOT_MIN_SECONDS -ErrorAction SilentlyContinue } else { $env:CRAFT_SCREENSHOT_MIN_SECONDS = $oldMin }
+        foreach ($key in $envKeys) {
+            if ($null -eq $saved[$key]) {
+                Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+            } else {
+                Set-Item -Path "Env:$key" -Value $saved[$key]
+            }
+        }
     }
     if (-not (Test-Path $log)) { return $null }
     $samples = @()
@@ -123,6 +140,7 @@ function Invoke-GuiPerf {
     # 取最后一条稳定采样作为代表值，同时保留全部采样。
     $last = $samples[-1]
     return [ordered]@{
+        view = $Label
         frames = $GuiFrames
         fps = $last.fps
         sim_ms = $last.sim_ms
@@ -137,8 +155,19 @@ function Invoke-GuiPerf {
 $report10k = Invoke-HeadlessBench -Label "10k" -SceneRel "scenes/alpha_10k.ron"
 $report100k = Invoke-HeadlessBench -Label "100k" -SceneRel "scenes/alpha_100k.ron"
 $gui = $null
+$guiCloseup = $null
 if (-not $SkipGui) {
-    $gui = Invoke-GuiPerf
+    $gui = Invoke-GuiPerf -Label "default" -SceneRel "scenes/alpha_100k.ron"
+    # 固定近景机位：聚焦蓝方主战线（x=256,z=110），俯角 0.45、视距 70、朝向 +Z。
+    # 覆盖 ~20 万级实例与 LOD0/L1/L2 混合的密集会战负载，用于防止实例打包回退。
+    $closeupCam = @{
+        CRAFT_CAM_FOCUS_X = "256"
+        CRAFT_CAM_FOCUS_Z = "110"
+        CRAFT_CAM_YAW = "3.14159265"
+        CRAFT_CAM_PITCH = "0.45"
+        CRAFT_CAM_DIST = "70"
+    }
+    $guiCloseup = Invoke-GuiPerf -Label "closeup" -SceneRel "scenes/alpha_100k.ron" -CameraEnv $closeupCam
 }
 
 $failures = @()
@@ -153,13 +182,23 @@ if ($report100k.tick_p95_ms -gt $Max100kP95Ms) {
 }
 if ($null -ne $gui) {
     if ($gui.pack_ms -gt $MaxGuiPackMs) {
-        $failures += ("GUI pack_ms={0:N2} 超过阈值 {1:N2}" -f $gui.pack_ms, $MaxGuiPackMs)
+        $failures += ("GUI default pack_ms={0:N2} 超过阈值 {1:N2}" -f $gui.pack_ms, $MaxGuiPackMs)
     }
     if ($gui.fps -lt $MinGuiFps) {
-        $failures += ("GUI fps={0:N1} 低于阈值 {1:N1}" -f $gui.fps, $MinGuiFps)
+        $failures += ("GUI default fps={0:N1} 低于阈值 {1:N1}" -f $gui.fps, $MinGuiFps)
     }
 } elseif (-not $SkipGui) {
-    $failures += "GUI 未采集到 [perf] 日志（请检查显示环境，或显式使用 -SkipGui）"
+    $failures += "GUI default 未采集到 [perf] 日志（请检查显示环境，或显式使用 -SkipGui）"
+}
+if ($null -ne $guiCloseup) {
+    if ($guiCloseup.pack_ms -gt $MaxGuiCloseupPackMs) {
+        $failures += ("GUI closeup pack_ms={0:N2} 超过阈值 {1:N2}" -f $guiCloseup.pack_ms, $MaxGuiCloseupPackMs)
+    }
+    if ($guiCloseup.fps -lt $MinGuiFps) {
+        $failures += ("GUI closeup fps={0:N1} 低于阈值 {1:N1}" -f $guiCloseup.fps, $MinGuiFps)
+    }
+} elseif (-not $SkipGui) {
+    $failures += "GUI closeup 未采集到 [perf] 日志（请检查显示环境，或显式使用 -SkipGui）"
 }
 
 $summary = [ordered]@{
@@ -174,11 +213,13 @@ $summary = [ordered]@{
         "100k" = $report100k
     }
     gui = $gui
+    gui_closeup = $guiCloseup
     thresholds = [ordered]@{
         max_10k_avg_ms = $Max10kAvgMs
         max_100k_avg_ms = $Max100kAvgMs
         max_100k_p95_ms = $Max100kP95Ms
         max_gui_pack_ms = $MaxGuiPackMs
+        max_gui_closeup_pack_ms = $MaxGuiCloseupPackMs
         min_gui_fps = $MinGuiFps
     }
     passed = ($failures.Count -eq 0)
@@ -192,10 +233,16 @@ Write-Host ("[perf] 10k  avg={0:N2}ms p95={1:N2}ms max={2:N2}ms rss={3}KB hash={
 Write-Host ("[perf] 100k avg={0:N2}ms p95={1:N2}ms max={2:N2}ms rss={3}KB hash={4}" -f `
     $report100k.tick_avg_ms, $report100k.tick_p95_ms, $report100k.tick_max_ms, $report100k.rss_kb, $report100k.state_hash)
 if ($null -ne $gui) {
-    Write-Host ("[perf] GUI  fps={0:N1} sim_ms={1:N2} pack_ms={2:N2} inst={3} samples={4}" -f `
+    Write-Host ("[perf] GUI default fps={0:N1} sim_ms={1:N2} pack_ms={2:N2} inst={3} samples={4}" -f `
         $gui.fps, $gui.sim_ms, $gui.pack_ms, $gui.instances, $gui.samples.Count)
 } else {
-    Write-Host "[perf] GUI 未采集到 [perf] 日志（可检查显示环境或使用 -SkipGui）"
+    Write-Host "[perf] GUI default 未采集到 [perf] 日志（可检查显示环境或使用 -SkipGui）"
+}
+if ($null -ne $guiCloseup) {
+    Write-Host ("[perf] GUI closeup fps={0:N1} sim_ms={1:N2} pack_ms={2:N2} inst={3} samples={4}" -f `
+        $guiCloseup.fps, $guiCloseup.sim_ms, $guiCloseup.pack_ms, $guiCloseup.instances, $guiCloseup.samples.Count)
+} else {
+    Write-Host "[perf] GUI closeup 未采集到 [perf] 日志（可检查显示环境或使用 -SkipGui）"
 }
 Write-Host "[perf] 汇总：$summaryPath"
 if ($failures.Count -gt 0) {

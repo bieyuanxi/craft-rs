@@ -235,9 +235,8 @@ fn dev_screenshot(
         && *frame > target_frame + 8
         && time.elapsed_secs() - start >= min_seconds
         && capturing.is_empty()
+        && std::path::Path::new(&path).exists()
     {
-        if std::path::Path::new(&path).exists() {
-            std::process::exit(0);
-        }
+        std::process::exit(0);
     }
 }

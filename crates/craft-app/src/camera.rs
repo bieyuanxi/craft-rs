@@ -87,6 +87,51 @@ impl RtsCamera {
         };
         self.target_distance = self.distance;
     }
+
+    /// 用环境变量覆盖初始相机机位，便于性能基准固定近景/远景视角：
+    /// `CRAFT_CAM_FOCUS_X` / `CRAFT_CAM_FOCUS_Y` / `CRAFT_CAM_FOCUS_Z`、
+    /// `CRAFT_CAM_YAW`、`CRAFT_CAM_PITCH`、`CRAFT_CAM_DIST`。
+    /// 只覆盖显式设置的项；未设置 `CRAFT_CAM_FOCUS_Y` 时按新焦点的地表高度自动取 y。
+    pub fn apply_env_override(&mut self, game: &GameState) {
+        fn parse(name: &str) -> Option<f32> {
+            std::env::var(name)
+                .ok()?
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+        }
+        let fx = parse("CRAFT_CAM_FOCUS_X");
+        let fz = parse("CRAFT_CAM_FOCUS_Z");
+        let fy = parse("CRAFT_CAM_FOCUS_Y");
+        if let Some(x) = fx {
+            self.focus.x = x;
+        }
+        if let Some(z) = fz {
+            self.focus.z = z;
+        }
+        if let Some(y) = fy {
+            self.focus.y = y;
+        } else if fx.is_some() || fz.is_some() {
+            let gx = self.focus.x.floor() as i32;
+            let gz = self.focus.z.floor() as i32;
+            let ground = game
+                .world
+                .surface_top(gx, gz, game.world_height as i32)
+                .unwrap_or(10.0);
+            self.focus.y = ground + 1.5;
+        }
+        if let Some(yaw) = parse("CRAFT_CAM_YAW") {
+            self.yaw = yaw;
+        }
+        if let Some(pitch) = parse("CRAFT_CAM_PITCH") {
+            self.pitch = pitch.clamp(Self::MIN_PITCH, Self::MAX_PITCH);
+        }
+        if let Some(dist) = parse("CRAFT_CAM_DIST") {
+            self.distance = dist.clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE);
+            self.target_distance = self.distance;
+        }
+    }
 }
 
 pub fn setup_camera_and_light(mut commands: Commands, camera: Res<RtsCamera>) {
@@ -112,6 +157,7 @@ pub fn setup_camera_and_light(mut commands: Commands, camera: Res<RtsCamera>) {
 /// 启动时按场景地图尺寸与中心地表调整相机焦点与初始视距（大场景拉远看全阵线）。
 pub fn fit_camera_to_scene(game: Res<GameState>, mut cam: ResMut<RtsCamera>) {
     cam.fit_to_game(&game);
+    cam.apply_env_override(&game);
 }
 
 #[allow(clippy::too_many_arguments)]
