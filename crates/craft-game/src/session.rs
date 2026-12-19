@@ -56,7 +56,7 @@ pub fn build_scene(scene: &SceneConfig) -> Result<SceneSetup, SceneError> {
         std::collections::BTreeMap::new();
     for dep in &scene.deployments {
         let team = TeamId(dep.team);
-        let kind = dep.kind.to_sim();
+        let kind = dep.kind;
         let formation = dep.formation.to_sim();
         let order = dep.order.to_sim();
         let mut squads = Vec::new();
@@ -473,14 +473,7 @@ pub fn build_nav(world: &VoxelWorld, size_x: usize, size_z: usize, max_height: u
 }
 
 fn kind_tag(kind: UnitKind) -> u8 {
-    match kind {
-        UnitKind::Swordsman => 0,
-        UnitKind::Archer => 1,
-        UnitKind::Cavalry => 2,
-        UnitKind::Cannon => 3,
-        UnitKind::HighArcArcher => 4,
-        UnitKind::Spearman => 5,
-    }
+    kind.tag()
 }
 
 fn state_tag(state: UnitState) -> u8 {

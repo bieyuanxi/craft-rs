@@ -9,7 +9,7 @@ use bevy::text::{FontSize, FontSource};
 use bevy::window::PrimaryWindow;
 
 use craft_core::{TeamId, UnitId};
-use craft_sim::{UnitKind, UnitState, typical_launch_pitch};
+use craft_sim::{UnitArchetype, UnitKind, UnitState, typical_launch_pitch};
 
 use crate::presentation::UnitSnapshot;
 
@@ -21,32 +21,22 @@ const ATTACK_CYCLE: f32 = 1.6;
 
 /// 各兵种攻击展示周期：弓手与真实攻击间隔一致，回车动作正好在放箭时刻回绕。
 fn attack_cycle_for(kind: UnitKind) -> f32 {
-    match kind {
-        UnitKind::Archer | UnitKind::HighArcArcher => {
-            let interval = kind.default_stats().attack_interval;
-            if interval.is_finite() && interval > 0.0 {
-                interval
-            } else {
-                ATTACK_CYCLE
-            }
+    let def = kind.def();
+    if def.action.fixed_attack_duration.is_none() {
+        let interval = def.stats.attack_interval;
+        if interval.is_finite() && interval > 0.0 {
+            return interval;
         }
-        _ => ATTACK_CYCLE,
     }
+    ATTACK_CYCLE
 }
 /// 移动动作步态展示周期（秒）：回归台原地播放，不产生实际位移。
 const MOVE_CYCLE: f32 = 0.70;
 /// 转向动作角速度（弧度/秒）。
 const TURN_RATE: f32 = 1.5;
 
-/// 回归台可切换的兵种顺序。
-pub const LAB_KINDS: [UnitKind; 6] = [
-    UnitKind::Swordsman,
-    UnitKind::Archer,
-    UnitKind::Cavalry,
-    UnitKind::Cannon,
-    UnitKind::HighArcArcher,
-    UnitKind::Spearman,
-];
+/// 回归台可切换的兵种顺序（直接复用兵种目录）。
+pub const LAB_KINDS: [UnitKind; 6] = UnitKind::ALL;
 
 /// 回归台可播放的独立动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,14 +62,7 @@ impl LabAction {
 }
 
 pub fn kind_label(kind: UnitKind) -> &'static str {
-    match kind {
-        UnitKind::Swordsman => "剑士",
-        UnitKind::Archer => "弓手",
-        UnitKind::Cavalry => "骑兵",
-        UnitKind::Cannon => "炮兵",
-        UnitKind::HighArcArcher => "高抛弓手",
-        UnitKind::Spearman => "长矛兵",
-    }
+    kind.display_name()
 }
 
 fn state_label(state: UnitState) -> &'static str {
@@ -138,14 +121,9 @@ pub fn lab_from_env() -> AnimLab {
     let mut lab = AnimLab::default();
     if let Ok(raw) = std::env::var("CRAFT_LAB_KIND") {
         let key = raw.trim().to_ascii_lowercase();
-        lab.kind = match key.as_str() {
-            "1" | "swordsman" => UnitKind::Swordsman,
-            "2" | "archer" => UnitKind::Archer,
-            "3" | "cavalry" => UnitKind::Cavalry,
-            "4" | "cannon" => UnitKind::Cannon,
-            "5" | "higharc" | "higharcher" => UnitKind::HighArcArcher,
-            "6" | "spearman" | "spear" => UnitKind::Spearman,
-            _ => lab.kind,
+        lab.kind = match key.parse::<usize>() {
+            Ok(index) if (1..=UnitKind::ALL.len()).contains(&index) => UnitKind::ALL[index - 1],
+            _ => UnitKind::from_id(&key).unwrap_or(lab.kind),
         };
     }
     if let Ok(raw) = std::env::var("CRAFT_LAB_ACTION") {
@@ -243,12 +221,14 @@ impl AnimLab {
                 } else {
                     UnitState::Idle
                 };
-                self.aim_pitch = match self.kind {
-                    UnitKind::Archer | UnitKind::HighArcArcher => {
-                        let distance = self.kind.default_stats().attack_range * 0.7;
-                        typical_launch_pitch(self.kind, distance, 9.8)
-                    }
-                    _ => 0.0,
+                self.aim_pitch = if matches!(
+                    self.kind.def().archetype,
+                    UnitArchetype::RangedBow | UnitArchetype::RangedHighArc
+                ) {
+                    let distance = self.kind.default_stats().attack_range * 0.7;
+                    typical_launch_pitch(self.kind, distance, 9.8)
+                } else {
+                    0.0
                 };
             }
             LabAction::Charge => {
@@ -257,11 +237,7 @@ impl AnimLab {
                 self.yaw = 0.0;
                 self.state = UnitState::Moving;
                 self.attack_elapsed = f32::INFINITY;
-                self.charge = if matches!(self.kind, UnitKind::Cavalry | UnitKind::Spearman) {
-                    1.0
-                } else {
-                    0.0
-                };
+                self.charge = if self.kind.def().can_charge { 1.0 } else { 0.0 };
             }
         }
     }

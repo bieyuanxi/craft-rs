@@ -58,14 +58,7 @@ pub fn setup_visuals(
         ..default()
     });
 
-    let kinds = [
-        UnitKind::Swordsman,
-        UnitKind::Archer,
-        UnitKind::Cavalry,
-        UnitKind::Cannon,
-        UnitKind::HighArcArcher,
-        UnitKind::Spearman,
-    ];
+    let kinds = UnitKind::ALL;
     let unit_meshes = [
         kinds.map(|kind| meshes.add(fallback::build_unit_mesh(0, kind))),
         kinds.map(|kind| meshes.add(fallback::build_unit_mesh(1, kind))),

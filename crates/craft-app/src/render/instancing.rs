@@ -2201,7 +2201,7 @@ mod tests {
             } else {
                 f32::INFINITY
             },
-            charge: if matches!(kinds[(i as usize) % kinds.len()], UnitKind::Cavalry | UnitKind::Spearman) {
+            charge: if kinds[(i as usize) % kinds.len()].def().can_charge {
                 (i % 10) as f32 / 10.0
             } else {
                 0.0

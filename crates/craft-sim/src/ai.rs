@@ -136,15 +136,9 @@ pub struct AiStats {
     pub max_us: u32,
 }
 
-/// 默认按兵种推断战斗群角色（场景自动编组使用）。
+/// 默认按兵种目录推断战斗群角色（场景自动编组使用）。
 pub fn default_group_role(kind: super::UnitKind) -> GroupRole {
-    match kind {
-        super::UnitKind::Cavalry => GroupRole::Flank,
-        super::UnitKind::Archer
-        | super::UnitKind::HighArcArcher
-        | super::UnitKind::Cannon => GroupRole::RangedSupport,
-        super::UnitKind::Swordsman | super::UnitKind::Spearman => GroupRole::Assault,
-    }
+    kind.def().group_role
 }
 
 fn action_close(a: GroupAction, b: GroupAction) -> bool {

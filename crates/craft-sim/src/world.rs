@@ -4,14 +4,7 @@ use crate::util::is_valid_enemy_target;
 
 /// 按单位 id 与武器类型派生独立随机流（不受其他单位增删/遍历顺序影响）。
 pub(crate) fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {
-    let kind_salt = match kind {
-        UnitKind::Swordsman => 0u64,
-        UnitKind::Archer => 1u64,
-        UnitKind::Cavalry => 2u64,
-        UnitKind::Cannon => 3u64,
-        UnitKind::HighArcArcher => 4u64,
-        UnitKind::Spearman => 5u64,
-    };
+    let kind_salt = kind.def().rng_salt;
     let base = Rng::from_seed(seed);
     let stream = ((unit_id as u64) << 8) ^ kind_salt.wrapping_mul(0xD1B5_4A32_D192_ED03);
     base.fork(stream)

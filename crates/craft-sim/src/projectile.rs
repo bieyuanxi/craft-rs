@@ -41,17 +41,13 @@ pub(crate) struct ImpactSpec {
 }
 
 pub(crate) fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> ProjectileKind {
-    match kind {
-        UnitKind::Archer => ProjectileKind::Arrow,
-        UnitKind::HighArcArcher => ProjectileKind::LongArrow,
-        UnitKind::Cannon => ProjectileKind::Shell,
-        UnitKind::Swordsman | UnitKind::Cavalry | UnitKind::Spearman => {
-            if stats.splash_radius > 0.0 {
-                ProjectileKind::Cannonball
-            } else {
-                ProjectileKind::Bullet
-            }
-        }
+    if let Some(projectile) = kind.def().projectile_kind {
+        return projectile;
+    }
+    if stats.splash_radius > 0.0 {
+        ProjectileKind::Cannonball
+    } else {
+        ProjectileKind::Bullet
     }
 }
 

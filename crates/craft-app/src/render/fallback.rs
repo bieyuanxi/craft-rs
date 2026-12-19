@@ -209,14 +209,7 @@ mod tests {
 
     #[test]
     fn cpu_fallback_mesh_uses_shared_model_parts() {
-        for kind in [
-            UnitKind::Swordsman,
-            UnitKind::Archer,
-            UnitKind::Cavalry,
-            UnitKind::Cannon,
-            UnitKind::HighArcArcher,
-            UnitKind::Spearman,
-        ] {
+        for kind in UnitKind::ALL {
             let mesh = build_unit_mesh(0, kind);
             assert_eq!(
                 mesh.count_vertices(),

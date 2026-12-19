@@ -1,7 +1,9 @@
 use super::*;
+use serde::{Deserialize, Serialize};
 
-/// 单位原型。
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// 单位原型（同时作为兵种目录索引；`#[repr(u8)]` 顺序即场景/回放稳定 tag）。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum UnitKind {
     /// 近战步兵（剑盾）。
     Swordsman,
@@ -15,6 +17,44 @@ pub enum UnitKind {
     HighArcArcher,
     /// 长矛兵（“叉”，反骑兵近战步兵：长矛克制骑兵、近战护甲高但远程护甲低）。
     Spearman,
+}
+
+impl UnitKind {
+    /// 全部兵种（顺序与枚举判别值 / 场景与回放 tag 一致）。
+    pub const ALL: [UnitKind; 6] = [
+        UnitKind::Swordsman,
+        UnitKind::Archer,
+        UnitKind::Cavalry,
+        UnitKind::Cannon,
+        UnitKind::HighArcArcher,
+        UnitKind::Spearman,
+    ];
+
+    /// 稳定索引 / tag（与枚举判别值一致）。
+    #[inline]
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// 稳定回放/状态哈希 tag。
+    #[inline]
+    pub fn tag(self) -> u8 {
+        self as u8
+    }
+
+    /// 由索引/tag 反查兵种。
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+
+    /// 由目录 id 或别名解析兵种（不区分大小写）。
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| {
+            let def = kind.def();
+            def.id.eq_ignore_ascii_case(id)
+                || def.aliases.iter().any(|a| a.eq_ignore_ascii_case(id))
+        })
+    }
 }
 
 /// 单位数值配置。默认值由 `UnitKind::default_stats` 提供。
@@ -52,167 +92,38 @@ pub struct UnitStats {
 
 impl UnitKind {
     pub fn default_stats(self) -> UnitStats {
-        match self {
-            UnitKind::Swordsman => UnitStats {
-                max_hp: 100.0,
-                speed: 3.2,
-                radius: 0.35,
-                attack_range: 1.6,
-                attack_damage: 14.0,
-                attack_interval: 0.9,
-                projectile_speed: 0.0,
-                projectile_gravity: 0.0,
-                spread: 0.0,
-                splash_radius: 0.0,
-                vision_range: 18.0,
-                high_arc: false,
-                // 剑士近战基准伤害保持不变（既有冲锋/近战测试按 20 点首击校验），
-                // 盾牌主要提供少量远程减伤。
-                melee_armor: 0.0,
-                ranged_armor: 0.15,
-            },
-            UnitKind::Spearman => UnitStats {
-                max_hp: 95.0,
-                speed: 3.0,
-                radius: 0.35,
-                attack_range: 2.3,
-                attack_damage: 14.0,
-                attack_interval: 0.9,
-                projectile_speed: 0.0,
-                projectile_gravity: 0.0,
-                spread: 0.0,
-                splash_radius: 0.0,
-                vision_range: 20.0,
-                high_arc: false,
-                // 长矛兵（叉）：高近战甲、低远程甲，近战克制骑兵。
-                melee_armor: 0.45,
-                ranged_armor: 0.10,
-            },
-            UnitKind::Archer => UnitStats {
-                max_hp: 60.0,
-                speed: 2.8,
-                radius: 0.35,
-                attack_range: 28.0,
-                attack_damage: 12.0,
-                attack_interval: 2.2,
-                projectile_speed: 32.0,
-                projectile_gravity: 1.0,
-                spread: 0.03,
-                splash_radius: 0.0,
-                vision_range: 42.0,
-                high_arc: false,
-                // 轻装弓手：近战略减伤，远程对射不额外拖慢清场。
-                melee_armor: 0.05,
-                ranged_armor: 0.0,
-            },
-            UnitKind::Cavalry => UnitStats {
-                max_hp: 140.0,
-                speed: 6.0,
-                radius: 0.55,
-                attack_range: 1.9,
-                attack_damage: 20.0,
-                attack_interval: 0.8,
-                projectile_speed: 0.0,
-                projectile_gravity: 0.0,
-                spread: 0.0,
-                splash_radius: 0.0,
-                vision_range: 26.0,
-                high_arc: false,
-                // 骑兵（马）：较高近战/远程护甲，冲锋克制弓兵但被长矛兵克制。
-                melee_armor: 0.30,
-                ranged_armor: 0.20,
-            },
-            UnitKind::Cannon => UnitStats {
-                max_hp: 80.0,
-                speed: 1.5,
-                radius: 0.6,
-                attack_range: 55.0,
-                attack_damage: 60.0,
-                attack_interval: 5.0,
-                projectile_speed: 35.0,
-                projectile_gravity: 1.0,
-                spread: 0.02,
-                splash_radius: 5.0,
-                vision_range: 60.0,
-                high_arc: false,
-                melee_armor: 0.10,
-                ranged_armor: 0.10,
-            },
-            UnitKind::HighArcArcher => UnitStats {
-                max_hp: 60.0,
-                speed: 2.6,
-                radius: 0.35,
-                attack_range: 34.0,
-                attack_damage: 15.0,
-                attack_interval: 2.5,
-                projectile_speed: 28.0,
-                projectile_gravity: 1.0,
-                spread: 0.04,
-                splash_radius: 0.0,
-                vision_range: 46.0,
-                high_arc: true,
-                melee_armor: 0.05,
-                ranged_armor: 0.0,
-            },
-        }
+        self.def().stats
     }
 
     pub fn display_name(self) -> &'static str {
-        match self {
-            UnitKind::Swordsman => "剑士",
-            UnitKind::Spearman => "长矛兵",
-            UnitKind::Archer => "弓手",
-            UnitKind::Cavalry => "骑兵",
-            UnitKind::Cannon => "火炮",
-            UnitKind::HighArcArcher => "抛射弓手",
-        }
+        self.def().display_name
     }
 
     /// 兵种定位（用于回归台 UI 与克制说明）。
     pub fn role_label(self) -> &'static str {
-        match self {
-            UnitKind::Swordsman => "前排（通用近战）",
-            UnitKind::Spearman => "叉（反骑兵）",
-            UnitKind::Archer | UnitKind::HighArcArcher => "弓（远程）",
-            UnitKind::Cavalry => "马（冲阵）",
-            UnitKind::Cannon => "炮（范围溅射）",
-        }
+        self.def().role_label
     }
 
     /// “马叉弓”克制关系说明。
     pub fn counter_summary(self) -> &'static str {
-        match self {
-            UnitKind::Swordsman => "无克制加成；持盾略抗远程",
-            UnitKind::Spearman => "克骑兵 ×2.5；被弓兵 ×1.35 克制",
-            UnitKind::Archer | UnitKind::HighArcArcher => {
-                "克长矛兵 ×1.35；被骑兵 ×1.6 克制"
-            }
-            UnitKind::Cavalry => "克弓兵 ×1.6；被长矛兵 ×2.5 克制",
-            UnitKind::Cannon => "范围溅射；无额外克制",
-        }
+        self.def().counter_summary
     }
 
     /// “马叉弓”克制倍率：长矛克骑兵、骑兵克弓兵、弓兵克长矛兵，其余 1.0。
     pub fn counter_multiplier(self, target: UnitKind) -> f32 {
-        match (self, target) {
-            (UnitKind::Spearman, UnitKind::Cavalry) => 2.5,
-            (UnitKind::Cavalry, UnitKind::Archer | UnitKind::HighArcArcher) => 1.6,
-            (UnitKind::Archer | UnitKind::HighArcArcher, UnitKind::Spearman) => 1.35,
-            _ => 1.0,
-        }
+        self.def()
+            .counters
+            .iter()
+            .find(|(kind, _)| *kind == target)
+            .map(|(_, mult)| *mult)
+            .unwrap_or(1.0)
     }
 
     /// 单位等效质量（用于动量换算与碰撞冲量分配）。
     /// 骑兵（人马）与火炮最重，弓手较轻；轻单位在碰撞中会被更明显地击退。
     #[inline]
     pub fn mass(self) -> f32 {
-        match self {
-            UnitKind::Swordsman => 1.0,
-            UnitKind::Spearman => 1.1,
-            UnitKind::Archer | UnitKind::HighArcArcher => 0.75,
-            UnitKind::Cavalry => 4.5,
-            UnitKind::Cannon => 4.0,
-        }
+        self.def().mass
     }
 }
 

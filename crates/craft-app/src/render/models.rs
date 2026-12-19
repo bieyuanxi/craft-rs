@@ -11,14 +11,7 @@ use crate::presentation::UnitSnapshot;
 
 /// 兵种索引（CPU 回退网格与渲染统计共用）。
 pub(crate) fn kind_index(kind: UnitKind) -> usize {
-    match kind {
-        UnitKind::Swordsman => 0,
-        UnitKind::Archer => 1,
-        UnitKind::Cavalry => 2,
-        UnitKind::Cannon => 3,
-        UnitKind::HighArcArcher => 4,
-        UnitKind::Spearman => 5,
-    }
+    kind.index()
 }
 
 /// 阵营 sRGB 基础配色（GPU 实例化与 CPU 顶点色网格共用，按线性空间参与光照）。
@@ -601,44 +594,13 @@ const CANNON_LOD1: [ModelPart; 2] = [
 ];
 
 pub(crate) fn unit_lod1_parts(kind: UnitKind) -> &'static [ModelPart] {
-    match kind {
-        UnitKind::Swordsman => &SWORDSMAN_LOD1,
-        UnitKind::Archer => &ARCHER_LOD1,
-        UnitKind::Cavalry => &CAVALRY_LOD1,
-        UnitKind::Cannon => &CANNON_LOD1,
-        UnitKind::HighArcArcher => &HIGH_ARC_LOD1,
-        UnitKind::Spearman => &SPEARMAN_LOD1,
-    }
+    unit_visual_def(kind).lod1_parts
 }
 
 /// 远景单盒代形的 (尺寸, 局部中心偏移)。
 pub(crate) fn unit_lod2_shape(kind: UnitKind) -> (Vec3, Vec3) {
-    match kind {
-        UnitKind::Swordsman => (
-            Vec3::new(0.60, 1.30, 0.50),
-            Vec3::new(0.0, 0.65, 0.0),
-        ),
-        UnitKind::Archer => (
-            Vec3::new(0.48, 1.20, 0.42),
-            Vec3::new(0.0, 0.60, 0.0),
-        ),
-        UnitKind::Cavalry => (
-            Vec3::new(0.85, 1.55, 1.40),
-            Vec3::new(0.0, 0.78, 0.0),
-        ),
-        UnitKind::Cannon => (
-            Vec3::new(0.85, 0.90, 1.35),
-            Vec3::new(0.0, 0.45, 0.0),
-        ),
-        UnitKind::HighArcArcher => (
-            Vec3::new(0.50, 1.25, 0.46),
-            Vec3::new(0.0, 0.63, 0.0),
-        ),
-        UnitKind::Spearman => (
-            Vec3::new(0.55, 1.35, 0.46),
-            Vec3::new(0.0, 0.68, 0.0),
-        ),
-    }
+    let def = unit_visual_def(kind);
+    (def.lod2_size, def.lod2_offset)
 }
 
 const CAVALRY_PARTS: [ModelPart; 18] = [
@@ -804,16 +766,61 @@ const CANNON_PARTS: [ModelPart; 8] = [
     },
 ];
 
+/// 兵种表现层模型定义（按兵种目录索引注册；GPU 实例化与 CPU 回退共用）。
+pub(crate) struct UnitVisualDef {
+    pub(crate) parts: &'static [ModelPart],
+    pub(crate) lod1_parts: &'static [ModelPart],
+    pub(crate) lod2_size: Vec3,
+    pub(crate) lod2_offset: Vec3,
+}
+
+/// 视觉目录：下标与 `UnitKind::index()` 一致，由完整性测试校验。
+static UNIT_VISUALS: [UnitVisualDef; 6] = [
+    UnitVisualDef {
+        parts: &SWORDSMAN_PARTS,
+        lod1_parts: &SWORDSMAN_LOD1,
+        lod2_size: Vec3::new(0.60, 1.30, 0.50),
+        lod2_offset: Vec3::new(0.0, 0.65, 0.0),
+    },
+    UnitVisualDef {
+        parts: &ARCHER_PARTS,
+        lod1_parts: &ARCHER_LOD1,
+        lod2_size: Vec3::new(0.48, 1.20, 0.42),
+        lod2_offset: Vec3::new(0.0, 0.60, 0.0),
+    },
+    UnitVisualDef {
+        parts: &CAVALRY_PARTS,
+        lod1_parts: &CAVALRY_LOD1,
+        lod2_size: Vec3::new(0.85, 1.55, 1.40),
+        lod2_offset: Vec3::new(0.0, 0.78, 0.0),
+    },
+    UnitVisualDef {
+        parts: &CANNON_PARTS,
+        lod1_parts: &CANNON_LOD1,
+        lod2_size: Vec3::new(0.85, 0.90, 1.35),
+        lod2_offset: Vec3::new(0.0, 0.45, 0.0),
+    },
+    UnitVisualDef {
+        parts: &HIGH_ARC_ARCHER_PARTS,
+        lod1_parts: &HIGH_ARC_LOD1,
+        lod2_size: Vec3::new(0.50, 1.25, 0.46),
+        lod2_offset: Vec3::new(0.0, 0.63, 0.0),
+    },
+    UnitVisualDef {
+        parts: &SPEARMAN_PARTS,
+        lod1_parts: &SPEARMAN_LOD1,
+        lod2_size: Vec3::new(0.55, 1.35, 0.46),
+        lod2_offset: Vec3::new(0.0, 0.68, 0.0),
+    },
+];
+
+pub(crate) fn unit_visual_def(kind: UnitKind) -> &'static UnitVisualDef {
+    &UNIT_VISUALS[kind.index()]
+}
+
 /// 按兵种返回模型部件表（GPU 实例化与 CPU 回退共用同一数据源）。
 pub(crate) fn unit_parts(kind: UnitKind) -> &'static [ModelPart] {
-    match kind {
-        UnitKind::Swordsman => &SWORDSMAN_PARTS,
-        UnitKind::Archer => &ARCHER_PARTS,
-        UnitKind::Cavalry => &CAVALRY_PARTS,
-        UnitKind::Cannon => &CANNON_PARTS,
-        UnitKind::HighArcArcher => &HIGH_ARC_ARCHER_PARTS,
-        UnitKind::Spearman => &SPEARMAN_PARTS,
-    }
+    unit_visual_def(kind).parts
 }
 
 fn part_color_index(color: PartColor) -> usize {
@@ -887,17 +894,6 @@ pub(crate) struct PartTemplate {
     pub(crate) color: usize,
 }
 
-fn kind_slot(kind: UnitKind) -> usize {
-    match kind {
-        UnitKind::Swordsman => 0,
-        UnitKind::Archer => 1,
-        UnitKind::Cavalry => 2,
-        UnitKind::Cannon => 3,
-        UnitKind::HighArcArcher => 4,
-        UnitKind::Spearman => 5,
-    }
-}
-
 fn build_part_templates(parts: &[ModelPart]) -> Vec<PartTemplate> {
     parts
         .iter()
@@ -914,38 +910,18 @@ fn build_part_templates(parts: &[ModelPart]) -> Vec<PartTemplate> {
 pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
     static TEMPLATES: OnceLock<[Vec<PartTemplate>; 6]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
-        std::array::from_fn(|slot| {
-            let kind = match slot {
-                0 => UnitKind::Swordsman,
-                1 => UnitKind::Archer,
-                2 => UnitKind::Cavalry,
-                3 => UnitKind::Cannon,
-                4 => UnitKind::HighArcArcher,
-                _ => UnitKind::Spearman,
-            };
-            build_part_templates(unit_parts(kind))
-        })
+        std::array::from_fn(|slot| build_part_templates(unit_parts(UnitKind::ALL[slot])))
     });
-    &all[kind_slot(kind)]
+    &all[kind.index()]
 }
 
 /// 按兵种返回 LOD1 简化模型的预计算模板。
 pub(crate) fn unit_lod1_templates(kind: UnitKind) -> &'static [PartTemplate] {
     static TEMPLATES: OnceLock<[Vec<PartTemplate>; 6]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
-        std::array::from_fn(|slot| {
-            let kind = match slot {
-                0 => UnitKind::Swordsman,
-                1 => UnitKind::Archer,
-                2 => UnitKind::Cavalry,
-                3 => UnitKind::Cannon,
-                4 => UnitKind::HighArcArcher,
-                _ => UnitKind::Spearman,
-            };
-            build_part_templates(unit_lod1_parts(kind))
-        })
+        std::array::from_fn(|slot| build_part_templates(unit_lod1_parts(UnitKind::ALL[slot])))
     });
-    &all[kind_slot(kind)]
+    &all[kind.index()]
 }
 
 pub(crate) fn unit_instance_count(s: &UnitSnapshot, lod: usize) -> usize {
@@ -953,5 +929,34 @@ pub(crate) fn unit_instance_count(s: &UnitSnapshot, lod: usize) -> usize {
         0 => unit_part_templates(s.kind).len(),
         1 => unit_lod1_templates(s.kind).len(),
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_catalog_covers_all_unit_kinds() {
+        assert_eq!(UNIT_VISUALS.len(), UnitKind::ALL.len());
+        for (index, kind) in UnitKind::ALL.into_iter().enumerate() {
+            let def = unit_visual_def(kind);
+            assert_eq!(kind.index(), index);
+            assert_eq!(kind_index(kind), index);
+            assert!(!def.parts.is_empty(), "{kind:?} 缺少 LOD0 模型部件");
+            assert!(!def.lod1_parts.is_empty(), "{kind:?} 缺少 LOD1 模型部件");
+            assert!(
+                def.lod2_size.x > 0.0 && def.lod2_size.y > 0.0 && def.lod2_size.z > 0.0,
+                "{kind:?} LOD2 代形尺寸必须为正"
+            );
+            assert!(std::ptr::eq(unit_parts(kind), def.parts));
+            assert!(std::ptr::eq(unit_lod1_parts(kind), def.lod1_parts));
+            assert_eq!(
+                unit_lod2_shape(kind),
+                (def.lod2_size, def.lod2_offset)
+            );
+            assert!(!unit_part_templates(kind).is_empty());
+            assert!(!unit_lod1_templates(kind).is_empty());
+        }
     }
 }

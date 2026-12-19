@@ -7,7 +7,7 @@
 //! - 输出字段布局兼容现有渲染器与动作回归台的 `UnitSnapshot`。
 
 use craft_core::Vec3;
-use craft_sim::{ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, UnitKind};
+use craft_sim::{ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld};
 
 use crate::presentation::UnitSnapshot;
 
@@ -194,7 +194,7 @@ fn project_hints(s: &SimSnapshot, aim_pitch: f32) -> RenderHints {
     } else {
         f32::INFINITY
     };
-    let charge = if matches!(s.kind, UnitKind::Cavalry | UnitKind::Spearman) {
+    let charge = if s.kind.def().can_charge {
         s.charge.clamp(0.0, 1.0)
     } else {
         0.0
@@ -231,7 +231,7 @@ mod tests {
     use super::*;
     use craft_core::{TeamId, TerrainQuery, UnitId, Vec2, Vec3};
     use craft_nav::NavGrid;
-    use craft_sim::{Formation, Order, SimConfig, UnitState};
+    use craft_sim::{Formation, Order, SimConfig, UnitKind, UnitState};
 
     struct FlatTerrain;
 
