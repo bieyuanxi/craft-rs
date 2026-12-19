@@ -604,6 +604,68 @@ fn projectile_color(kind: ProjectileKind) -> [f32; 4] {
     [c[0], c[1], c[2], 1.0]
 }
 
+/// 精细箭矢模型的实例部件数：木箭杆 + 阶梯金属箭头（2 段）+ 三片尾羽。
+const ARROW_MODEL_PARTS: usize = 6;
+/// 箭杆与箭头线性空间配色（自发光，保证战场远距离仍可辨认轮廓）。
+const ARROW_SHAFT_COLOR: [f32; 4] = [0.42, 0.18, 0.045, 1.0];
+const ARROW_HEAD_COLOR: [f32; 4] = [0.67, 0.75, 0.86, 1.0];
+
+/// 打包单支箭矢的精细多部件模型（局部 +Z 为飞行方向）：
+/// 细木箭杆、菱形截面阶梯收尖的金属箭头、绕箭杆 120° 分布的三片尾羽。
+fn pack_arrow_instances(
+    bytes: &mut Vec<u8>,
+    pos: Vec3,
+    rot: Quat,
+    kind: ProjectileKind,
+) -> u32 {
+    // 高抛箭整体略长、尾羽和箭头随比例放大，与普通箭矢区分。
+    let scale = if matches!(kind, ProjectileKind::LongArrow) {
+        1.18
+    } else {
+        1.0
+    };
+    let fletch_color = projectile_color(kind);
+    // 木箭杆：尾端约 -0.43s，前端插入箭头内部。
+    push_instance(
+        bytes,
+        pos + rot * Vec3::new(0.0, 0.0, -0.04 * scale),
+        rot,
+        ARROW_SHAFT_COLOR,
+        Vec3::new(0.055, 0.055, 0.78 * scale),
+    );
+    // 金属箭头：45° 滚转形成菱形截面，前接更窄一段形成收尖轮廓。
+    let head_rot = rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+    push_instance(
+        bytes,
+        pos + rot * Vec3::new(0.0, 0.0, 0.355 * scale),
+        head_rot,
+        ARROW_HEAD_COLOR,
+        Vec3::new(0.095, 0.095, 0.17 * scale),
+    );
+    push_instance(
+        bytes,
+        pos + rot * Vec3::new(0.0, 0.0, 0.455 * scale),
+        head_rot,
+        ARROW_HEAD_COLOR,
+        Vec3::new(0.052, 0.052, 0.14 * scale),
+    );
+    // 三片尾羽：绕箭杆 120° 分布，薄片厚度方向为切向、宽度方向为径向。
+    for i in 0..3 {
+        let angle = std::f32::consts::TAU * i as f32 / 3.0;
+        let radial = Vec3::new(angle.cos(), angle.sin(), 0.0);
+        let vane_rot = rot * Quat::from_rotation_z(angle);
+        let offset = rot * (radial * (0.080 * scale) + Vec3::new(0.0, 0.0, -0.315 * scale));
+        push_instance(
+            bytes,
+            pos + offset,
+            vane_rot,
+            fletch_color,
+            Vec3::new(0.115 * scale, 0.016, 0.22 * scale),
+        );
+    }
+    ARROW_MODEL_PARTS as u32
+}
+
 fn push_instance(
     bytes: &mut Vec<u8>,
     pos: Vec3,
@@ -864,7 +926,7 @@ pub fn pack_scene_into_lod(
             .sum::<usize>()
     };
     let total_instances = reserve_units
-        + projectiles.len()
+        + projectiles.len() * ARROW_MODEL_PARTS
         + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
     bytes.reserve(total_instances * INSTANCE_STRIDE);
     let full_r = (cam_distance * 1.5).min(150.0);
@@ -945,10 +1007,17 @@ pub fn pack_scene_into_lod(
         } else {
             Quat::IDENTITY
         };
-        let shape = projectile_shape(projectile_index(p.kind));
         let pos = p.pos + p.velocity * proj_advance.max(0.0);
-        push_instance(bytes, pos, rot, projectile_color(p.kind), shape);
-        count += 1;
+        match p.kind {
+            ProjectileKind::Arrow | ProjectileKind::LongArrow => {
+                count += pack_arrow_instances(bytes, pos, rot, p.kind);
+            }
+            _ => {
+                let shape = projectile_shape(projectile_index(p.kind));
+                push_instance(bytes, pos, rot, projectile_color(p.kind), shape);
+                count += 1;
+            }
+        }
     }
     for fx in explosions {
         count += pack_explosion_instances(fx, bytes);
@@ -1420,7 +1489,11 @@ mod tests {
         let count = pack_instances_into(&units, &projectiles, &[], elapsed, &mut bytes);
         let sword_parts = unit_parts(UnitKind::Swordsman).len();
         let archer_parts = unit_parts(UnitKind::Archer).len();
-        assert_eq!(count as usize, sword_parts + archer_parts + 1);
+        assert_eq!(
+            count as usize,
+            sword_parts + archer_parts + ARROW_MODEL_PARTS,
+            "一支箭矢应展开为箭杆 + 两段箭头 + 三片尾羽"
+        );
         assert_eq!(bytes.len(), count as usize * INSTANCE_STRIDE);
 
         // 剑士：第一个部件（腿部），脚底原点 + 行走浮动。
@@ -1465,12 +1538,31 @@ mod tests {
         let red_dark = part_color_linear(1, PartColor::TeamDark);
         assert!((f32_at(&bytes, a0, 8) - red_dark[0]).abs() < 1e-6);
 
-        // 最后一个实例：箭矢（沿 +X 飞行，自发光）。
-        let arrow = count as usize - 1;
-        assert!((f32_at(&bytes, arrow, 0) - 10.0).abs() < 1e-6);
+        // 箭矢精细模型（沿 +X 飞行）：箭杆、金属箭头两段、三片尾羽。
+        let arrow = count as usize - ARROW_MODEL_PARTS;
+        assert_eq!(arrow, sword_parts + archer_parts);
+        // 箭杆中心位于箭体中心后方 0.04，长度 0.78，木色自发光。
+        assert!((f32_at(&bytes, arrow, 0) - 9.96).abs() < 1e-5);
         assert!((f32_at(&bytes, arrow, 11) - 1.0).abs() < 1e-6, "投射物应自发光");
-        assert!((f32_at(&bytes, arrow, 14) - 0.9).abs() < 1e-6);
+        assert!((f32_at(&bytes, arrow, 14) - 0.78).abs() < 1e-6);
         assert!((f32_at(&bytes, arrow, 5) - inv_sqrt2).abs() < 1e-6);
+        assert!((f32_at(&bytes, arrow, 8) - ARROW_SHAFT_COLOR[0]).abs() < 1e-6);
+        // 箭头部件使用金属色，且两段箭头沿飞行方向逐级收窄。
+        let head_base = arrow + 1;
+        let head_tip = arrow + 2;
+        assert!((f32_at(&bytes, head_base, 8) - ARROW_HEAD_COLOR[0]).abs() < 1e-6);
+        assert!(f32_at(&bytes, head_tip, 12) < f32_at(&bytes, head_base, 12));
+        // 三片尾羽带箭矢种类色（与箭杆/箭头不同），并绕箭杆错开分布。
+        let fletch = projectile_color(ProjectileKind::Arrow);
+        for i in 0..3 {
+            let vane = arrow + 3 + i;
+            assert!((f32_at(&bytes, vane, 8) - fletch[0]).abs() < 1e-6);
+            assert!((f32_at(&bytes, vane, 11) - 1.0).abs() < 1e-6);
+        }
+        assert!(
+            f32_at(&bytes, arrow + 3, 4) != f32_at(&bytes, arrow + 4, 4),
+            "尾羽应绕箭杆呈 120° 分布"
+        );
 
         // 同输入重复打包字节完全一致（确定性），并复用缓冲容量。
         let cap = bytes.capacity();
@@ -1625,8 +1717,12 @@ mod tests {
         }];
         let mut bytes = Vec::new();
         let count = pack_scene_into(&[], &[], 0.0, &proj, 0.025, &[], 0.0, &mut bytes);
-        assert_eq!(count, 1);
-        assert!((f32_at(&bytes, 0, 0) - 2.125).abs() < 1e-5, "x 应外推 5*0.025");
+        assert_eq!(count, ARROW_MODEL_PARTS as u32);
+        // 箭杆中心位于弹丸中心后方 0.04，x 应外推 5*0.025 后再减 0.04。
+        assert!(
+            (f32_at(&bytes, 0, 0) - 2.085).abs() < 1e-5,
+            "x 应外推 5*0.025 并叠加箭杆局部偏移"
+        );
     }
 
     #[test]
