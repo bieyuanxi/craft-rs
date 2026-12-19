@@ -694,6 +694,33 @@ impl VoxelWorld {
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
+
+    /// 世界内容确定性哈希（FNV-1a 64）：按 Chunk 坐标升序遍历全部方块与实心计数。
+    /// 用于校验主线程渲染副本与权威地形是否发生漂移（仅测试/诊断路径调用）。
+    pub fn content_hash(&self) -> u64 {
+        fn write_u64(h: &mut u64, v: u64) {
+            for b in v.to_le_bytes() {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let mut keys: Vec<IVec3> = self.chunks.keys().copied().collect();
+        keys.sort_by_key(|p| (p.x, p.y, p.z));
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        write_u64(&mut h, self.solid_count as u64);
+        write_u64(&mut h, keys.len() as u64);
+        for key in keys {
+            write_u64(&mut h, key.x as i64 as u64);
+            write_u64(&mut h, key.y as i64 as u64);
+            write_u64(&mut h, key.z as i64 as u64);
+            if let Some(chunk) = self.chunks.get(&key) {
+                for block in &chunk.blocks {
+                    write_u64(&mut h, u64::from(block.0));
+                }
+            }
+        }
+        h
+    }
 }
 
 impl TerrainQuery for VoxelWorld {

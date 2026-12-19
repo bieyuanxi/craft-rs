@@ -6,6 +6,7 @@ use bevy::prelude::*;
 
 use craft_core::{TeamId, UnitId, Vec2};
 use craft_game::scene::MORALE_COLLAPSE_ALIVE_RATIO;
+use craft_game::terrain::{INITIAL_TERRAIN_VERSION, apply_terrain_patch};
 use craft_game::{
     FormationConfig, OrderConfig, ReplayLog, SceneConfig, StanceConfig, VictoryConfig,
     load_scene, validate_scene,
@@ -118,8 +119,11 @@ pub const EXPLOSION_FX_LIFE: f32 = 0.8;
 
 #[derive(Resource)]
 pub struct GameState {
+    /// 渲染侧地形副本：只按 worker 回传的 `TerrainPatch` 更新，不自行计算开坑规则。
     pub world: VoxelWorld,
-    /// 后台模拟线程（持有 `SimWorld` 与独立地形副本）。
+    /// 已应用的权威地形版本号（用于检测渲染副本与 worker 漂移）。
+    pub terrain_version: u64,
+    /// 后台模拟线程（持有 `SimWorld` 与权威地形/导航状态）。
     worker: SimWorker,
     pub units: Vec<UnitSnapshot>,
     /// 上一模拟 tick 的单位快照，用于相邻 tick 间渲染插值（消除固定步进卡顿）。
@@ -214,6 +218,7 @@ impl GameState {
         let worker = SimWorker::spawn(sim, world.clone(), WORLD_HEIGHT);
         Self {
             world,
+            terrain_version: INITIAL_TERRAIN_VERSION,
             worker,
             units,
             prev_units,
@@ -356,6 +361,7 @@ impl GameState {
         let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
         Ok(Self {
             world,
+            terrain_version: INITIAL_TERRAIN_VERSION,
             worker,
             units,
             prev_units,
@@ -634,6 +640,8 @@ impl GameState {
             units: new_units,
             projectiles: new_projectiles,
             events,
+            terrain_patch,
+            terrain_version,
             team_stats,
             ai_stats,
             battle_groups,
@@ -650,16 +658,44 @@ impl GameState {
                 SimEvent::Explosion { pos, radius } => {
                     self.explosion_count += 1;
                     self.spawn_explosion_fx(*pos, *radius);
-                    // 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板；
-                    // worker 持有独立地形副本并已执行相同开坑以同步导航。
-                    let carve_radius = (radius * 0.25).clamp(0.6, 1.2);
-                    self.world.explode(*pos, carve_radius);
                 }
                 SimEvent::UnitDied { .. } => {
                     self.death_count += 1;
                 }
                 SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
             }
+        }
+        // 地形唯一权威在 worker：主线程只按补丁移除方块并校验版本/内容一致。
+        if let Some(patch) = terrain_patch {
+            if patch.version != self.terrain_version + 1 {
+                eprintln!(
+                    "警告: 地形补丁版本不连续（期望 {}，收到 {}）",
+                    self.terrain_version + 1,
+                    patch.version
+                );
+            }
+            let applied = apply_terrain_patch(&mut self.world, &patch);
+            if applied != patch.removed_blocks.len() {
+                eprintln!(
+                    "警告: 主线程地形副本与权威补丁不一致（补丁 {} 块，实际移除 {} 块）",
+                    patch.removed_blocks.len(),
+                    applied
+                );
+            }
+            if self.world.solid_count() != patch.solid_count {
+                eprintln!(
+                    "警告: 主线程地形实心块数 {} 与权威 {} 不一致",
+                    self.world.solid_count(),
+                    patch.solid_count
+                );
+            }
+            self.terrain_version = patch.version;
+        }
+        if terrain_version != self.terrain_version {
+            eprintln!(
+                "警告: 地形版本漂移（权威 {}，主线程 {}）",
+                terrain_version, self.terrain_version
+            );
         }
         if self.winner.is_none() {
             self.update_victory();
@@ -1531,5 +1567,70 @@ mod tests {
             game.arrival_interval
         );
         assert!((game.interp_span - 0.040).abs() < 1e-4);
+    }
+
+    #[test]
+    fn main_world_only_mutates_from_worker_terrain_patch() {
+        use craft_game::terrain::apply_explosion_events;
+        let ron = r#"SceneConfig(
+            name: "地形补丁测试",
+            seed: 17,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: AttackMove(40.0, 44.0)),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (50.0, 50.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        assert_eq!(game.terrain_version, INITIAL_TERRAIN_VERSION);
+        let initial_hash = game.world.content_hash();
+
+        // 无地形补丁的步骤不得改变主线程世界。
+        assert!(game.dispatch_step());
+        let mut out = game.worker.recv().expect("worker 应返回一步结果");
+        out.events.clear();
+        out.terrain_patch = None;
+        out.terrain_version = INITIAL_TERRAIN_VERSION;
+        game.apply_step_output(out);
+        assert_eq!(game.world.content_hash(), initial_hash);
+
+        // 用共享规则在独立权威世界上生成爆炸补丁，主线程只按补丁更新副本。
+        let mut authoritative = game.world.clone();
+        let mut sim = SimWorld::new(
+            build_nav_sized(&authoritative, 64, 64, 24),
+            SimConfig::default(),
+        );
+        let mut version = game.terrain_version;
+        let top = authoritative.surface_top(20, 20, 24).unwrap_or(8.0);
+        let events = vec![SimEvent::Explosion {
+            pos: Vec3::new(20.5, top - 0.5, 20.5),
+            radius: 8.0,
+        }];
+        let outcome =
+            apply_explosion_events(&mut sim, &mut authoritative, &events, 24, 2, &mut version);
+        let patch = outcome.patch.expect("爆炸应产生地形补丁");
+        assert!(!patch.removed_blocks.is_empty());
+        assert_eq!(patch.version, game.terrain_version + 1);
+
+        assert!(game.dispatch_step());
+        let mut out = game.worker.recv().expect("worker 应返回一步结果");
+        out.events = events;
+        out.terrain_patch = Some(patch);
+        out.terrain_version = version;
+        game.apply_step_output(out);
+        assert_eq!(game.terrain_version, version);
+        assert_eq!(game.explosion_count, 1);
+        assert_eq!(game.world.solid_count(), authoritative.solid_count());
+        assert_eq!(
+            game.world.content_hash(),
+            authoritative.content_hash(),
+            "主线程副本应用补丁后应与权威世界一致"
+        );
     }
 }

@@ -6,24 +6,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use craft_core::{TeamId, UnitId, Vec2};
+use crate::snapshot_projection::SnapshotProjector;
+use craft_core::{TeamId, UnitId};
+use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch, apply_explosion_events};
 use craft_sim::{
     AiStats, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, TeamStats, UnitSnapshot,
 };
-use crate::snapshot_projection::SnapshotProjector;
 use craft_voxel::VoxelWorld;
-
-/// 8 邻域偏移（与 craft-game 场景导航增量同步一致）。
-const NAV_NEIGHBORS: [(i32, i32); 8] = [
-    (-1, 0),
-    (1, 0),
-    (0, -1),
-    (0, 1),
-    (-1, -1),
-    (1, -1),
-    (-1, 1),
-    (1, 1),
-];
 
 /// 在模拟步开始前应用的指令。
 pub struct WorkerOrder {
@@ -81,6 +70,10 @@ pub struct StepOutput {
     pub units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
     pub events: Vec<SimEvent>,
+    /// 本步权威地形变更补丁；主线程只按补丁更新渲染副本。
+    pub terrain_patch: Option<TerrainPatch>,
+    /// 本步结束后的权威地形版本号（用于检测副本漂移）。
+    pub terrain_version: u64,
     pub team_stats: Vec<(TeamId, TeamStats)>,
     pub ai_stats: AiStats,
     pub battle_groups: usize,
@@ -181,6 +174,7 @@ fn worker_main(
     recycle_rx: Receiver<RecycledBuffers>,
 ) {
     let mut tick_count = 0u64;
+    let mut terrain_version = INITIAL_TERRAIN_VERSION;
     let mut pool = BufferPool::default();
     // 权威模拟快照仅在 worker 内复用；渲染快照由投影层输出后走既有缓冲池。
     let mut sim_snapshots: Vec<SimSnapshot> = Vec::new();
@@ -215,24 +209,16 @@ fn worker_main(
                     mut events,
                 } = pool.take(&recycle_rx);
                 sim.drain_events(&mut events);
-                let mut removed_columns: Vec<(i32, i32)> = Vec::new();
-                for ev in &events {
-                    if let SimEvent::Explosion { pos, radius } = ev {
-                        // 与主线程渲染世界保持同一地形开坑规则，保证两副本一致。
-                        let carve_radius = (radius * 0.25).clamp(0.6, 1.2);
-                        for p in world.explode(*pos, carve_radius) {
-                            removed_columns.push((p.x, p.z));
-                        }
-                    }
-                }
-                if !removed_columns.is_empty() {
-                    apply_terrain_nav_updates(
-                        &mut sim,
-                        &world,
-                        &mut removed_columns,
-                        world_height,
-                    );
-                }
+                // 爆炸开坑与导航同步统一走 craft-game 共享实现；
+                // 主线程不再自行计算开坑规则，只按本步补丁更新渲染副本。
+                let terrain = apply_explosion_events(
+                    &mut sim,
+                    &mut world,
+                    &events,
+                    world_height,
+                    tick_count,
+                    &mut terrain_version,
+                );
                 sim.units_snapshot(&mut sim_snapshots);
                 sim.projectiles_snapshot(&mut projectiles);
                 projector.project(tick_count, &sim_snapshots, &projectiles, &events, &mut units);
@@ -241,6 +227,8 @@ fn worker_main(
                     units,
                     projectiles,
                     events,
+                    terrain_patch: terrain.patch,
+                    terrain_version,
                     team_stats: sim.all_team_stats(),
                     ai_stats: sim.ai_stats(),
                     battle_groups: sim.battle_groups().len(),
@@ -259,62 +247,6 @@ fn worker_main(
             }
         }
     }
-}
-
-fn apply_terrain_nav_updates(
-    sim: &mut SimWorld,
-    world: &VoxelWorld,
-    removed_columns: &mut Vec<(i32, i32)>,
-    world_height: usize,
-) {
-    removed_columns.sort_unstable();
-    removed_columns.dedup();
-    let mut updates: Vec<(i32, i32, Option<f32>)> = Vec::with_capacity(removed_columns.len());
-    let mut topology_changed = false;
-    {
-        let old_nav = sim.nav_grid();
-        let mut new_nav = old_nav.clone();
-        let max_y = world_height as i32;
-        for &(x, z) in removed_columns.iter() {
-            let Some((cx, cz)) =
-                old_nav.world_to_cell(Vec2::new(x as f32 + 0.5, z as f32 + 0.5))
-            else {
-                continue;
-            };
-            let new_h = world.surface_top(x, z, max_y);
-            if old_nav.height(cx, cz) != new_h {
-                new_nav.set_surface(cx, cz, new_h);
-                updates.push((cx, cz, new_h));
-            }
-        }
-        if !updates.is_empty() {
-            let mut region: Vec<(i32, i32)> = Vec::with_capacity(updates.len() * 9);
-            for &(cx, cz, _) in &updates {
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
-                        region.push((cx + dx, cz + dz));
-                    }
-                }
-            }
-            region.sort_unstable();
-            region.dedup();
-            'outer: for &(ax, az) in &region {
-                for &(dx, dz) in &NAV_NEIGHBORS {
-                    let bx = ax + dx;
-                    let bz = az + dz;
-                    if old_nav.can_step((ax, az), (bx, bz)) != new_nav.can_step((ax, az), (bx, bz))
-                    {
-                        topology_changed = true;
-                        break 'outer;
-                    }
-                }
-            }
-        }
-    }
-    if updates.is_empty() {
-        return;
-    }
-    sim.patch_nav_cells(&updates, topology_changed);
 }
 
 #[cfg(test)]
