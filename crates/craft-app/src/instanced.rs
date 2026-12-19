@@ -148,10 +148,11 @@ pub(crate) struct ModelPart {
 
 const ZERO_ROT: Vec3 = Vec3::ZERO;
 
-const SWORDSMAN_PARTS: [ModelPart; 8] = [
+const SWORDSMAN_PARTS: [ModelPart; 11] = [
+    // 左腿（右腿/双臂追加在末尾，避免影响既有武器部件索引）。
     ModelPart {
-        offset: Vec3::new(0.0, 0.24, 0.0),
-        size: Vec3::new(0.36, 0.48, 0.28),
+        offset: Vec3::new(-0.09, 0.23, 0.0),
+        size: Vec3::new(0.15, 0.46, 0.22),
         rot: ZERO_ROT,
         color: PartColor::TeamDark,
     },
@@ -197,12 +198,31 @@ const SWORDSMAN_PARTS: [ModelPart; 8] = [
         rot: ZERO_ROT,
         color: PartColor::Gold,
     },
+    // 右腿、左臂、右臂（行走摆动）。
+    ModelPart {
+        offset: Vec3::new(0.09, 0.23, 0.0),
+        size: Vec3::new(0.15, 0.46, 0.22),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.27, 0.78, 0.0),
+        size: Vec3::new(0.12, 0.38, 0.15),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.27, 0.78, 0.0),
+        size: Vec3::new(0.12, 0.38, 0.15),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
 ];
 
-const ARCHER_PARTS: [ModelPart; 15] = [
+const ARCHER_PARTS: [ModelPart; 18] = [
     ModelPart {
-        offset: Vec3::new(0.0, 0.22, 0.0),
-        size: Vec3::new(0.28, 0.44, 0.24),
+        offset: Vec3::new(-0.08, 0.21, 0.0),
+        size: Vec3::new(0.13, 0.42, 0.20),
         rot: ZERO_ROT,
         color: PartColor::TeamDark,
     },
@@ -291,13 +311,32 @@ const ARCHER_PARTS: [ModelPart; 15] = [
         rot: ZERO_ROT,
         color: PartColor::Gold,
     },
+    // 右腿、左臂、右臂（行走摆动）。
+    ModelPart {
+        offset: Vec3::new(0.08, 0.21, 0.0),
+        size: Vec3::new(0.13, 0.42, 0.20),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.25, 0.77, 0.0),
+        size: Vec3::new(0.11, 0.36, 0.14),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.25, 0.77, 0.0),
+        size: Vec3::new(0.11, 0.36, 0.14),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
 ];
 
 /// 抛射弓手：宽檐软帽 + 长弓（更长弓臂/弓弦/搭箭）+ 高箭袋，轮廓明显区别于普通弓手。
-const HIGH_ARC_ARCHER_PARTS: [ModelPart; 16] = [
+const HIGH_ARC_ARCHER_PARTS: [ModelPart; 19] = [
     ModelPart {
-        offset: Vec3::new(0.0, 0.22, 0.0),
-        size: Vec3::new(0.28, 0.44, 0.24),
+        offset: Vec3::new(-0.08, 0.21, 0.0),
+        size: Vec3::new(0.13, 0.42, 0.20),
         rot: ZERO_ROT,
         color: PartColor::TeamDark,
     },
@@ -391,6 +430,25 @@ const HIGH_ARC_ARCHER_PARTS: [ModelPart; 16] = [
         size: Vec3::new(0.12, 0.10, 0.12),
         rot: ZERO_ROT,
         color: PartColor::Gold,
+    },
+    // 右腿、左臂、右臂（行走摆动）。
+    ModelPart {
+        offset: Vec3::new(0.08, 0.21, 0.0),
+        size: Vec3::new(0.13, 0.42, 0.20),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.25, 0.77, 0.0),
+        size: Vec3::new(0.11, 0.36, 0.14),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.25, 0.77, 0.0),
+        size: Vec3::new(0.11, 0.36, 0.14),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
     },
 ];
 
@@ -524,7 +582,7 @@ fn unit_lod2_shape(kind: UnitKind) -> (Vec3, Vec3) {
     }
 }
 
-const CAVALRY_PARTS: [ModelPart; 14] = [
+const CAVALRY_PARTS: [ModelPart; 18] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.78, 0.0),
         size: Vec3::new(0.48, 0.44, 0.98),
@@ -608,6 +666,31 @@ const CAVALRY_PARTS: [ModelPart; 14] = [
         size: Vec3::new(0.07, 0.16, 0.07),
         rot: Vec3::new(0.30, 0.0, 0.0),
         color: PartColor::Gold,
+    },
+    // 骑手双腿、双臂（追加在末尾，不影响骑枪索引）。
+    ModelPart {
+        offset: Vec3::new(-0.28, 1.04, 0.04),
+        size: Vec3::new(0.12, 0.42, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.28, 1.04, 0.04),
+        size: Vec3::new(0.12, 0.42, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.24, 1.29, 0.0),
+        size: Vec3::new(0.11, 0.34, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.24, 1.29, 0.0),
+        size: Vec3::new(0.11, 0.34, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
     },
 ];
 
@@ -1217,6 +1300,175 @@ fn apply_charge_pose(
     }
 }
 
+/// 移动时的四肢摆动：双腿交替迈步、双臂反向摆动；盾牌/武器随持握手臂联动，
+/// 骑兵同时摆动马腿与骑手四肢（冲锋时马腿摆幅更大、骑手压稳双臂）。
+fn apply_walk_limbs(
+    kind: UnitKind,
+    index: usize,
+    offset: &mut Vec3,
+    rot: &mut Quat,
+    swing: f32,
+    charge: f32,
+    attacking: bool,
+) {
+    if swing.abs() < 1e-5 {
+        return;
+    }
+    match kind {
+        UnitKind::Swordsman => match index {
+            0 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.09, 0.46, 0.0),
+                Quat::from_rotation_x(swing * 0.55),
+            ),
+            8 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.09, 0.46, 0.0),
+                Quat::from_rotation_x(-swing * 0.55),
+            ),
+            9 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.27, 0.94, 0.0),
+                Quat::from_rotation_x(-swing * 0.42),
+            ),
+            10 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.27, 0.94, 0.0),
+                Quat::from_rotation_x(swing * 0.42),
+            ),
+            4 | 5 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.27, 0.94, 0.0),
+                Quat::from_rotation_x(-swing * 0.42),
+            ),
+            6 | 7 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.27, 0.94, 0.0),
+                Quat::from_rotation_x(swing * 0.42),
+            ),
+            _ => {}
+        },
+        UnitKind::Archer => match index {
+            0 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.08, 0.44, 0.0),
+                Quat::from_rotation_x(swing * 0.52),
+            ),
+            15 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.08, 0.44, 0.0),
+                Quat::from_rotation_x(-swing * 0.52),
+            ),
+            16 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.25, 0.93, 0.0),
+                Quat::from_rotation_x(-swing * 0.40),
+            ),
+            17 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.25, 0.93, 0.0),
+                Quat::from_rotation_x(swing * 0.40),
+            ),
+            4..=12 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.25, 0.93, 0.0),
+                Quat::from_rotation_x(swing * 0.32),
+            ),
+            _ => {}
+        },
+        UnitKind::HighArcArcher => match index {
+            0 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.08, 0.44, 0.0),
+                Quat::from_rotation_x(swing * 0.52),
+            ),
+            16 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.08, 0.44, 0.0),
+                Quat::from_rotation_x(-swing * 0.52),
+            ),
+            17 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.25, 0.93, 0.0),
+                Quat::from_rotation_x(-swing * 0.40),
+            ),
+            18 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.25, 0.93, 0.0),
+                Quat::from_rotation_x(swing * 0.40),
+            ),
+            5..=13 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.25, 0.93, 0.0),
+                Quat::from_rotation_x(swing * 0.32),
+            ),
+            _ => {}
+        },
+        UnitKind::Cavalry => {
+            let horse_amp = 0.62 * (1.0 + 0.3 * charge);
+            let steady = (1.0 - 0.6 * charge).max(0.2);
+            match index {
+                // 马腿对角步态：左前+右后 与 右前+左后 反相摆动。
+                4 | 7 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(offset.x, 0.60, offset.z),
+                    Quat::from_rotation_x(swing * horse_amp),
+                ),
+                5 | 6 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(offset.x, 0.60, offset.z),
+                    Quat::from_rotation_x(-swing * horse_amp),
+                ),
+                // 骑手双腿夹紧微动、双臂小幅摆动。
+                14 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(-0.28, 1.25, 0.04),
+                    Quat::from_rotation_x(swing * 0.10),
+                ),
+                15 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(0.28, 1.25, 0.04),
+                    Quat::from_rotation_x(-swing * 0.10),
+                ),
+                16 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(-0.24, 1.46, 0.0),
+                    Quat::from_rotation_x(-swing * 0.18 * steady),
+                ),
+                17 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(0.24, 1.46, 0.0),
+                    Quat::from_rotation_x(swing * 0.18 * steady),
+                ),
+                _ => {}
+            }
+        }
+        UnitKind::Cannon => {}
+    }
+}
+
 /// 渲染 LOD 的相机空间前向深度阈值（米）：单位屏幕尺寸与 1/深度 成正比。
 /// 170m 内保持完整模型（约 ≥10px），300m 内使用 2 盒简化模型（约 ≥5–6px），更远为单盒代理。
 /// 阈值特意取宽于近景可视范围，避免密集会战中在大而清晰的屏幕上出现精细/简化接缝。
@@ -1485,19 +1737,19 @@ pub fn pack_scene_into_lod(
             Some(p) => (p.pos.lerp(s.pos, alpha), lerp_yaw(p.yaw, s.yaw, alpha)),
             None => (s.pos, s.yaw),
         };
-        let bob = if s.state == UnitState::Moving {
-            (elapsed * 9.0 + s.id.0 as f32 * 0.37).sin() * 0.06
-        } else {
-            0.0
-        };
+        let moving = s.state == UnitState::Moving;
+        let walk_phase = elapsed * 9.0 + s.id.0 as f32 * 0.37;
+        let walk_sin = walk_phase.sin();
+        let bob = if moving { walk_sin * 0.06 } else { 0.0 };
         let attack_env = attack_anim(s.kind, s.attack_elapsed);
         let (mut lunge, mut lean) = attack_body_pose(s.kind, s.attack_elapsed);
         // 骑兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
-        let charge = if s.kind == UnitKind::Cavalry && s.state == UnitState::Moving {
+        let charge = if s.kind == UnitKind::Cavalry && moving {
             s.charge.clamp(0.0, 1.0)
         } else {
             0.0
         };
+        let walk_swing = if moving { walk_sin } else { 0.0 };
         if charge > 0.0 {
             lunge += 0.10 * charge;
             lean += 0.14 * charge;
@@ -1547,6 +1799,15 @@ pub fn pack_scene_into_lod(
                             charge,
                         );
                     }
+                    apply_walk_limbs(
+                        s.kind,
+                        index,
+                        &mut local_offset,
+                        &mut local_rot,
+                        walk_swing,
+                        charge,
+                        attack_env.is_some(),
+                    );
                     let p = base + body_q * local_offset;
                     let rot = body_q * local_rot;
                     let c = part_color_linear(team, part.color);
@@ -2085,19 +2346,19 @@ mod tests {
         );
         assert_eq!(bytes.len(), count as usize * INSTANCE_STRIDE);
 
-        // 剑士：第一个部件（腿部），脚底原点 + 行走浮动。
+        // 剑士：取躯干部件（部件 1，不受四肢摆动影响）验证整体位置、朝向与行走浮动。
         let bob = (elapsed * 9.0).sin() * 0.06;
-        let legs = unit_parts(UnitKind::Swordsman)[0];
-        assert!((f32_at(&bytes, 0, 0) - 1.0).abs() < 1e-6);
-        assert!((f32_at(&bytes, 0, 1) - (2.0 + bob + legs.offset.y)).abs() < 1e-5);
-        assert!((f32_at(&bytes, 0, 2) - 3.0).abs() < 1e-6);
-        assert!((f32_at(&bytes, 0, 7) - 1.0).abs() < 1e-6, "yaw=0 四元数 w 应为 1");
-        let dark = part_color_linear(0, PartColor::TeamDark);
-        assert!((f32_at(&bytes, 0, 8) - dark[0]).abs() < 1e-6);
-        assert!((f32_at(&bytes, 0, 11)).abs() < 1e-6, "单位应为受光照材质");
-        assert!((f32_at(&bytes, 0, 12) - legs.size.x).abs() < 1e-6);
-        assert!((f32_at(&bytes, 0, 13) - legs.size.y).abs() < 1e-6);
-        assert!((f32_at(&bytes, 0, 14) - legs.size.z).abs() < 1e-6);
+        let torso = unit_parts(UnitKind::Swordsman)[1];
+        assert!((f32_at(&bytes, 1, 0) - (1.0 + torso.offset.x)).abs() < 1e-6);
+        assert!((f32_at(&bytes, 1, 1) - (2.0 + bob + torso.offset.y)).abs() < 1e-5);
+        assert!((f32_at(&bytes, 1, 2) - (3.0 + torso.offset.z)).abs() < 1e-6);
+        assert!((f32_at(&bytes, 1, 7) - 1.0).abs() < 1e-6, "yaw=0 四元数 w 应为 1");
+        let team_c = part_color_linear(0, PartColor::Team);
+        assert!((f32_at(&bytes, 1, 8) - team_c[0]).abs() < 1e-6);
+        assert!((f32_at(&bytes, 1, 11)).abs() < 1e-6, "单位应为受光照材质");
+        assert!((f32_at(&bytes, 1, 12) - torso.size.x).abs() < 1e-6);
+        assert!((f32_at(&bytes, 1, 13) - torso.size.y).abs() < 1e-6);
+        assert!((f32_at(&bytes, 1, 14) - torso.size.z).abs() < 1e-6);
         // 剑士模型由多部件组成且配色不单一（盾/盔/皮肤等可区分）。
         let mut sword_colors: Vec<[u8; 12]> = Vec::new();
         for i in 0..sword_parts {
@@ -2285,16 +2546,16 @@ mod tests {
         let mut bytes = Vec::new();
         let count = pack_scene_into(&cur, &prev, 0.25, &[], 0.0, &[], 1.234, &mut bytes);
         assert_eq!(count as usize, unit_parts(UnitKind::Swordsman).len());
-        // 位置线性插值：x = 0 + 4 * 0.25 = 1；y 为基准高度 + 腿部件偏移 + 行走起伏。
+        // 位置线性插值（取躯干部件 1）：x = 0 + 4 * 0.25 = 1；y 为基准高度 + 躯干偏移 + 行走起伏。
         let bob = (1.234_f32 * 9.0).sin() * 0.06;
-        let legs_y = unit_parts(UnitKind::Swordsman)[0].offset.y;
-        assert!((f32_at(&bytes, 0, 0) - 1.0).abs() < 1e-5);
-        assert!((f32_at(&bytes, 0, 1) - (10.0 + legs_y + bob)).abs() < 1e-5);
+        let torso_y = unit_parts(UnitKind::Swordsman)[1].offset.y;
+        assert!((f32_at(&bytes, 1, 0) - 1.0).abs() < 1e-5);
+        assert!((f32_at(&bytes, 1, 1) - (10.0 + torso_y + bob)).abs() < 1e-5);
         // 朝向跨 ±π 走短弧：中点应为 ±π（绕 Y 旋转四元数 y≈±1, w≈0）。
         let mut half = Vec::new();
         pack_scene_into(&cur, &prev, 0.5, &[], 0.0, &[], 1.234, &mut half);
-        assert!((f32_at(&half, 0, 5).abs() - 1.0).abs() < 1e-4);
-        assert!(f32_at(&half, 0, 7).abs() < 1e-4);
+        assert!((f32_at(&half, 1, 5).abs() - 1.0).abs() < 1e-4);
+        assert!(f32_at(&half, 1, 7).abs() < 1e-4);
         assert!((lerp_yaw(std::f32::consts::PI - 0.1, -std::f32::consts::PI + 0.1, 0.5).abs()
             - std::f32::consts::PI)
             .abs()
@@ -2389,6 +2650,56 @@ mod tests {
             z_of(&hit, 3) < z_of(&rest, 3) - 0.05,
             "火炮开火应出现炮管后坐"
         );
+    }
+
+    #[test]
+    fn walking_swings_legs_and_arms() {
+        let pack = |kind: UnitKind, state: UnitState, elapsed: f32| -> Vec<u8> {
+            let unit = [UnitSnapshot {
+                id: UnitId(0),
+                team: TeamId(0),
+                kind,
+                pos: Vec3::new(0.0, 10.0, 0.0),
+                yaw: 0.0,
+                hp_ratio: 1.0,
+                morale: 1.0,
+                state,
+                attack_elapsed: f32::INFINITY,
+                charge: 0.0,
+            }];
+            let mut bytes = Vec::new();
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], elapsed, &mut bytes);
+            bytes
+        };
+        // 取行走相位 sin 接近 1 的时刻，对比静止与行走姿态的腿/手臂位置。
+        let phase_elapsed = (std::f32::consts::FRAC_PI_2) / 9.0;
+        // 剑士：左腿 0、左臂 9、右臂 10 在行走时相对静止应发生 z 偏移。
+        let rest = pack(UnitKind::Swordsman, UnitState::Idle, phase_elapsed);
+        let walk = pack(UnitKind::Swordsman, UnitState::Moving, phase_elapsed);
+        for part in [0usize, 9, 10] {
+            assert!(
+                (f32_at(&walk, part, 2) - f32_at(&rest, part, 2)).abs() > 0.05,
+                "剑士部件 {part} 应在行走时摆动"
+            );
+        }
+        // 弓手：左腿 0、左臂 16 摆动，弓（部件 4）随右臂轻微联动。
+        let rest = pack(UnitKind::Archer, UnitState::Idle, phase_elapsed);
+        let walk = pack(UnitKind::Archer, UnitState::Moving, phase_elapsed);
+        for part in [0usize, 16] {
+            assert!(
+                (f32_at(&walk, part, 2) - f32_at(&rest, part, 2)).abs() > 0.05,
+                "弓手部件 {part} 应在行走时摆动"
+            );
+        }
+        // 骑兵：马腿 4..=7 与骑手手臂 16/17 在移动时摆动。
+        let rest = pack(UnitKind::Cavalry, UnitState::Idle, phase_elapsed);
+        let walk = pack(UnitKind::Cavalry, UnitState::Moving, phase_elapsed);
+        for part in [4usize, 5, 6, 7, 16, 17] {
+            assert!(
+                (f32_at(&walk, part, 2) - f32_at(&rest, part, 2)).abs() > 0.03,
+                "骑兵部件 {part} 应在移动时摆动"
+            );
+        }
     }
 
     #[test]

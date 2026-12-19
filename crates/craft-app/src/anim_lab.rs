@@ -31,9 +31,8 @@ fn attack_cycle_for(kind: UnitKind) -> f32 {
         _ => ATTACK_CYCLE,
     }
 }
-/// 移动动作绕圈半径与角速度（米、弧度/秒）。
-const MOVE_RADIUS: f32 = 1.8;
-const MOVE_ANGULAR_SPEED: f32 = 0.85;
+/// 移动动作步态展示周期（秒）：回归台原地播放，不产生实际位移。
+const MOVE_CYCLE: f32 = 0.70;
 /// 转向动作角速度（弧度/秒）。
 const TURN_RATE: f32 = 1.5;
 
@@ -211,10 +210,9 @@ impl AnimLab {
                 self.attack_elapsed = f32::INFINITY;
             }
             LabAction::Move => {
-                let angle = self.time * MOVE_ANGULAR_SPEED;
-                self.pos = Vec3::new(angle.cos() * MOVE_RADIUS, 0.0, angle.sin() * MOVE_RADIUS);
-                // 切线方向 (-sin, cos) 对应前向 (sin(yaw), cos(yaw)) → yaw = -angle。
-                self.yaw = -angle;
+                // 原地踏步/行走动画，不实际移动位置。
+                self.pos = Vec3::ZERO;
+                self.yaw = 0.0;
                 self.state = UnitState::Moving;
                 self.attack_elapsed = f32::INFINITY;
             }
@@ -237,10 +235,9 @@ impl AnimLab {
                 };
             }
             LabAction::Charge => {
-                // 与模拟侧满冲锋 +35% 移速近似：更快绕圈展示前倾与压枪姿态。
-                let angle = self.time * MOVE_ANGULAR_SPEED * 1.35;
-                self.pos = Vec3::new(angle.cos() * MOVE_RADIUS, 0.0, angle.sin() * MOVE_RADIUS);
-                self.yaw = -angle;
+                // 原地播放冲锋姿态（前倾、压枪、马腿大幅摆动），不实际移动位置。
+                self.pos = Vec3::ZERO;
+                self.yaw = 0.0;
                 self.state = UnitState::Moving;
                 self.attack_elapsed = f32::INFINITY;
                 self.charge = if self.kind == UnitKind::Cavalry {
@@ -276,8 +273,8 @@ impl AnimLab {
                 self.time.rem_euclid(cycle_time) / cycle_time
             }
             LabAction::Turn => (self.time * TURN_RATE).rem_euclid(TAU) / TAU,
-            LabAction::Move => (self.time * MOVE_ANGULAR_SPEED).rem_euclid(TAU) / TAU,
-            LabAction::Charge => (self.time * MOVE_ANGULAR_SPEED * 1.35).rem_euclid(TAU) / TAU,
+            LabAction::Move => self.time.rem_euclid(MOVE_CYCLE) / MOVE_CYCLE,
+            LabAction::Charge => (self.time * 1.35).rem_euclid(MOVE_CYCLE) / MOVE_CYCLE,
             LabAction::Idle => 0.0,
         }
     }
@@ -495,7 +492,6 @@ pub fn pack_lab_instances(
     lab: Res<AnimLab>,
     cam: Res<LabCamera>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    time: Res<Time>,
     mut data: ResMut<InstancedRenderData>,
 ) {
     if *backend != RenderBackend::GpuInstanced {
@@ -524,7 +520,8 @@ pub fn pack_lab_instances(
         &[],
         0.0,
         &[],
-        time.elapsed_secs(),
+        // 使用回归台动作时钟，暂停时可冻结步态/肢体摆动。
+        lab.time,
         Some(render_camera),
         &mut counts,
         &mut data.bytes,
@@ -615,19 +612,16 @@ mod tests {
     }
 
     #[test]
-    fn move_action_traces_circle_and_faces_tangent() {
+    fn move_action_plays_walk_animation_in_place() {
         let mut lab = AnimLab::default();
         lab.set_action(LabAction::Move);
-        lab.advance(MOVE_ANGULAR_SPEED.recip() * 0.5);
+        lab.advance(0.5);
         let snap = lab.snapshot();
         assert_eq!(snap.state, UnitState::Moving);
-        let r = (snap.pos.x * snap.pos.x + snap.pos.z * snap.pos.z).sqrt();
-        assert!((r - MOVE_RADIUS).abs() < 1e-4, "移动轨迹应保持圆周半径");
-        let angle = lab.time * MOVE_ANGULAR_SPEED;
-        assert!((snap.pos.x - angle.cos() * MOVE_RADIUS).abs() < 1e-4);
-        assert!((snap.pos.z - angle.sin() * MOVE_RADIUS).abs() < 1e-4);
-        assert!((snap.yaw + angle).abs() < 1e-4, "移动朝向应对齐圆周切线");
+        assert_eq!(snap.pos, Vec3::ZERO, "回归台移动动作应原地播放");
+        assert_eq!(snap.yaw, 0.0);
         assert!(snap.attack_elapsed.is_infinite());
+        assert!(lab.action_progress() > 0.0);
     }
 
     #[test]
@@ -660,25 +654,25 @@ mod tests {
     }
 
     #[test]
-    fn charge_action_speeds_up_cavalry_and_sets_charge() {
+    fn charge_action_sets_cavalry_charge_in_place() {
         let mut lab = AnimLab::default();
         lab.kind = UnitKind::Cavalry;
         lab.set_action(LabAction::Move);
         lab.advance(1.0);
-        let move_angle = lab.time * MOVE_ANGULAR_SPEED;
         assert_eq!(lab.snapshot().charge, 0.0);
+        let move_progress = lab.action_progress();
 
         lab.set_action(LabAction::Charge);
         lab.advance(1.0);
-        let charge_angle = lab.time * MOVE_ANGULAR_SPEED * 1.35;
         let snap = lab.snapshot();
         assert_eq!(snap.state, UnitState::Moving);
         assert_eq!(snap.charge, 1.0);
+        assert_eq!(snap.pos, Vec3::ZERO, "冲锋动作应原地播放");
+        assert_eq!(snap.yaw, 0.0);
         assert!(
-            (snap.pos.x - charge_angle.cos() * MOVE_RADIUS).abs() < 1e-4,
-            "冲锋动作应按提速后的角速度绕圈"
+            lab.action_progress() > move_progress,
+            "冲锋步态周期应快于普通移动"
         );
-        assert!(charge_angle > move_angle);
         // 非骑兵播放冲锋动作时不会获得冲锋值。
         lab.kind = UnitKind::Archer;
         lab.set_action(LabAction::Charge);
@@ -699,6 +693,7 @@ mod tests {
         lab.paused = true;
         lab.advance(1.0);
         assert_eq!(lab.time, 0.0);
-        assert_eq!(lab.snapshot().pos.x, MOVE_RADIUS);
+        assert_eq!(lab.snapshot().pos, Vec3::ZERO);
+        assert_eq!(lab.snapshot().state, UnitState::Moving);
     }
 }
