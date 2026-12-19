@@ -1205,7 +1205,7 @@ fn apply_part_attack(
             // 握把 4、上/下弓弦 5/6、弓臂 7..=10、搭箭 11/12；手臂 16/17。
             let (aim, draw, recoil) = archer_pose(p);
             if (4..=12).contains(&index) {
-                let nock = Vec3::new(0.30, 0.84, 0.12 - 0.20 * draw);
+                let nock = Vec3::new(0.30, 0.84, 0.12 - 0.15 * draw);
                 match index {
                     5 => place_segment_between(
                         offset,
@@ -1226,17 +1226,18 @@ fn apply_part_attack(
                             // 放箭瞬间搭箭已离弦（实际飞行由弹丸渲染表现）。
                             *size = Vec3::splat(0.001);
                         } else {
-                            offset.z -= 0.20 * draw;
+                            offset.z -= 0.15 * draw;
                         }
                     }
                     _ => {}
                 }
-                // 抬弓前伸瞄准 + 放箭瞬间后坐回弹；弓保持在前方，拉弦不会缩进躯干。
+                // 弓移到身前略偏右（左手持弓），并前伸瞄准 + 放箭后坐回弹。
+                offset.x -= 0.16 * aim;
                 offset.y += 0.09 * aim;
-                offset.z += 0.26 * aim - 0.035 * recoil;
+                offset.z += 0.20 * aim - 0.035 * recoil;
             }
             // 按实际发射俯仰角（高抛大仰角 / 低伸小仰角/俯射）旋转弓与搭箭。
-            let bow_offset = Vec3::new(0.0, 0.09 * aim, 0.26 * aim - 0.035 * recoil);
+            let bow_offset = Vec3::new(-0.16 * aim, 0.09 * aim, 0.20 * aim - 0.035 * recoil);
             let pitch_delta = Quat::from_rotation_x(-pitch * aim);
             let bow_point = |point: Vec3| {
                 ARCHER_AIM_PIVOT + pitch_delta * (point + bow_offset - ARCHER_AIM_PIVOT)
@@ -1244,21 +1245,21 @@ fn apply_part_attack(
             if (4..=12).contains(&index) {
                 rotate_part_about(offset, rot, ARCHER_AIM_PIVOT, pitch_delta);
             }
-            // 右臂（17）持弓：肩到握把；左臂（16）拉弦：肩到搭箭点（随 draw 后拉）。
+            // 左臂（16）持弓：左肩向前略偏右连到握把；右臂（17）拉弦：右肩连到搭箭点（随 draw 后拉）。
             match index {
-                17 => place_segment_between(
-                    offset,
-                    rot,
-                    size,
-                    Vec3::new(0.25, 0.93, 0.0),
-                    bow_point(Vec3::new(0.30, 0.84, 0.26)),
-                ),
                 16 => place_segment_between(
                     offset,
                     rot,
                     size,
-                    Vec3::new(-0.20, 0.90, 0.18),
-                    bow_point(Vec3::new(0.30, 0.84, 0.12 - 0.20 * draw)),
+                    Vec3::new(-0.25, 0.93, 0.0),
+                    bow_point(Vec3::new(0.30, 0.84, 0.26)),
+                ),
+                17 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    Vec3::new(0.24, 0.93, -0.10),
+                    bow_point(Vec3::new(0.30, 0.84, 0.12 - 0.15 * draw)),
                 ),
                 _ => {}
             }
@@ -1267,7 +1268,7 @@ fn apply_part_attack(
             // 握把 5、上/下弓弦 6/7、弓臂 8..=11、搭箭 12/13；手臂 17/18。
             let (aim, draw, recoil) = archer_pose(p);
             if (5..=13).contains(&index) {
-                let nock = Vec3::new(0.30, 0.84, 0.10 - 0.24 * draw);
+                let nock = Vec3::new(0.30, 0.84, 0.10 - 0.14 * draw);
                 match index {
                     6 => place_segment_between(
                         offset,
@@ -1287,16 +1288,18 @@ fn apply_part_attack(
                         if p < 0.10 {
                             *size = Vec3::splat(0.001);
                         } else {
-                            offset.z -= 0.24 * draw;
+                            offset.z -= 0.14 * draw;
                         }
                     }
                     _ => {}
                 }
+                // 长弓同样移到身前略偏右（左手持弓），并前伸瞄准 + 放箭后坐回弹。
+                offset.x -= 0.16 * aim;
                 offset.y += 0.09 * aim;
-                offset.z += 0.26 * aim - 0.035 * recoil;
+                offset.z += 0.20 * aim - 0.035 * recoil;
             }
             // 高抛弓手按表现层仰角抬弓搭箭（角度已由 AIM_PITCH_MAX 限制）。
-            let bow_offset = Vec3::new(0.0, 0.09 * aim, 0.26 * aim - 0.035 * recoil);
+            let bow_offset = Vec3::new(-0.16 * aim, 0.09 * aim, 0.20 * aim - 0.035 * recoil);
             let pitch_delta = Quat::from_rotation_x(-pitch * aim);
             let bow_point = |point: Vec3| {
                 ARCHER_AIM_PIVOT + pitch_delta * (point + bow_offset - ARCHER_AIM_PIVOT)
@@ -1304,21 +1307,21 @@ fn apply_part_attack(
             if (5..=13).contains(&index) {
                 rotate_part_about(offset, rot, ARCHER_AIM_PIVOT, pitch_delta);
             }
-            // 右臂（18）持长弓：肩到握把；左臂（17）拉弦：肩到搭箭点（随 draw 后拉）。
+            // 左臂（17）持长弓：左肩向前略偏右连到握把；右臂（18）拉弦：右肩连到搭箭点。
             match index {
-                18 => place_segment_between(
-                    offset,
-                    rot,
-                    size,
-                    Vec3::new(0.25, 0.93, 0.0),
-                    bow_point(Vec3::new(0.30, 0.84, 0.28)),
-                ),
                 17 => place_segment_between(
                     offset,
                     rot,
                     size,
-                    Vec3::new(-0.20, 0.90, 0.18),
-                    bow_point(Vec3::new(0.30, 0.84, 0.10 - 0.24 * draw)),
+                    Vec3::new(-0.25, 0.93, 0.0),
+                    bow_point(Vec3::new(0.30, 0.84, 0.28)),
+                ),
+                18 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    Vec3::new(0.24, 0.93, -0.10),
+                    bow_point(Vec3::new(0.30, 0.84, 0.10 - 0.14 * draw)),
                 ),
                 _ => {}
             }
@@ -2707,7 +2710,7 @@ mod tests {
             "拉弓瞄准应抬起弓"
         );
         assert!(
-            z_of(&drawn, 11) - z_of(&drawn, 4) < z_of(&rest, 11) - z_of(&rest, 4) - 0.18,
+            z_of(&drawn, 11) - z_of(&drawn, 4) < z_of(&rest, 11) - z_of(&rest, 4) - 0.12,
             "拉弓应把搭箭相对弓握把沿 -Z 拉回弦上"
         );
         let fired = pack_one(UnitKind::Archer, 0.01);
@@ -2715,15 +2718,19 @@ mod tests {
             f32_at(&fired, 11, 12) < 0.01,
             "放箭瞬间搭在弓上的箭应离弦隐藏"
         );
-        // 弓手：右臂（17）前伸持弓，左臂（16）横跨到搭箭点拉弦。
+        // 弓手：左臂（16）持弓前伸并略向右偏，右臂（17）向弓弦搭箭点拉弦。
         let x_of = |bytes: &[u8], part: usize| f32_at(bytes, part, 0);
         assert!(
-            z_of(&drawn, 17) > z_of(&rest, 17) + 0.05,
-            "弓手持弓臂应向前伸向握把"
+            z_of(&drawn, 16) > z_of(&rest, 16) + 0.15,
+            "弓手左手应向前伸向弓握把"
         );
         assert!(
-            x_of(&drawn, 16) > x_of(&rest, 16) + 0.20,
-            "弓手拉弦臂应伸向弓弦搭箭点"
+            x_of(&drawn, 16) > x_of(&rest, 16) + 0.15,
+            "弓手左手持弓应略向右偏"
+        );
+        assert!(
+            x_of(&drawn, 17) < x_of(&rest, 17) - 0.03,
+            "弓手右手应向弓弦搭箭点收拢拉弦"
         );
         // 高抛弓手：长弓同样抬弓拉弦，搭箭部件 12 后拉幅度更大。
         let rest = pack_one(UnitKind::HighArcArcher, f32::INFINITY);
@@ -2733,18 +2740,22 @@ mod tests {
             "高抛弓手拉弓应抬起长弓"
         );
         assert!(
-            z_of(&drawn, 12) - z_of(&drawn, 5) < z_of(&rest, 12) - z_of(&rest, 5) - 0.20,
+            z_of(&drawn, 12) - z_of(&drawn, 5) < z_of(&rest, 12) - z_of(&rest, 5) - 0.10,
             "高抛弓手拉弓应把搭箭相对长弓握把拉回弦上"
         );
-        // 高抛弓手：右臂（18）持长弓前伸，左臂（17）横跨到弓弦搭箭点拉弦，
+        // 高抛弓手：左臂（17）持长弓前伸并略向右偏，右臂（18）向弓弦搭箭点拉弦，
         // 不再随 81° 仰角整体水平前伸。
         assert!(
-            z_of(&drawn, 18) > z_of(&rest, 18) + 0.05,
-            "高抛弓手持弓臂应向前伸向握把"
+            z_of(&drawn, 17) > z_of(&rest, 17) + 0.08,
+            "高抛弓手左手应向前伸向长弓握把"
         );
         assert!(
-            x_of(&drawn, 17) > x_of(&rest, 17) + 0.20,
-            "高抛弓手拉弦臂应伸向弓弦搭箭点"
+            x_of(&drawn, 17) > x_of(&rest, 17) + 0.15,
+            "高抛弓手左手持长弓应略向右偏"
+        );
+        assert!(
+            x_of(&drawn, 18) < x_of(&rest, 18) - 0.03,
+            "高抛弓手右手应向长弓弦搭箭点收拢拉弦"
         );
         // 骑兵：骑枪（部件 12）向前突刺。
         let rest = pack_one(UnitKind::Cavalry, f32::INFINITY);
