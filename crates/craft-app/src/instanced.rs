@@ -657,13 +657,13 @@ const CAVALRY_PARTS: [ModelPart; 18] = [
     },
     ModelPart {
         offset: Vec3::new(0.30, 1.20, 0.06),
-        size: Vec3::new(0.05, 0.95, 0.05),
+        size: Vec3::new(0.05, 1.45, 0.05),
         rot: Vec3::new(0.30, 0.0, 0.0),
         color: PartColor::Wood,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 1.66, 0.20),
-        size: Vec3::new(0.07, 0.16, 0.07),
+        offset: Vec3::new(0.30, 1.94, 0.29),
+        size: Vec3::new(0.07, 0.18, 0.07),
         rot: Vec3::new(0.30, 0.0, 0.0),
         color: PartColor::Gold,
     },
@@ -1327,14 +1327,14 @@ fn apply_part_attack(
             }
         }
         UnitKind::Cavalry => {
-            // 骑枪与枪尖：先由竖直持枪转为水平前指，再向前突刺。
+            // 骑枪与枪尖：先由竖直持枪转为接近水平前指，再向前突刺。
             if (index == 12 || index == 13) && env > 0.0 {
                 let c0 = Vec3::new(0.30, 1.20, 0.06);
-                let c1 = Vec3::new(0.30, 1.24, 0.24);
-                let delta = Quat::from_rotation_x(0.85 * env);
+                let c1 = Vec3::new(0.30, 1.22, 0.26);
+                let delta = Quat::from_rotation_x(1.15 * env);
                 *offset = c0
                     + (c1 - c0) * env
-                    + Vec3::new(0.0, -0.02 * env, 0.32 * env)
+                    + Vec3::new(0.0, -0.04 * env, 0.34 * env)
                     + delta * (*offset - c0);
                 *rot = delta * *rot;
             }
@@ -1364,8 +1364,9 @@ fn apply_charge_pose(
     if index == 12 || index == 13 {
         let c = charge.clamp(0.0, 1.0);
         let c0 = Vec3::new(0.30, 1.20, 0.06);
-        let c1 = Vec3::new(0.30, 1.25, 0.26);
-        let delta = Quat::from_rotation_x(0.90 * c);
+        // 冲锋时压低并前移枪身，长枪几乎水平略向下压，形成平端冲锋姿态。
+        let c1 = Vec3::new(0.30, 1.16, 0.34);
+        let delta = Quat::from_rotation_x(1.30 * c);
         *offset = c0 + (c1 - c0) * c + delta * (*offset - c0);
         *rot = delta * *rot;
     }
@@ -1492,8 +1493,8 @@ fn apply_walk_limbs(
             _ => {}
         },
         UnitKind::Cavalry => {
-            let horse_amp = 0.62 * (1.0 + 0.3 * charge);
-            let steady = (1.0 - 0.6 * charge).max(0.2);
+            let horse_amp = 0.72 * (1.0 + 0.35 * charge);
+            let steady = (1.0 - 0.7 * charge).max(0.15);
             match index {
                 // 马腿对角步态：左前+右后 与 右前+左后 反相摆动。
                 4 | 7 => rotate_part_about(
@@ -1809,21 +1810,26 @@ pub fn pack_scene_into_lod(
             None => (s.pos, s.yaw),
         };
         let moving = s.state == UnitState::Moving;
-        let walk_phase = elapsed * 9.0 + s.id.0 as f32 * 0.37;
-        let walk_sin = walk_phase.sin();
-        let bob = if moving { walk_sin * 0.06 } else { 0.0 };
-        let attack_env = attack_anim(s.kind, s.attack_elapsed);
-        let (mut lunge, mut lean) = attack_body_pose(s.kind, s.attack_elapsed);
         // 骑兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
         let charge = if s.kind == UnitKind::Cavalry && moving {
             s.charge.clamp(0.0, 1.0)
         } else {
             0.0
         };
+        // 冲锋时步频加快、起伏加大，表现战马加速奔跑。
+        let walk_phase = elapsed * (9.0 + 2.5 * charge) + s.id.0 as f32 * 0.37;
+        let walk_sin = walk_phase.sin();
+        let bob = if moving {
+            walk_sin * (0.06 + 0.05 * charge)
+        } else {
+            0.0
+        };
+        let attack_env = attack_anim(s.kind, s.attack_elapsed);
+        let (mut lunge, mut lean) = attack_body_pose(s.kind, s.attack_elapsed);
         let walk_swing = if moving { walk_sin } else { 0.0 };
         if charge > 0.0 {
-            lunge += 0.10 * charge;
-            lean += 0.14 * charge;
+            lunge += 0.14 * charge;
+            lean += 0.18 * charge + walk_sin * 0.035 * charge;
         }
         let yaw_q = Quat::from_rotation_y(yaw);
         let base = pos + Vec3::new(0.0, bob, 0.0) + yaw_q * Vec3::new(0.0, 0.0, lunge);
