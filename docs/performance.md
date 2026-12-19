@@ -26,7 +26,7 @@ target\release\craft-app.exe --scene scenes\alpha_100k.ron
 target\release\craft-app.exe --headless --scene scenes\alpha_100k.ron --ticks 200 --report target\perf-bench\100k.json
 ```
 
-`--headless --report` 输出的 JSON 包含：`tick_ms`（avg/p50/p95/p99/max）、`wall_ms`、`build_ms`、`rss_kb`、`state_hash`、`alive_units`、`ai_max_ms` 等字段。
+`--headless --report` 输出的 JSON 包含：`tick_ms`（avg/p50/p95/p99/max）、`stage_ms`（AI/索敌/移动/分离/战斗/弹道/快照各阶段的 avg/min/p50/p95/p99/max）、`wall_ms`、`build_ms`、`rss_kb`、`state_hash`、`alive_units`、`ai_max_ms` 等字段。其中 `stage_ms.snapshot` 为主线程每步提取权威单位/弹丸快照的耗时；实例打包 `pack_ms` 属于渲染路径，由 GUI `[perf]` 日志和 `summary.json.gui` 记录。
 
 ---
 
@@ -65,7 +65,7 @@ TICKS=400 SKIP_BUILD=1 SKIP_GUI=1 scripts/perf_bench.sh
 
 `summary.json` 汇总字段：
 
-- `scenes.10k` / `scenes.100k`：`tick_avg_ms`、`tick_p50_ms`、`tick_p95_ms`、`tick_p99_ms`、`tick_max_ms`、`rss_kb`、`state_hash`、`alive_units`、`build_ms`、`wall_ms`、`ai_max_ms`；
+- `scenes.10k` / `scenes.100k`：`tick_avg_ms`、`tick_p50_ms`、`tick_p95_ms`、`tick_p99_ms`、`tick_max_ms`、`stage_ms`（分阶段耗时统计）、`rss_kb`、`state_hash`、`alive_units`、`build_ms`、`wall_ms`、`ai_max_ms`；
 - `gui`（默认远景）与 `gui_closeup`（固定近景）：`fps`、`sim_ms`、`pack_ms`、`instances`、`lod`、全部原始采样 `samples`；
 - `thresholds` / `passed` / `failures`：性能烟测阈值校验结果。
 
@@ -130,8 +130,29 @@ codegen-units = 1
 
 | 场景 | avg | p50 | p95 | p99 | max | RSS | state_hash |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 10k（`scenes/alpha_10k.ron`） | 2.97 ms | 2.71 ms | 4.08 ms | 6.24 ms | 7.04 ms | 40,488 KB | `0xb45460e71bc4934d` |
-| 100k（`scenes/alpha_100k.ron`） | 16.95 ms | 15.64 ms | 28.57 ms | 31.09 ms | 32.38 ms | 197,100 KB | `0xc8ea300f35f5406d` |
+| 10k（`scenes/alpha_10k.ron`） | 2.68 ms | 2.43 ms | 3.63 ms | 6.03 ms | 7.80 ms | 40,964 KB | `0xb45460e71bc4934d` |
+| 100k（`scenes/alpha_100k.ron`） | 16.19 ms | 14.86 ms | 27.41 ms | 30.73 ms | 30.88 ms | 201,432 KB | `0xc8ea300f35f5406d` |
+
+分阶段耗时基线（同一次 200 tick 运行，单位 ms；`snapshot` 为主线程快照提取，不计入 `tick_ms`）：
+
+| 场景 | 阶段 | avg | p50 | p95 | p99 | max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10k | AI | 0.003 | 0.002 | 0.015 | 0.018 | 0.034 |
+| 10k | 索敌 | 0.076 | 0.067 | 0.119 | 0.136 | 0.155 |
+| 10k | 移动 | 1.041 | 0.824 | 1.707 | 4.452 | 5.815 |
+| 10k | 分离 | 1.486 | 1.419 | 1.874 | 1.975 | 2.157 |
+| 10k | 战斗 | 0.066 | 0.061 | 0.101 | 0.172 | 0.205 |
+| 10k | 弹道 | 0.0001 | 0.0001 | 0.0002 | 0.0004 | 0.0005 |
+| 10k | 快照 | 0.060 | 0.055 | 0.089 | 0.114 | 0.156 |
+| 100k | AI | 0.041 | 0.011 | 0.205 | 0.276 | 0.337 |
+| 100k | 索敌 | 1.100 | 1.031 | 1.493 | 1.615 | 2.112 |
+| 100k | 移动 | 6.765 | 5.261 | 17.275 | 20.677 | 21.317 |
+| 100k | 分离 | 6.575 | 6.481 | 7.298 | 7.780 | 9.606 |
+| 100k | 战斗 | 1.041 | 0.994 | 1.356 | 1.487 | 1.627 |
+| 100k | 弹道 | 0.572 | 0.0002 | 1.507 | 1.807 | 1.958 |
+| 100k | 快照 | 1.125 | 1.081 | 1.434 | 1.641 | 1.733 |
+
+> 阶段基线来自 `perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200`，`state_hash` 与优化前一致，确认分阶段计时未改变模拟确定性。100k 的主要开销在移动（流场/转向）与分离阶段，与 #7 热点优化结论一致。
 
 GUI 采样（`scenes/alpha_100k.ron`，`CRAFT_PERF_LOG=1`，360 帧且至少 2.5 秒）：
 
@@ -179,3 +200,48 @@ GUI 采样（`scenes/alpha_100k.ron`，`CRAFT_PERF_LOG=1`，360 帧且至少 2.5
    - 更新显卡驱动，确认未启用强制垂直同步或后台录屏/叠加层。
 6. **确认确定性**：同一场景、同一 tick 数在不同运行中 `state_hash` 应一致；若不一致，先排查并行/浮点/迭代顺序问题，再讨论性能。
 7. **提交问题信息**：附上 `summary.json`（或 `[perf]` 日志）、构建命令、`--scene` 与 `--ticks`、硬件/系统版本、是否 release，以及是否只在特定地图/规模下复现。
+
+---
+
+## 6. 测试组织与统一验证流程
+
+### 6.1 测试结构
+
+- `craft-sim` 集成测试按关注点拆分到 `crates/craft-sim/tests/sim_tests/`：
+  - `core.rs`：属性/布阵/移动/近战/远程/分离/姿态/阵型；
+  - `determinism.rs`：确定性、边界安全与分阶段计时无副作用校验；
+  - `combat.rs`：导航绕路、LOS/隔墙、溅射与士气、RNG 独立流、溃逃与交战推进；
+  - `snapshot_lod.rs`：模拟 LOD 配额与权威快照步进；
+  - `ai_momentum.rs`：分层 AI、动量与碰撞冲量；
+  - `common.rs`：共享 `MockTerrain`、导航网格与场景构造器。
+- `craft-sim` 单元测试保留在各职责模块内（`acquire.rs`/`ballistic.rs`/`formation.rs`/`unit_def.rs` 等）；`craft-nav`、`craft-spatial`、`craft-voxel` 各自维护 `src/tests.rs`。
+- `craft-app` 中体积较大的测试块已移出实现文件：`render/instancing_tests.rs`（实例打包/LOD）、`game_tests.rs`（应用状态与场景初始化），其余模块测试保留在各自文件末尾。
+- 新增测试按上述归属放置；修改既有行为时优先在对应模块补充回归用例，不减少现有覆盖。
+
+### 6.2 必跑检查
+
+每次提交前在仓库根目录执行（均不依赖网络）：
+
+```bash
+cargo test --offline --workspace
+cargo clippy --offline -p craft-sim -p craft-app --all-targets
+git diff --check
+```
+
+### 6.3 性能与稳定性验证命令
+
+```bash
+# 1) 统一基准烟测（release 构建 + headless 10k/100k 分阶段耗时 + GUI 远景/近景 pack/fps + 阈值校验）
+powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1
+scripts/perf_bench.sh
+# 仅 headless、跳过 GUI（无显示环境/CI）：
+powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200
+
+# 2) 固定种子确定性 + 状态哈希校验（hash 取上一次 --headless 报告）
+target/release/craft-app --headless --scene scenes/alpha_10k.ron --ticks 200 --expect-hash <hash>
+
+# 3) soak 浸泡：检查内存增长、实体泄漏与不变量
+target/release/craft-app --headless --scene scenes/alpha_100k.ron --ticks 2000 --soak --sample-interval 100 --report target/perf-bench/soak.json
+```
+
+Windows 下将 `target/release/craft-app` 替换为 `target\release\craft-app.exe`。基准结果保存在 `target/perf-bench/summary.json`，与 `docs/perf_baseline.json` 对比时需使用同一硬件、release profile、场景与 tick 数；关注 `tick_ms`、`stage_ms`、`rss_kb`、`state_hash` 与 GUI `pack_ms`/`fps`/`lod`/`instances` 的变化趋势。

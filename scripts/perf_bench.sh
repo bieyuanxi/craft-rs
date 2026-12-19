@@ -7,7 +7,7 @@
 #   SKIP_GUI=1 scripts/perf_bench.sh
 #
 # 输出：
-#   target/perf-bench/10k.json / 100k.json       headless 原始报告（含 tick_ms/state_hash/rss_kb）
+#   target/perf-bench/10k.json / 100k.json       headless 原始报告（含 tick_ms/stage_ms/state_hash/rss_kb）
 #   target/perf-bench/gui_default_perf.log       默认远景 GUI 采样日志（可选）
 #   target/perf-bench/gui_closeup_perf.log       固定近景 GUI 采样日志（可选）
 #   target/perf-bench/summary.json               汇总报告（含阈值校验结果）
@@ -128,6 +128,7 @@ def load_scene(label):
         "tick_p95_ms": t["p95"],
         "tick_p99_ms": t["p99"],
         "tick_max_ms": t["max"],
+        "stage_ms": raw.get("stage_ms"),
         "rss_kb": raw.get("rss_kb"),
         "state_hash": raw["state_hash"],
         "alive_units": raw["alive_units"],

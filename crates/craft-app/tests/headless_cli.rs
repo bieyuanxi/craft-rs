@@ -95,6 +95,22 @@ fn headless_cli_emits_json_report_and_is_deterministic() {
     assert_eq!(report["teams"][0]["initial"], 4);
     assert_eq!(report["teams"][1]["initial"], 2);
     assert!(report["tick_ms"]["avg"].as_f64().unwrap() >= 0.0);
+    for stage in [
+        "ai",
+        "acquire",
+        "movement",
+        "separation",
+        "combat",
+        "projectile",
+        "snapshot",
+    ] {
+        for stat in ["avg", "min", "p50", "p95", "p99", "max"] {
+            let value = report["stage_ms"][stage][stat]
+                .as_f64()
+                .unwrap_or_else(|| panic!("stage_ms.{stage}.{stat} missing"));
+            assert!(value >= 0.0, "stage_ms.{stage}.{stat}={value}");
+        }
+    }
     let hash_a = report["state_hash"].as_str().unwrap().to_string();
     assert!(hash_a.starts_with("0x"), "{hash_a}");
 

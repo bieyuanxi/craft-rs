@@ -1,6 +1,15 @@
 use super::*;
 use crate::movement::{NavEdgeCheck, NAV_EDGE_NEIGHBORS, flow_points_along_edge};
 use crate::util::is_valid_enemy_target;
+use std::time::Instant;
+
+/// 记录当前阶段耗时（毫秒）并重置计时起点；未开启阶段计时时为空操作。
+fn mark_stage(clock: &mut Option<Instant>, out: &mut f32) {
+    if let Some(start) = clock.as_mut() {
+        *out = start.elapsed().as_secs_f32() * 1000.0;
+        *start = Instant::now();
+    }
+}
 
 /// 按单位 id 与武器类型派生独立随机流（不受其他单位增删/遍历顺序影响）。
 pub(crate) fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {
@@ -47,7 +56,22 @@ impl SimWorld {
             battle_groups: Vec::new(),
             campaigns: BTreeMap::new(),
             ai_stats: AiStats::default(),
+            stage_profiling: false,
+            stage_samples: Vec::new(),
         }
+    }
+
+    /// 开启/关闭单步分阶段耗时采样；关闭时清空已累计样本。
+    pub fn set_stage_profiling(&mut self, enabled: bool) {
+        self.stage_profiling = enabled;
+        if !enabled {
+            self.stage_samples.clear();
+        }
+    }
+
+    /// 返回已记录的分阶段耗时样本（仅在开启阶段计时后非空）。
+    pub fn stage_samples(&self) -> &[StageDurations] {
+        &self.stage_samples
     }
 
     pub fn config(&self) -> &SimConfig {
@@ -195,22 +219,30 @@ impl SimWorld {
 
         let mut scratch = std::mem::take(&mut self.scratch_ids);
         self.sep_grid_valid = false;
+        let profiling = self.stage_profiling;
+        let mut clock = profiling.then(Instant::now);
+        let mut stages = StageDurations::default();
         // 0. 分层 AI：阵营指挥官 → 战斗群 → 小队指令（错峰分帧）。
         self.update_hierarchy_ai(tick_index);
         // 1. 校正小队集火目标（无效/死亡/友军目标回到自动索敌）。
         self.validate_targets();
+        mark_stage(&mut clock, &mut stages.ai_ms);
         // 2. 重建粗粒度索敌索引并刷新到期的小队共享目标（O(N)）。
         self.rebuild_acquire_grid();
         self.refresh_squad_targets(terrain, tick_index, &mut scratch);
+        mark_stage(&mut clock, &mut stages.acquire_ms);
         // 3. AI 决策与移动（不再增量维护碰撞空间哈希）。
         self.update_ai_and_movement(terrain, dt, tick_index, &mut scratch);
+        mark_stage(&mut clock, &mut stages.movement_ms);
         // 4. 群体分离：使用稠密网格按无序对计算，不再依赖空间哈希。
         let mut sep_moved = false;
         if self.separation_active() {
             sep_moved = self.apply_separation(dt);
         }
+        mark_stage(&mut clock, &mut stages.separation_ms);
         // 5. 结算近战/远程攻击（生成弹丸）。
         self.update_combat(terrain, dt);
+        mark_stage(&mut clock, &mut stages.combat_ms);
         // 6. 弹丸积分、碰撞与伤害结算：仅存在弹丸时按最新单位位置重建扁平查询网格
         //（分离阶段已构建时直接复用其紧凑快照；未启用分离时退回空间哈希）。
         if !self.projectiles.is_empty() {
@@ -223,6 +255,10 @@ impl SimWorld {
                 self.rebuild_spatial();
             }
             self.update_projectiles(terrain, dt, &mut scratch);
+        }
+        mark_stage(&mut clock, &mut stages.projectile_ms);
+        if profiling {
+            self.stage_samples.push(stages);
         }
         self.scratch_ids = scratch;
     }

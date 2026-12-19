@@ -236,6 +236,11 @@ impl GameSession {
         self.continue_after_winner = flag;
     }
 
+    /// 开启/关闭模拟单步分阶段耗时采样（仅无头基准使用，默认关闭）。
+    pub fn set_stage_profiling(&mut self, enabled: bool) {
+        self.sim.set_stage_profiling(enabled);
+    }
+
     /// 对指定阵营的全部存活单位下达一条指令（回放/外部驱动与窗口模式共用）。
     pub fn apply_order(&mut self, team: u8, order: &OrderConfig) -> Result<(), SceneError> {
         let team_id = TeamId(team);
