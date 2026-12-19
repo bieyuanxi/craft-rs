@@ -303,6 +303,8 @@ pub struct LabCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
+    /// 滚轮缩放的目标视距；`distance` 平滑逼近该值。
+    pub target_distance: f32,
 }
 
 impl Default for LabCamera {
@@ -313,6 +315,7 @@ impl Default for LabCamera {
             yaw: 0.55,
             pitch: 0.40,
             distance: 5.2,
+            target_distance: 5.2,
         }
     }
 }
@@ -337,6 +340,7 @@ pub fn lab_camera_from_env() -> LabCamera {
         && v.is_finite()
     {
         cam.distance = v.clamp(2.0, 12.0);
+        cam.target_distance = cam.distance;
     }
     cam
 }
@@ -511,8 +515,10 @@ pub fn lab_controls(
             MouseScrollUnit::Line => ev.y,
             MouseScrollUnit::Pixel => ev.y / 40.0,
         };
-        cam.distance = (cam.distance * (1.0 - dy * 0.1)).clamp(2.8, 14.0);
+        cam.target_distance = (cam.target_distance * (1.0 - dy * 0.1)).clamp(2.8, 14.0);
     }
+    let zoom_target = cam.target_distance;
+    crate::camera::smooth_zoom_distance(&mut cam.distance, zoom_target, dt);
 
     lab.advance(dt);
 }

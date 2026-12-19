@@ -865,31 +865,63 @@ pub(crate) fn unit_parts(kind: UnitKind) -> &'static [ModelPart] {
     }
 }
 
+fn part_color_index(color: PartColor) -> usize {
+    match color {
+        PartColor::Team => 0,
+        PartColor::TeamDark => 1,
+        PartColor::TeamLight => 2,
+        PartColor::Skin => 3,
+        PartColor::Metal => 4,
+        PartColor::MetalDark => 5,
+        PartColor::Wood => 6,
+        PartColor::Leather => 7,
+        PartColor::Horse => 8,
+        PartColor::Gold => 9,
+    }
+}
+
+/// 预计算的线性颜色调色板：`[阵营][PartColor]`。
+/// 避免每帧为数十万实例重复做 sRGB→linear 的 `powf` 转换。
+fn color_palette() -> &'static [[[f32; 3]; 10]; 2] {
+    static PALETTE: OnceLock<[[[f32; 3]; 10]; 2]> = OnceLock::new();
+    PALETTE.get_or_init(|| {
+        std::array::from_fn(|team| {
+            let base = linear_rgb(team_linear_color(team));
+            [
+                base,
+                [base[0] * 0.55, base[1] * 0.55, base[2] * 0.62],
+                [
+                    (base[0] * 1.25 + 0.04).min(1.0),
+                    (base[1] * 1.25 + 0.04).min(1.0),
+                    (base[2] * 1.25 + 0.04).min(1.0),
+                ],
+                linear_rgb([0.93, 0.76, 0.60]),
+                linear_rgb([0.82, 0.84, 0.88]),
+                linear_rgb([0.28, 0.30, 0.34]),
+                linear_rgb([0.48, 0.32, 0.18]),
+                linear_rgb([0.30, 0.21, 0.13]),
+                linear_rgb([0.38, 0.26, 0.17]),
+                linear_rgb([0.88, 0.70, 0.28]),
+            ]
+        })
+    })
+}
+
 /// 解析部件线性颜色：阵营色由场景蓝/红基色派生深浅，其余为材质固定色。
 pub(crate) fn part_color_linear(team: usize, color: PartColor) -> [f32; 3] {
-    let base = linear_rgb(team_linear_color(team.min(1)));
-    match color {
-        PartColor::Team => base,
-        PartColor::TeamDark => [base[0] * 0.55, base[1] * 0.55, base[2] * 0.62],
-        PartColor::TeamLight => [
-            (base[0] * 1.25 + 0.04).min(1.0),
-            (base[1] * 1.25 + 0.04).min(1.0),
-            (base[2] * 1.25 + 0.04).min(1.0),
-        ],
-        PartColor::Skin => linear_rgb([0.93, 0.76, 0.60]),
-        PartColor::Metal => linear_rgb([0.82, 0.84, 0.88]),
-        PartColor::MetalDark => linear_rgb([0.28, 0.30, 0.34]),
-        PartColor::Wood => linear_rgb([0.48, 0.32, 0.18]),
-        PartColor::Leather => linear_rgb([0.30, 0.21, 0.13]),
-        PartColor::Horse => linear_rgb([0.38, 0.26, 0.17]),
-        PartColor::Gold => linear_rgb([0.88, 0.70, 0.28]),
-    }
+    color_palette()[team.min(1)][part_color_index(color)]
 }
 
 /// 部件局部欧拉角转四元数。
 pub(crate) fn part_rotation(euler: Vec3) -> Quat {
     if euler == Vec3::ZERO {
         Quat::IDENTITY
+    } else if euler.y == 0.0 && euler.z == 0.0 {
+        Quat::from_rotation_x(euler.x)
+    } else if euler.x == 0.0 && euler.z == 0.0 {
+        Quat::from_rotation_y(euler.y)
+    } else if euler.x == 0.0 && euler.y == 0.0 {
+        Quat::from_rotation_z(euler.z)
     } else {
         Quat::from_euler(EulerRot::XYZ, euler.x, euler.y, euler.z)
     }
@@ -997,9 +1029,11 @@ fn push_instance(
         shape.z,
         0.0,
     ];
-    for v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
+    let mut raw = [0u8; INSTANCE_STRIDE];
+    for (chunk, v) in raw.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        chunk.copy_from_slice(&v.to_le_bytes());
     }
+    bytes.extend_from_slice(&raw);
 }
 
 fn hash01(seed: u32, index: u32) -> f32 {
@@ -1243,9 +1277,9 @@ fn archer_pose(p: f32) -> (f32, f32, f32) {
     (aim, draw, recoil)
 }
 
-/// 攻击时躯干整体前冲/后坐距离与前倾弧度 `(forward_lunge, pitch_lean)`，同时供 GPU 与 CPU 渲染使用。
-pub(crate) fn attack_body_pose(kind: UnitKind, attack_elapsed: f32) -> (f32, f32) {
-    let Some(anim) = attack_anim(kind, attack_elapsed) else {
+/// 由已求得的攻击动作包络计算躯干前冲/前倾，避免同一单位重复求值。
+fn attack_body_pose_from_anim(kind: UnitKind, anim: Option<AttackAnim>) -> (f32, f32) {
+    let Some(anim) = anim else {
         return (0.0, 0.0);
     };
     let env = anim.envelope;
@@ -1256,6 +1290,11 @@ pub(crate) fn attack_body_pose(kind: UnitKind, attack_elapsed: f32) -> (f32, f32
         UnitKind::Cavalry => (0.16 * env, 0.06 * env),
         UnitKind::Cannon => (-0.05 * env, -0.03 * env),
     }
+}
+
+/// 攻击时躯干整体前冲/后坐距离与前倾弧度 `(forward_lunge, pitch_lean)`，同时供 GPU 与 CPU 渲染使用。
+pub(crate) fn attack_body_pose(kind: UnitKind, attack_elapsed: f32) -> (f32, f32) {
+    attack_body_pose_from_anim(kind, attack_anim(kind, attack_elapsed))
 }
 
 /// 绕枢轴旋转部件：同时更新局部偏移与朝向。
@@ -2021,25 +2060,29 @@ pub fn pack_scene_into_lod(
         } else {
             0.0
         };
-        // 冲锋时步频加快、起伏加大，表现战马加速奔跑。
-        let walk_phase = elapsed * (9.0 + 2.5 * charge) + s.id.0 as f32 * 0.37;
-        let walk_sin = walk_phase.sin();
-        let bob = if moving {
-            walk_sin * (0.06 + 0.05 * charge)
+        // 冲锋时步频加快、起伏加大，表现战马加速奔跑；静止单位无需计算三角摆动。
+        let (walk_sin, walk_swing, bob) = if moving {
+            let phase = elapsed * (9.0 + 2.5 * charge) + s.id.0 as f32 * 0.37;
+            let sin = phase.sin();
+            (sin, sin, sin * (0.06 + 0.05 * charge))
         } else {
-            0.0
+            (0.0, 0.0, 0.0)
         };
         let attack_env = attack_anim(s.kind, s.attack_elapsed);
-        let (mut lunge, mut lean) = attack_body_pose(s.kind, s.attack_elapsed);
-        let walk_swing = if moving { walk_sin } else { 0.0 };
+        let (mut lunge, mut lean) = attack_body_pose_from_anim(s.kind, attack_env);
         if charge > 0.0 {
             lunge += 0.14 * charge;
             lean += 0.18 * charge + walk_sin * 0.035 * charge;
         }
         let yaw_q = Quat::from_rotation_y(yaw);
         let base = pos + Vec3::new(0.0, bob, 0.0) + yaw_q * Vec3::new(0.0, 0.0, lunge);
-        let body_q = yaw_q * Quat::from_rotation_x(lean);
-        let team = s.team.0 as usize;
+        let body_q = if lean == 0.0 {
+            yaw_q
+        } else {
+            yaw_q * Quat::from_rotation_x(lean)
+        };
+        let team = s.team.0.min(1) as usize;
+        let palette = &color_palette()[team];
         let lod = match camera {
             None => 0usize,
             Some(_) => {
@@ -2094,7 +2137,7 @@ pub fn pack_scene_into_lod(
                     );
                     let p = base + body_q * local_offset;
                     let rot = body_q * local_rot;
-                    let c = part_color_linear(team, part.color);
+                    let c = palette[part_color_index(part.color)];
                     push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], local_size);
                     count += 1;
                 }
@@ -2103,14 +2146,14 @@ pub fn pack_scene_into_lod(
                 for part in unit_lod1_parts(s.kind) {
                     let p = base + body_q * part.offset;
                     let rot = body_q * part_rotation(part.rot);
-                    let c = part_color_linear(team, part.color);
+                    let c = palette[part_color_index(part.color)];
                     push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
                     count += 1;
                 }
             }
             _ => {
                 let (shape, offset) = unit_lod2_shape(s.kind);
-                let c = part_color_linear(team, PartColor::Team);
+                let c = palette[part_color_index(PartColor::Team)];
                 let p = base + yaw_q * offset;
                 push_instance(bytes, p, yaw_q, [c[0], c[1], c[2], 0.0], shape);
                 count += 1;
