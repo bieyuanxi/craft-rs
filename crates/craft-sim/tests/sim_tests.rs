@@ -2650,3 +2650,231 @@ fn player_order_interrupts_hierarchy_ai_until_resumed() {
         other => panic!("AI should resume after resume_squad_ai, got {other:?}"),
     }
 }
+
+#[test]
+fn momentum_tracks_movement_and_decays_for_all_unit_kinds() {
+    let terrain = MockTerrain::flat();
+    for kind in [
+        UnitKind::Swordsman,
+        UnitKind::Archer,
+        UnitKind::Cavalry,
+        UnitKind::Cannon,
+        UnitKind::HighArcArcher,
+    ] {
+        let mut w = flat_world();
+        let id = w.spawn_unit(kind, TeamId(0), Vec2::new(20.0, 5.0));
+        w.issue_order(
+            &[id],
+            Order::Move {
+                target: Vec2::new(20.0, 55.0),
+            },
+        );
+        run_ticks(&mut w, &terrain, 64);
+        let p = w.unit_momentum(id).expect("unit alive");
+        let base = kind.default_stats().speed * kind.mass();
+        assert!(
+            p.y > base * 0.6 && p.x.abs() < p.y * 0.1,
+            "{kind:?} 动量应跟随 +Z 移动建立: p={p:?} base={base}"
+        );
+        w.issue_order(&[id], Order::Hold);
+        run_ticks(&mut w, &terrain, 64);
+        let idle = w.unit_momentum(id).unwrap();
+        assert!(
+            idle.length() < base * 0.05,
+            "{kind:?} 停止后动量应衰减: {idle:?}"
+        );
+    }
+}
+
+#[test]
+fn cavalry_charge_scatters_formation_and_is_slowed_by_impact() {
+    let terrain = MockTerrain::flat();
+    let build = || {
+        let mut w = flat_world();
+        let cav = w.spawn_unit(UnitKind::Cavalry, TeamId(0), Vec2::new(20.0, 8.0));
+        let enemies: Vec<UnitId> = (0..5)
+            .map(|i| {
+                w.spawn_unit(
+                    UnitKind::Swordsman,
+                    TeamId(1),
+                    Vec2::new(18.0 + i as f32, 24.0),
+                )
+            })
+            .collect();
+        for &e in &enemies {
+            w.issue_order(&[e], Order::SetStance(Stance::HoldFire));
+            w.issue_order(&[e], Order::Hold);
+        }
+        w.issue_order(
+            &[cav],
+            Order::AttackMove {
+                target: Vec2::new(20.0, 24.0),
+            },
+        );
+        let starts: Vec<Vec3> = enemies
+            .iter()
+            .map(|&e| w.unit_position(e).unwrap())
+            .collect();
+        (w, cav, enemies, starts)
+    };
+    let (mut w, cav, enemies, starts) = build();
+    let mut max_momentum = 0.0f32;
+    let mut max_cav_z = f32::MIN;
+    let mut impact_momentum: Option<f32> = None;
+    let mut impact_charge: Option<f32> = None;
+    let mut impact_stagger = 0.0f32;
+    let mut snap = Vec::new();
+    for _ in 0..160 {
+        w.tick(&terrain);
+        if let Some(p) = w.unit_momentum(cav) {
+            max_momentum = max_momentum.max(p.length());
+        }
+        if let Some(pos) = w.unit_position(cav) {
+            max_cav_z = max_cav_z.max(pos.z);
+        }
+        w.units_snapshot(&mut snap);
+        let damaged = snap
+            .iter()
+            .any(|s| s.team == TeamId(1) && s.hp_ratio < 1.0);
+        if damaged && impact_momentum.is_none() {
+            impact_momentum = Some(w.unit_momentum(cav).unwrap_or(Vec2::ZERO).length());
+            impact_charge = snap.iter().find(|s| s.id == cav).map(|s| s.charge);
+            impact_stagger = w.unit_stagger(cav).unwrap_or(0.0);
+        }
+    }
+    let impact_momentum = impact_momentum.expect("骑兵冲锋应撞击并伤害敌方阵型");
+    let impact_charge = impact_charge.unwrap();
+    assert!(
+        max_momentum > 4.5 * 6.0,
+        "满冲锋动量应显著大于基础速度动量: {max_momentum}"
+    );
+    assert!(
+        impact_momentum < max_momentum * 0.92,
+        "撞击应抵消部分动量: max={max_momentum} after={impact_momentum}"
+    );
+    assert!(
+        impact_charge < 0.25,
+        "撞击应消耗骑兵冲锋值: {impact_charge}"
+    );
+    assert!(
+        impact_stagger > 0.05,
+        "撞击失调应让骑兵减速: stagger={impact_stagger}"
+    );
+    assert!(
+        max_cav_z < 25.6,
+        "骑兵不应无减速穿过阵型: max_z={max_cav_z}"
+    );
+    let displaced = enemies
+        .iter()
+        .zip(&starts)
+        .filter_map(|(&e, &s)| w.unit_position(e).map(|p| xz_distance(p, s)))
+        .fold(0.0f32, f32::max);
+    assert!(
+        displaced > 0.35,
+        "冲撞应把阵型成员击退出原位: max_displacement={displaced}"
+    );
+
+    // 确定性：同构造重复运行，位置与动量完全一致。
+    let (mut w2, cav2, enemies2, _) = build();
+    run_ticks(&mut w2, &terrain, 160);
+    for (id, id2) in std::iter::once((cav, cav2)).chain(
+        enemies
+            .iter()
+            .copied()
+            .zip(enemies2.iter().copied()),
+    ) {
+        assert_eq!(
+            w.unit_position(id),
+            w2.unit_position(id2),
+            "位置确定性失败: {id:?}"
+        );
+        if let (Some(p1), Some(p2)) = (w.unit_momentum(id), w2.unit_momentum(id2)) {
+            assert_eq!(p1, p2, "动量确定性失败: {id:?}");
+        }
+    }
+}
+
+#[test]
+fn friendly_collision_transfers_momentum_without_damage() {
+    let terrain = MockTerrain::flat();
+    let mut w = flat_world();
+    let runner = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(20.0, 10.0));
+    let friend = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(20.0, 16.0));
+    w.issue_order(&[friend], Order::Hold);
+    w.issue_order(
+        &[runner],
+        Order::Charge {
+            target: Vec2::new(20.0, 16.0),
+        },
+    );
+    let friend_start = w.unit_position(friend).unwrap();
+    let mut snap = Vec::new();
+    let mut pushed = 0.0f32;
+    let mut saw_stagger = false;
+    for _ in 0..100 {
+        w.tick(&terrain);
+        w.units_snapshot(&mut snap);
+        assert!(
+            snap.iter().all(|s| s.hp_ratio == 1.0),
+            "友军碰撞只传递动量，不应造成伤害"
+        );
+        pushed = pushed.max(xz_distance(
+            w.unit_position(friend).unwrap(),
+            friend_start,
+        ));
+        if w.unit_stagger(runner).unwrap_or(0.0) > 0.2 {
+            saw_stagger = true;
+        }
+    }
+    assert!(saw_stagger, "撞上友军后动量被抵消，应产生失调减速");
+    assert!(
+        pushed > 0.15,
+        "友军碰撞应把动量传给对方并推开: pushed={pushed}"
+    );
+}
+
+#[test]
+fn momentum_impact_applies_to_non_cavalry_and_is_mass_weighted() {
+    let terrain = MockTerrain::flat();
+    let mut w = flat_world();
+    let attacker = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(20.0, 10.0));
+    let target = w.spawn_unit(UnitKind::Archer, TeamId(1), Vec2::new(20.0, 18.0));
+    w.issue_order(&[target], Order::SetStance(Stance::HoldFire));
+    w.issue_order(&[target], Order::Hold);
+    w.issue_order(
+        &[attacker],
+        Order::Charge {
+            target: Vec2::new(20.0, 18.0),
+        },
+    );
+    let start = w.unit_position(target).unwrap();
+    let mut snap = Vec::new();
+    let mut hit = false;
+    let mut attacker_stagger_at_hit = 0.0f32;
+    let mut target_stagger_at_hit = 0.0f32;
+    for _ in 0..120 {
+        w.tick(&terrain);
+        w.units_snapshot(&mut snap);
+        if snap.iter().any(|s| s.id == target && s.hp_ratio < 1.0) {
+            hit = true;
+            attacker_stagger_at_hit = w.unit_stagger(attacker).unwrap_or(0.0);
+            target_stagger_at_hit = w.unit_stagger(target).unwrap_or(0.0);
+            break;
+        }
+    }
+    assert!(hit, "非骑兵冲锋指令也应按动量撞击造成伤害");
+    assert!(
+        attacker_stagger_at_hit > 0.0,
+        "撞击应让攻击方产生失调"
+    );
+    assert!(
+        target_stagger_at_hit > attacker_stagger_at_hit,
+        "轻单位承受更大失调: attacker={attacker_stagger_at_hit} target={target_stagger_at_hit}"
+    );
+    run_ticks(&mut w, &terrain, 12);
+    let pushed = xz_distance(w.unit_position(target).unwrap(), start);
+    assert!(
+        pushed > 0.25,
+        "弓手应被动量冲击明显击退: pushed={pushed}"
+    );
+}

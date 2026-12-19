@@ -187,6 +187,18 @@ impl UnitKind {
             UnitKind::HighArcArcher => "抛射弓手",
         }
     }
+
+    /// 单位等效质量（用于动量换算与碰撞冲量分配）。
+    /// 骑兵（人马）与火炮最重，弓手较轻；轻单位在碰撞中会被更明显地击退。
+    #[inline]
+    pub fn mass(self) -> f32 {
+        match self {
+            UnitKind::Swordsman => 1.0,
+            UnitKind::Archer | UnitKind::HighArcArcher => 0.75,
+            UnitKind::Cavalry => 4.5,
+            UnitKind::Cannon => 4.0,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -420,6 +432,32 @@ const CAVALRY_CHARGE_DECAY_TIME: f32 = 0.7;
 const CAVALRY_CHARGE_SPEED_BONUS: f32 = 0.35;
 /// 骑兵冲锋：满冲锋时的近战伤害加成（+100%，即 2 倍伤害）。
 const CAVALRY_CHARGE_DAMAGE_BONUS: f32 = 1.0;
+/// 动量跟踪时间常数（秒）：动量随实际位移建立/衰减的平滑时间。
+const MOMENTUM_TRACK_TIME: f32 = 0.2;
+/// 动量碰撞：判定为撞击所需的最小法向接近速度（m/s），低于该值仅做几何分离。
+const IMPACT_MIN_CLOSING: f32 = 0.8;
+/// 动量碰撞：恢复系数（0 完全非弹性，1 完全弹性）。
+const IMPACT_RESTITUTION: f32 = 0.15;
+/// 动量碰撞：撞击伤害系数（按冲量 × 对方质量占比换算）。
+const IMPACT_DAMAGE_COEF: f32 = 3.2;
+/// 动量碰撞：撞击伤害折算的士气冲击系数（撞散阵型的士气震撼，控制在轻量级）。
+const IMPACT_MORALE_COEF: f32 = 0.0006;
+/// 动量碰撞：冲锋值/冲势消耗倍率（按撞击导致的速度损失比例放大）。
+const IMPACT_DISRUPTION_GAIN: f32 = 4.0;
+/// 动量碰撞：击退速度上限（m/s）。
+const IMPACT_MAX_KNOCKBACK_SPEED: f32 = 6.0;
+/// 动量碰撞：击退速度衰减摩擦（1/s）。
+const IMPACT_KNOCKBACK_FRICTION: f32 = 6.0;
+/// 动量碰撞：同一单位的再次撞击冷却（秒），避免持续接触时每 tick 重复结算。
+const IMPACT_COOLDOWN: f32 = 0.45;
+/// 失调恢复时间（秒，从满失调恢复到 0）。
+const STAGGER_RECOVERY_TIME: f32 = 0.8;
+/// 失调对移动速度的最大削减比例（满失调时保留 20% 移速）。
+const STAGGER_SPEED_SLOW: f32 = 0.8;
+/// 骑兵冲撞：压入身体接触所需的最低冲锋值。
+const PRESS_CHARGE_MIN: f32 = 0.3;
+/// 冲撞：失调高于该值时暂停压入接触（先停下交战或恢复）。
+const PRESS_STAGGER_LIMIT: f32 = 0.3;
 /// 溃逃远离最近敌人的距离（m）。
 const ROUT_FLEE_DISTANCE: f32 = 80.0;
 /// 溃逃中重新选择撤离方向的间隔（tick，32Hz 下 2 秒），避免在敌群中来回折返。
@@ -474,6 +512,14 @@ struct Unit {
     attack_cooldown: f32,
     /// 骑兵冲锋值（0..=1）：连续移动积累，提供移速与下次近战伤害加成。
     charge: f32,
+    /// 动量向量（质量 × 速度的等效值）：由实际移动持续跟踪，并在碰撞中按冲量守恒交换。
+    momentum: Vec2,
+    /// 撞击后的击退残余速度（m/s）：在分离阶段积分位移并随摩擦衰减。
+    knockback: Vec2,
+    /// 撞击失调值（0..=1）：降低移动速度，随时间恢复。
+    stagger: f32,
+    /// 撞击冷却剩余秒数：冷却期内不再触发新的撞击结算。
+    impact_cooldown: f32,
     /// 本单位的独立随机流（用于武器散布）。
     rng: Rng,
     /// 暂时避开的目标及过期 tick（不可达 / LOS 受阻）。
@@ -520,6 +566,19 @@ struct Squad {
     manual_control: bool,
 }
 
+/// 分离/碰撞阶段对单个单位的累积结果（用于确定性并行归约）。
+#[derive(Clone, Copy, Debug, Default)]
+struct SepUnitAccum {
+    /// 几何分离位移（m）。
+    disp: Vec2,
+    /// 碰撞交换后的动量变化 Δp（质量 × 速度）。
+    impulse: Vec2,
+    /// 撞击强度（按自身速度归一的冲量速度损失，用于失调与冲势消耗）。
+    impact: f32,
+    /// 撞击伤害（仅敌方单位之间结算）。
+    damage: f32,
+}
+
 struct Projectile {
     kind: ProjectileKind,
     team: TeamId,
@@ -544,6 +603,26 @@ enum SteerOutcome {
 struct SteerResolution {
     moved: bool,
     abandoned: bool,
+}
+
+/// 动量更新步进预计算参数（按 LOD stride 预先算好，避免热路径逐单位求 exp/除法）。
+#[derive(Clone, Copy)]
+struct MomentumStep {
+    inv_dt: f32,
+    alpha: f32,
+    stagger_decay: f32,
+    cooldown_decay: f32,
+}
+
+impl MomentumStep {
+    fn for_dt(dt: f32) -> Self {
+        Self {
+            inv_dt: 1.0 / dt,
+            alpha: (dt / (dt + MOMENTUM_TRACK_TIME)).min(1.0),
+            stagger_decay: dt / STAGGER_RECOVERY_TIME,
+            cooldown_decay: dt,
+        }
+    }
 }
 
 /// 群体分离专用稠密网格（按单元顺序确定性遍历，避免逐单位哈希查询与排序）。
@@ -778,10 +857,10 @@ pub struct SimWorld {
     seed: u64,
     alive_unit_count: usize,
     tick_index: u64,
-    /// 复用缓冲：分离位移。
-    sep_displacements: Vec<Vec2>,
-    /// 复用缓冲：并行分离各 worker 的本地位移累积。
-    sep_buffers: Vec<Vec<Vec2>>,
+    /// 复用缓冲：分离/碰撞累积结果。
+    sep_accum: Vec<SepUnitAccum>,
+    /// 复用缓冲：并行分离各 worker 的本地累积结果。
+    sep_buffers: Vec<Vec<SepUnitAccum>>,
     /// 复用缓冲：分离稠密网格。
     sep_grid: SepGrid,
     /// 复用缓冲：空间查询结果。
@@ -822,7 +901,7 @@ impl SimWorld {
             seed,
             alive_unit_count: 0,
             tick_index: 0,
-            sep_displacements: Vec::new(),
+            sep_accum: Vec::new(),
             sep_buffers: Vec::new(),
             sep_grid: SepGrid::new(),
             scratch_ids: Vec::new(),
@@ -862,6 +941,9 @@ impl SimWorld {
                 }
                 unit.stuck_ticks = 0;
                 unit.avoid_targets.clear();
+                unit.momentum = Vec2::ZERO;
+                unit.knockback = Vec2::ZERO;
+                unit.stagger = 0.0;
             }
         }
     }
@@ -953,6 +1035,9 @@ impl SimWorld {
             }
             unit.stuck_ticks = 0;
             unit.avoid_targets.clear();
+            unit.momentum = Vec2::ZERO;
+            unit.knockback = Vec2::ZERO;
+            unit.stagger = 0.0;
         }
     }
 
@@ -1302,6 +1387,18 @@ impl SimWorld {
         Some(u.pos)
     }
 
+    /// 单位当前动量向量（质量 × 速度的等效值；无效/已死亡返回 None）。
+    pub fn unit_momentum(&self, id: UnitId) -> Option<Vec2> {
+        let u = self.units.get(id.0 as usize)?;
+        u.alive.then_some(u.momentum)
+    }
+
+    /// 单位当前撞击失调值（0..=1；无效/已死亡返回 None）。
+    pub fn unit_stagger(&self, id: UnitId) -> Option<f32> {
+        let u = self.units.get(id.0 as usize)?;
+        u.alive.then_some(u.stagger)
+    }
+
     /// 指定阵营的全部存活单位 id（按 UnitId 升序），供后台模拟线程展开整队指令。
     pub fn alive_unit_ids_for_team(&self, team: TeamId) -> Vec<UnitId> {
         self.units
@@ -1477,6 +1574,17 @@ impl SimWorld {
             {
                 errors.push(format!("单位 {idx} 状态非有限值: pos={:?} yaw={}", u.pos, u.yaw));
             }
+            if (!(u.momentum.x.is_finite() && u.momentum.y.is_finite())
+                || !(u.knockback.x.is_finite() && u.knockback.y.is_finite())
+                || !u.stagger.is_finite()
+                || !u.impact_cooldown.is_finite())
+                && errors.len() < MAX_ERRORS
+            {
+                errors.push(format!(
+                    "单位 {idx} 动量状态非有限值: p={:?} kb={:?} stagger={} cd={}",
+                    u.momentum, u.knockback, u.stagger, u.impact_cooldown
+                ));
+            }
         }
         if alive_units != self.alive_unit_count && errors.len() < MAX_ERRORS {
             errors.push(format!(
@@ -1618,6 +1726,10 @@ impl SimWorld {
             target: None,
             attack_cooldown: 0.0,
             charge: 0.0,
+            momentum: Vec2::ZERO,
+            knockback: Vec2::ZERO,
+            stagger: 0.0,
+            impact_cooldown: 0.0,
             rng,
             avoid_targets: Vec::new(),
             stuck_ticks: 0,
@@ -2786,6 +2898,11 @@ impl SimWorld {
         scratch: &mut Vec<u32>,
     ) {
         let unit_total = self.units.len();
+        let momentum_steps = [
+            MomentumStep::for_dt(dt),
+            MomentumStep::for_dt(dt * 2.0),
+            MomentumStep::for_dt(dt * 4.0),
+        ];
         for idx in 0..unit_total {
             if !self.units[idx].alive {
                 continue;
@@ -2812,7 +2929,11 @@ impl SimWorld {
                 continue;
             }
             let dt = dt * stride as f32;
+            let momentum_step = momentum_steps[((stride as usize).saturating_sub(1)).min(2)];
+            let start_pos = self.units[idx].pos;
+            let start_xz = Vec2::new(start_pos.x, start_pos.z);
             if self.escape_unwalkable(idx, dt) {
+                self.update_unit_momentum(idx, start_xz, momentum_step);
                 self.units[idx].state = UnitState::Moving;
                 self.units[idx].charge = 0.0;
                 continue;
@@ -2827,9 +2948,10 @@ impl SimWorld {
                 slot,
                 team,
                 mut stats,
-                cur_pos,
                 cur_target,
                 charge,
+                stagger,
+                impact_cooldown,
                 kind,
             ) = {
                 let u = &self.units[idx];
@@ -2855,17 +2977,31 @@ impl SimWorld {
                     u.slot_offset,
                     u.team,
                     u.stats,
-                    u.pos,
                     u.target,
                     u.charge,
+                    u.stagger,
+                    u.impact_cooldown,
                     u.kind,
                 )
             };
-            // 骑兵连续移动积累冲锋值：按当前冲锋值提升移动速度（溃逃不享受加成）。
+            let cur_pos = start_pos;
+            // 动量系统：碰撞失调降低移速（所有兵种通用）；骑兵冲锋再叠加移速加成。
+            if stagger > 0.0 {
+                stats.speed *= (1.0 - STAGGER_SPEED_SLOW * stagger.clamp(0.0, 1.0)).max(0.2);
+            }
             if !routing && kind == UnitKind::Cavalry {
                 stats.speed *= 1.0 + CAVALRY_CHARGE_SPEED_BONUS * charge.clamp(0.0, 1.0);
             }
-            let pos2 = Vec2::new(cur_pos.x, cur_pos.z);
+            // 压入接触：高冲锋骑兵或冲锋指令下的近战单位不提前停在攻击距离外，
+            // 而是保持冲势直到身体接触，由动量碰撞结算冲撞伤害、击退与减速。
+            let pressing = stats.projectile_speed <= 0.0
+                && stagger < PRESS_STAGGER_LIMIT
+                && impact_cooldown <= 0.0
+                && (order
+                    .as_ref()
+                    .is_some_and(|o| matches!(o, Order::Charge { .. }))
+                    || (kind == UnitKind::Cavalry && charge >= PRESS_CHARGE_MIN));
+            let pos2 = start_xz;
             if routing {
                 // 溃逃：只向撤离点移动，不索敌、不执行原进攻指令。
                 // 溃逃按撤离方向直线移动（受阻时滑步），不申请流场：
@@ -2879,6 +3015,7 @@ impl SimWorld {
                     dt,
                 );
                 let _ = self.resolve_order_steer(idx, outcome, rout_target);
+                self.update_unit_momentum(idx, start_xz, momentum_step);
                 let u = &mut self.units[idx];
                 u.target = None;
                 u.state = UnitState::Routing;
@@ -2974,7 +3111,8 @@ impl SimWorld {
                             let epos3 = self.units[enemy.0 as usize].pos;
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
-                            let can_hit = dist <= stats.attack_range
+                            let can_hit = !(pressing && stance == Stance::Aggressive)
+                                && dist <= stats.attack_range
                                 && attack_line_clear(terrain, &stats, cur_pos, epos3);
                             if can_hit {
                                 new_target = Some(enemy);
@@ -3052,7 +3190,8 @@ impl SimWorld {
                         let tpos3 = self.units[tid.0 as usize].pos;
                         let tpos = Vec2::new(tpos3.x, tpos3.z);
                         let dist = (tpos - pos2).length();
-                        let can_hit = dist <= stats.attack_range
+                        let can_hit = !pressing
+                            && dist <= stats.attack_range
                             && attack_line_clear(terrain, &stats, cur_pos, tpos3);
                         if !can_hit {
                             let outcome =
@@ -3112,7 +3251,8 @@ impl SimWorld {
                             let epos3 = self.units[enemy.0 as usize].pos;
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
-                            let can_hit = dist <= stats.attack_range
+                            let can_hit = !pressing
+                                && dist <= stats.attack_range
                                 && attack_line_clear(terrain, &stats, cur_pos, epos3);
                             if can_hit {
                                 new_target = Some(enemy);
@@ -3187,7 +3327,8 @@ impl SimWorld {
                             let epos3 = self.units[enemy.0 as usize].pos;
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
-                            let can_hit = dist <= stats.attack_range
+                            let can_hit = !pressing
+                                && dist <= stats.attack_range
                                 && attack_line_clear(terrain, &stats, cur_pos, epos3);
                             if !can_hit {
                                 let outcome =
@@ -3220,7 +3361,33 @@ impl SimWorld {
             } else {
                 u.charge = 0.0;
             }
+            self.update_unit_momentum(idx, start_xz, momentum_step);
         }
+    }
+
+    /// 根据本 tick 实际位移更新单位动量，并衰减撞击失调与撞击冷却。
+    #[inline]
+    fn update_unit_momentum(&mut self, idx: usize, start_xz: Vec2, step: MomentumStep) {
+        let u = &mut self.units[idx];
+        let cur = Vec2::new(u.pos.x, u.pos.z);
+        let delta = cur - start_xz;
+        if delta.length_squared() <= 1e-12
+            && u.momentum.length_squared() <= 1e-6
+            && u.stagger <= 0.0
+            && u.impact_cooldown <= 0.0
+        {
+            return;
+        }
+        let mass = u.kind.mass();
+        let target = if delta.is_finite() {
+            delta * (mass * step.inv_dt)
+        } else {
+            Vec2::ZERO
+        };
+        let p = u.momentum + (target - u.momentum) * step.alpha;
+        u.momentum = if p.is_finite() { p } else { Vec2::ZERO };
+        u.stagger = (u.stagger - step.stagger_decay).max(0.0);
+        u.impact_cooldown = (u.impact_cooldown - step.cooldown_decay).max(0.0);
     }
 
     fn mark_target_avoid(&mut self, idx: usize, target: UnitId, tick_index: u64, ttl: u64) {
@@ -3576,8 +3743,13 @@ impl SimWorld {
                 max_radius = max_radius.max(u.stats.radius.max(0.0));
             }
         }
-        self.sep_displacements.clear();
-        self.sep_displacements.resize(total, Vec2::ZERO);
+        if self.sep_accum.len() != total {
+            self.sep_accum.clear();
+            self.sep_accum.resize(total, SepUnitAccum::default());
+        } else {
+            // 连续内存整块重置（顺序写比按单位存活分支跳写更缓存友好）。
+            self.sep_accum.fill(SepUnitAccum::default());
+        }
         let max_disp = SEP_MAX_SPEED * dt;
 
         // 稠密网格按单元顺序遍历：同格无序对 + 4 个正向邻格，每个无序对仅计算一次，
@@ -3600,7 +3772,7 @@ impl SimWorld {
         if worker_count <= 1 {
             let Self {
                 units,
-                sep_displacements,
+                sep_accum,
                 sep_grid,
                 ..
             } = self;
@@ -3610,7 +3782,7 @@ impl SimWorld {
                 &sep_grid.touched,
                 total,
                 strength,
-                sep_displacements,
+                sep_accum,
             );
         } else {
             // 固定线程数并行：按 touched 单元列表的固定连续区间划分任务，每线程独立累积到
@@ -3618,7 +3790,7 @@ impl SimWorld {
             let Self {
                 units,
                 sep_grid,
-                sep_displacements,
+                sep_accum,
                 sep_buffers,
                 ..
             } = self;
@@ -3626,8 +3798,12 @@ impl SimWorld {
             let sep_grid_ref: &SepGrid = sep_grid;
             sep_buffers.resize_with(worker_count, Vec::new);
             for buf in sep_buffers.iter_mut().take(worker_count) {
-                buf.clear();
-                buf.resize(total, Vec2::ZERO);
+                if buf.len() != total {
+                    buf.clear();
+                    buf.resize(total, SepUnitAccum::default());
+                } else {
+                    buf.fill(SepUnitAccum::default());
+                }
             }
             let touched = &sep_grid_ref.touched;
             std::thread::scope(|scope| {
@@ -3651,47 +3827,130 @@ impl SimWorld {
                     handle.join().expect("separation worker panicked");
                 }
             });
-            for (idx, slot) in sep_displacements.iter_mut().enumerate().take(total) {
-                let mut sum = Vec2::ZERO;
+            for (idx, slot) in sep_accum.iter_mut().enumerate().take(total) {
+                let mut sum = SepUnitAccum::default();
                 for buf in sep_buffers.iter().take(worker_count) {
-                    sum += buf[idx];
+                    let a = buf[idx];
+                    sum.disp += a.disp;
+                    sum.impulse += a.impulse;
+                    sum.impact += a.impact;
+                    sum.damage += a.damage;
                 }
                 *slot = sum;
             }
         }
 
-        // 按 id 升序应用位移，并做地形合法性校验。
+        // 按 id 升序应用分离位移、击退位移、动量交换与撞击结算（确定性）。
         let mut changed = false;
+        let knock_decay = (-IMPACT_KNOCKBACK_FRICTION * dt).exp();
         for idx in 0..total {
             if !self.units[idx].alive {
                 continue;
             }
-            let mut disp = self.sep_displacements[idx];
-            let len = disp.length();
-            if len.is_finite() && len > max_disp && len > 0.0 {
-                disp = disp / len * max_disp;
-            }
-            if !disp.is_finite() || disp.length_squared() <= 1e-12 {
+            let acc = self.sep_accum[idx];
+            let kb_len2 = self.units[idx].knockback.length_squared();
+            if acc.disp.length_squared() <= 1e-12
+                && acc.impulse.length_squared() <= 1e-12
+                && acc.impact <= 0.0
+                && acc.damage <= 0.0
+                && kb_len2 <= 1e-12
+            {
                 continue;
             }
             let cur = {
                 let u = &self.units[idx];
                 Vec2::new(u.pos.x, u.pos.z)
             };
-            let desired = cur + disp;
+            let mut disp = acc.disp;
+            let len = disp.length();
+            if len.is_finite() && len > max_disp && len > 0.0 {
+                disp = disp / len * max_disp;
+            }
+            if !disp.is_finite() {
+                disp = Vec2::ZERO;
+            }
+            let mass = self.units[idx].kind.mass().max(1e-4);
+            let base_speed = self.units[idx].stats.speed.max(0.5);
+            let has_impact = acc.impact > 0.0 || acc.damage > 0.0;
+
+            // 动量守恒：碰撞冲量分别改变双方动量与击退速度，并施加失调/冲锋消耗。
+            {
+                let u = &mut self.units[idx];
+                if acc.impulse.is_finite() && acc.impulse.length_squared() > 0.0 {
+                    let mut p = u.momentum + acc.impulse;
+                    if !p.is_finite() {
+                        p = Vec2::ZERO;
+                    }
+                    let max_p = mass * base_speed * 3.0;
+                    let pl = p.length();
+                    if pl > max_p && pl > 0.0 {
+                        p = p / pl * max_p;
+                    }
+                    u.momentum = p;
+
+                    let mut kb = u.knockback + acc.impulse / mass;
+                    if !kb.is_finite() {
+                        kb = Vec2::ZERO;
+                    }
+                    let kbl = kb.length();
+                    if kbl > IMPACT_MAX_KNOCKBACK_SPEED {
+                        kb = kb / kbl * IMPACT_MAX_KNOCKBACK_SPEED;
+                    }
+                    u.knockback = kb;
+                }
+                if has_impact {
+                    u.stagger = (u.stagger + acc.impact.clamp(0.0, 1.0)).min(1.0);
+                    if u.kind == UnitKind::Cavalry {
+                        // 冲撞消耗冲势：骑兵必须在减速/停顿后重新加速才能再次获得满冲锋。
+                        u.charge = (u.charge - acc.impact * IMPACT_DISRUPTION_GAIN).max(0.0);
+                    }
+                    u.impact_cooldown = IMPACT_COOLDOWN;
+                }
+            }
+
+            // 击退残余速度积分（与几何分离叠加），受地形合法性约束。
+            let knock_disp = self.units[idx].knockback * dt;
+            let knock_len = knock_disp.length();
+            let desired = cur + disp + knock_disp;
             let new_xz = self.try_move_xz(cur, desired);
             let moved = new_xz - cur;
-            if !moved.length_squared().is_finite() || moved.length_squared() <= 1e-12 {
-                continue;
+            if !moved.is_finite() {
+                self.units[idx].knockback = Vec2::ZERO;
+            } else if moved.length_squared() > 1e-12 {
+                let old_y = self.units[idx].pos.y;
+                let new_y = match self.nav_grid.surface_height_at_world(new_xz) {
+                    Some(h) if h.is_finite() => h,
+                    _ => old_y,
+                };
+                let u = &mut self.units[idx];
+                u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
+                changed = true;
+                // 击退被地形/墙体阻挡时快速衰减，避免持续顶墙。
+                if knock_len > 1e-4 && moved.length() < knock_len * 0.25 {
+                    u.knockback *= 0.3;
+                }
+            } else if knock_len > 1e-4 || disp.length_squared() > 1e-12 {
+                let u = &mut self.units[idx];
+                if knock_len > 0.01 {
+                    u.knockback *= 0.3;
+                }
             }
-            let old_y = self.units[idx].pos.y;
-            let new_y = match self.nav_grid.surface_height_at_world(new_xz) {
-                Some(h) if h.is_finite() => h,
-                _ => old_y,
-            };
-            let u = &mut self.units[idx];
-            u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
-            changed = true;
+            // 击退摩擦衰减。
+            {
+                let u = &mut self.units[idx];
+                let kb = u.knockback * knock_decay;
+                u.knockback = if kb.is_finite() && kb.length_squared() > 1e-4 {
+                    kb
+                } else {
+                    Vec2::ZERO
+                };
+            }
+
+            // 撞击伤害与轻量士气冲击（仅敌方对之间累积；友军为 0）。
+            if acc.damage.is_finite() && acc.damage > 0.0 && self.units[idx].alive {
+                self.apply_damage_to_unit(idx as u32, acc.damage);
+                self.apply_morale_damage_to_unit(idx as u32, acc.damage * IMPACT_MORALE_COEF);
+            }
         }
         changed
     }
@@ -3708,19 +3967,48 @@ impl SimWorld {
             }
             // 攻击冷却对全部存活单位按真实 tick dt 递减（不随 LOD 降频），保证攻击频率准确。
             self.units[idx].attack_cooldown = (self.units[idx].attack_cooldown - dt).max(0.0);
-            let (stance, routing, team, kind, stats, pos, yaw, target, cooldown, charge) = {
+            let (
+                stance,
+                routing,
+                order_is_charge,
+                team,
+                kind,
+                stats,
+                pos,
+                yaw,
+                target,
+                cooldown,
+                charge,
+                stagger,
+                impact_cooldown,
+            ) = {
                 let u = &self.units[idx];
-                let (stance, routing) = match u.squad {
+                let (stance, routing, order_is_charge) = match u.squad {
                     Some(sid) => self
                         .squads
                         .get(sid.0 as usize)
-                        .map(|sq| (sq.stance, sq.routing))
-                        .unwrap_or((u.stance, false)),
-                    None => (u.stance, false),
+                        .map(|sq| {
+                            (
+                                sq.stance,
+                                sq.routing,
+                                matches!(sq.order, Some(Order::Charge { .. })),
+                            )
+                        })
+                        .unwrap_or((
+                            u.stance,
+                            false,
+                            matches!(u.order, Some(Order::Charge { .. })),
+                        )),
+                    None => (
+                        u.stance,
+                        false,
+                        matches!(u.order, Some(Order::Charge { .. })),
+                    ),
                 };
                 (
                     stance,
                     routing,
+                    order_is_charge,
                     u.team,
                     u.kind,
                     u.stats,
@@ -3729,6 +4017,8 @@ impl SimWorld {
                     u.target,
                     u.attack_cooldown,
                     u.charge,
+                    u.stagger,
+                    u.impact_cooldown,
                 )
             };
             if stance == Stance::HoldFire || routing {
@@ -3765,6 +4055,16 @@ impl SimWorld {
             };
             let is_ranged = stats.projectile_speed.is_finite() && stats.projectile_speed > 0.0;
             if !is_ranged {
+                // 冲锋压入阶段：高冲锋骑兵或冲锋指令下的近战单位尚未接触目标身体时保持冲势，
+                // 先由分离阶段的动量碰撞结算冲撞伤害/击退/减速，再进入常规近战挥砍。
+                if stagger < PRESS_STAGGER_LIMIT
+                    && impact_cooldown <= 0.0
+                    && ((kind == UnitKind::Cavalry && charge.clamp(0.0, 1.0) >= PRESS_CHARGE_MIN)
+                        || order_is_charge)
+                    && dist > stats.radius + self.units[tid.0 as usize].stats.radius
+                {
+                    continue;
+                }
                 // 近战：直接扣血；从目标背后/侧后攻击附加士气打击。
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
@@ -4172,14 +4472,14 @@ impl SimWorld {
     }
 }
 
-/// 在指定 touched 单元分片上累积单位分离位移（同时服务于单线程与并行分片路径）。
+/// 在指定 touched 单元分片上累积单位分离位移与动量碰撞结果（同时服务于单线程与并行分片路径）。
 fn accumulate_separation_chunk(
     units: &[Unit],
     sep_grid: &SepGrid,
     cells: &[u32],
     total: usize,
     strength: f32,
-    out: &mut [Vec2],
+    out: &mut [SepUnitAccum],
 ) {
     let cols = sep_grid.cols as i32;
     for &cell_idx in cells {
@@ -4197,7 +4497,6 @@ fn accumulate_separation_chunk(
             if !pi.is_finite() {
                 continue;
             }
-            let ri = ui.stats.radius.max(0.0);
             for &j_raw in &bucket[a + 1..] {
                 let j = j_raw as usize;
                 if j >= total || !units[j].alive {
@@ -4208,16 +4507,7 @@ fn accumulate_separation_chunk(
                 if !pj.is_finite() {
                     continue;
                 }
-                accumulate_sep_pair(
-                    out,
-                    i,
-                    j,
-                    pi,
-                    ri,
-                    pj,
-                    uj.stats.radius.max(0.0),
-                    strength,
-                );
+                accumulate_sep_pair(out, i, j, ui, uj, pi, pj, strength);
             }
         }
         for &(dx, dz) in &SEP_NEIGHBOR_DIRS {
@@ -4234,7 +4524,6 @@ fn accumulate_separation_chunk(
                 if !pi.is_finite() {
                     continue;
                 }
-                let ri = ui.stats.radius.max(0.0);
                 for &j_raw in other {
                     let j = j_raw as usize;
                     if j >= total || !units[j].alive {
@@ -4245,16 +4534,7 @@ fn accumulate_separation_chunk(
                     if !pj.is_finite() {
                         continue;
                     }
-                    accumulate_sep_pair(
-                        out,
-                        i,
-                        j,
-                        pi,
-                        ri,
-                        pj,
-                        uj.stats.radius.max(0.0),
-                        strength,
-                    );
+                    accumulate_sep_pair(out, i, j, ui, uj, pi, pj, strength);
                 }
             }
         }
@@ -4479,19 +4759,21 @@ fn flow_points_along_edge(field: &FlowField, from: (i32, i32), to: (i32, i32)) -
     dot > 0.999
 }
 
-/// 对一个无序单位对施加对称质量加权分离推力（状态推进基于同一份位置快照）。
+/// 对一个无序单位对施加对称质量加权分离推力与动量碰撞结算（基于同一份位置/动量快照）。
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn accumulate_sep_pair(
-    disp: &mut [Vec2],
+    out: &mut [SepUnitAccum],
     i: usize,
     j: usize,
+    ui: &Unit,
+    uj: &Unit,
     pi: Vec2,
-    ri: f32,
     pj: Vec2,
-    rj: f32,
     strength: f32,
 ) {
+    let ri = ui.stats.radius.max(0.0);
+    let rj = uj.stats.radius.max(0.0);
     let min_dist = ri + rj;
     if min_dist <= 0.0 {
         return;
@@ -4508,13 +4790,46 @@ fn accumulate_sep_pair(
         (pair_push_dir(i as u32, j as u32), 0.0)
     };
     let overlap = min_dist - dist;
-    // 质量按半径平方近似；重单位被推开的比例更小。
-    let m_i = (ri * ri).max(1e-4);
-    let m_j = (rj * rj).max(1e-4);
+    // 质量按兵种等效质量；重单位被推开的比例更小。
+    let m_i = ui.kind.mass().max(1e-4);
+    let m_j = uj.kind.mass().max(1e-4);
     let inv = 1.0 / (m_i + m_j);
     let factor = overlap * SEPARATION_FACTOR * strength;
-    disp[i] += dir * (factor * m_j * inv);
-    disp[j] -= dir * (factor * m_i * inv);
+    out[i].disp += dir * (factor * m_j * inv);
+    out[j].disp -= dir * (factor * m_i * inv);
+
+    // 动量碰撞：仅在双方都未处于撞击冷却且沿法向接近时结算冲量/伤害。
+    if ui.impact_cooldown > 0.0 || uj.impact_cooldown > 0.0 {
+        return;
+    }
+    if ui.momentum.length_squared() <= 1e-8 && uj.momentum.length_squared() <= 1e-8 {
+        return;
+    }
+    // 用动量直接比较法向接近速度，避免逐对除法：
+    // closing = (v_j - v_i)·dir = ((p_j*m_i - p_i*m_j)·dir) / (m_i*m_j)。
+    let rel_p = uj.momentum * m_i - ui.momentum * m_j;
+    let closing_scaled = rel_p.dot(dir);
+    if !closing_scaled.is_finite() || closing_scaled <= IMPACT_MIN_CLOSING * m_i * m_j {
+        return;
+    }
+    // 冲量 J = (1+e) * closing * m_eff = (1+e) * closing_scaled / (m_i + m_j)。
+    let impulse = (1.0 + IMPACT_RESTITUTION) * closing_scaled * inv;
+    if !impulse.is_finite() || impulse <= 0.0 {
+        return;
+    }
+    let dp = dir * impulse;
+    out[i].impulse += dp;
+    out[j].impulse -= dp;
+    // 失调/冲势消耗：按各自基础移速归一的冲量速度损失（轻单位更高）。
+    let ratio_i = (impulse / m_i) / ui.stats.speed.max(0.5);
+    let ratio_j = (impulse / m_j) / uj.stats.speed.max(0.5);
+    out[i].impact += ratio_i;
+    out[j].impact += ratio_j;
+    if ui.team != uj.team {
+        // 撞击伤害：轻单位承受更大比例的冲量；友军碰撞只传递动量不造成伤害。
+        out[i].damage += impulse * (m_j * inv) * IMPACT_DAMAGE_COEF;
+        out[j].damage += impulse * (m_i * inv) * IMPACT_DAMAGE_COEF;
+    }
 }
 
 fn pair_push_dir(a: u32, b: u32) -> Vec2 {
