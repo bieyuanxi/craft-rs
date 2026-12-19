@@ -572,6 +572,12 @@ struct Squad {
     formation_radius: f32,
     /// 成员碰撞半径（用于变阵重算间距）。
     radius: f32,
+    /// 移动指令的目标偏移：同组/同部署小队共享目标点（便于共享流场缓存）时，
+    /// 各小队用该偏移保持相对阵型站位，避免所有小队堆向同一点。
+    order_offset: Vec2,
+    /// AttackMove 是否已抵达自身目标阵位：抵达后不再处于行军保阵阶段，
+    /// 可按清剿逻辑追击剩余敌人。
+    reached_dest: bool,
     /// 小队共享索敌目标缓存（成员复用，减少重复查询）。
     target: Option<UnitId>,
     /// 下次允许刷新共享目标的 tick（按小队 id 错峰）。
@@ -1284,6 +1290,8 @@ impl SimWorld {
             team,
             members: Vec::with_capacity(count),
             order: None,
+            order_offset: Vec2::ZERO,
+            reached_dest: false,
             formation,
             stance: Stance::Aggressive,
             formation_radius,
@@ -1331,12 +1339,7 @@ impl SimWorld {
         squad_ids.dedup();
         solo_ids.sort_unstable();
         solo_ids.dedup();
-        for sid in squad_ids {
-            self.apply_squad_order(sid, &order);
-            if let Some(sq) = self.squads.get_mut(sid.0 as usize) {
-                sq.manual_control = true;
-            }
-        }
+        self.issue_squad_selection_orders(&squad_ids, &order, true);
         for uid in solo_ids {
             self.apply_solo_order(uid, &order);
         }
@@ -1344,9 +1347,61 @@ impl SimWorld {
 
     /// 直接对整支小队下达指令；玩家指令会接管该小队，分层 AI 不再覆盖。
     pub fn issue_squad_order(&mut self, squad: SquadId, order: Order) {
-        self.apply_squad_order(squad, &order);
-        if let Some(sq) = self.squads.get_mut(squad.0 as usize) {
-            sq.manual_control = true;
+        self.issue_squad_selection_orders(&[squad], &order, true);
+    }
+
+    /// 对一组小队下达同一指令：保留各小队当前相对站位作为目标偏移，
+    /// 目标点仍是同一共享点（各小队仍共享同一流场目标单元）。
+    pub fn issue_squad_group_order(&mut self, squads: &[SquadId], order: Order, manual: bool) {
+        let mut ids = squads.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        self.issue_squad_selection_orders(&ids, &order, manual);
+    }
+
+    fn issue_squad_selection_orders(&mut self, squads: &[SquadId], order: &Order, manual: bool) {
+        if squads.is_empty() {
+            return;
+        }
+        // 计算各小队存活成员重心，再以其组重心为基准生成目标偏移。
+        let mut centers: Vec<(SquadId, Vec2)> = Vec::with_capacity(squads.len());
+        let mut sum = Vec2::ZERO;
+        for &sid in squads {
+            let Some(sq) = self.squads.get(sid.0 as usize) else {
+                continue;
+            };
+            let mut c = Vec2::ZERO;
+            let mut n = 0u32;
+            for &mid in &sq.members {
+                if let Some(u) = self.units.get(mid.0 as usize)
+                    && u.alive
+                {
+                    c += Vec2::new(u.pos.x, u.pos.z);
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            c /= n as f32;
+            centers.push((sid, c));
+            sum += c;
+        }
+        if centers.is_empty() {
+            return;
+        }
+        let single = centers.len() == 1;
+        let group_center = sum / centers.len() as f32;
+        for (sid, center) in centers {
+            let offset = if single {
+                Vec2::ZERO
+            } else {
+                center - group_center
+            };
+            self.apply_squad_order_with_offset(sid, order, offset);
+            if manual && let Some(sq) = self.squads.get_mut(sid.0 as usize) {
+                sq.manual_control = true;
+            }
         }
     }
 
@@ -1858,10 +1913,25 @@ impl SimWorld {
         id
     }
 
-    fn apply_squad_order(&mut self, squad: SquadId, order: &Order) {
+    fn apply_squad_order_with_offset(&mut self, squad: SquadId, order: &Order, order_offset: Vec2) {
         let Some(idx) = self.squads.get(squad.0 as usize).map(|_| squad.0 as usize) else {
             return;
         };
+        match order {
+            Order::Move { .. } | Order::AttackMove { .. } | Order::Charge { .. } | Order::Retreat { .. } => {
+                self.squads[idx].order_offset = if order_offset.is_finite() {
+                    order_offset
+                } else {
+                    Vec2::ZERO
+                };
+                self.squads[idx].reached_dest = false;
+            }
+            Order::Hold | Order::Stop => {
+                self.squads[idx].order_offset = Vec2::ZERO;
+                self.squads[idx].reached_dest = false;
+            }
+            Order::AttackTarget { .. } | Order::SetFormation(_) | Order::SetStance(_) => {}
+        }
         // 玩家/上级的行动类指令可接管正在溃逃的小队，并恢复基础士气避免立刻再度溃散；
         // 仅切换姿态/阵型不应廉价打断溃逃。
         let takes_control = !matches!(order, Order::SetStance(_) | Order::SetFormation(_));
@@ -2373,7 +2443,41 @@ impl SimWorld {
         speed: f32,
         dt: f32,
     ) -> SteerOutcome {
-        self.steer_unit_internal(idx, dest, flow_target, direct_radius, speed, dt, false)
+        self.steer_unit_internal(
+            idx,
+            dest,
+            flow_target,
+            direct_radius,
+            speed,
+            dt,
+            false,
+            Vec2::ZERO,
+        )
+    }
+
+    /// 阵型槽位移动：流场采样/可达性判定使用“小队阵型锚点 = 自身位置 - 槽位偏移”，
+    /// 使全队沿同一流场方向平移，而不是各自朝目标格收敛导致行军途中阵型被压扁。
+    #[allow(clippy::too_many_arguments)]
+    fn steer_formation(
+        &mut self,
+        idx: usize,
+        dest_slot: Vec2,
+        flow_target: Option<Vec2>,
+        direct_radius: f32,
+        slot: Vec2,
+        speed: f32,
+        dt: f32,
+    ) -> SteerOutcome {
+        self.steer_unit_internal(
+            idx,
+            dest_slot,
+            flow_target,
+            direct_radius,
+            speed,
+            dt,
+            false,
+            slot,
+        )
     }
 
     /// 追逐移动目标时优先直线推进，仅在受阻时按需计算流场（避免目标跨格频繁重算）。
@@ -2386,7 +2490,16 @@ impl SimWorld {
         speed: f32,
         dt: f32,
     ) -> SteerOutcome {
-        self.steer_unit_internal(idx, dest, flow_target, direct_radius, speed, dt, true)
+        self.steer_unit_internal(
+            idx,
+            dest,
+            flow_target,
+            direct_radius,
+            speed,
+            dt,
+            true,
+            Vec2::ZERO,
+        )
     }
 
     /// 应用一次合法位移并更新贴地高度、朝向与卡死计数。
@@ -2422,6 +2535,7 @@ impl SimWorld {
         speed: f32,
         dt: f32,
         direct_first: bool,
+        formation_slot: Vec2,
     ) -> SteerOutcome {
         let (alive, cur, yaw, old_y) = {
             let u = &self.units[idx];
@@ -2449,8 +2563,10 @@ impl SimWorld {
         }
 
         let mut flow_cell: Option<(i32, i32)> = None;
+        let mut flow_probe_cell: Option<(i32, i32)> = None;
         let mut cur_cell: Option<(i32, i32)> = None;
         let mut near_target = true;
+        let formation_anchor = cur - formation_slot;
         if let Some(ft) = flow_target {
             // 追击移动目标时把流场目标量化到块中心，减少流场反复整图重算。
             let flow_point = if direct_first
@@ -2468,13 +2584,26 @@ impl SimWorld {
                 self.bump_stuck(idx);
                 return SteerOutcome::Unreachable;
             };
-            if !self.reach.same_component(unit_cell, cell) {
+            // 阵型移动以阵型锚点（全队同一位置）采样流场，保证各槽位沿同一方向平移；
+            // 若锚点落入不可通行格，退回本单位所在格，避免整队误判不可达。
+            let probe_point = if formation_slot.length_squared() > 1e-8 {
+                formation_anchor
+            } else {
+                cur
+            };
+            let probe_cell = self
+                .nav_grid
+                .world_to_cell(probe_point)
+                .filter(|c| self.nav_grid.is_walkable(c.0, c.1))
+                .unwrap_or(unit_cell);
+            if !self.reach.same_component(probe_cell, cell) {
                 self.bump_stuck(idx);
                 return SteerOutcome::Unreachable;
             }
             cur_cell = Some(unit_cell);
+            flow_probe_cell = Some(probe_cell);
             flow_cell = Some(cell);
-            let d_ft = (ft - cur).length();
+            let d_ft = (ft - probe_point).length();
             near_target = d_ft <= direct_radius.max(0.5) || dist <= DIRECT_NEAR;
         }
 
@@ -2492,12 +2621,13 @@ impl SimWorld {
             && !near_target
             && let Some(cell) = flow_cell
         {
-            let Some(unit_cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
+            let Some(step_cell) = flow_probe_cell
+                .or_else(|| cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)))
+            else {
                 self.bump_stuck(idx);
                 return SteerOutcome::Unreachable;
             };
-            cur_cell = Some(unit_cell);
-            if let Some((reachable, fdir)) = self.flow_step_at(cell, unit_cell) {
+            if let Some((reachable, fdir)) = self.flow_step_at(cell, step_cell) {
                 if !reachable {
                     self.bump_stuck(idx);
                     return SteerOutcome::Unreachable;
@@ -2528,12 +2658,13 @@ impl SimWorld {
             if flow_dir.length_squared() <= 1e-8
                 && let Some(cell) = flow_cell
             {
-                let Some(unit_cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
+                let Some(step_cell) = flow_probe_cell
+                    .or_else(|| cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)))
+                else {
                     self.bump_stuck(idx);
                     return SteerOutcome::Unreachable;
                 };
-                cur_cell = Some(unit_cell);
-                if let Some((reachable, fdir)) = self.flow_step_at(cell, unit_cell) {
+                if let Some((reachable, fdir)) = self.flow_step_at(cell, step_cell) {
                     if !reachable {
                         self.bump_stuck(idx);
                         return SteerOutcome::Unreachable;
@@ -2830,7 +2961,7 @@ impl SimWorld {
                 (u.team, Vec2::new(u.pos.x, u.pos.z))
             };
             let order = self.squads[sid].order.clone();
-            let formation_radius = self.squads[sid].formation_radius;
+            let order_offset = self.squads[sid].order_offset;
             let attack_move_dest = match &order {
                 Some(Order::AttackMove { target }) => Some(*target),
                 _ => None,
@@ -2867,6 +2998,13 @@ impl SimWorld {
             // 2) 附近无可达敌人且视野内也没有被墙隔开的敌人时，向地图中心集结，
             //    让双方残兵重新接触，避免远距离追逐移动目标导致永久僵持；
             // 3) 视野内存在被墙/断崖隔开的敌人时保持原驻守语义。
+            let leader_slot = self.units[leader_idx].slot_offset;
+            let leader_anchor = leader_pos2 - order_offset - leader_slot;
+            let near_dest = attack_move_dest
+                .is_some_and(|dest| (leader_anchor - dest).length() <= DIRECT_NEAR + 1.0);
+            if near_dest {
+                self.squads[sid].reached_dest = true;
+            }
             let prior_sweep = self.squads[sid].cleanup_sweep;
             let mut cleanup = None;
             // 一旦进入清剿集结状态就保留集结点，直到新指令/溃逃/姿态切换，
@@ -2877,7 +3015,7 @@ impl SimWorld {
             }
             if target.is_none()
                 && stance == Stance::Aggressive
-                && let Some(dest) = attack_move_dest
+                && attack_move_dest.is_some()
             {
                 let prev_cleanup = self.squads[sid].cleanup_target;
                 let existing = prev_cleanup.filter(|&t| {
@@ -2897,8 +3035,6 @@ impl SimWorld {
                     cleanup = existing;
                 } else {
                     // 用小队目标中心判定到达（成员槽位可能因伤亡/位移偏离自身槽位）。
-                    let near_dest =
-                        (leader_pos2 - dest).length() <= formation_radius + DIRECT_NEAR + 1.0;
                     let was_sweeping = prior_sweep.is_some();
                     if near_dest || was_sweeping {
                         let avoid = &self.units[leader_idx].avoid_targets;
@@ -3048,6 +3184,8 @@ impl SimWorld {
                 formation_radius,
                 routing,
                 rout_target,
+                order_offset,
+                reached_dest,
                 slot,
                 team,
                 mut stats,
@@ -3058,7 +3196,15 @@ impl SimWorld {
                 kind,
             ) = {
                 let u = &self.units[idx];
-                let (order, stance, formation_radius, routing, rout_target) = match u.squad {
+                let (
+                    order,
+                    stance,
+                    formation_radius,
+                    routing,
+                    rout_target,
+                    order_offset,
+                    reached_dest,
+                ) = match u.squad {
                     Some(sid) => match self.squads.get(sid.0 as usize) {
                         Some(sq) => (
                             sq.order.clone(),
@@ -3066,10 +3212,28 @@ impl SimWorld {
                             sq.formation_radius,
                             sq.routing,
                             sq.rout_target,
+                            sq.order_offset,
+                            sq.reached_dest,
                         ),
-                        None => (u.order.clone(), u.stance, 0.0, false, Vec2::ZERO),
+                        None => (
+                            u.order.clone(),
+                            u.stance,
+                            0.0,
+                            false,
+                            Vec2::ZERO,
+                            Vec2::ZERO,
+                            false,
+                        ),
                     },
-                    None => (u.order.clone(), u.stance, 0.0, false, Vec2::ZERO),
+                    None => (
+                        u.order.clone(),
+                        u.stance,
+                        0.0,
+                        false,
+                        Vec2::ZERO,
+                        Vec2::ZERO,
+                        false,
+                    ),
                 };
                 (
                     order,
@@ -3077,6 +3241,8 @@ impl SimWorld {
                     formation_radius,
                     routing,
                     rout_target,
+                    order_offset,
+                    reached_dest,
                     u.slot_offset,
                     u.team,
                     u.stats,
@@ -3105,6 +3271,8 @@ impl SimWorld {
                     .is_some_and(|o| matches!(o, Order::Charge { .. }))
                     || (kind == UnitKind::Cavalry && charge >= PRESS_CHARGE_MIN));
             let pos2 = start_xz;
+            // 单位相对共享指令目标的总偏移 = 小队编组偏移 + 小队内阵型槽位。
+            let slot_total = order_offset + slot;
             if routing {
                 // 溃逃：只向撤离点移动，不索敌、不执行原进攻指令。
                 // 溃逃按撤离方向直线移动（受阻时滑步），不申请流场：
@@ -3167,25 +3335,73 @@ impl SimWorld {
                             scratch,
                         );
                     }
-                    let dest_slot = *dest + slot;
-                    let outcome = self.steer_unit(
+                    let dest_slot = *dest + slot_total;
+                    let outcome = self.steer_formation(
                         idx,
                         dest_slot,
                         Some(*dest),
                         formation_radius,
+                        slot_total,
                         stats.speed,
                         dt,
                     );
                     moved |= self.resolve_order_steer(idx, outcome, *dest);
                 }
                 Some(Order::AttackMove { target: dest }) => {
-                    if stance == Stance::HoldFire {
-                        let dest_slot = *dest + slot;
-                        let outcome = self.steer_unit(
+                    // 行军阶段（尚未抵达目标阵位、也不在清剿阶段）：
+                    // 保持阵型槽位推进，仅攻击自身射程内的敌人；不能因为小队共享目标在视野内
+                    // 就让全体成员脱离阵型追向同一个敌人坐标，否则整队会挤成一条长队/团块。
+                    let dest_slot = *dest + slot_total;
+                    let at_dest = (((pos2 - slot_total) - *dest).length()) <= DIRECT_NEAR;
+                    let still_marching = if self.units[idx].squad.is_some() {
+                        !reached_dest
+                    } else {
+                        !at_dest
+                    };
+                    let in_cleanup = self.cleanup_sweep_for(idx).is_some()
+                        || self.cleanup_target_for(idx, tick_index).is_some();
+                    if stance == Stance::Aggressive && still_marching && !in_cleanup {
+                        let enemy = self.acquire_auto(
+                            AcquireCtx {
+                                terrain,
+                                idx,
+                                cur_target,
+                                refresh,
+                                radius: stats.attack_range,
+                                tick_index,
+                                active_tick,
+                            },
+                            scratch,
+                        );
+                        let mut can_hit = false;
+                        if let Some(enemy) = enemy {
+                            let epos3 = self.units[enemy.0 as usize].pos;
+                            let epos = Vec2::new(epos3.x, epos3.z);
+                            let dist = (epos - pos2).length();
+                            can_hit = !pressing
+                                && dist <= stats.attack_range
+                                && attack_line_clear(terrain, &stats, cur_pos, epos3);
+                            new_target = Some(enemy);
+                        }
+                        if !can_hit {
+                            let outcome = self.steer_formation(
+                                idx,
+                                dest_slot,
+                                Some(*dest),
+                                formation_radius,
+                                slot_total,
+                                stats.speed,
+                                dt,
+                            );
+                            moved |= self.resolve_order_steer(idx, outcome, *dest);
+                        }
+                    } else if stance == Stance::HoldFire {
+                        let outcome = self.steer_formation(
                             idx,
                             dest_slot,
                             Some(*dest),
                             formation_radius,
+                            slot_total,
                             stats.speed,
                             dt,
                         );
@@ -3240,12 +3456,13 @@ impl SimWorld {
                                 if res.abandoned {
                                     new_target = None;
                                     // 敌人不可达/卡死：恢复向原行军目标推进。
-                                    let dest_slot = *dest + slot;
-                                    let o2 = self.steer_unit(
+                                    let dest_slot = *dest + slot_total;
+                                    let o2 = self.steer_formation(
                                         idx,
                                         dest_slot,
                                         Some(*dest),
                                         formation_radius,
+                                        slot_total,
                                         stats.speed,
                                         dt,
                                     );
@@ -3256,12 +3473,13 @@ impl SimWorld {
                             } else {
                                 // Defensive：射程外或无法攻击时继续朝目标行军。
                                 new_target = Some(enemy);
-                                let dest_slot = *dest + slot;
-                                let outcome = self.steer_unit(
+                                let dest_slot = *dest + slot_total;
+                                let outcome = self.steer_formation(
                                     idx,
                                     dest_slot,
                                     Some(*dest),
                                     formation_radius,
+                                    slot_total,
                                     stats.speed,
                                     dt,
                                 );
@@ -3274,12 +3492,12 @@ impl SimWorld {
                                 self.steer_unit(idx, point, None, 0.0, stats.speed, dt);
                             moved |= self.resolve_order_steer(idx, outcome, point);
                         } else {
-                            let dest_slot = *dest + slot;
-                            let outcome = self.steer_unit(
+                            let outcome = self.steer_formation(
                                 idx,
                                 dest_slot,
                                 Some(*dest),
                                 formation_radius,
+                                slot_total,
                                 stats.speed,
                                 dt,
                             );
@@ -3331,10 +3549,19 @@ impl SimWorld {
                 }
                 Some(Order::Charge { target: dest }) => {
                     let charge_speed = stats.speed * CHARGE_SPEED_MULT;
+                    let dest_slot = *dest + slot_total;
+                    let at_dest = ((pos2 - slot_total) - *dest).length() <= 0.5;
                     if stance == Stance::HoldFire {
-                        if (*dest - pos2).length() > 0.5 {
-                            let outcome =
-                                self.steer_unit(idx, *dest, Some(*dest), 0.0, charge_speed, dt);
+                        if !at_dest {
+                            let outcome = self.steer_formation(
+                                idx,
+                                dest_slot,
+                                Some(*dest),
+                                formation_radius,
+                                slot_total,
+                                charge_speed,
+                                dt,
+                            );
                             moved |= self.resolve_order_steer(idx, outcome, *dest);
                         }
                     } else {
@@ -3359,7 +3586,8 @@ impl SimWorld {
                                 && attack_line_clear(terrain, &stats, cur_pos, epos3);
                             if can_hit {
                                 new_target = Some(enemy);
-                            } else {
+                            } else if at_dest {
+                                // 抵达冲锋目标后继续追击附近敌人，清理残敌。
                                 let outcome = self.steer_pursuit(
                                     idx,
                                     epos,
@@ -3371,38 +3599,44 @@ impl SimWorld {
                                 let res = self
                                     .resolve_target_steer(idx, outcome, epos, enemy, tick_index);
                                 moved |= res.moved;
-                                if res.abandoned {
-                                    new_target = None;
-                                    if (*dest - pos2).length() > 0.5 {
-                                        let o = self.steer_unit(
-                                            idx,
-                                            *dest,
-                                            Some(*dest),
-                                            0.0,
-                                            charge_speed,
-                                            dt,
-                                        );
-                                        moved |= self.resolve_order_steer(idx, o, *dest);
-                                    }
-                                } else {
-                                    new_target = Some(enemy);
-                                }
+                                new_target = if res.abandoned { None } else { Some(enemy) };
+                            } else {
+                                // 冲锋途中按阵型/楔形整体推进，避免所有成员追向同一敌人坐标挤成细长队。
+                                new_target = Some(enemy);
+                                let outcome = self.steer_formation(
+                                    idx,
+                                    dest_slot,
+                                    Some(*dest),
+                                    formation_radius,
+                                    slot_total,
+                                    charge_speed,
+                                    dt,
+                                );
+                                moved |= self.resolve_order_steer(idx, outcome, *dest);
                             }
-                        } else if (*dest - pos2).length() > 0.5 {
-                            let outcome =
-                                self.steer_unit(idx, *dest, Some(*dest), 0.0, charge_speed, dt);
+                        } else if !at_dest {
+                            let outcome = self.steer_formation(
+                                idx,
+                                dest_slot,
+                                Some(*dest),
+                                formation_radius,
+                                slot_total,
+                                charge_speed,
+                                dt,
+                            );
                             moved |= self.resolve_order_steer(idx, outcome, *dest);
                         }
                     }
                 }
                 Some(Order::Retreat { target: dest }) => {
                     new_target = None;
-                    let dest_slot = *dest + slot;
-                    let outcome = self.steer_unit(
+                    let dest_slot = *dest + slot_total;
+                    let outcome = self.steer_formation(
                         idx,
                         dest_slot,
                         Some(*dest),
                         formation_radius,
+                        slot_total,
                         stats.speed,
                         dt,
                     );

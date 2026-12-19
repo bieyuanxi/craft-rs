@@ -88,6 +88,8 @@ pub struct BattleGroup {
     pub objective: Vec2,
     /// 战斗群创建时的位置中心（用于保留阵线横向车道，避免各群挤向同一点）。
     pub(crate) home: Vec2,
+    /// 各小队相对战斗群中心的初始站位偏移（下发同一目标点时保持群内阵列）。
+    pub(crate) squad_offsets: Vec<Vec2>,
     pub(crate) next_decision_tick: u64,
     pub(crate) committed: bool,
     pub(crate) hold_until: u64,
@@ -193,6 +195,16 @@ impl SimWorld {
             }
         }
         let home = self.group_centroid(&valid);
+        let squad_offsets: Vec<Vec2> = valid
+            .iter()
+            .map(|&sid| {
+                self.squads
+                    .get(sid.0 as usize)
+                    .and_then(|sq| self.squad_alive_centroid(sq))
+                    .map(|(c, _)| c - home)
+                    .unwrap_or(Vec2::ZERO)
+            })
+            .collect();
         let id = BattleGroupId(self.battle_groups.len() as u32);
         self.battle_groups.push(BattleGroup {
             team,
@@ -200,6 +212,7 @@ impl SimWorld {
             squads: valid,
             objective: home,
             home,
+            squad_offsets,
             next_decision_tick: u64::from(id.0) % AI_DECISION_INTERVAL,
             committed: false,
             hold_until: 0,
@@ -509,6 +522,7 @@ impl SimWorld {
             GroupAction::AttackMove(target) => Order::AttackMove { target },
         };
         let squad_count = self.battle_groups[gi].squads.len();
+        let offsets = self.battle_groups[gi].squad_offsets.clone();
         let mut applied = 0u32;
         for si in 0..squad_count {
             let sid = self.battle_groups[gi].squads[si];
@@ -522,7 +536,8 @@ impl SimWorld {
             if !self.squad_has_alive(sid) {
                 continue;
             }
-            self.apply_squad_order(sid, &order);
+            let offset = offsets.get(si).copied().unwrap_or(Vec2::ZERO);
+            self.apply_squad_order_with_offset(sid, &order, offset);
             applied += 1;
         }
         if applied > 0 {

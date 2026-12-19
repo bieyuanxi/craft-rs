@@ -92,10 +92,11 @@ impl GameSession {
                     if dep.stance != crate::scene::StanceConfig::default() {
                         sim.issue_squad_order(squad, Order::SetStance(dep.stance.to_sim()));
                     }
-                    sim.issue_squad_order(squad, order.clone());
                     squads.push(squad);
                 }
             }
+            // 同部署块共享同一指令目标点（共享流场缓存），各小队按初始站位偏移保持阵列。
+            sim.issue_squad_group_order(&squads, order.clone(), true);
             // 场景显式坚守/停止/撤退指令保持人工接管语义，不编入进攻性 AI 战斗群。
             let ai_managed = matches!(
                 dep.order,
@@ -743,6 +744,47 @@ SceneConfig(
             c.step();
         }
         assert_ne!(a.state_hash(), c.state_hash());
+    }
+
+    #[test]
+    fn deployment_group_orders_preserve_array_spacing() {
+        let mut scene = small_scene();
+        let dep = &mut scene.deployments[0];
+        dep.squads_x = 2;
+        dep.squads_z = 1;
+        dep.origin = (22.0, 20.0);
+        dep.stride = (10.0, 10.0);
+        dep.order = OrderConfig::AttackMove(27.0, 35.0);
+        // 红方保持远离，避免在检查阵列前进入视野交战。
+        scene.deployments[1].origin = (50.0, 56.0);
+        scene.deployments[1].order = OrderConfig::Hold;
+        let mut session = GameSession::from_scene(&scene).expect("session builds");
+        for _ in 0..120 {
+            session.step();
+        }
+        let centroid = |session: &GameSession, sq: SquadId| -> Vec2 {
+            let ids = session.sim.squad_members(sq);
+            let mut sum = Vec2::ZERO;
+            let mut n = 0u32;
+            for id in ids {
+                if let Some(p) = session.sim.unit_position(id) {
+                    sum += Vec2::new(p.x, p.z);
+                    n += 1;
+                }
+            }
+            if n > 0 { sum / n as f32 } else { Vec2::ZERO }
+        };
+        let left = centroid(&session, SquadId(0));
+        let right = centroid(&session, SquadId(1));
+        assert!(
+            (left.x - 22.0).abs() < 1.0 && (right.x - 32.0).abs() < 1.0,
+            "同部署小队应向各自偏移目标推进并保持横向间距: left={left:?}, right={right:?}"
+        );
+        assert!(
+            (right.x - left.x - 10.0).abs() < 1.2,
+            "部署阵列横向间距不应坍缩: left={left:?}, right={right:?}"
+        );
+        assert!(left.y > 28.0 && right.y > 28.0, "全阵应同步推进: {left:?} {right:?}");
     }
 
     #[test]
