@@ -19,7 +19,7 @@ TICKS="${TICKS:-200}"
 OUT_DIR="${OUT_DIR:-$ROOT/target/perf-bench}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_GUI="${SKIP_GUI:-0}"
-GUI_FRAMES="${GUI_FRAMES:-180}"
+GUI_FRAMES="${GUI_FRAMES:-360}"
 MAX_10K_AVG_MS="${MAX_10K_AVG_MS:-8.0}"
 MAX_100K_AVG_MS="${MAX_100K_AVG_MS:-40.0}"
 MAX_100K_P95_MS="${MAX_100K_P95_MS:-55.0}"
@@ -55,10 +55,11 @@ run_headless 100k "$ROOT/scenes/alpha_100k.ron"
 GUI_LOG="$OUT_DIR/gui_perf.log"
 rm -f "$GUI_LOG" "$OUT_DIR/gui_100k.png"
 if [[ "$SKIP_GUI" != "1" ]]; then
-  echo "[perf] GUI 采样 alpha_100k frames=${GUI_FRAMES}（CRAFT_PERF_LOG=1）"
+  echo "[perf] GUI 采样 alpha_100k frames=${GUI_FRAMES} min_seconds=2.5（CRAFT_PERF_LOG=1）"
   CRAFT_PERF_LOG=1 \
   CRAFT_SCREENSHOT="$OUT_DIR/gui_100k.png" \
   CRAFT_SCREENSHOT_FRAME="$GUI_FRAMES" \
+  CRAFT_SCREENSHOT_MIN_SECONDS=2.5 \
     "$BIN" --scene "$ROOT/scenes/alpha_100k.ron" >/dev/null 2>"$GUI_LOG" &
   gui_pid=$!
   (
@@ -157,6 +158,8 @@ if gui:
         failures.append(f"GUI pack_ms={gui['pack_ms']:.2f} 超过阈值 {max_pack:.2f}")
     if gui["fps"] < min_fps:
         failures.append(f"GUI fps={gui['fps']:.1f} 低于阈值 {min_fps:.1f}")
+elif not skip_gui:
+    failures.append("GUI 未采集到 [perf] 日志（请检查显示环境，或显式使用 SKIP_GUI=1）")
 
 summary = {
     "timestamp": datetime.now().astimezone().isoformat(),

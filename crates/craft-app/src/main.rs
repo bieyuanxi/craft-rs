@@ -200,8 +200,10 @@ fn perf_log(
 fn dev_screenshot(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
     mut frame: Local<u32>,
     mut requested: Local<bool>,
+    mut started: Local<Option<f32>>,
     capturing: Query<(), With<Capturing>>,
 ) {
     *frame += 1;
@@ -223,7 +225,17 @@ fn dev_screenshot(
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path.clone()));
     }
-    if *requested && *frame > target_frame + 8 && capturing.is_empty() {
+    // 可选最短运行时长（秒）：高帧率环境下避免仅按帧数过早退出，保证性能日志有采样。
+    let min_seconds: f32 = std::env::var("CRAFT_SCREENSHOT_MIN_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let start = *started.get_or_insert(time.elapsed_secs());
+    if *requested
+        && *frame > target_frame + 8
+        && time.elapsed_secs() - start >= min_seconds
+        && capturing.is_empty()
+    {
         if std::path::Path::new(&path).exists() {
             std::process::exit(0);
         }

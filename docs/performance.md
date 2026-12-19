@@ -40,7 +40,7 @@ target\release\craft-app.exe --headless --scene scenes\alpha_100k.ron --ticks 20
 ### 用法
 
 ```powershell
-# Windows 默认：构建 release → headless 10k/100k（各 200 tick）→ GUI 100k 采样 → 阈值校验
+# Windows 默认：构建 release → headless 10k/100k（各 200 tick）→ GUI 100k 采样（360 帧且至少 2.5 秒）→ 阈值校验
 powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1
 
 # 跳过构建 / 跳过 GUI 采样 / 自定义 tick
@@ -78,7 +78,7 @@ TICKS=400 SKIP_BUILD=1 SKIP_GUI=1 scripts/perf_bench.sh
 | GUI `pack_ms` | ≤ 50.0 ms | 主线程实例打包耗时 |
 | GUI `fps` | ≥ 20.0 | 10 万规模 + 近景 LOD 的宽松下限 |
 
-可用脚本参数（PowerShell）或环境变量（bash）覆盖，例如 `-Max100kAvgMs 35`、`MAX_100K_AVG_MS=35`。脚本失败时返回非零退出码并打印 `[perf][FAIL]` 原因，可直接接入本地预检或 CI 烟测。
+可用脚本参数（PowerShell）或环境变量（bash）覆盖，例如 `-Max100kAvgMs 35`、`MAX_100K_AVG_MS=35`。脚本失败时返回非零退出码并打印 `[perf][FAIL]` 原因，可直接接入本地预检或 CI 烟测。未显式跳过 GUI 采样时，若未采集到任何 `[perf]` 日志会直接判定失败，避免 GUI 阈值被静默跳过；GUI 通过 `CRAFT_SCREENSHOT_MIN_SECONDS=2.5` 保证至少运行 2.5 秒（覆盖 `perf_log` 的 2 秒输出周期）。
 
 ---
 
@@ -126,18 +126,18 @@ codegen-units = 1
 
 | 场景 | avg | p50 | p95 | p99 | max | RSS | state_hash |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 10k（`scenes/alpha_10k.ron`） | 3.16 ms | 2.98 ms | 4.02 ms | 6.67 ms | 7.46 ms | 44,340 KB | `0x7e0632700be8c312` |
-| 100k（`scenes/alpha_100k.ron`） | 21.48 ms | 20.14 ms | 34.34 ms | 36.66 ms | 43.84 ms | 218,112 KB | `0xe56fb501eea7f2a8` |
+| 10k（`scenes/alpha_10k.ron`） | 2.92 ms | 2.77 ms | 3.83 ms | 5.87 ms | 7.30 ms | 44,104 KB | `0x7e0632700be8c312` |
+| 100k（`scenes/alpha_100k.ron`） | 20.21 ms | 18.80 ms | 31.86 ms | 34.35 ms | 44.36 ms | 217,692 KB | `0xe56fb501eea7f2a8` |
 
-GUI 采样（`scenes/alpha_100k.ron`，`CRAFT_PERF_LOG=1`，180 帧）：
+GUI 采样（`scenes/alpha_100k.ron`，`CRAFT_PERF_LOG=1`，360 帧且至少 2.5 秒，1 条采样）：
 
 | 指标 | 基线值 |
 | --- | ---: |
-| FPS | 84.3 |
-| 模拟步 `sim_ms` | 29.24 ms |
-| 实例打包 `pack_ms` | 4.23 ms |
-| 实例数 `inst` | 100,514 |
-| LOD 分布 `[L0, L1, L2]` | `[0, 24785, 49892]` |
+| FPS | 96.9 |
+| 模拟步 `sim_ms` | 49.13 ms |
+| 实例打包 `pack_ms` | 4.20 ms |
+| 实例数 `inst` | 100,220 |
+| LOD 分布 `[L0, L1, L2]` | `[0, 24760, 49866]` |
 
 > 基线受硬件、驱动、后台负载影响；同一机器重复运行会有波动，应关注趋势和阈值，不要用单次绝对值判定回归。基线数据同时保存在 `docs/perf_baseline.json`。
 

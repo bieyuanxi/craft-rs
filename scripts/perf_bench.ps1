@@ -14,7 +14,7 @@ param(
     [string]$OutDir = "",
     [switch]$SkipBuild,
     [switch]$SkipGui,
-    [int]$GuiFrames = 180,
+    [int]$GuiFrames = 360,
     [double]$Max10kAvgMs = 8.0,
     [double]$Max100kAvgMs = 40.0,
     [double]$Max100kP95Ms = 55.0,
@@ -84,11 +84,14 @@ function Invoke-GuiPerf {
     $oldPerf = $env:CRAFT_PERF_LOG
     $oldShot = $env:CRAFT_SCREENSHOT
     $oldFrame = $env:CRAFT_SCREENSHOT_FRAME
+    $oldMin = $env:CRAFT_SCREENSHOT_MIN_SECONDS
     try {
         $env:CRAFT_PERF_LOG = "1"
         $env:CRAFT_SCREENSHOT = $shot
         $env:CRAFT_SCREENSHOT_FRAME = "$GuiFrames"
-        Write-Host "[perf] GUI 采样 alpha_100k frames=$GuiFrames（CRAFT_PERF_LOG=1）"
+        # 保证至少运行 2.5 秒（perf_log 每 2 秒输出一次），避免高帧率下按帧数过早退出无采样。
+        $env:CRAFT_SCREENSHOT_MIN_SECONDS = "2.5"
+        Write-Host "[perf] GUI 采样 alpha_100k frames=$GuiFrames min_seconds=2.5（CRAFT_PERF_LOG=1）"
         $p = Start-Process -FilePath $exe -ArgumentList @("--scene", $scene) `
             -RedirectStandardError $log -PassThru -NoNewWindow
         if (-not $p.WaitForExit(120000)) {
@@ -98,6 +101,7 @@ function Invoke-GuiPerf {
         if ($null -eq $oldPerf) { Remove-Item Env:CRAFT_PERF_LOG -ErrorAction SilentlyContinue } else { $env:CRAFT_PERF_LOG = $oldPerf }
         if ($null -eq $oldShot) { Remove-Item Env:CRAFT_SCREENSHOT -ErrorAction SilentlyContinue } else { $env:CRAFT_SCREENSHOT = $oldShot }
         if ($null -eq $oldFrame) { Remove-Item Env:CRAFT_SCREENSHOT_FRAME -ErrorAction SilentlyContinue } else { $env:CRAFT_SCREENSHOT_FRAME = $oldFrame }
+        if ($null -eq $oldMin) { Remove-Item Env:CRAFT_SCREENSHOT_MIN_SECONDS -ErrorAction SilentlyContinue } else { $env:CRAFT_SCREENSHOT_MIN_SECONDS = $oldMin }
     }
     if (-not (Test-Path $log)) { return $null }
     $samples = @()
@@ -154,6 +158,8 @@ if ($null -ne $gui) {
     if ($gui.fps -lt $MinGuiFps) {
         $failures += ("GUI fps={0:N1} 低于阈值 {1:N1}" -f $gui.fps, $MinGuiFps)
     }
+} elseif (-not $SkipGui) {
+    $failures += "GUI 未采集到 [perf] 日志（请检查显示环境，或显式使用 -SkipGui）"
 }
 
 $summary = [ordered]@{

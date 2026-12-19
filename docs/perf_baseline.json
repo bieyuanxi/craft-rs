@@ -8,33 +8,33 @@
   "scenes": {
     "10k": {
       "scene_file": "scenes/alpha_10k.ron",
-      "tick_avg_ms": 3.16,
-      "tick_p50_ms": 2.98,
-      "tick_p95_ms": 4.02,
-      "tick_p99_ms": 6.67,
-      "tick_max_ms": 7.46,
-      "rss_kb": 44340,
+      "tick_avg_ms": 2.92,
+      "tick_p50_ms": 2.77,
+      "tick_p95_ms": 3.83,
+      "tick_p99_ms": 5.87,
+      "tick_max_ms": 7.30,
+      "rss_kb": 44104,
       "state_hash": "0x7e0632700be8c312"
     },
     "100k": {
       "scene_file": "scenes/alpha_100k.ron",
-      "tick_avg_ms": 21.48,
-      "tick_p50_ms": 20.14,
-      "tick_p95_ms": 34.34,
-      "tick_p99_ms": 36.66,
-      "tick_max_ms": 43.84,
-      "rss_kb": 218112,
+      "tick_avg_ms": 20.21,
+      "tick_p50_ms": 18.80,
+      "tick_p95_ms": 31.86,
+      "tick_p99_ms": 34.35,
+      "tick_max_ms": 44.36,
+      "rss_kb": 217692,
       "state_hash": "0xe56fb501eea7f2a8"
     }
   },
   "gui": {
     "scene_file": "scenes/alpha_100k.ron",
-    "frames": 180,
-    "fps": 84.3,
-    "sim_ms": 29.24,
-    "pack_ms": 4.23,
-    "instances": 100514,
-    "lod": [0, 24785, 49892]
+    "frames": 360,
+    "fps": 96.9,
+    "sim_ms": 49.13,
+    "pack_ms": 4.20,
+    "instances": 100220,
+    "lod": [0, 24760, 49866]
   },
   "thresholds": {
     "max_10k_avg_ms": 8.0,
