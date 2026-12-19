@@ -21,12 +21,17 @@ use crate::sim_worker::{SimWorker, StepOutput, WorkerOrder};
 
 /// 仅保留仍存活的选区单位。
 ///
-/// `units_snapshot` 按 `UnitId` 升序输出，`BTreeSet` 也按 id 升序遍历，
-/// 因此用双指针线性合并即可完成过滤，避免对每个选中单位线性扫描全部单位（O(N×S)）。
+/// 前提：`units_snapshot` 按 `UnitId` 严格升序输出（按单位槽位遍历），且 `BTreeSet::retain`
+/// 按 key 升序遍历选区。满足这两个前提时可用双指针线性合并完成过滤，
+/// 避免对每个选中单位线性扫描全部单位（O(N×S)）。
 fn retain_alive_selection(
     selection: &mut BTreeSet<UnitId>,
     units: &[UnitSnapshot],
 ) {
+    debug_assert!(
+        units.windows(2).all(|w| w[0].id < w[1].id),
+        "retain_alive_selection 依赖 units 按 UnitId 严格升序"
+    );
     let mut alive = units.iter().peekable();
     selection.retain(|id| {
         while let Some(u) = alive.peek() {

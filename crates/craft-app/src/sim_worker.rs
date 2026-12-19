@@ -47,6 +47,10 @@ pub(crate) struct RecycledBuffers {
     pub events: Vec<SimEvent>,
 }
 
+/// 模拟线程侧最多保留的空闲缓冲数（与主线程 `MAX_IN_FLIGHT_STEPS = 4` 匹配），
+/// 避免极端情况下无限囤积快照 Vec 抬高常驻内存。
+const MAX_POOL_BUFFERS: usize = 4;
+
 /// 模拟线程侧的缓冲池：优先消费主线程归还的 Vec 容量，避免每 tick 重新分配整块快照。
 #[derive(Default)]
 struct BufferPool {
@@ -55,12 +59,18 @@ struct BufferPool {
 
 impl BufferPool {
     fn take(&mut self, recycle_rx: &Receiver<RecycledBuffers>) -> RecycledBuffers {
-        self.free.extend(recycle_rx.try_iter());
+        for buffers in recycle_rx.try_iter() {
+            if self.free.len() < MAX_POOL_BUFFERS {
+                self.free.push(buffers);
+            }
+        }
         self.free.pop().unwrap_or_default()
     }
 
     fn put(&mut self, buffers: RecycledBuffers) {
-        self.free.push(buffers);
+        if self.free.len() < MAX_POOL_BUFFERS {
+            self.free.push(buffers);
+        }
     }
 }
 
@@ -346,5 +356,14 @@ mod tests {
         let third = pool.take(&rx);
         assert_eq!(third.units.as_ptr(), units_ptr);
         assert!(third.units.is_empty());
+    }
+
+    #[test]
+    fn buffer_pool_caps_retained_buffers() {
+        let mut pool = BufferPool::default();
+        for _ in 0..MAX_POOL_BUFFERS + 8 {
+            pool.put(RecycledBuffers::default());
+        }
+        assert_eq!(pool.free.len(), MAX_POOL_BUFFERS);
     }
 }
