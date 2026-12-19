@@ -1,0 +1,713 @@
+use super::*;
+
+/// 分离/碰撞阶段的紧凑单位快照：只保留配对结算所需字段，
+/// 避免在稠密配对循环中随机访问大体积 `Unit` 造成缓存未命中。
+#[derive(Clone, Copy)]
+pub(crate) struct SepUnit {
+    pub(crate) pos: Vec2,
+    pub(crate) radius: f32,
+    pub(crate) mass: f32,
+    pub(crate) speed: f32,
+    pub(crate) team: TeamId,
+    pub(crate) kind: UnitKind,
+    pub(crate) impact_cooldown: f32,
+    pub(crate) momentum: Vec2,
+    pub(crate) knockback: Vec2,
+    /// 原始单位下标（用于重合单位推开方向的确定性哈希，保持与旧实现一致）。
+    pub(crate) unit_idx: u32,
+}
+
+/// 分离/碰撞阶段对单个单位的累积结果（用于确定性并行归约）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SepUnitAccum {
+    /// 几何分离位移（m）。
+    pub(crate) disp: Vec2,
+    /// 碰撞交换后的动量变化 Δp（质量 × 速度）。
+    pub(crate) impulse: Vec2,
+    /// 撞击强度（按自身速度归一的冲量速度损失，用于失调与冲势消耗）。
+    pub(crate) impact: f32,
+    /// 撞击伤害（仅敌方单位之间结算）。
+    pub(crate) damage: f32,
+}
+
+/// 群体分离/弹丸命中共用的稠密网格（按单元顺序确定性遍历，避免逐单位哈希查询与排序）。
+///
+/// 单元边长 ≥ 2×最大单位半径，因此可能发生重叠的两个单位必位于同格或相邻（8 邻域）格；
+/// 采用同格无序对 + 4 个正向邻格的组合，使每个无序对恰好计算一次。
+/// 内部使用扁平 CSR 存储（计数 → 前缀和 → 按稠密顺序写入），避免逐格 `Vec` 小分配与缓存不友好。
+pub(crate) struct SepGrid {
+    pub(crate) cell_size: f32,
+    pub(crate) origin: Vec2,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    /// 每格 bucket 结束下标（未占用格恒为 0）；构建阶段先作计数、再作写入游标。
+    pub(crate) ends: Vec<u32>,
+    /// 每格 bucket 起始下标（仅当前步占用格有效）。
+    pub(crate) starts: Vec<u32>,
+    /// 每个稠密单位所属单元下标（`u32::MAX` 表示位置非有限，不进入任何 bucket）。
+    pub(crate) dense_cells: Vec<u32>,
+    /// 扁平 bucket 数据：按单元顺序存放稠密单位下标。
+    pub(crate) ids: Vec<u32>,
+    /// 按插入顺序记录本步占用过的单元下标（确定性，受单位 id 升序驱动）。
+    pub(crate) touched: Vec<u32>,
+}
+
+impl SepGrid {
+    pub(crate) fn new() -> Self {
+        Self {
+            cell_size: 0.0,
+            origin: Vec2::ZERO,
+            cols: 0,
+            rows: 0,
+            ends: Vec::new(),
+            starts: Vec::new(),
+            dense_cells: Vec::new(),
+            ids: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reset_geometry(&mut self, nav: &NavGrid, max_radius: f32) {
+        let nav_cs = if nav.cell_size().is_finite() && nav.cell_size() > 0.0 {
+            nav.cell_size()
+        } else {
+            1.0
+        };
+        let width_m = nav.width() as f32 * nav_cs;
+        let depth_m = nav.depth() as f32 * nav_cs;
+        let origin = if nav.origin().is_finite() {
+            nav.origin()
+        } else {
+            Vec2::ZERO
+        };
+        // 分离网格边长取略大于最大单位半径：最大单位对间距 2*max_radius 仍在 2 格邻域内，
+        // 相比原先 2*max_radius 的格宽可显著减少稠密战团中的候选对数量。
+        let mut cs = (max_radius + 0.05).max(0.5);
+        let max_cells = 1_048_576usize;
+        let mut cols = 1usize;
+        let mut rows = 1usize;
+        if width_m.is_finite() && depth_m.is_finite() && width_m > 0.0 && depth_m > 0.0 {
+            loop {
+                cols = ((width_m / cs).ceil() as usize).max(1);
+                rows = ((depth_m / cs).ceil() as usize).max(1);
+                if cols.saturating_mul(rows) <= max_cells || cs > 1e9 {
+                    break;
+                }
+                cs *= 2.0;
+            }
+        }
+        if self.cols != cols
+            || self.rows != rows
+            || (self.cell_size - cs).abs() > 1e-6
+            || self.origin != origin
+        {
+            self.cell_size = cs;
+            self.origin = origin;
+            self.cols = cols;
+            self.rows = rows;
+            let cell_count = cols.saturating_mul(rows);
+            self.ends = vec![0; cell_count];
+            self.starts = vec![0; cell_count];
+            self.touched.clear();
+        } else {
+            for &idx in &self.touched {
+                let i = idx as usize;
+                self.ends[i] = 0;
+                self.starts[i] = 0;
+            }
+            self.touched.clear();
+        }
+        self.dense_cells.clear();
+        self.ids.clear();
+    }
+
+    /// 按 `sep_units` 顺序重建网格：同格 bucket 内保持稠密下标升序（与逐格 push 顺序一致）。
+    pub(crate) fn build(&mut self, nav: &NavGrid, max_radius: f32, sep_units: &[SepUnit]) {
+        self.reset_geometry(nav, max_radius);
+        let dense = sep_units.len();
+        self.dense_cells.reserve(dense);
+        self.ids.resize(dense, 0);
+        if self.cols == 0 || self.rows == 0 {
+            self.dense_cells.resize(dense, u32::MAX);
+            return;
+        }
+        let inv = 1.0 / self.cell_size;
+        let ox = self.origin.x;
+        let oz = self.origin.y;
+        let max_cx = (self.cols - 1) as f32;
+        let max_cz = (self.rows - 1) as f32;
+        for su in sep_units.iter() {
+            let pos = su.pos;
+            if !pos.is_finite() {
+                self.dense_cells.push(u32::MAX);
+                continue;
+            }
+            let fx = ((pos.x - ox) * inv).floor();
+            let fz = ((pos.y - oz) * inv).floor();
+            if !fx.is_finite() || !fz.is_finite() {
+                self.dense_cells.push(u32::MAX);
+                continue;
+            }
+            let cx = fx.clamp(0.0, max_cx) as usize;
+            let cz = fz.clamp(0.0, max_cz) as usize;
+            let cell_idx = cz * self.cols + cx;
+            if self.ends[cell_idx] == 0 {
+                self.touched.push(cell_idx as u32);
+            }
+            self.ends[cell_idx] += 1;
+            self.dense_cells.push(cell_idx as u32);
+        }
+        // 前缀和分配各占用单元的 bucket 起始位置；ends 转为写入游标。
+        let mut offset = 0u32;
+        for &cell in &self.touched {
+            let cell = cell as usize;
+            let count = self.ends[cell];
+            self.starts[cell] = offset;
+            offset += count;
+            self.ends[cell] = self.starts[cell];
+        }
+        for (dense_idx, &cell) in self.dense_cells.iter().enumerate() {
+            if cell == u32::MAX {
+                continue;
+            }
+            let cell = cell as usize;
+            let slot = self.ends[cell] as usize;
+            self.ids[slot] = dense_idx as u32;
+            self.ends[cell] = (slot + 1) as u32;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bucket(&self, cx: i32, cz: i32) -> Option<&[u32]> {
+        if cx < 0 || cz < 0 || cx as usize >= self.cols || cz as usize >= self.rows {
+            return None;
+        }
+        let idx = cz as usize * self.cols + cx as usize;
+        let end = self.ends[idx];
+        if end == 0 {
+            return None;
+        }
+        let start = self.starts[idx];
+        if start >= end {
+            return None;
+        }
+        Some(&self.ids[start as usize..end as usize])
+    }
+}
+
+/// 两个 id 重合时的确定性推开方向（单位向量）。
+/// 分离网格格宽略大于最大单位半径，最大单位对间距 2*max_radius 需覆盖 ±2 格邻域；
+/// 取规范半平面（dx>0 或 dx==0&&dz>0）的 12 个方向，保证每个无序对恰好配对一次。
+const SEP_NEIGHBOR_DIRS: [(i32, i32); 12] = [
+    (0, 1),
+    (0, 2),
+    (1, -2),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (1, 2),
+    (2, -2),
+    (2, -1),
+    (2, 0),
+    (2, 1),
+    (2, 2),
+];
+
+/// 在指定 touched 单元分片上累积单位分离位移与动量碰撞结果（同时服务于单线程与并行分片路径）。
+/// `sep_units` 为按存活单位构造的紧凑快照，`cells` 中的 bucket 存放稠密下标。
+pub(crate) fn accumulate_separation_chunk(
+    sep_units: &[SepUnit],
+    sep_grid: &SepGrid,
+    cells: &[u32],
+    strength: f32,
+    out: &mut [SepUnitAccum],
+) {
+    let cols = sep_grid.cols as i32;
+    let rows = sep_grid.rows as i32;
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    let cols_usize = cols as usize;
+    let starts = &sep_grid.starts;
+    let ends = &sep_grid.ends;
+    let ids = &sep_grid.ids;
+    for &cell_idx in cells {
+        let cell_usize = cell_idx as usize;
+        let start = starts[cell_usize] as usize;
+        let end = ends[cell_usize] as usize;
+        if start >= end {
+            continue;
+        }
+        let bucket = &ids[start..end];
+        let cx = (cell_idx as i32) % cols;
+        let cz = (cell_idx as i32) / cols;
+        for a in 0..bucket.len() {
+            let i = bucket[a] as usize;
+            let ui = &sep_units[i];
+            if !ui.pos.is_finite() {
+                continue;
+            }
+            for &j_raw in &bucket[a + 1..] {
+                let j = j_raw as usize;
+                let uj = &sep_units[j];
+                if !uj.pos.is_finite() {
+                    continue;
+                }
+                accumulate_sep_pair(out, i, j, ui, uj, strength);
+            }
+        }
+        for &(dx, dz) in &SEP_NEIGHBOR_DIRS {
+            let nx = cx + dx;
+            let nz = cz + dz;
+            if nx < 0 || nz < 0 || nx >= cols || nz >= rows {
+                continue;
+            }
+            let nidx = nz as usize * cols_usize + nx as usize;
+            let ns = starts[nidx] as usize;
+            let ne = ends[nidx] as usize;
+            if ns >= ne {
+                continue;
+            }
+            let other = &ids[ns..ne];
+            for &i_raw in bucket {
+                let i = i_raw as usize;
+                let ui = &sep_units[i];
+                if !ui.pos.is_finite() {
+                    continue;
+                }
+                for &j_raw in other {
+                    let j = j_raw as usize;
+                    let uj = &sep_units[j];
+                    if !uj.pos.is_finite() {
+                        continue;
+                    }
+                    accumulate_sep_pair(out, i, j, ui, uj, strength);
+                }
+            }
+        }
+    }
+}
+
+/// 对一个无序单位对施加对称质量加权分离推力与动量碰撞结算（基于同一份位置/动量快照）。
+#[inline]
+pub(crate) fn accumulate_sep_pair(
+    out: &mut [SepUnitAccum],
+    i: usize,
+    j: usize,
+    ui: &SepUnit,
+    uj: &SepUnit,
+    strength: f32,
+) {
+    let min_dist = ui.radius + uj.radius;
+    if min_dist <= 0.0 {
+        return;
+    }
+    let offset = ui.pos - uj.pos;
+    let d2 = offset.length_squared();
+    if !d2.is_finite() || d2 >= min_dist * min_dist {
+        return;
+    }
+    let (dir, dist) = if d2 > 1e-12 {
+        let d = d2.sqrt();
+        (offset / d, d)
+    } else {
+        (pair_push_dir(ui.unit_idx, uj.unit_idx), 0.0)
+    };
+    let overlap = min_dist - dist;
+    // 质量按兵种等效质量；重单位被推开的比例更小。
+    let m_i = ui.mass;
+    let m_j = uj.mass;
+    let inv = 1.0 / (m_i + m_j);
+    let factor = overlap * SEPARATION_FACTOR * strength;
+    out[i].disp += dir * (factor * m_j * inv);
+    out[j].disp -= dir * (factor * m_i * inv);
+
+    // 动量碰撞：仅在双方都未处于撞击冷却且沿法向接近时结算冲量/伤害。
+    if ui.impact_cooldown > 0.0 || uj.impact_cooldown > 0.0 {
+        return;
+    }
+    if ui.momentum.length_squared() <= 1e-8 && uj.momentum.length_squared() <= 1e-8 {
+        return;
+    }
+    // 用动量直接比较法向接近速度，避免逐对除法：
+    // closing = (v_j - v_i)·dir = ((p_j*m_i - p_i*m_j)·dir) / (m_i*m_j)。
+    let rel_p = uj.momentum * m_i - ui.momentum * m_j;
+    let closing_scaled = rel_p.dot(dir);
+    if !closing_scaled.is_finite() || closing_scaled <= IMPACT_MIN_CLOSING * m_i * m_j {
+        return;
+    }
+    // 冲量 J = (1+e) * closing * m_eff = (1+e) * closing_scaled / (m_i + m_j)。
+    let impulse = (1.0 + IMPACT_RESTITUTION) * closing_scaled * inv;
+    if !impulse.is_finite() || impulse <= 0.0 {
+        return;
+    }
+    let dp = dir * impulse;
+    out[i].impulse += dp;
+    out[j].impulse -= dp;
+    // 失调/冲势消耗：按各自基础移速归一的冲量速度损失（轻单位更高）。
+    let ratio_i = (impulse / m_i) / ui.speed;
+    let ratio_j = (impulse / m_j) / uj.speed;
+    out[i].impact += ratio_i;
+    out[j].impact += ratio_j;
+    if ui.team != uj.team {
+        // 撞击伤害：轻单位承受更大比例的冲量；再按受击方近战护甲与“马叉弓”克制结算。
+        // 友军碰撞只传递动量不造成伤害。
+        let raw_i = impulse * (m_j * inv) * IMPACT_DAMAGE_COEF;
+        let raw_j = impulse * (m_i * inv) * IMPACT_DAMAGE_COEF;
+        out[i].damage += effective_damage(uj.kind, ui.kind, raw_i, false);
+        out[j].damage += effective_damage(ui.kind, uj.kind, raw_j, false);
+    }
+}
+
+pub(crate) fn pair_push_dir(a: u32, b: u32) -> Vec2 {
+    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    let angle = (h % 6283) as f32 / 1000.0;
+    Vec2::new(angle.cos(), angle.sin())
+}
+
+impl SimWorld {
+    pub(crate) fn separation_active(&self) -> bool {
+        let strength = self.config.separation_strength;
+        strength.is_finite() && strength > 0.0 && self.alive_unit_count > 0
+    }
+
+    #[inline]
+    pub(crate) fn sep_query_cell(&self, p: Vec2) -> (usize, usize) {
+        let grid = &self.sep_grid;
+        let inv = 1.0 / grid.cell_size;
+        let fx = ((p.x - grid.origin.x) * inv).floor();
+        let fz = ((p.y - grid.origin.y) * inv).floor();
+        let max_x = (grid.cols - 1) as f32;
+        let max_z = (grid.rows - 1) as f32;
+        let cx = if fx.is_nan() || fx <= 0.0 {
+            0
+        } else if fx >= max_x {
+            grid.cols - 1
+        } else {
+            fx as usize
+        };
+        let cz = if fz.is_nan() || fz <= 0.0 {
+            0
+        } else if fz >= max_z {
+            grid.rows - 1
+        } else {
+            fz as usize
+        };
+        (cx, cz)
+    }
+
+    /// 查询 XZ 矩形内单位 id（升序去重）：优先复用分离阶段的扁平网格与紧凑快照。
+    pub(crate) fn query_units_aabb(&self, min: Vec2, max: Vec2, out: &mut Vec<u32>) {
+        if !self.sep_grid_valid || self.sep_units.is_empty() || self.sep_grid.cols == 0 {
+            self.spatial.query_aabb(min, max, out);
+            return;
+        }
+        out.clear();
+        let lo = Vec2::new(min.x.min(max.x), min.y.min(max.y));
+        let hi = Vec2::new(min.x.max(max.x), min.y.max(max.y));
+        if !lo.is_finite() || !hi.is_finite() {
+            return;
+        }
+        let (cx0, cz0) = self.sep_query_cell(lo);
+        let (cx1, cz1) = self.sep_query_cell(hi);
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                let Some(bucket) = self.sep_grid.bucket(cx as i32, cz as i32) else {
+                    continue;
+                };
+                for &dense_idx in bucket {
+                    let su = &self.sep_units[dense_idx as usize];
+                    if su.pos.x >= lo.x
+                        && su.pos.x <= hi.x
+                        && su.pos.y >= lo.y
+                        && su.pos.y <= hi.y
+                    {
+                        out.push(su.unit_idx);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// 查询圆形范围内单位 id（升序去重）：优先复用分离阶段的扁平网格与紧凑快照。
+    pub(crate) fn query_units_radius(&self, center: Vec2, radius: f32, out: &mut Vec<u32>) {
+        if !self.sep_grid_valid || self.sep_units.is_empty() || self.sep_grid.cols == 0 {
+            self.spatial.query_radius(center, radius, out);
+            return;
+        }
+        out.clear();
+        if !center.is_finite() || radius.is_nan() || radius < 0.0 {
+            return;
+        }
+        let r2 = radius * radius;
+        if radius.is_infinite() {
+            for su in &self.sep_units {
+                if (su.pos - center).length_squared() <= r2 {
+                    out.push(su.unit_idx);
+                }
+            }
+        } else {
+            let lo = center - Vec2::splat(radius);
+            let hi = center + Vec2::splat(radius);
+            let (cx0, cz0) = self.sep_query_cell(lo);
+            let (cx1, cz1) = self.sep_query_cell(hi);
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    let Some(bucket) = self.sep_grid.bucket(cx as i32, cz as i32) else {
+                        continue;
+                    };
+                    for &dense_idx in bucket {
+                        let su = &self.sep_units[dense_idx as usize];
+                        if (su.pos - center).length_squared() <= r2 {
+                            out.push(su.unit_idx);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// 返回是否有单位位置发生变化（调用方据此判断空间哈希是否需重建）。
+    pub(crate) fn apply_separation(&mut self, dt: f32) -> bool {
+        let strength = if self.config.separation_strength.is_finite() {
+            self.config.separation_strength.max(0.0)
+        } else {
+            0.0
+        };
+        if strength <= 0.0 || self.alive_unit_count == 0 {
+            return false;
+        }
+        let mut sep_units = std::mem::take(&mut self.sep_units);
+        sep_units.clear();
+        sep_units.reserve(self.alive_unit_count);
+        let mut max_radius = 0.0f32;
+        for (idx, u) in self.units.iter().enumerate() {
+            if !u.alive {
+                continue;
+            }
+            let radius = u.stats.radius.max(0.0);
+            max_radius = max_radius.max(radius);
+            sep_units.push(SepUnit {
+                pos: Vec2::new(u.pos.x, u.pos.z),
+                radius,
+                mass: u.kind.mass().max(1e-4),
+                speed: u.stats.speed.max(0.5),
+                team: u.team,
+                kind: u.kind,
+                impact_cooldown: u.impact_cooldown,
+                momentum: u.momentum,
+                knockback: u.knockback,
+                unit_idx: idx as u32,
+            });
+        }
+        self.sep_max_radius = max_radius;
+        let dense = sep_units.len();
+        if dense == 0 {
+            self.sep_units = sep_units;
+            self.sep_grid_valid = false;
+            return false;
+        }
+        if self.sep_accum.len() != dense {
+            self.sep_accum.clear();
+            self.sep_accum.resize(dense, SepUnitAccum::default());
+        } else {
+            // 连续内存整块重置（顺序写比按单位存活分支跳写更缓存友好）。
+            self.sep_accum.fill(SepUnitAccum::default());
+        }
+        let max_disp = SEP_MAX_SPEED * dt;
+
+        // 稠密网格按单元顺序遍历：同格无序对 + 4 个正向邻格，每个无序对仅计算一次，
+        // 既避免逐单位哈希查询/排序分配，又保持确定性（网格尺寸与插入顺序均由 id 决定）。
+        self.sep_grid.build(&self.nav_grid, max_radius, &sep_units);
+        self.sep_grid_valid = true;
+        let cells_len = self.sep_grid.touched.len();
+        let worker_count = if dense >= SEP_PARALLEL_MIN_ALIVE && cells_len >= 2 {
+            SEP_PARALLEL_WORKERS.min(cells_len)
+        } else {
+            1
+        };
+        if worker_count <= 1 {
+            accumulate_separation_chunk(
+                &sep_units,
+                &self.sep_grid,
+                &self.sep_grid.touched,
+                strength,
+                &mut self.sep_accum,
+            );
+        } else {
+            // 固定线程数并行：按 touched 单元列表的固定连续区间划分任务，每线程独立累积到
+            // 复用本地缓冲，最后按固定 worker 顺序归约，结果与机器核数/线程调度无关。
+            let sep_buffers = &mut self.sep_buffers;
+            sep_buffers.resize_with(worker_count, Vec::new);
+            for buf in sep_buffers.iter_mut().take(worker_count) {
+                if buf.len() != dense {
+                    buf.clear();
+                    buf.resize(dense, SepUnitAccum::default());
+                } else {
+                    buf.fill(SepUnitAccum::default());
+                }
+            }
+            let sep_grid_ref: &SepGrid = &self.sep_grid;
+            let touched = &sep_grid_ref.touched;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for (w, local) in sep_buffers.iter_mut().take(worker_count).enumerate() {
+                    let start = cells_len * w / worker_count;
+                    let end = cells_len * (w + 1) / worker_count;
+                    let cells = &touched[start..end];
+                    let sep_units_ref = &sep_units;
+                    handles.push(scope.spawn(move || {
+                        accumulate_separation_chunk(
+                            sep_units_ref,
+                            sep_grid_ref,
+                            cells,
+                            strength,
+                            local,
+                        );
+                    }));
+                }
+                for handle in handles {
+                    handle.join().expect("separation worker panicked");
+                }
+            });
+            for (idx, slot) in self.sep_accum.iter_mut().enumerate().take(dense) {
+                let mut sum = SepUnitAccum::default();
+                for buf in sep_buffers.iter().take(worker_count) {
+                    let a = buf[idx];
+                    sum.disp += a.disp;
+                    sum.impulse += a.impulse;
+                    sum.impact += a.impact;
+                    sum.damage += a.damage;
+                }
+                *slot = sum;
+            }
+        }
+
+        // 按 id 升序应用分离位移、击退位移、动量交换与撞击结算（确定性）。
+        let mut changed = false;
+        let knock_decay = (-IMPACT_KNOCKBACK_FRICTION * dt).exp();
+        for dense_idx in 0..dense {
+            let su = sep_units[dense_idx];
+            let idx = su.unit_idx as usize;
+            let acc = self.sep_accum[dense_idx];
+            if acc.disp.length_squared() <= 1e-12
+                && acc.impulse.length_squared() <= 1e-12
+                && acc.impact <= 0.0
+                && acc.damage <= 0.0
+                && su.knockback.length_squared() <= 1e-12
+            {
+                continue;
+            }
+            if !self.units[idx].alive {
+                continue;
+            }
+            let cur = su.pos;
+            let mut disp = acc.disp;
+            let len = disp.length();
+            if len.is_finite() && len > max_disp && len > 0.0 {
+                disp = disp / len * max_disp;
+            }
+            if !disp.is_finite() {
+                disp = Vec2::ZERO;
+            }
+            let mass = su.mass;
+            let base_speed = su.speed;
+            let has_impact = acc.impact > 0.0 || acc.damage > 0.0;
+
+            // 动量守恒：碰撞冲量分别改变双方动量与击退速度，并施加失调/冲锋消耗。
+            {
+                let u = &mut self.units[idx];
+                if acc.impulse.is_finite() && acc.impulse.length_squared() > 0.0 {
+                    let mut p = u.momentum + acc.impulse;
+                    if !p.is_finite() {
+                        p = Vec2::ZERO;
+                    }
+                    let max_p = mass * base_speed * 3.0;
+                    let pl = p.length();
+                    if pl > max_p && pl > 0.0 {
+                        p = p / pl * max_p;
+                    }
+                    u.momentum = p;
+
+                    let mut kb = u.knockback + acc.impulse / mass;
+                    if !kb.is_finite() {
+                        kb = Vec2::ZERO;
+                    }
+                    let kbl = kb.length();
+                    if kbl > IMPACT_MAX_KNOCKBACK_SPEED {
+                        kb = kb / kbl * IMPACT_MAX_KNOCKBACK_SPEED;
+                    }
+                    u.knockback = kb;
+                }
+                if has_impact {
+                    u.stagger = (u.stagger + acc.impact.clamp(0.0, 1.0)).min(1.0);
+                    if u.kind == UnitKind::Cavalry {
+                        // 冲撞消耗冲势：骑兵必须在减速/停顿后重新加速才能再次获得满冲锋。
+                        u.charge = (u.charge - acc.impact * IMPACT_DISRUPTION_GAIN).max(0.0);
+                    }
+                    u.impact_cooldown = IMPACT_COOLDOWN;
+                }
+            }
+
+            // 击退残余速度积分（与几何分离叠加），受地形合法性约束。
+            let knock_disp = self.units[idx].knockback * dt;
+            let knock_len = knock_disp.length();
+            let desired = cur + disp + knock_disp;
+            let new_xz = self.try_move_xz(cur, desired);
+            let moved = new_xz - cur;
+            if !moved.is_finite() {
+                self.units[idx].knockback = Vec2::ZERO;
+            } else if moved.length_squared() > 1e-12 {
+                let old_y = self.units[idx].pos.y;
+                let new_y = match self.nav_grid.surface_height_at_world(new_xz) {
+                    Some(h) if h.is_finite() => h,
+                    _ => old_y,
+                };
+                let u = &mut self.units[idx];
+                u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
+                // 同步紧凑快照位置，供后续弹丸命中网格重建使用。
+                sep_units[dense_idx].pos = new_xz;
+                changed = true;
+                // 击退被地形/墙体阻挡时快速衰减，避免持续顶墙。
+                if knock_len > 1e-4 && moved.length() < knock_len * 0.25 {
+                    u.knockback *= 0.3;
+                }
+            } else if knock_len > 1e-4 || disp.length_squared() > 1e-12 {
+                let u = &mut self.units[idx];
+                if knock_len > 0.01 {
+                    u.knockback *= 0.3;
+                }
+            }
+            // 击退摩擦衰减。
+            {
+                let u = &mut self.units[idx];
+                let kb = u.knockback * knock_decay;
+                u.knockback = if kb.is_finite() && kb.length_squared() > 1e-4 {
+                    kb
+                } else {
+                    Vec2::ZERO
+                };
+            }
+
+            // 撞击伤害与轻量士气冲击（仅敌方对之间累积；友军为 0）。
+            if acc.damage.is_finite() && acc.damage > 0.0 && self.units[idx].alive {
+                self.apply_damage_to_unit(idx as u32, acc.damage);
+                self.apply_morale_damage_to_unit(idx as u32, acc.damage * IMPACT_MORALE_COEF);
+            }
+        }
+        self.sep_units = sep_units;
+        changed
+    }
+
+    // -----------------------------------------------------------------------
+    // 战斗结算
+    // -----------------------------------------------------------------------
+}
