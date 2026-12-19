@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use craft_core::{TeamId, UnitId, Vec2};
 use craft_sim::{
-    AiStats, Order, ProjectileSnapshot, SimEvent, SimWorld, TeamStats, UnitSnapshot,
+    AiStats, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, TeamStats, UnitSnapshot,
 };
+use crate::snapshot_projection::SnapshotProjector;
 use craft_voxel::VoxelWorld;
 
 /// 8 邻域偏移（与 craft-game 场景导航增量同步一致）。
@@ -181,6 +182,9 @@ fn worker_main(
 ) {
     let mut tick_count = 0u64;
     let mut pool = BufferPool::default();
+    // 权威模拟快照仅在 worker 内复用；渲染快照由投影层输出后走既有缓冲池。
+    let mut sim_snapshots: Vec<SimSnapshot> = Vec::new();
+    let mut projector = SnapshotProjector::new();
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Shutdown => break,
@@ -229,8 +233,9 @@ fn worker_main(
                         world_height,
                     );
                 }
-                sim.units_snapshot(&mut units);
+                sim.units_snapshot(&mut sim_snapshots);
                 sim.projectiles_snapshot(&mut projectiles);
+                projector.project(tick_count, &sim_snapshots, &projectiles, &mut units);
                 let out = StepOutput {
                     tick_count,
                     units,

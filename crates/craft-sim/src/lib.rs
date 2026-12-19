@@ -26,7 +26,7 @@ pub use ai::{AiStats, BattleGroupId, CampaignOrders, GroupRole, default_group_ro
 pub use order::{Formation, Order, Stance, UnitState};
 pub use projectile::ProjectileKind;
 pub use snapshot::{
-    ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, TeamStats, UnitSnapshot,
+    ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot, TeamStats, UnitSnapshot,
 };
 pub use unit::{UnitKind, UnitStats, effective_damage, typical_launch_pitch};
 

@@ -155,10 +155,10 @@ impl SimWorld {
                     let u = &mut self.units[idx];
                     apply_spread(velocity, stats.spread, &mut u.rng)
                 };
-                let pitch = launch_pitch(velocity);
                 let kind_proj = projectile_kind_for(kind, &stats);
                 self.projectiles.push(Projectile {
                     kind: kind_proj,
+                    owner: UnitId(idx as u32),
                     attacker: kind,
                     team,
                     pos: origin,
@@ -171,7 +171,6 @@ impl SimWorld {
                 });
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
-                self.units[idx].aim_pitch = if pitch.is_finite() { pitch } else { 0.0 };
             }
         }
     }

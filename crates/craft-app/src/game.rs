@@ -205,7 +205,7 @@ impl GameState {
         let mut sim = SimWorld::new(nav, SimConfig::default());
         spawn_armies(&mut sim);
         let mut units = Vec::new();
-        sim.units_snapshot(&mut units);
+        crate::snapshot_projection::project_initial_snapshot(&sim, &mut units);
         let prev_units = units.clone();
         let tick_hz = sim.config().tick_hz.max(1);
         let cached_ai_stats = sim.ai_stats();
@@ -346,7 +346,7 @@ impl GameState {
             }
         }
         let mut units = Vec::new();
-        sim.units_snapshot(&mut units);
+        crate::snapshot_projection::project_initial_snapshot(&sim, &mut units);
         let prev_units = units.clone();
         let tick_hz = sim.config().tick_hz.max(1);
         let cached_ai_stats = sim.ai_stats();

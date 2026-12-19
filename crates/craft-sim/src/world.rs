@@ -231,7 +231,6 @@ impl SimWorld {
             }
             self.update_projectiles(terrain, dt, &mut scratch);
         }
-        self.update_lod_snapshot_bounds();
         self.scratch_ids = scratch;
     }
 
@@ -556,13 +555,8 @@ impl SimWorld {
             target: None,
             attack_cooldown: 0.0,
             charge: 0.0,
-            aim_pitch: 0.0,
             lod_stride: 1,
             lod_phase: 0,
-            lod_prev_pos: spawn_pos,
-            lod_cur_pos: spawn_pos,
-            lod_prev_yaw: 0.0,
-            lod_cur_yaw: 0.0,
             momentum: Vec2::ZERO,
             knockback: Vec2::ZERO,
             stagger: 0.0,

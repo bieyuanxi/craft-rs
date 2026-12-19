@@ -12,6 +12,8 @@ pub enum ProjectileKind {
 
 pub(crate) struct Projectile {
     pub(crate) kind: ProjectileKind,
+    /// 发射者单位 id（供表现层投影关联瞄准角提示）。
+    pub(crate) owner: UnitId,
     /// 发射者兵种（用于远程护甲与克制结算）。
     pub(crate) attacker: UnitKind,
     pub(crate) team: TeamId,
