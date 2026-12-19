@@ -1153,6 +1153,12 @@ fn rotate_part_about(offset: &mut Vec3, rot: &mut Quat, pivot: Vec3, delta: Quat
     *rot = delta * *rot;
 }
 
+/// 弓手肩部俯仰枢轴（局部空间）：弓与持弓/拉弦手臂绕此点随实际发射俯仰角转动。
+const ARCHER_AIM_PIVOT: Vec3 = Vec3::new(0.0, 0.93, 0.0);
+/// 弓手表现层仰俯角下限/上限（弧度）：上限覆盖高抛弓手近垂直吊射。
+const AIM_PITCH_MIN: f32 = -0.6;
+const AIM_PITCH_MAX: f32 = 1.50;
+
 /// 把弓弦分段盒体摆放到“弓梢 tip ↔ 搭箭点 nock”之间（长度随拉弓距离伸缩）。
 fn place_string_segment(
     offset: &mut Vec3,
@@ -1176,9 +1182,15 @@ fn apply_part_attack(
     rot: &mut Quat,
     size: &mut Vec3,
     anim: AttackAnim,
+    aim_pitch: f32,
 ) {
     let env = anim.envelope;
     let p = anim.progress;
+    let pitch = if aim_pitch.is_finite() {
+        aim_pitch.clamp(AIM_PITCH_MIN, AIM_PITCH_MAX)
+    } else {
+        0.0
+    };
     match kind {
         UnitKind::Swordsman => {
             // 剑刃与剑柄绕右肩前挥下劈。
@@ -1188,9 +1200,9 @@ fn apply_part_attack(
             }
         }
         UnitKind::Archer => {
-            // 握把 4、上/下弓弦 5/6、弓臂 7..=10、搭箭 11/12。
+            // 握把 4、上/下弓弦 5/6、弓臂 7..=10、搭箭 11/12；手臂 16/17。
+            let (aim, draw, recoil) = archer_pose(p);
             if (4..=12).contains(&index) {
-                let (aim, draw, recoil) = archer_pose(p);
                 let nock = Vec3::new(0.30, 0.84, 0.12 - 0.30 * draw);
                 match index {
                     5 => place_string_segment(
@@ -1221,11 +1233,16 @@ fn apply_part_attack(
                 offset.y += 0.09 * aim;
                 offset.z += 0.08 * aim - 0.035 * recoil;
             }
+            // 按实际发射俯仰角（高抛大仰角 / 低伸小仰角/俯射）旋转弓与双臂。
+            if (4..=12).contains(&index) || (16..=17).contains(&index) {
+                let delta = Quat::from_rotation_x(-pitch * aim);
+                rotate_part_about(offset, rot, ARCHER_AIM_PIVOT, delta);
+            }
         }
         UnitKind::HighArcArcher => {
-            // 握把 5、上/下弓弦 6/7、弓臂 8..=11、搭箭 12/13。
+            // 握把 5、上/下弓弦 6/7、弓臂 8..=11、搭箭 12/13；手臂 17/18。
+            let (aim, draw, recoil) = archer_pose(p);
             if (5..=13).contains(&index) {
-                let (aim, draw, recoil) = archer_pose(p);
                 let nock = Vec3::new(0.30, 0.84, 0.10 - 0.36 * draw);
                 match index {
                     6 => place_string_segment(
@@ -1253,6 +1270,11 @@ fn apply_part_attack(
                 }
                 offset.y += 0.09 * aim;
                 offset.z += 0.09 * aim - 0.035 * recoil;
+            }
+            // 高抛弓手按真实高仰角抬弓搭箭。
+            if (5..=13).contains(&index) || (17..=18).contains(&index) {
+                let delta = Quat::from_rotation_x(-pitch * aim);
+                rotate_part_about(offset, rot, ARCHER_AIM_PIVOT, delta);
             }
         }
         UnitKind::Cavalry => {
@@ -1789,6 +1811,7 @@ pub fn pack_scene_into_lod(
                             &mut local_rot,
                             &mut local_size,
                             anim,
+                            s.aim_pitch,
                         );
                     } else {
                         apply_charge_pose(
@@ -2302,6 +2325,7 @@ mod tests {
                 state: UnitState::Moving,
                 attack_elapsed: f32::INFINITY,
                 charge: 0.0,
+                aim_pitch: 0.0,
             },
             UnitSnapshot {
                 id: UnitId(1),
@@ -2314,6 +2338,7 @@ mod tests {
                 state: UnitState::Idle,
                 attack_elapsed: f32::INFINITY,
                 charge: 0.0,
+                aim_pitch: 0.0,
             },
             UnitSnapshot {
                 id: UnitId(2),
@@ -2326,6 +2351,7 @@ mod tests {
                 state: UnitState::Dead,
                 attack_elapsed: f32::INFINITY,
                 charge: 0.0,
+                aim_pitch: 0.0,
             },
         ];
         let projectiles = [ProjectileSnapshot {
@@ -2537,6 +2563,7 @@ mod tests {
             state: UnitState::Moving,
             attack_elapsed: f32::INFINITY,
             charge: 0.0,
+            aim_pitch: 0.0,
         }];
         let cur = [UnitSnapshot {
             pos: Vec3::new(4.0, 10.0, 0.0),
@@ -2595,6 +2622,7 @@ mod tests {
                 state: UnitState::Attacking,
                 attack_elapsed,
                 charge: 0.0,
+                aim_pitch: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -2653,6 +2681,59 @@ mod tests {
     }
 
     #[test]
+    fn archer_aim_pitch_tilts_bow_and_arrow_upward() {
+        let pack_aim = |kind: UnitKind, attack_elapsed: f32, aim_pitch: f32| -> Vec<u8> {
+            let unit = [UnitSnapshot {
+                id: UnitId(0),
+                team: TeamId(0),
+                kind,
+                pos: Vec3::new(0.0, 10.0, 0.0),
+                yaw: 0.0,
+                hp_ratio: 1.0,
+                morale: 1.0,
+                state: UnitState::Attacking,
+                attack_elapsed,
+                charge: 0.0,
+                aim_pitch,
+            }];
+            let mut bytes = Vec::new();
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+            bytes
+        };
+        let y_of = |bytes: &[u8], part: usize| f32_at(bytes, part, 1);
+        // 低伸弓手：小仰角拉弓时搭箭（部件 12）略上抬。
+        let flat = pack_aim(UnitKind::Archer, 2.0, 0.0);
+        let low = pack_aim(UnitKind::Archer, 2.0, 0.35);
+        assert!(
+            y_of(&low, 12) > y_of(&flat, 12) + 0.15,
+            "低伸弓手搭箭应随实际小仰角上抬"
+        );
+        // 高抛弓手：大仰角应把长弓与搭箭明显抬起，且箭矢朝上。
+        let flat = pack_aim(UnitKind::HighArcArcher, 2.25, 0.0);
+        let high = pack_aim(UnitKind::HighArcArcher, 2.25, 1.35);
+        assert!(
+            y_of(&high, 5) > y_of(&flat, 5) + 0.25,
+            "高抛弓手长弓应随大仰角抬高"
+        );
+        assert!(
+            y_of(&high, 13) > y_of(&flat, 13) + 0.35,
+            "高抛弓手搭箭应随大仰角明显抬升"
+        );
+        assert!(
+            y_of(&high, 13) > y_of(&high, 5) + 0.15,
+            "高抛弓手搭箭应指向长弓上方"
+        );
+        assert!(
+            f32_at(&high, 13, 4) < -0.4,
+            "大仰角下箭矢旋转应明显上仰（绕 X 负向旋转）"
+        );
+        // 非攻击阶段（无攻击动作）不受仰角影响。
+        let rest_flat = pack_aim(UnitKind::HighArcArcher, f32::INFINITY, 0.0);
+        let rest_high = pack_aim(UnitKind::HighArcArcher, f32::INFINITY, 1.35);
+        assert_eq!(rest_flat, rest_high);
+    }
+
+    #[test]
     fn walking_swings_legs_and_arms() {
         let pack = |kind: UnitKind, state: UnitState, elapsed: f32| -> Vec<u8> {
             let unit = [UnitSnapshot {
@@ -2666,6 +2747,7 @@ mod tests {
                 state,
                 attack_elapsed: f32::INFINITY,
                 charge: 0.0,
+                aim_pitch: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], elapsed, &mut bytes);
@@ -2716,6 +2798,7 @@ mod tests {
                 state,
                 attack_elapsed: f32::INFINITY,
                 charge,
+                aim_pitch: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -2747,6 +2830,7 @@ mod tests {
             state: UnitState::Idle,
             attack_elapsed: f32::INFINITY,
             charge: 0.0,
+            aim_pitch: 0.0,
         };
         // 相机位于 z=-50 沿 +Z 观察，单位 z=0/10/20/30 对应前向深度 50/60/70/80。
         let camera = RenderCamera {

@@ -9,7 +9,7 @@ use bevy::text::{FontSize, FontSource};
 use bevy::window::PrimaryWindow;
 
 use craft_core::{TeamId, UnitId};
-use craft_sim::{UnitKind, UnitSnapshot, UnitState};
+use craft_sim::{UnitKind, UnitSnapshot, UnitState, typical_launch_pitch};
 
 use crate::instanced::{InstancedRenderData, RenderBackend, RenderCamera};
 use crate::ui::UiFont;
@@ -104,6 +104,8 @@ pub struct AnimLab {
     pub attack_elapsed: f32,
     /// 骑兵冲锋值（0..=1），由冲锋动作或正常动作设为 0。
     pub charge: f32,
+    /// 弓手攻击演示时的实际发射俯仰角（弧度，向上为正），由兵种默认弹道在典型交战距离求得。
+    pub aim_pitch: f32,
 }
 
 impl Default for AnimLab {
@@ -119,6 +121,7 @@ impl Default for AnimLab {
             state: UnitState::Idle,
             attack_elapsed: f32::INFINITY,
             charge: 0.0,
+            aim_pitch: 0.0,
         }
     }
 }
@@ -202,6 +205,7 @@ impl AnimLab {
     /// 根据当前动作与时间计算单位姿态。
     pub fn update_pose(&mut self) {
         self.charge = 0.0;
+        self.aim_pitch = 0.0;
         match self.action {
             LabAction::Idle => {
                 self.pos = Vec3::ZERO;
@@ -233,6 +237,13 @@ impl AnimLab {
                 } else {
                     UnitState::Idle
                 };
+                self.aim_pitch = match self.kind {
+                    UnitKind::Archer | UnitKind::HighArcArcher => {
+                        let distance = self.kind.default_stats().attack_range * 0.7;
+                        typical_launch_pitch(self.kind, distance, 9.8)
+                    }
+                    _ => 0.0,
+                };
             }
             LabAction::Charge => {
                 // 原地播放冲锋姿态（前倾、压枪、马腿大幅摆动），不实际移动位置。
@@ -262,6 +273,7 @@ impl AnimLab {
             state: self.state,
             attack_elapsed: self.attack_elapsed,
             charge: self.charge,
+            aim_pitch: self.aim_pitch,
         }
     }
 
@@ -561,7 +573,7 @@ pub fn update_lab_hud(
         "CRAFT-RS  |  兵种动作回归台\n\
          兵种：{kind}（{kind_idx}/5，A/D 切换）    动作：{action}{pause}\n\
          动作时间：{time:.2}s   进度：{progress:.0}%   速度：{speed:.2}x（[ ] 调速）\n\
-         朝向：{yaw:.0}°   位置：({x:.2}, {z:.2})   状态：{state}   攻击计时：{attack}   冲锋：{charge:.0}%\n\
+         朝向：{yaw:.0}°   位置：({x:.2}, {z:.2})   状态：{state}   攻击计时：{attack}   冲锋：{charge:.0}%   仰角：{pitch:.0}°\n\
          渲染：实例 {inst}   LOD [{l0}/{l1}/{l2}]   打包 {pack:.2} ms   FPS {fps:.0}\n\
          \n\
          1 待机   2 移动   3 转向   4 攻击   5 冲锋（当前：{action}）\n\
@@ -581,6 +593,7 @@ pub fn update_lab_hud(
         state = state_label(lab.state),
         attack = attack_text,
         charge = lab.charge * 100.0,
+        pitch = lab.aim_pitch.to_degrees(),
         inst = render.count,
         l0 = render.lod_counts[0],
         l1 = render.lod_counts[1],
@@ -651,6 +664,29 @@ mod tests {
         let snap = lab.snapshot();
         assert_eq!(snap.state, UnitState::Attacking);
         assert!(snap.attack_elapsed < 0.5);
+    }
+
+    #[test]
+    fn attack_action_aims_bow_at_representative_launch_pitch() {
+        let mut lab = AnimLab::default();
+        lab.kind = UnitKind::Archer;
+        lab.set_action(LabAction::Attack);
+        let low = lab.snapshot().aim_pitch;
+        assert!(low > 0.0 && low < 0.5, "低伸弓手演示仰角应较小: {low}");
+        lab.kind = UnitKind::HighArcArcher;
+        lab.set_action(LabAction::Attack);
+        let high = lab.snapshot().aim_pitch;
+        assert!(
+            high > 1.0 && high > low + 0.5,
+            "高抛弓手演示仰角应明显更大: {high}"
+        );
+        // 非弓手与待机动作不设置仰角。
+        lab.kind = UnitKind::Cavalry;
+        lab.set_action(LabAction::Attack);
+        assert_eq!(lab.snapshot().aim_pitch, 0.0);
+        lab.kind = UnitKind::HighArcArcher;
+        lab.set_action(LabAction::Idle);
+        assert_eq!(lab.snapshot().aim_pitch, 0.0);
     }
 
     #[test]

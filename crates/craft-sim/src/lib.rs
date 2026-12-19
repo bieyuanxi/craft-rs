@@ -24,7 +24,7 @@ pub use craft_core::{SquadId, TeamId, UnitId};
 use craft_nav::{FlowField, NavGrid};
 use craft_spatial::SpatialHash;
 
-use ballistic::{apply_spread, solve_launch_velocity, solve_launch_velocity_arc};
+use ballistic::{apply_spread, launch_pitch, solve_launch_velocity, solve_launch_velocity_arc};
 use formation::formation_offsets;
 
 /// 确定性快速整数哈希器（流场缓存热路径查找）。
@@ -201,6 +201,28 @@ impl UnitKind {
     }
 }
 
+/// 典型交战距离下的弹道发射俯仰角（弧度，向上为正），供表现层/动作回归台
+/// 按真实弹道解（低伸/高抛）展示弓手仰俯动作。
+pub fn typical_launch_pitch(kind: UnitKind, target_distance: f32, gravity: f32) -> f32 {
+    let stats = kind.default_stats();
+    if stats.projectile_speed <= 0.0
+        || !target_distance.is_finite()
+        || !gravity.is_finite()
+        || target_distance <= 1e-3
+    {
+        return 0.0;
+    }
+    let origin = Vec3::new(0.0, EYE_HEIGHT, 0.0);
+    let aim = Vec3::new(0.0, EYE_HEIGHT, target_distance);
+    let g = gravity * stats.projectile_gravity;
+    let velocity = if stats.high_arc {
+        solve_launch_velocity_arc(origin, aim, stats.projectile_speed, g, true)
+    } else {
+        solve_launch_velocity(origin, aim, stats.projectile_speed, g)
+    };
+    launch_pitch(velocity)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ProjectileKind {
     Arrow,
@@ -285,6 +307,8 @@ pub struct UnitSnapshot {
     pub attack_elapsed: f32,
     /// 骑兵冲锋值（0..=1；非骑兵恒为 0），用于表现层冲锋前倾/压枪姿态。
     pub charge: f32,
+    /// 最近一次弹道发射的实际俯仰角（弧度，向上为正；未发射/近战为 0）。
+    pub aim_pitch: f32,
 }
 
 /// 渲染快照：投射物。
@@ -512,6 +536,8 @@ struct Unit {
     attack_cooldown: f32,
     /// 骑兵冲锋值（0..=1）：连续移动积累，提供移速与下次近战伤害加成。
     charge: f32,
+    /// 最近一次弹道发射的实际俯仰角（弧度，向上为正），用于表现层弓手仰俯动作。
+    aim_pitch: f32,
     /// 动量向量（质量 × 速度的等效值）：由实际移动持续跟踪，并在碰撞中按冲量守恒交换。
     momentum: Vec2,
     /// 撞击后的击退残余速度（m/s）：在分离阶段积分位移并随摩擦衰减。
@@ -1472,6 +1498,11 @@ impl SimWorld {
                 } else {
                     0.0
                 },
+                aim_pitch: if u.aim_pitch.is_finite() {
+                    u.aim_pitch
+                } else {
+                    0.0
+                },
             });
         }
     }
@@ -1726,6 +1757,7 @@ impl SimWorld {
             target: None,
             attack_cooldown: 0.0,
             charge: 0.0,
+            aim_pitch: 0.0,
             momentum: Vec2::ZERO,
             knockback: Vec2::ZERO,
             stagger: 0.0,
@@ -4104,6 +4136,7 @@ impl SimWorld {
                     let u = &mut self.units[idx];
                     apply_spread(velocity, stats.spread, &mut u.rng)
                 };
+                let pitch = launch_pitch(velocity);
                 let kind_proj = projectile_kind_for(kind, &stats);
                 self.projectiles.push(Projectile {
                     kind: kind_proj,
@@ -4118,6 +4151,7 @@ impl SimWorld {
                 });
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
+                self.units[idx].aim_pitch = if pitch.is_finite() { pitch } else { 0.0 };
             }
         }
     }

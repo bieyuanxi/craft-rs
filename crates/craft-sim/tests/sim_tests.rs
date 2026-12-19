@@ -2280,6 +2280,66 @@ fn high_arc_archer_lobs_long_arrows_with_high_trajectory() {
 }
 
 #[test]
+fn archer_snapshot_aim_pitch_matches_actual_launch() {
+    let terrain = MockTerrain::flat();
+    let measure = |kind: UnitKind| -> (f32, Vec3) {
+        let mut w = flat_world();
+        let archer = w.spawn_unit(kind, TeamId(0), Vec2::new(10.0, 10.0));
+        let target = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(26.0, 10.0));
+        w.issue_order(&[archer], Order::Hold);
+        w.issue_order(&[target], Order::Hold);
+        let mut psnap = Vec::new();
+        let mut unsnap = Vec::new();
+        for _ in 0..240 {
+            w.tick(&terrain);
+            w.projectiles_snapshot(&mut psnap);
+            if let Some(p) = psnap.first().copied() {
+                w.units_snapshot(&mut unsnap);
+                let s = unsnap.iter().find(|s| s.id == archer).unwrap();
+                return (s.aim_pitch, p.velocity);
+            }
+        }
+        panic!("{kind:?} 应在射程内开火");
+    };
+    // 未射击前快照仰角为 0。
+    let mut w0 = flat_world();
+    let id = w0.spawn_unit(UnitKind::HighArcArcher, TeamId(0), Vec2::new(10.0, 10.0));
+    let mut snap0 = Vec::new();
+    w0.units_snapshot(&mut snap0);
+    assert_eq!(snap0.iter().find(|s| s.id == id).unwrap().aim_pitch, 0.0);
+
+    // 快照里的弹丸已受一 tick 重力影响，但水平分速度与初速大小守恒，可由其反推发射仰角。
+    let launch_pitch_from_velocity = |kind: UnitKind, v: Vec3| -> f32 {
+        let speed = kind.default_stats().projectile_speed;
+        let h = (v.x * v.x + v.z * v.z).sqrt();
+        let vy0 = (speed * speed - h * h).max(0.0).sqrt();
+        vy0.atan2(h)
+    };
+    let (low_pitch, low_v) = measure(UnitKind::Archer);
+    let low_expected = launch_pitch_from_velocity(UnitKind::Archer, low_v);
+    assert!(
+        (low_pitch - low_expected).abs() < 1e-3,
+        "低伸弓手仰角应与实际弹道一致: snap={low_pitch}, vel={low_expected}"
+    );
+    assert!(
+        low_pitch > 0.0 && low_pitch < 0.5,
+        "低伸弓手实际仰角应较小: {low_pitch}"
+    );
+
+    let (high_pitch, high_v) = measure(UnitKind::HighArcArcher);
+    let high_expected = launch_pitch_from_velocity(UnitKind::HighArcArcher, high_v);
+    assert!(
+        (high_pitch - high_expected).abs() < 1e-3,
+        "高抛弓手仰角应与实际弹道一致: snap={high_pitch}, vel={high_expected}"
+    );
+    assert!(high_pitch > 1.0, "高抛弓手应有明显大仰角: {high_pitch}");
+    assert!(
+        high_pitch > low_pitch + 0.5,
+        "高抛/低伸弓手仰角应显著区分: high={high_pitch}, low={low_pitch}"
+    );
+}
+
+#[test]
 fn cavalry_charge_builds_speed_and_boosts_melee_damage() {
     let terrain = MockTerrain::flat();
     // 1) 持续直行积累冲锋值并显著提速：比较前 8 tick 与满冲锋后的 8 tick 位移。

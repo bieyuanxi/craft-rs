@@ -66,6 +66,18 @@ pub(crate) fn solve_launch_velocity_arc(
     Vec3::new(hdir.x * vh, vv, hdir.z * vh)
 }
 
+/// 速度向量的发射俯仰角（弧度，向上为正；零向量/非有限值返回 0）。
+pub(crate) fn launch_pitch(velocity: Vec3) -> f32 {
+    if !velocity.is_finite() {
+        return 0.0;
+    }
+    let horizontal = (velocity.x * velocity.x + velocity.z * velocity.z).sqrt();
+    if horizontal <= 1e-6 && velocity.y.abs() <= 1e-6 {
+        return 0.0;
+    }
+    velocity.y.atan2(horizontal)
+}
+
 /// 对初速度叠加散布扰动（半角 `spread`，仅对水平瞄准方向做一次均匀偏航采样）。
 pub(crate) fn apply_spread(vel: Vec3, spread: f32, rng: &mut Rng) -> Vec3 {
     if !vel.is_finite() || vel.length_squared() <= 1e-12 {
