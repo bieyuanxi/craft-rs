@@ -9,6 +9,7 @@ use craft_sim::{
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
 use crate::scene::{OrderConfig, SceneConfig, SceneError, VictoryConfig, validate_scene};
+use crate::terrain::{INITIAL_TERRAIN_VERSION, apply_explosion_events};
 
 /// 一个场景的对局运行时（无窗口/无渲染依赖，窗口与无头模式共用）。
 pub struct GameSession {
@@ -26,22 +27,12 @@ pub struct GameSession {
     explosions: u32,
     nav_updates: u32,
     nav_topology_changes: u32,
+    /// 权威地形版本号（每次成功移除方块后递增）。
+    terrain_version: u64,
     events_buf: Vec<SimEvent>,
     /// 浸泡测试模式：胜负判定后仍继续推进模拟（默认结束后停止）。
     continue_after_winner: bool,
 }
-
-/// 8 邻域偏移，用于检测地形高度变化是否改变可通行关系。
-const NAV_NEIGHBORS: [(i32, i32); 8] = [
-    (-1, 0),
-    (1, 0),
-    (0, -1),
-    (0, 1),
-    (-1, -1),
-    (1, -1),
-    (-1, 1),
-    (1, 1),
-];
 
 impl GameSession {
     /// 校验场景并构建完整对局（体素世界 + 导航 + 模拟 + 初始部署与指令）。
@@ -154,6 +145,7 @@ impl GameSession {
             explosions: 0,
             nav_updates: 0,
             nav_topology_changes: 0,
+            terrain_version: INITIAL_TERRAIN_VERSION,
             events_buf: Vec::new(),
             continue_after_winner: false,
         };
@@ -207,6 +199,10 @@ impl GameSession {
 
     pub fn nav_topology_changes(&self) -> u32 {
         self.nav_topology_changes
+    }
+
+    pub fn terrain_version(&self) -> u64 {
+        self.terrain_version
     }
 
     pub fn team_stats(&self, team: TeamId) -> TeamStats {
@@ -355,23 +351,27 @@ impl GameSession {
 
         let mut events = std::mem::take(&mut self.events_buf);
         self.sim.drain_events(&mut events);
-        let mut removed_columns: Vec<(i32, i32)> = Vec::new();
         for ev in &events {
             match ev {
-                SimEvent::Explosion { pos, radius } => {
-                    self.explosions += 1;
-                    // 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板（与 M1 一致）。
-                    let carve_radius = (radius * 0.25).clamp(0.6, 1.2);
-                    for p in self.world.explode(*pos, carve_radius) {
-                        removed_columns.push((p.x, p.z));
-                    }
-                }
+                SimEvent::Explosion { .. } => self.explosions += 1,
                 SimEvent::UnitDied { .. } => self.deaths += 1,
                 SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
             }
         }
-        if !removed_columns.is_empty() {
-            self.apply_terrain_nav_updates(&mut removed_columns);
+        // 爆炸开坑与导航同步统一走共享实现，避免与窗口 worker 出现双份规则。
+        let outcome = apply_explosion_events(
+            &mut self.sim,
+            &mut self.world,
+            &events,
+            self.world_height,
+            self.tick_count,
+            &mut self.terrain_version,
+        );
+        if outcome.nav_updated {
+            self.nav_updates += 1;
+        }
+        if outcome.nav_topology_changed {
+            self.nav_topology_changes += 1;
         }
         self.update_victory();
         self.events_buf = events;
@@ -385,66 +385,6 @@ impl GameSession {
             ran += 1;
         }
         ran
-    }
-
-    /// 将爆炸破坏的列增量同步到导航网格：仅重采样受影响列，
-    /// 并检测是否改变相邻单元的可通行关系（决定流场缓存是否需要失效）。
-    fn apply_terrain_nav_updates(&mut self, removed_columns: &mut Vec<(i32, i32)>) {
-        removed_columns.sort_unstable();
-        removed_columns.dedup();
-        let mut updates: Vec<(i32, i32, Option<f32>)> =
-            Vec::with_capacity(removed_columns.len());
-        let mut topology_changed = false;
-        {
-            let old_nav = self.sim.nav_grid();
-            let mut new_nav = old_nav.clone();
-            let max_y = self.world_height as i32;
-            for &(x, z) in removed_columns.iter() {
-                let Some((cx, cz)) = old_nav.world_to_cell(Vec2::new(x as f32 + 0.5, z as f32 + 0.5))
-                else {
-                    continue;
-                };
-                let new_h = self.world.surface_top(x, z, max_y);
-                if old_nav.height(cx, cz) != new_h {
-                    new_nav.set_surface(cx, cz, new_h);
-                    updates.push((cx, cz, new_h));
-                }
-            }
-            if !updates.is_empty() {
-                // 受高度变化影响的边不仅包括与变化格相邻的边，也包括变化格作为对角拐角
-                // 参与的邻格对角边；取变化格 3×3 膨胀区域内的全部双向 `can_step` 对比。
-                let mut region: Vec<(i32, i32)> = Vec::with_capacity(updates.len() * 9);
-                for &(cx, cz, _) in &updates {
-                    for dz in -1..=1 {
-                        for dx in -1..=1 {
-                            region.push((cx + dx, cz + dz));
-                        }
-                    }
-                }
-                region.sort_unstable();
-                region.dedup();
-                'outer: for &(ax, az) in &region {
-                    for &(dx, dz) in &NAV_NEIGHBORS {
-                        let bx = ax + dx;
-                        let bz = az + dz;
-                        if old_nav.can_step((ax, az), (bx, bz))
-                            != new_nav.can_step((ax, az), (bx, bz))
-                        {
-                            topology_changed = true;
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
-        if updates.is_empty() {
-            return;
-        }
-        self.sim.patch_nav_cells(&updates, topology_changed);
-        self.nav_updates += 1;
-        if topology_changed {
-            self.nav_topology_changes += 1;
-        }
     }
 
     /// 确定性状态哈希（FNV-1a 64）：覆盖步数、阵营统计、体素变化计数、

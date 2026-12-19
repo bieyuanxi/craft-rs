@@ -8,6 +8,7 @@
 pub mod replay;
 pub mod scene;
 pub mod session;
+pub mod terrain;
 
 pub use replay::{ReplayEntry, ReplayLog};
 pub use scene::{
