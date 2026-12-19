@@ -32,6 +32,7 @@ use bevy::render::view::{
 };
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::shader::Shader;
+use bevy::window::PrimaryWindow;
 
 use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitKind, UnitSnapshot, UnitState};
 
@@ -862,17 +863,59 @@ pub(crate) fn lerp_yaw(a: f32, b: f32, t: f32) -> f32 {
     a + delta * t
 }
 
-/// 渲染 LOD 排名键：距相机焦点的水平距离平方 + 单位 id（并列时保持确定性）。
+/// 渲染 LOD 的相机空间前向深度阈值（米）：单位屏幕尺寸与 1/深度 成正比。
+/// 100m 以上保持完整模型（约 18–30px），260m 以上使用单盒代理（约 <5px）。
+const RENDER_LOD0_DEPTH: f32 = 100.0;
+const RENDER_LOD1_DEPTH: f32 = 260.0;
+/// 屏幕边缘剔除余量（米）：避免单位中心刚出视锥但模型仍在画面内时突然消失。
+const FRUSTUM_MARGIN: f32 = 3.5;
+const NEAR_DEPTH: f32 = 0.15;
+
+/// 渲染相机视图参数：用透视视锥剔除屏幕外单位，并按前向深度做屏幕空间 LOD。
+///
+/// 相比此前按“到焦点的水平距离排名”或“到高空眼睛的 3D 距离”：
+/// - 等深度平面在屏幕上投影为水平线，不会出现围绕焦点的同心圆环穿帮；
+/// - 视锥外/相机后方的单位不会白白占用实例与 LOD 配额。
+#[derive(Clone, Copy)]
+pub struct RenderCamera {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub tan_half_v: f32,
+    pub tan_half_h: f32,
+}
+
+impl RenderCamera {
+    /// 返回单位在视锥内的相机空间前向深度；位于屏幕外或相机后方时返回 `None`。
+    fn visible_depth(&self, pos: Vec3) -> Option<f32> {
+        let rel = pos - self.eye;
+        let depth = rel.dot(self.forward);
+        if depth <= NEAR_DEPTH {
+            return None;
+        }
+        let x = rel.dot(self.right).abs();
+        let y = rel.dot(self.up).abs();
+        if x > depth * self.tan_half_h + FRUSTUM_MARGIN
+            || y > depth * self.tan_half_v + FRUSTUM_MARGIN
+        {
+            return None;
+        }
+        Some(depth)
+    }
+}
+
+/// 渲染 LOD 排名键：相机空间前向深度 + 单位 id（并列时保持确定性）。
 #[derive(Clone, Copy)]
 struct LodKey {
-    dist2: f32,
+    depth: f32,
     id: u32,
 }
 
 impl LodKey {
     fn cmp(self, other: Self) -> std::cmp::Ordering {
-        self.dist2
-            .total_cmp(&other.dist2)
+        self.depth
+            .total_cmp(&other.depth)
             .then_with(|| self.id.cmp(&other.id))
     }
 
@@ -881,12 +924,12 @@ impl LodKey {
     }
 }
 
-/// 按距离排名切出的 LOD 入选阈值。
+/// 按深度排名切出的 LOD 入选阈值。
 #[derive(Clone, Copy)]
 enum LodCut {
-    /// 配额为 0：没有单位进入该等级。
+    /// 没有单位进入该等级（配额为 0）。
     None,
-    /// 全部存活单位都进入该等级（数量未超配额）。
+    /// 全部可见单位都进入该等级。
     All,
     /// 排名键不大于阈值（含 id 并列裁决）的单位进入该等级。
     Key(LodKey),
@@ -902,7 +945,22 @@ impl LodCut {
     }
 }
 
-/// 用快速选择求出前 `k` 个最近单位对应的阈值，避免每帧对 10 万单位完整排序。
+/// 取两个入选阈值的交集（同时满足距离阈值与数量配额）。
+fn min_cut(a: LodCut, b: LodCut) -> LodCut {
+    match (a, b) {
+        (LodCut::None, _) | (_, LodCut::None) => LodCut::None,
+        (LodCut::All, x) | (x, LodCut::All) => x,
+        (LodCut::Key(x), LodCut::Key(y)) => {
+            if x.cmp(y) != std::cmp::Ordering::Greater {
+                LodCut::Key(x)
+            } else {
+                LodCut::Key(y)
+            }
+        }
+    }
+}
+
+/// 用快速选择求出前 `k` 个最近（深度最小）单位对应的阈值，避免每帧完整排序。
 fn lod_cut_for_rank(keys: &mut [LodKey], k: usize) -> LodCut {
     let n = keys.len();
     if k == 0 {
@@ -948,13 +1006,11 @@ pub fn pack_scene_into(
     )
 }
 
-/// 带配额 LOD 的实例打包：
-/// - 距相机焦点最近的 `lod_l0_quota` 个存活单位：完整多部件模型；
-/// - 随后 `lod_l1_quota` 个：2 盒简化模型；
-/// - 其余：每单位 1 个代理盒（10 万单位约 18 万实例，仍保持单一实例化绘制）。
-///
-/// 使用水平距离与场景配额而非固定绝对半径，避免相机俯角造成“从眼睛算 3D 距离”时
-/// 地面单位实际触发半径极短、或大场景缩放时全部退化为远景单盒的问题。
+/// 带视锥剔除与屏幕空间 LOD 的实例打包：
+/// - 视锥外单位直接剔除，不生成实例、不占配额；
+/// - 可见单位按相机前向深度：`≤100m` 完整模型，`≤260m` 2 盒简化模型，其余单盒代理；
+/// - 同时受场景 `lod_l0_quota` / `lod_l1_quota` 上限约束（按深度从近到远截断，
+///   截断边界是等深度平面而非圆形）。
 #[allow(clippy::too_many_arguments)]
 pub fn pack_scene_into_lod(
     units: &[UnitSnapshot],
@@ -964,7 +1020,7 @@ pub fn pack_scene_into_lod(
     proj_advance: f32,
     explosions: &[ExplosionFx],
     elapsed: f32,
-    camera_focus: Option<Vec3>,
+    camera: Option<RenderCamera>,
     lod_l0_quota: usize,
     lod_l1_quota: usize,
     lod_counts: &mut [usize; 3],
@@ -979,32 +1035,45 @@ pub fn pack_scene_into_lod(
         .iter()
         .filter(|s| s.state != UnitState::Dead)
         .count();
-    let (full_cut, mid_cut) = match camera_focus {
-        None => (LodCut::All, LodCut::All),
-        Some(focus) => {
+    let (full_cut, mid_cut, visible_units) = match camera {
+        None => (LodCut::All, LodCut::All, alive_units),
+        Some(cam) => {
             let mut keys: Vec<LodKey> = Vec::with_capacity(alive_units);
             for s in units {
                 if s.state == UnitState::Dead {
                     continue;
                 }
-                let dx = s.pos.x - focus.x;
-                let dz = s.pos.z - focus.z;
-                keys.push(LodKey {
-                    dist2: dx * dx + dz * dz,
-                    id: s.id.0,
-                });
+                if let Some(depth) = cam.visible_depth(s.pos) {
+                    keys.push(LodKey {
+                        depth,
+                        id: s.id.0,
+                    });
+                }
             }
-            let l0 = lod_l0_quota.min(keys.len());
-            let l1 = lod_l1_quota.min(keys.len() - l0);
-            let full_cut = lod_cut_for_rank(&mut keys, l0);
-            let mid_cut = lod_cut_for_rank(&mut keys, l0 + l1);
-            (full_cut, mid_cut)
+            let visible = keys.len();
+            let l0 = lod_l0_quota.min(visible);
+            let l1 = lod_l1_quota.min(visible - l0);
+            let full_depth_cut = LodCut::Key(LodKey {
+                depth: RENDER_LOD0_DEPTH,
+                id: u32::MAX,
+            });
+            let mid_depth_cut = LodCut::Key(LodKey {
+                depth: RENDER_LOD1_DEPTH,
+                id: u32::MAX,
+            });
+            let full_quota_cut = lod_cut_for_rank(&mut keys, l0);
+            let mid_quota_cut = lod_cut_for_rank(&mut keys, l0 + l1);
+            (
+                min_cut(full_depth_cut, full_quota_cut),
+                min_cut(mid_depth_cut, mid_quota_cut),
+                visible,
+            )
         }
     };
-    let reserve_units = if camera_focus.is_some() {
-        let l0 = alive_units.min(lod_l0_quota);
-        let l1 = (alive_units - l0).min(lod_l1_quota);
-        let far = alive_units - l0 - l1;
+    let reserve_units = if camera.is_some() {
+        let l0 = visible_units.min(lod_l0_quota);
+        let l1 = (visible_units - l0).min(lod_l1_quota);
+        let far = visible_units - l0 - l1;
         // 完整模型最多约 10 个部件，按 12 预留避免频繁扩容。
         l0 * 12 + l1 * 2 + far
     } else {
@@ -1024,6 +1093,13 @@ pub fn pack_scene_into_lod(
         if s.state == UnitState::Dead {
             continue;
         }
+        let depth = match camera {
+            None => 0.0,
+            Some(cam) => match cam.visible_depth(s.pos) {
+                Some(depth) => depth,
+                None => continue,
+            },
+        };
         // 快照按 id 升序，双指针匹配上一 tick 的同一单位。
         while prev_ptr < prev_units.len() && prev_units[prev_ptr].id.0 < s.id.0 {
             prev_ptr += 1;
@@ -1043,13 +1119,11 @@ pub fn pack_scene_into_lod(
         let base = pos + Vec3::new(0.0, bob, 0.0);
         let yaw_q = Quat::from_rotation_y(yaw);
         let team = s.team.0 as usize;
-        let lod = match camera_focus {
+        let lod = match camera {
             None => 0usize,
-            Some(focus) => {
-                let dx = s.pos.x - focus.x;
-                let dz = s.pos.z - focus.z;
+            Some(_) => {
                 let key = LodKey {
-                    dist2: dx * dx + dz * dz,
+                    depth,
                     id: s.id.0,
                 };
                 if full_cut.allows(key) {
@@ -1146,11 +1220,12 @@ fn projectile_shape(idx: usize) -> Vec3 {
     }
 }
 
-/// 主世界系统：按当前模拟快照与相机距离 LOD 打包实例（默认每帧执行）。
+/// 主世界系统：按当前模拟快照、透视视锥与屏幕空间深度 LOD 打包实例（默认每帧执行）。
 pub fn pack_instances(
     backend: Res<RenderBackend>,
     game: Res<GameState>,
     camera: Res<crate::camera::RtsCamera>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
     mut data: ResMut<InstancedRenderData>,
 ) {
@@ -1165,6 +1240,27 @@ pub fn pack_instances(
     let alpha = (game.interp_time / tick_dt).clamp(0.0, 1.0);
     // 投射物用当前速度外推到下一个模拟 tick，避免高速弹道在固定步长下跳动。
     let proj_advance = game.interp_time.clamp(0.0, tick_dt);
+    let transform = camera.transform();
+    let rot = transform.rotation;
+    let aspect = windows
+        .iter()
+        .next()
+        .map(|w| {
+            let h = w.height();
+            if h > 0.0 { w.width() / h } else { 1.6 }
+        })
+        .filter(|a| a.is_finite() && *a > 0.1)
+        .unwrap_or(1.6);
+    // Bevy 默认透视相机垂直 FOV 为 45°。
+    let tan_half_v = (std::f32::consts::FRAC_PI_4 * 0.5).tan();
+    let render_camera = RenderCamera {
+        eye: transform.translation,
+        forward: rot * Vec3::NEG_Z,
+        right: rot * Vec3::X,
+        up: rot * Vec3::Y,
+        tan_half_v,
+        tan_half_h: tan_half_v * aspect,
+    };
     let mut counts = [0usize; 3];
     let (lod_l0_quota, lod_l1_quota) = game.render_lod_quotas();
     let count = pack_scene_into_lod(
@@ -1175,7 +1271,7 @@ pub fn pack_instances(
         proj_advance,
         &game.explosion_fx,
         elapsed,
-        Some(camera.focus),
+        Some(render_camera),
         lod_l0_quota,
         lod_l1_quota,
         &mut counts,
@@ -1818,26 +1914,35 @@ mod tests {
     }
 
     #[test]
-    fn render_lod_uses_distance_quotas_and_keeps_small_armies_detailed() {
-        let unit_at = |id: u32, x: f32| UnitSnapshot {
+    fn render_lod_uses_view_depth_quotas_and_frustum_culling() {
+        let unit_at = |id: u32, x: f32, z: f32| UnitSnapshot {
             id: UnitId(id),
             team: TeamId(0),
             kind: UnitKind::Swordsman,
-            pos: Vec3::new(x, 10.0, 0.0),
+            pos: Vec3::new(x, 10.0, z),
             yaw: 0.0,
             hp_ratio: 1.0,
             morale: 1.0,
             state: UnitState::Idle,
         };
+        // 相机位于 z=-50 沿 +Z 观察，单位 z=0/10/20/30 对应前向深度 50/60/70/80。
+        let camera = RenderCamera {
+            eye: Vec3::new(0.0, 10.0, -50.0),
+            forward: Vec3::Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            tan_half_v: 1.0,
+            tan_half_h: 1.0,
+        };
         let units = [
-            unit_at(0, 0.0),
-            unit_at(1, 10.0),
-            unit_at(2, 20.0),
-            unit_at(3, 30.0),
+            unit_at(0, 0.0, 0.0),
+            unit_at(1, 0.0, 10.0),
+            unit_at(2, 0.0, 20.0),
+            unit_at(3, 0.0, 30.0),
         ];
         let mut bytes = Vec::new();
         let mut counts = [0usize; 3];
-        // 配额 L0=1 / L1=2：最近 1 个完整模型，随后 2 个简化模型，最远 1 个代理盒。
+        // 全部在 100m 内，但配额 L0=1 / L1=2：按前向深度取最近 1 个完整、随后 2 个简化、最远 1 个代理。
         let n = pack_scene_into_lod(
             &units,
             &[],
@@ -1846,7 +1951,7 @@ mod tests {
             0.0,
             &[],
             0.0,
-            Some(Vec3::new(0.0, 10.0, 0.0)),
+            Some(camera),
             1,
             2,
             &mut counts,
@@ -1857,9 +1962,26 @@ mod tests {
             n as usize,
             unit_parts(UnitKind::Swordsman).len() + 2 * 2 + 1
         );
-        // 单位数未超过 L0 配额时，即使离焦点很远也保持完整模型（修复小规模场景
-        // 因旧距离阈值过短而在屏幕上方提前退化为 2 盒模型、看起来“无头”的问题）。
-        let far_single = [unit_at(7, 500.0)];
+        // 小规模近景：单单位在 100m 内且配额充足，保持完整模型（不再提前 2 盒“无头”）。
+        let near_single = [unit_at(7, 0.0, 0.0)];
+        let n = pack_scene_into_lod(
+            &near_single,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            Some(camera),
+            5000,
+            50000,
+            &mut counts,
+            &mut bytes,
+        );
+        assert_eq!(counts, [1, 0, 0]);
+        assert_eq!(n as usize, unit_parts(UnitKind::Swordsman).len());
+        // 超过 260m：退化为单盒代理。
+        let far_single = [unit_at(8, 0.0, 450.0)];
         let n = pack_scene_into_lod(
             &far_single,
             &[],
@@ -1868,14 +1990,32 @@ mod tests {
             0.0,
             &[],
             0.0,
-            Some(Vec3::new(0.0, 10.0, 0.0)),
+            Some(camera),
             5000,
             50000,
             &mut counts,
             &mut bytes,
         );
-        assert_eq!(counts, [1, 0, 0]);
-        assert_eq!(n as usize, unit_parts(UnitKind::Swordsman).len());
+        assert_eq!(counts, [0, 0, 1]);
+        assert_eq!(n, 1);
+        // 视锥外或相机后方单位被直接剔除，不占实例与 LOD 配额。
+        let offscreen = [unit_at(9, 500.0, 0.0), unit_at(10, 0.0, -60.0)];
+        let n = pack_scene_into_lod(
+            &offscreen,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            &[],
+            0.0,
+            Some(camera),
+            5000,
+            50000,
+            &mut counts,
+            &mut bytes,
+        );
+        assert_eq!(counts, [0, 0, 0]);
+        assert_eq!(n, 0);
     }
 
     #[test]
