@@ -14,8 +14,23 @@ use craft_sim::{UnitKind, UnitSnapshot, UnitState};
 use crate::instanced::{InstancedRenderData, RenderBackend, RenderCamera};
 use crate::ui::UiFont;
 
-/// 动作循环周期（秒）：攻击动作结束后间隔一段时间再次出手。
+/// 近战/火炮动作循环周期（秒）：攻击动作结束后间隔一段时间再次出手。
 const ATTACK_CYCLE: f32 = 1.6;
+
+/// 各兵种攻击展示周期：弓手与真实攻击间隔一致，回车动作正好在放箭时刻回绕。
+fn attack_cycle_for(kind: UnitKind) -> f32 {
+    match kind {
+        UnitKind::Archer | UnitKind::HighArcArcher => {
+            let interval = kind.default_stats().attack_interval;
+            if interval.is_finite() && interval > 0.0 {
+                interval
+            } else {
+                ATTACK_CYCLE
+            }
+        }
+        _ => ATTACK_CYCLE,
+    }
+}
 /// 移动动作绕圈半径与角速度（米、弧度/秒）。
 const MOVE_RADIUS: f32 = 1.8;
 const MOVE_ANGULAR_SPEED: f32 = 0.85;
@@ -212,7 +227,8 @@ impl AnimLab {
             LabAction::Attack => {
                 self.pos = Vec3::ZERO;
                 self.yaw = 0.0;
-                let cycle = self.time.rem_euclid(ATTACK_CYCLE);
+                let cycle_time = attack_cycle_for(self.kind);
+                let cycle = self.time.rem_euclid(cycle_time);
                 self.attack_elapsed = cycle;
                 self.state = if cycle < 0.5 {
                     UnitState::Attacking
@@ -255,7 +271,10 @@ impl AnimLab {
     /// 当前动作进度（0..=1），用于 HUD 显示。
     pub fn action_progress(&self) -> f32 {
         match self.action {
-            LabAction::Attack => self.time.rem_euclid(ATTACK_CYCLE) / ATTACK_CYCLE,
+            LabAction::Attack => {
+                let cycle_time = attack_cycle_for(self.kind);
+                self.time.rem_euclid(cycle_time) / cycle_time
+            }
             LabAction::Turn => (self.time * TURN_RATE).rem_euclid(TAU) / TAU,
             LabAction::Move => (self.time * MOVE_ANGULAR_SPEED).rem_euclid(TAU) / TAU,
             LabAction::Charge => (self.time * MOVE_ANGULAR_SPEED * 1.35).rem_euclid(TAU) / TAU,

@@ -199,7 +199,7 @@ const SWORDSMAN_PARTS: [ModelPart; 8] = [
     },
 ];
 
-const ARCHER_PARTS: [ModelPart; 14] = [
+const ARCHER_PARTS: [ModelPart; 15] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.22, 0.0),
         size: Vec3::new(0.28, 0.44, 0.24),
@@ -232,8 +232,14 @@ const ARCHER_PARTS: [ModelPart; 14] = [
         color: PartColor::Leather,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 0.84, 0.12),
-        size: Vec3::new(0.018, 0.98, 0.018),
+        offset: Vec3::new(0.30, 1.085, 0.12),
+        size: Vec3::new(0.016, 0.49, 0.016),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.595, 0.12),
+        size: Vec3::new(0.016, 0.49, 0.016),
         rot: ZERO_ROT,
         color: PartColor::Metal,
     },
@@ -262,13 +268,13 @@ const ARCHER_PARTS: [ModelPart; 14] = [
         color: PartColor::Wood,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 0.86, 0.48),
+        offset: Vec3::new(0.30, 0.84, 0.48),
         size: Vec3::new(0.028, 0.028, 0.64),
         rot: ZERO_ROT,
         color: PartColor::Wood,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 0.86, 0.83),
+        offset: Vec3::new(0.30, 0.84, 0.83),
         size: Vec3::new(0.06, 0.06, 0.14),
         rot: Vec3::new(0.0, 0.0, std::f32::consts::FRAC_PI_4),
         color: PartColor::Metal,
@@ -288,7 +294,7 @@ const ARCHER_PARTS: [ModelPart; 14] = [
 ];
 
 /// 抛射弓手：宽檐软帽 + 长弓（更长弓臂/弓弦/搭箭）+ 高箭袋，轮廓明显区别于普通弓手。
-const HIGH_ARC_ARCHER_PARTS: [ModelPart; 15] = [
+const HIGH_ARC_ARCHER_PARTS: [ModelPart; 16] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.22, 0.0),
         size: Vec3::new(0.28, 0.44, 0.24),
@@ -327,8 +333,14 @@ const HIGH_ARC_ARCHER_PARTS: [ModelPart; 15] = [
         color: PartColor::Gold,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 0.84, 0.10),
-        size: Vec3::new(0.018, 1.28, 0.018),
+        offset: Vec3::new(0.30, 1.16, 0.10),
+        size: Vec3::new(0.016, 0.64, 0.016),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.52, 0.10),
+        size: Vec3::new(0.016, 0.64, 0.016),
         rot: ZERO_ROT,
         color: PartColor::Metal,
     },
@@ -357,13 +369,13 @@ const HIGH_ARC_ARCHER_PARTS: [ModelPart; 15] = [
         color: PartColor::Wood,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 0.88, 0.50),
+        offset: Vec3::new(0.30, 0.84, 0.50),
         size: Vec3::new(0.028, 0.028, 0.78),
         rot: ZERO_ROT,
         color: PartColor::Wood,
     },
     ModelPart {
-        offset: Vec3::new(0.30, 0.88, 0.93),
+        offset: Vec3::new(0.30, 0.84, 0.93),
         size: Vec3::new(0.065, 0.065, 0.15),
         rot: Vec3::new(0.0, 0.0, std::f32::consts::FRAC_PI_4),
         color: PartColor::Metal,
@@ -964,32 +976,86 @@ pub(crate) fn lerp_yaw(a: f32, b: f32, t: f32) -> f32 {
     a + delta * t
 }
 
-/// 攻击动作包络：返回 0..=1 的动作强度；不在攻击动作时间内返回 None。
-/// 近战/弓手/骑兵使用正弦包络（起手→峰值→收势），火炮使用瞬时后坐衰减。
-fn attack_anim(kind: UnitKind, attack_elapsed: f32) -> Option<f32> {
-    let duration = match kind {
+/// 一次攻击动作的进度与包络（弓手按完整攻击间隔播放“拉弓→放箭”循环）。
+#[derive(Clone, Copy)]
+struct AttackAnim {
+    /// 0..=1 的动作进度。
+    progress: f32,
+    /// 0..=1 的躯干动作强度。
+    envelope: f32,
+}
+
+/// 各兵种攻击动作周期（秒）：弓手与真实攻击间隔对齐，放箭时刻正好在周期回绕处。
+fn attack_duration(kind: UnitKind) -> f32 {
+    match kind {
         UnitKind::Swordsman => 0.30,
-        UnitKind::Archer | UnitKind::HighArcArcher => 0.34,
         UnitKind::Cavalry => 0.32,
         UnitKind::Cannon => 0.38,
-    };
+        UnitKind::Archer | UnitKind::HighArcArcher => {
+            let interval = kind.default_stats().attack_interval;
+            if interval.is_finite() && interval > 0.0 {
+                interval
+            } else {
+                2.2
+            }
+        }
+    }
+}
+
+/// 攻击动作：不在攻击动作时间内返回 None。
+fn attack_anim(kind: UnitKind, attack_elapsed: f32) -> Option<AttackAnim> {
+    let duration = attack_duration(kind);
     if !attack_elapsed.is_finite() || attack_elapsed < 0.0 || attack_elapsed >= duration {
         return None;
     }
-    let p = attack_elapsed / duration;
-    let env = if matches!(kind, UnitKind::Cannon) {
-        (1.0 - p).powi(2)
+    let progress = (attack_elapsed / duration).clamp(0.0, 1.0);
+    let envelope = if matches!(kind, UnitKind::Cannon) {
+        (1.0 - progress).powi(2)
     } else {
-        (std::f32::consts::PI * p).sin()
+        (std::f32::consts::PI * progress).sin()
     };
-    Some(env)
+    Some(AttackAnim {
+        progress,
+        envelope,
+    })
+}
+
+fn smooth01(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 弓手一次射击循环：`aim` 抬弓瞄准、`draw` 拉弦程度、`recoil` 放箭瞬间回弹。
+/// 周期回绕（p≈0）对应放箭时刻，随后收弓；中段重新抬弓并逐渐拉满弦。
+fn archer_pose(p: f32) -> (f32, f32, f32) {
+    let aim = if p < 0.12 {
+        1.0
+    } else if p < 0.38 {
+        1.0 - smooth01((p - 0.12) / 0.26)
+    } else if p < 0.45 {
+        0.0
+    } else {
+        smooth01((p - 0.45) / 0.35)
+    };
+    let draw = if p < 0.45 {
+        0.0
+    } else {
+        smooth01((p - 0.45) / 0.45)
+    };
+    let recoil = if p < 0.10 {
+        1.0 - p / 0.10
+    } else {
+        0.0
+    };
+    (aim, draw, recoil)
 }
 
 /// 攻击时躯干整体前冲/后坐距离与前倾弧度 `(forward_lunge, pitch_lean)`，同时供 GPU 与 CPU 渲染使用。
 pub(crate) fn attack_body_pose(kind: UnitKind, attack_elapsed: f32) -> (f32, f32) {
-    let Some(env) = attack_anim(kind, attack_elapsed) else {
+    let Some(anim) = attack_anim(kind, attack_elapsed) else {
         return (0.0, 0.0);
     };
+    let env = anim.envelope;
     match kind {
         UnitKind::Swordsman => (0.10 * env, 0.10 * env),
         UnitKind::Archer | UnitKind::HighArcArcher => (0.03 * env, 0.04 * env),
@@ -1004,53 +1070,124 @@ fn rotate_part_about(offset: &mut Vec3, rot: &mut Quat, pivot: Vec3, delta: Quat
     *rot = delta * *rot;
 }
 
-/// 按兵种对武器/炮管等部件叠加攻击动作。
+/// 把弓弦分段盒体摆放到“弓梢 tip ↔ 搭箭点 nock”之间（长度随拉弓距离伸缩）。
+fn place_string_segment(
+    offset: &mut Vec3,
+    rot: &mut Quat,
+    size: &mut Vec3,
+    tip: Vec3,
+    nock: Vec3,
+) {
+    let diff = tip - nock;
+    let len = diff.length().max(0.001);
+    *offset = (tip + nock) * 0.5;
+    *rot = Quat::from_rotation_arc(Vec3::Y, diff / len);
+    size.y = len;
+}
+
+/// 按兵种对武器/弓弦/炮管等部件叠加攻击动作（弓手为拉弓放箭，骑兵为平端骑枪突刺）。
 fn apply_part_attack(
     kind: UnitKind,
     index: usize,
     offset: &mut Vec3,
     rot: &mut Quat,
-    env: f32,
+    size: &mut Vec3,
+    anim: AttackAnim,
 ) {
-    if env <= 0.0 {
-        return;
-    }
+    let env = anim.envelope;
+    let p = anim.progress;
     match kind {
         UnitKind::Swordsman => {
             // 剑刃与剑柄绕右肩前挥下劈。
-            if index >= 6 {
+            if index >= 6 && env > 0.0 {
                 let delta = Quat::from_rotation_x(env * 1.35);
                 rotate_part_about(offset, rot, Vec3::new(0.30, 0.72, 0.05), delta);
             }
         }
         UnitKind::Archer => {
-            // 弓（握把/弓臂/弓弦）与搭箭整体绕握把抬起并前送，模拟举弓放箭。
-            if (4..=11).contains(&index) {
-                let delta = Quat::from_rotation_x(-0.28 * env);
-                rotate_part_about(offset, rot, Vec3::new(0.30, 0.84, 0.26), delta);
-                offset.y += 0.08 * env;
-                offset.z += 0.10 * env;
+            // 握把 4、上/下弓弦 5/6、弓臂 7..=10、搭箭 11/12。
+            if (4..=12).contains(&index) {
+                let (aim, draw, recoil) = archer_pose(p);
+                let nock = Vec3::new(0.30, 0.84, 0.12 - 0.30 * draw);
+                match index {
+                    5 => place_string_segment(
+                        offset,
+                        rot,
+                        size,
+                        Vec3::new(0.30, 1.33, 0.12),
+                        nock,
+                    ),
+                    6 => place_string_segment(
+                        offset,
+                        rot,
+                        size,
+                        Vec3::new(0.30, 0.35, 0.12),
+                        nock,
+                    ),
+                    11 | 12 => {
+                        if p < 0.10 {
+                            // 放箭瞬间搭箭已离弦（实际飞行由弹丸渲染表现）。
+                            *size = Vec3::splat(0.001);
+                        } else {
+                            offset.z -= 0.30 * draw;
+                        }
+                    }
+                    _ => {}
+                }
+                // 抬弓瞄准 + 放箭瞬间后坐回弹。
+                offset.y += 0.09 * aim;
+                offset.z += 0.08 * aim - 0.035 * recoil;
             }
         }
         UnitKind::HighArcArcher => {
-            if (5..=12).contains(&index) {
-                let delta = Quat::from_rotation_x(-0.26 * env);
-                rotate_part_about(offset, rot, Vec3::new(0.30, 0.84, 0.28), delta);
-                offset.y += 0.08 * env;
-                offset.z += 0.10 * env;
+            // 握把 5、上/下弓弦 6/7、弓臂 8..=11、搭箭 12/13。
+            if (5..=13).contains(&index) {
+                let (aim, draw, recoil) = archer_pose(p);
+                let nock = Vec3::new(0.30, 0.84, 0.10 - 0.36 * draw);
+                match index {
+                    6 => place_string_segment(
+                        offset,
+                        rot,
+                        size,
+                        Vec3::new(0.30, 1.48, 0.10),
+                        nock,
+                    ),
+                    7 => place_string_segment(
+                        offset,
+                        rot,
+                        size,
+                        Vec3::new(0.30, 0.20, 0.10),
+                        nock,
+                    ),
+                    12 | 13 => {
+                        if p < 0.10 {
+                            *size = Vec3::splat(0.001);
+                        } else {
+                            offset.z -= 0.36 * draw;
+                        }
+                    }
+                    _ => {}
+                }
+                offset.y += 0.09 * aim;
+                offset.z += 0.09 * aim - 0.035 * recoil;
             }
         }
         UnitKind::Cavalry => {
-            // 骑枪与枪尖向前突刺并略压低。
-            if index == 12 || index == 13 {
-                offset.z += 0.38 * env;
-                offset.y -= 0.06 * env;
-                *rot = Quat::from_rotation_x(0.25 * env) * *rot;
+            // 骑枪与枪尖：先由竖直持枪转为水平前指，再向前突刺。
+            if (index == 12 || index == 13) && env > 0.0 {
+                let c0 = Vec3::new(0.30, 1.20, 0.06);
+                let c1 = Vec3::new(0.30, 1.24, 0.24);
+                let delta = Quat::from_rotation_x(0.85 * env);
+                *offset = c0
+                    + (c1 - c0) * env
+                    + Vec3::new(0.0, -0.02 * env, 0.32 * env)
+                    + delta * (*offset - c0);
+                *rot = delta * *rot;
             }
         }
         UnitKind::Cannon => {
             // 炮管、炮口与炮尾整体后坐并轻微上抬。
-            if (3..=5).contains(&index) {
+            if (3..=5).contains(&index) && env > 0.0 {
                 offset.z -= 0.24 * env;
                 offset.y += 0.015 * env;
                 *rot = Quat::from_rotation_x(-0.06 * env) * *rot;
@@ -1059,7 +1196,7 @@ fn apply_part_attack(
     }
 }
 
-/// 骑兵冲锋姿态：随冲锋值增加，骑枪/枪尖压低前指，强化冲锋状态辨识度。
+/// 骑兵冲锋姿态：随冲锋值增加把骑枪/枪尖从竖直持握转到水平前指（枪尖朝向移动前方）。
 fn apply_charge_pose(
     kind: UnitKind,
     index: usize,
@@ -1071,9 +1208,12 @@ fn apply_charge_pose(
         return;
     }
     if index == 12 || index == 13 {
-        offset.z += 0.18 * charge;
-        offset.y -= 0.08 * charge;
-        *rot = Quat::from_rotation_x(0.18 * charge) * *rot;
+        let c = charge.clamp(0.0, 1.0);
+        let c0 = Vec3::new(0.30, 1.20, 0.06);
+        let c1 = Vec3::new(0.30, 1.25, 0.26);
+        let delta = Quat::from_rotation_x(0.90 * c);
+        *offset = c0 + (c1 - c0) * c + delta * (*offset - c0);
+        *rot = delta * *rot;
     }
 }
 
@@ -1388,14 +1528,29 @@ pub fn pack_scene_into_lod(
                 for (index, part) in unit_parts(s.kind).iter().enumerate() {
                     let mut local_offset = part.offset;
                     let mut local_rot = part_rotation(part.rot);
-                    if let Some(env) = attack_env {
-                        apply_part_attack(s.kind, index, &mut local_offset, &mut local_rot, env);
+                    let mut local_size = part.size;
+                    if let Some(anim) = attack_env {
+                        apply_part_attack(
+                            s.kind,
+                            index,
+                            &mut local_offset,
+                            &mut local_rot,
+                            &mut local_size,
+                            anim,
+                        );
+                    } else {
+                        apply_charge_pose(
+                            s.kind,
+                            index,
+                            &mut local_offset,
+                            &mut local_rot,
+                            charge,
+                        );
                     }
-                    apply_charge_pose(s.kind, index, &mut local_offset, &mut local_rot, charge);
                     let p = base + body_q * local_offset;
                     let rot = body_q * local_rot;
                     let c = part_color_linear(team, part.color);
-                    push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], part.size);
+                    push_instance(bytes, p, rot, [c[0], c[1], c[2], 0.0], local_size);
                     count += 1;
                 }
             }
@@ -2192,19 +2347,33 @@ mod tests {
             z_of(&hit, 6) > z_of(&rest, 6) + 0.08,
             "挥剑应把剑刃向前挥出"
         );
-        // 弓手：弓（部件 4）向前上方抬起。
+        let y_of = |bytes: &[u8], part: usize| f32_at(bytes, part, 1);
+        // 弓手：抬弓并从拉满弓弦（搭箭部件 11 明显后拉）到放箭时刻搭箭离弦。
         let rest = pack_one(UnitKind::Archer, f32::INFINITY);
-        let hit = pack_one(UnitKind::Archer, 0.12);
+        let drawn = pack_one(UnitKind::Archer, 2.0);
         assert!(
-            z_of(&hit, 4) > z_of(&rest, 4) + 0.08,
-            "弓手放箭应把弓向前上方抬起"
+            y_of(&drawn, 4) > y_of(&rest, 4) + 0.05,
+            "拉弓瞄准应抬起弓"
         );
-        // 高抛弓手：长弓（部件 5）同样抬举。
-        let rest = pack_one(UnitKind::HighArcArcher, f32::INFINITY);
-        let hit = pack_one(UnitKind::HighArcArcher, 0.12);
         assert!(
-            z_of(&hit, 5) > z_of(&rest, 5) + 0.08,
-            "高抛弓手放箭应抬举长弓"
+            z_of(&drawn, 11) < z_of(&rest, 11) - 0.18,
+            "拉弓应把搭箭沿 -Z 拉回弦上"
+        );
+        let fired = pack_one(UnitKind::Archer, 0.01);
+        assert!(
+            f32_at(&fired, 11, 12) < 0.01,
+            "放箭瞬间搭在弓上的箭应离弦隐藏"
+        );
+        // 高抛弓手：长弓同样抬弓拉弦，搭箭部件 12 后拉幅度更大。
+        let rest = pack_one(UnitKind::HighArcArcher, f32::INFINITY);
+        let drawn = pack_one(UnitKind::HighArcArcher, 2.25);
+        assert!(
+            y_of(&drawn, 5) > y_of(&rest, 5) + 0.05,
+            "高抛弓手拉弓应抬起长弓"
+        );
+        assert!(
+            z_of(&drawn, 12) < z_of(&rest, 12) - 0.20,
+            "高抛弓手拉弓应把搭箭拉回弦上"
         );
         // 骑兵：骑枪（部件 12）向前突刺。
         let rest = pack_one(UnitKind::Cavalry, f32::INFINITY);
@@ -2219,6 +2388,38 @@ mod tests {
         assert!(
             z_of(&hit, 3) < z_of(&rest, 3) - 0.05,
             "火炮开火应出现炮管后坐"
+        );
+    }
+
+    #[test]
+    fn cavalry_charge_levels_lance_forward() {
+        let pack_cav = |charge: f32, state: UnitState| -> Vec<u8> {
+            let unit = [UnitSnapshot {
+                id: UnitId(0),
+                team: TeamId(0),
+                kind: UnitKind::Cavalry,
+                pos: Vec3::new(0.0, 10.0, 0.0),
+                yaw: 0.0,
+                hp_ratio: 1.0,
+                morale: 1.0,
+                state,
+                attack_elapsed: f32::INFINITY,
+                charge,
+            }];
+            let mut bytes = Vec::new();
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+            bytes
+        };
+        let rest = pack_cav(0.0, UnitState::Idle);
+        let charge = pack_cav(1.0, UnitState::Moving);
+        // 骑枪中心（部件 12）在冲锋时应明显前移并压低为水平前指（枪尖更靠前）。
+        assert!(
+            f32_at(&charge, 12, 2) > f32_at(&rest, 12, 2) + 0.30,
+            "骑兵冲锋应将骑枪前移至身前"
+        );
+        assert!(
+            f32_at(&charge, 13, 2) > f32_at(&rest, 13, 2) + 0.55,
+            "骑兵冲锋时枪尖应大幅向前"
         );
     }
 
