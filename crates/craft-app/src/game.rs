@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use bevy::prelude::*;
 
 use craft_core::{TeamId, UnitId, Vec2};
-use craft_game::scene::{LodConfig, MORALE_COLLAPSE_ALIVE_RATIO};
+use craft_game::scene::MORALE_COLLAPSE_ALIVE_RATIO;
 use craft_game::{
     FormationConfig, OrderConfig, ReplayLog, SceneConfig, StanceConfig, VictoryConfig,
     load_scene, validate_scene,
@@ -104,9 +104,6 @@ pub struct GameState {
     pending_orders: Vec<PendingOrder>,
     /// 模拟步频（Hz，供 UI / 渲染插值使用）。
     tick_hz: u32,
-    /// 渲染 LOD 配额：最近 focus 的 l0_quota 个单位用完整模型，随后 l1_quota 个用简化模型。
-    render_lod_l0_quota: u32,
-    render_lod_l1_quota: u32,
     /// 随模拟步结果更新的缓存统计（避免主线程访问 worker）。
     cached_ai_stats: AiStats,
     cached_battle_groups: usize,
@@ -164,7 +161,6 @@ impl GameState {
         let cached_battle_groups = sim.battle_groups().len();
         let cached_team_stats = sim.all_team_stats();
         let worker = SimWorker::spawn(sim, world.clone(), WORLD_HEIGHT);
-        let default_lod = LodConfig::default();
         Self {
             world,
             worker,
@@ -182,8 +178,6 @@ impl GameState {
             in_flight_steps: 0,
             pending_orders: Vec::new(),
             tick_hz,
-            render_lod_l0_quota: default_lod.l0_quota,
-            render_lod_l1_quota: default_lod.l1_quota,
             cached_ai_stats,
             cached_battle_groups,
             cached_team_stats,
@@ -305,8 +299,6 @@ impl GameState {
         let cached_team_stats = sim.all_team_stats();
         let worker = SimWorker::spawn(sim, world.clone(), map.max_height);
         let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
-        let render_lod_l0_quota = scene.lod.l0_quota;
-        let render_lod_l1_quota = scene.lod.l1_quota;
         Ok(Self {
             world,
             worker,
@@ -324,8 +316,6 @@ impl GameState {
             in_flight_steps: 0,
             pending_orders: Vec::new(),
             tick_hz,
-            render_lod_l0_quota,
-            render_lod_l1_quota,
             cached_ai_stats,
             cached_battle_groups,
             cached_team_stats,
@@ -443,14 +433,6 @@ impl GameState {
 
     pub fn tick_hz(&self) -> u32 {
         self.tick_hz
-    }
-
-    /// 渲染 LOD 配额 `(L0 完整模型上限, L1 简化模型上限)`，来自场景 LOD 配置。
-    pub fn render_lod_quotas(&self) -> (usize, usize) {
-        (
-            self.render_lod_l0_quota as usize,
-            self.render_lod_l1_quota as usize,
-        )
     }
 
     pub fn ai_stats(&self) -> AiStats {

@@ -864,9 +864,14 @@ pub(crate) fn lerp_yaw(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// 渲染 LOD 的相机空间前向深度阈值（米）：单位屏幕尺寸与 1/深度 成正比。
-/// 100m 以上保持完整模型（约 18–30px），260m 以上使用单盒代理（约 <5px）。
-const RENDER_LOD0_DEPTH: f32 = 100.0;
-const RENDER_LOD1_DEPTH: f32 = 260.0;
+/// 170m 内保持完整模型（约 ≥10px），300m 内使用 2 盒简化模型（约 ≥5–6px），更远为单盒代理。
+/// 阈值特意取宽于近景可视范围，避免密集会战中在大而清晰的屏幕上出现精细/简化接缝。
+const RENDER_LOD0_DEPTH: f32 = 170.0;
+const RENDER_LOD1_DEPTH: f32 = 300.0;
+/// 渲染 LOD 安全上限（与模拟 LOD 配额无关）：仅在极端密集时按前向深度截断，
+/// 防止完整模型实例数失控；默认值远高于近景一屏可见单位数，不会切出可见接缝。
+const RENDER_L0_MAX_UNITS: usize = 20_000;
+const RENDER_L1_MAX_UNITS: usize = 60_000;
 /// 屏幕边缘剔除余量（米）：避免单位中心刚出视锥但模型仍在画面内时突然消失。
 const FRUSTUM_MARGIN: f32 = 3.5;
 const NEAR_DEPTH: f32 = 0.15;
@@ -999,8 +1004,6 @@ pub fn pack_scene_into(
         explosions,
         elapsed,
         None,
-        0,
-        0,
         &mut counts,
         bytes,
     )
@@ -1008,9 +1011,9 @@ pub fn pack_scene_into(
 
 /// 带视锥剔除与屏幕空间 LOD 的实例打包：
 /// - 视锥外单位直接剔除，不生成实例、不占配额；
-/// - 可见单位按相机前向深度：`≤100m` 完整模型，`≤260m` 2 盒简化模型，其余单盒代理；
-/// - 同时受场景 `lod_l0_quota` / `lod_l1_quota` 上限约束（按深度从近到远截断，
-///   截断边界是等深度平面而非圆形）。
+/// - 可见单位按相机前向深度：`≤170m` 完整模型，`≤300m` 2 盒简化模型，其余单盒代理；
+/// - 极端密集时再按 `RENDER_L0_MAX_UNITS` / `RENDER_L1_MAX_UNITS` 从远到近截断，
+///   截断边界是等深度平面而非圆形，且默认上限高于近景一屏单位数，避免可见接缝。
 #[allow(clippy::too_many_arguments)]
 pub fn pack_scene_into_lod(
     units: &[UnitSnapshot],
@@ -1021,8 +1024,6 @@ pub fn pack_scene_into_lod(
     explosions: &[ExplosionFx],
     elapsed: f32,
     camera: Option<RenderCamera>,
-    lod_l0_quota: usize,
-    lod_l1_quota: usize,
     lod_counts: &mut [usize; 3],
     bytes: &mut Vec<u8>,
 ) -> u32 {
@@ -1051,8 +1052,8 @@ pub fn pack_scene_into_lod(
                 }
             }
             let visible = keys.len();
-            let l0 = lod_l0_quota.min(visible);
-            let l1 = lod_l1_quota.min(visible - l0);
+            let l0 = RENDER_L0_MAX_UNITS.min(visible);
+            let l1 = RENDER_L1_MAX_UNITS.min(visible - l0);
             let full_depth_cut = LodCut::Key(LodKey {
                 depth: RENDER_LOD0_DEPTH,
                 id: u32::MAX,
@@ -1071,8 +1072,8 @@ pub fn pack_scene_into_lod(
         }
     };
     let reserve_units = if camera.is_some() {
-        let l0 = visible_units.min(lod_l0_quota);
-        let l1 = (visible_units - l0).min(lod_l1_quota);
+        let l0 = visible_units.min(RENDER_L0_MAX_UNITS);
+        let l1 = (visible_units - l0).min(RENDER_L1_MAX_UNITS);
         let far = visible_units - l0 - l1;
         // 完整模型最多约 10 个部件，按 12 预留避免频繁扩容。
         l0 * 12 + l1 * 2 + far
@@ -1262,7 +1263,6 @@ pub fn pack_instances(
         tan_half_h: tan_half_v * aspect,
     };
     let mut counts = [0usize; 3];
-    let (lod_l0_quota, lod_l1_quota) = game.render_lod_quotas();
     let count = pack_scene_into_lod(
         &game.units,
         &game.prev_units,
@@ -1272,8 +1272,6 @@ pub fn pack_instances(
         &game.explosion_fx,
         elapsed,
         Some(render_camera),
-        lod_l0_quota,
-        lod_l1_quota,
         &mut counts,
         &mut data.bytes,
     );
@@ -1935,14 +1933,12 @@ mod tests {
             tan_half_h: 1.0,
         };
         let units = [
-            unit_at(0, 0.0, 0.0),
-            unit_at(1, 0.0, 10.0),
-            unit_at(2, 0.0, 20.0),
-            unit_at(3, 0.0, 30.0),
+            unit_at(0, 0.0, 0.0),   // 深度 50m：完整
+            unit_at(1, 0.0, 150.0), // 深度 200m：2 盒简化
+            unit_at(2, 0.0, 350.0), // 深度 400m：单盒代理
         ];
         let mut bytes = Vec::new();
         let mut counts = [0usize; 3];
-        // 全部在 100m 内，但配额 L0=1 / L1=2：按前向深度取最近 1 个完整、随后 2 个简化、最远 1 个代理。
         let n = pack_scene_into_lod(
             &units,
             &[],
@@ -1952,20 +1948,21 @@ mod tests {
             &[],
             0.0,
             Some(camera),
-            1,
-            2,
             &mut counts,
             &mut bytes,
         );
-        assert_eq!(counts, [1, 2, 1]);
+        assert_eq!(counts, [1, 1, 1]);
         assert_eq!(
             n as usize,
-            unit_parts(UnitKind::Swordsman).len() + 2 * 2 + 1
+            unit_parts(UnitKind::Swordsman).len() + 2 + 1
         );
-        // 小规模近景：单单位在 100m 内且配额充足，保持完整模型（不再提前 2 盒“无头”）。
-        let near_single = [unit_at(7, 0.0, 0.0)];
+        // 密集近景：一屏内数千单位仍在 170m 深度内，应全部保持完整模型，
+        // 不再因旧渲染配额（5000）在画面中间切出精细/简化接缝。
+        let near_cluster: Vec<UnitSnapshot> = (0..6000)
+            .map(|i| unit_at(i, 0.0, (i as f32 % 40.0) * 2.5))
+            .collect();
         let n = pack_scene_into_lod(
-            &near_single,
+            &near_cluster,
             &[],
             0.0,
             &[],
@@ -1973,32 +1970,15 @@ mod tests {
             &[],
             0.0,
             Some(camera),
-            5000,
-            50000,
             &mut counts,
             &mut bytes,
         );
-        assert_eq!(counts, [1, 0, 0]);
-        assert_eq!(n as usize, unit_parts(UnitKind::Swordsman).len());
-        // 超过 260m：退化为单盒代理。
-        let far_single = [unit_at(8, 0.0, 450.0)];
-        let n = pack_scene_into_lod(
-            &far_single,
-            &[],
-            0.0,
-            &[],
-            0.0,
-            &[],
-            0.0,
-            Some(camera),
-            5000,
-            50000,
-            &mut counts,
-            &mut bytes,
+        assert_eq!(counts, [6000, 0, 0]);
+        assert_eq!(
+            n as usize,
+            6000 * unit_parts(UnitKind::Swordsman).len()
         );
-        assert_eq!(counts, [0, 0, 1]);
-        assert_eq!(n, 1);
-        // 视锥外或相机后方单位被直接剔除，不占实例与 LOD 配额。
+        // 视锥外或相机后方单位被直接剔除。
         let offscreen = [unit_at(9, 500.0, 0.0), unit_at(10, 0.0, -60.0)];
         let n = pack_scene_into_lod(
             &offscreen,
@@ -2009,8 +1989,6 @@ mod tests {
             &[],
             0.0,
             Some(camera),
-            5000,
-            50000,
             &mut counts,
             &mut bytes,
         );
