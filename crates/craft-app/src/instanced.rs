@@ -219,6 +219,88 @@ const SWORDSMAN_PARTS: [ModelPart; 11] = [
     },
 ];
 
+/// 长矛兵待机/移动竖持长矛基准：矛身中心、旋转枢轴（双手握持高度）与前后握点高度。
+const SPEAR_REST_CENTER: Vec3 = Vec3::new(0.0, 1.30, 0.50);
+const SPEAR_REST_PIVOT: Vec3 = Vec3::new(0.0, 0.98, 0.50);
+const SPEAR_GRIP_FRONT_Y: f32 = 1.12;
+const SPEAR_GRIP_REAR_Y: f32 = 0.82;
+/// 双臂前伸握矛时的肩部锚点（位于躯干前表面之外，避免手臂穿入躯干）。
+const SPEAR_SHOULDER_LEFT: Vec3 = Vec3::new(-0.24, 0.94, 0.22);
+const SPEAR_SHOULDER_RIGHT: Vec3 = Vec3::new(0.24, 0.94, 0.22);
+/// 戳刺倾角（距竖直方向，接近水平略向上）与冲锋倾角（高于戳刺角度）。
+const SPEAR_THRUST_TILT: f32 = 1.45;
+const SPEAR_CHARGE_TILT: f32 = 1.12;
+
+/// 长矛兵（“叉”）：待机/移动竖持长矛，双手在身前握持（左臂前伸避免穿入躯干），无盾牌。
+/// 部件索引：0 左腿、1 躯干、2 头、3 头盔、4 矛杆、5 矛尖、6 右腿、7 左臂、8 右臂、9 羽饰。
+const SPEARMAN_PARTS: [ModelPart; 10] = [
+    ModelPart {
+        offset: Vec3::new(-0.09, 0.23, 0.0),
+        size: Vec3::new(0.15, 0.46, 0.22),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.72, 0.0),
+        size: Vec3::new(0.46, 0.50, 0.32),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.08, 0.01),
+        size: Vec3::new(0.25, 0.25, 0.25),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.21, 0.0),
+        size: Vec3::new(0.30, 0.14, 0.30),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    // 长矛竖直持握于身前（z=0.46，位于躯干前表面之外）；攻击时才前倒戳刺。
+    ModelPart {
+        offset: SPEAR_REST_CENTER,
+        size: Vec3::new(0.055, 2.30, 0.055),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 2.50, 0.50),
+        size: Vec3::new(0.10, 0.28, 0.07),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    // 右腿。
+    ModelPart {
+        offset: Vec3::new(0.09, 0.23, 0.0),
+        size: Vec3::new(0.15, 0.46, 0.22),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    // 左臂前伸握矛（左肩前侧 → 前握点，整条手臂位于躯干前方）。
+    ModelPart {
+        offset: Vec3::new(-0.12, 1.03, 0.36),
+        size: Vec3::new(0.11, 0.4104, 0.11),
+        rot: Vec3::new(0.7898, -0.2811, -0.6545),
+        color: PartColor::TeamDark,
+    },
+    // 右臂前伸握矛（右肩前侧 → 后握点）。
+    ModelPart {
+        offset: Vec3::new(0.12, 0.88, 0.36),
+        size: Vec3::new(0.11, 0.3878, 0.11),
+        rot: Vec3::new(1.2435, 0.7037, 0.9469),
+        color: PartColor::TeamDark,
+    },
+    // 头盔羽饰。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.33, 0.0),
+        size: Vec3::new(0.10, 0.12, 0.34),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+];
+
 const ARCHER_PARTS: [ModelPart; 18] = [
     ModelPart {
         offset: Vec3::new(-0.08, 0.21, 0.0),
@@ -468,6 +550,27 @@ const SWORDSMAN_LOD1: [ModelPart; 2] = [
     },
 ];
 
+const SPEARMAN_LOD1: [ModelPart; 3] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.62, 0.0),
+        size: Vec3::new(0.50, 1.05, 0.38),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.05, 0.0),
+        size: Vec3::new(0.26, 0.26, 0.26),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.25, 0.40),
+        size: Vec3::new(0.055, 2.10, 0.055),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
+];
+
 const ARCHER_LOD1: [ModelPart; 3] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.60, 0.0),
@@ -553,6 +656,7 @@ fn unit_lod1_parts(kind: UnitKind) -> &'static [ModelPart] {
         UnitKind::Cavalry => &CAVALRY_LOD1,
         UnitKind::Cannon => &CANNON_LOD1,
         UnitKind::HighArcArcher => &HIGH_ARC_LOD1,
+        UnitKind::Spearman => &SPEARMAN_LOD1,
     }
 }
 
@@ -578,6 +682,10 @@ fn unit_lod2_shape(kind: UnitKind) -> (Vec3, Vec3) {
         UnitKind::HighArcArcher => (
             Vec3::new(0.50, 1.25, 0.46),
             Vec3::new(0.0, 0.63, 0.0),
+        ),
+        UnitKind::Spearman => (
+            Vec3::new(0.55, 1.35, 0.46),
+            Vec3::new(0.0, 0.68, 0.0),
         ),
     }
 }
@@ -753,6 +861,7 @@ pub(crate) fn unit_parts(kind: UnitKind) -> &'static [ModelPart] {
         UnitKind::Cavalry => &CAVALRY_PARTS,
         UnitKind::Cannon => &CANNON_PARTS,
         UnitKind::HighArcArcher => &HIGH_ARC_ARCHER_PARTS,
+        UnitKind::Spearman => &SPEARMAN_PARTS,
     }
 }
 
@@ -1106,6 +1215,7 @@ struct AttackAnim {
 fn attack_duration(kind: UnitKind) -> f32 {
     match kind {
         UnitKind::Swordsman => 0.30,
+        UnitKind::Spearman => 0.34,
         UnitKind::Cavalry => 0.32,
         UnitKind::Cannon => 0.38,
         UnitKind::Archer | UnitKind::HighArcArcher => {
@@ -1175,6 +1285,7 @@ fn attack_body_pose_from_anim(kind: UnitKind, anim: Option<AttackAnim>) -> (f32,
     let env = anim.envelope;
     match kind {
         UnitKind::Swordsman => (0.10 * env, 0.10 * env),
+        UnitKind::Spearman => (0.14 * env, 0.08 * env),
         UnitKind::Archer | UnitKind::HighArcArcher => (0.03 * env, 0.04 * env),
         UnitKind::Cavalry => (0.16 * env, 0.06 * env),
         UnitKind::Cannon => (-0.05 * env, -0.03 * env),
@@ -1190,6 +1301,11 @@ pub(crate) fn attack_body_pose(kind: UnitKind, attack_elapsed: f32) -> (f32, f32
 fn rotate_part_about(offset: &mut Vec3, rot: &mut Quat, pivot: Vec3, delta: Quat) {
     *offset = pivot + delta * (*offset - pivot);
     *rot = delta * *rot;
+}
+
+/// 长矛兵竖持时沿矛轴（+Y）的握点位置（x/z 取枢轴平面）。
+fn spear_grip_point(y: f32) -> Vec3 {
+    Vec3::new(SPEAR_REST_PIVOT.x, y, SPEAR_REST_PIVOT.z)
 }
 
 /// 弓手肩部俯仰枢轴（局部空间）：弓与持弓/拉弦手臂绕此点随实际发射俯仰角转动。
@@ -1238,6 +1354,43 @@ fn apply_part_attack(
             if (index == 6 || index == 7) && env > 0.0 {
                 let delta = Quat::from_rotation_x(env * 1.35);
                 rotate_part_about(offset, rot, Vec3::new(0.30, 0.72, 0.05), delta);
+            }
+        }
+        UnitKind::Spearman => {
+            // 竖持长矛（4/5）快速前倒至接近水平并向前戳刺，末段收回竖持；
+            // 双臂（7/8）以肩为支点随握点前伸，保持双手贴矛且不穿入躯干。
+            let level = {
+                let lower = smooth01((p / 0.22).min(1.0));
+                let recover = if p > 0.72 {
+                    1.0 - smooth01((p - 0.72) / 0.28)
+                } else {
+                    1.0
+                };
+                lower * recover
+            };
+            let rot_delta = Quat::from_rotation_x(SPEAR_THRUST_TILT * level);
+            let thrust = Vec3::new(0.0, 0.02, 0.52) * env;
+            let point = |pt: Vec3| SPEAR_REST_PIVOT + thrust + rot_delta * (pt - SPEAR_REST_PIVOT);
+            match index {
+                4 | 5 => {
+                    *offset = point(*offset);
+                    *rot = rot_delta * *rot;
+                }
+                7 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    SPEAR_SHOULDER_LEFT,
+                    point(spear_grip_point(SPEAR_GRIP_FRONT_Y)),
+                ),
+                8 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    SPEAR_SHOULDER_RIGHT,
+                    point(spear_grip_point(SPEAR_GRIP_REAR_Y)),
+                ),
+                _ => {}
             }
         }
         UnitKind::Archer => {
@@ -1389,25 +1542,60 @@ fn apply_part_attack(
     }
 }
 
-/// 骑兵冲锋姿态：随冲锋值增加把骑枪/枪尖从竖直持握转到水平前指（枪尖朝向移动前方）。
+/// 冲锋姿态：随冲锋值增加，骑兵把骑枪/枪尖从竖直持握转到水平前指；
+/// 长矛兵把前置长矛进一步压低至接近水平，双臂随握点前移，形成平端长矛冲锋姿态。
 fn apply_charge_pose(
     kind: UnitKind,
     index: usize,
     offset: &mut Vec3,
     rot: &mut Quat,
+    size: &mut Vec3,
     charge: f32,
 ) {
-    if charge <= 0.0 || kind != UnitKind::Cavalry {
+    if charge <= 0.0 {
         return;
     }
-    if index == 12 || index == 13 {
-        let c = charge.clamp(0.0, 1.0);
-        let c0 = Vec3::new(0.30, 1.20, 0.06);
-        // 冲锋时压低并前移枪身，长枪几乎水平略向下压，形成平端冲锋姿态。
-        let c1 = Vec3::new(0.30, 1.16, 0.34);
-        let delta = Quat::from_rotation_x(1.30 * c);
-        *offset = c0 + (c1 - c0) * c + delta * (*offset - c0);
-        *rot = delta * *rot;
+    let c = charge.clamp(0.0, 1.0);
+    match kind {
+        UnitKind::Cavalry => {
+            if index == 12 || index == 13 {
+                let c0 = Vec3::new(0.30, 1.20, 0.06);
+                // 冲锋时压低并前移枪身，长枪几乎水平略向下压，形成平端冲锋姿态。
+                let c1 = Vec3::new(0.30, 1.16, 0.34);
+                let delta = Quat::from_rotation_x(1.30 * c);
+                *offset = c0 + (c1 - c0) * c + delta * (*offset - c0);
+                *rot = delta * *rot;
+            }
+        }
+        UnitKind::Spearman => {
+            // 冲锋时把竖持长矛前倒至高于戳刺角度的前指姿态（叠加身体前倾后仍高于水平），
+            // 同时略向前送矛；双臂随握点前伸贴矛。
+            let delta = Quat::from_rotation_x(SPEAR_CHARGE_TILT * c);
+            let shift = Vec3::new(0.0, 0.0, 0.15) * c;
+            let point = |pt: Vec3| SPEAR_REST_PIVOT + shift + delta * (pt - SPEAR_REST_PIVOT);
+            match index {
+                4 | 5 => {
+                    *offset = point(*offset);
+                    *rot = delta * *rot;
+                }
+                7 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    SPEAR_SHOULDER_LEFT,
+                    point(spear_grip_point(SPEAR_GRIP_FRONT_Y)),
+                ),
+                8 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    SPEAR_SHOULDER_RIGHT,
+                    point(spear_grip_point(SPEAR_GRIP_REAR_Y)),
+                ),
+                _ => {}
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1462,6 +1650,22 @@ fn apply_walk_limbs(
                 rot,
                 Vec3::new(0.27, 0.94, 0.0),
                 Quat::from_rotation_x(swing * 0.42),
+            ),
+            _ => {}
+        },
+        UnitKind::Spearman => match index {
+            // 仅双腿交替迈步；长矛与双臂保持前置持握，不随步态摆动。
+            0 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.09, 0.46, 0.0),
+                Quat::from_rotation_x(swing * 0.52),
+            ),
+            6 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.09, 0.46, 0.0),
+                Quat::from_rotation_x(-swing * 0.52),
             ),
             _ => {}
         },
@@ -1850,8 +2054,8 @@ pub fn pack_scene_into_lod(
         };
         // 溃逃单位同样在持续移动，应继续播放行走/奔跑摆动动画。
         let moving = matches!(s.state, UnitState::Moving | UnitState::Routing);
-        // 骑兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
-        let charge = if s.kind == UnitKind::Cavalry && moving {
+        // 骑兵/长矛兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
+        let charge = if matches!(s.kind, UnitKind::Cavalry | UnitKind::Spearman) && moving {
             s.charge.clamp(0.0, 1.0)
         } else {
             0.0
@@ -1918,6 +2122,7 @@ pub fn pack_scene_into_lod(
                             index,
                             &mut local_offset,
                             &mut local_rot,
+                            &mut local_size,
                             charge,
                         );
                     }
@@ -2562,6 +2767,7 @@ mod tests {
             UnitKind::Cavalry,
             UnitKind::Cannon,
             UnitKind::HighArcArcher,
+            UnitKind::Spearman,
         ];
         let mut signatures = Vec::new();
         for kind in kinds {
@@ -2569,8 +2775,8 @@ mod tests {
             assert!(parts.len() >= 7, "{kind:?} 模型部件过少");
             for part in parts {
                 assert!(part.size.x > 0.0 && part.size.y > 0.0 && part.size.z > 0.0);
-                // 模型整体应位于合理尺寸范围（脚底原点向上）。
-                assert!(part.offset.y + part.size.y * 0.5 <= 2.2);
+                // 模型整体应位于合理尺寸范围（脚底原点向上；长矛兵长矛允许更高）。
+                assert!(part.offset.y + part.size.y * 0.5 <= 2.8);
             }
             let height = parts
                 .iter()
@@ -2584,7 +2790,7 @@ mod tests {
         }
         signatures.sort_unstable();
         signatures.dedup();
-        assert_eq!(signatures.len(), 5, "各兵种模型轮廓应互不相同: {signatures:?}");
+        assert_eq!(signatures.len(), 6, "各兵种模型轮廓应互不相同: {signatures:?}");
         // 部件配色解析对两个阵营均有效且不产生非法值。
         for team in 0..2 {
             for kind in kinds {
@@ -2814,6 +3020,27 @@ mod tests {
             z_of(&hit, 12) > z_of(&rest, 12) + 0.25,
             "骑兵攻击应将骑枪前刺"
         );
+        // 长矛兵：待机竖持长矛；攻击时前倒并向前戳刺，双臂（7/8）随握点前伸。
+        let rest = pack_one(UnitKind::Spearman, f32::INFINITY);
+        let hit = pack_one(UnitKind::Spearman, 0.12);
+        assert!(
+            y_of(&rest, 5) > y_of(&rest, 2) + 1.0,
+            "长矛兵待机应竖持长矛"
+        );
+        assert!(
+            z_of(&hit, 4) > z_of(&rest, 4) + 0.25,
+            "长矛兵攻击应将长矛向前戳出"
+        );
+        assert!(
+            z_of(&hit, 5) > z_of(&rest, 5) + 0.35,
+            "长矛兵攻击时矛尖应明显前刺"
+        );
+        for part in [7usize, 8] {
+            assert!(
+                z_of(&hit, part) > z_of(&rest, part) + 0.25,
+                "长矛兵戳刺时双臂部件 {part} 应随握点前伸"
+            );
+        }
         // 火炮：炮管（部件 3）向后后坐。
         let rest = pack_one(UnitKind::Cannon, f32::INFINITY);
         let hit = pack_one(UnitKind::Cannon, 0.12);
@@ -2960,6 +3187,50 @@ mod tests {
         assert!(
             f32_at(&charge, 13, 2) > f32_at(&rest, 13, 2) + 0.55,
             "骑兵冲锋时枪尖应大幅向前"
+        );
+    }
+
+    #[test]
+    fn spearman_charge_levels_spear_forward() {
+        let pack_spear =
+            |charge: f32, state: UnitState, attack_elapsed: f32| -> Vec<u8> {
+                let unit = [UnitSnapshot {
+                    id: UnitId(0),
+                    team: TeamId(0),
+                    kind: UnitKind::Spearman,
+                    pos: Vec3::new(0.0, 10.0, 0.0),
+                    yaw: 0.0,
+                    hp_ratio: 1.0,
+                    morale: 1.0,
+                    state,
+                    attack_elapsed,
+                    charge,
+                    aim_pitch: 0.0,
+                }];
+                let mut bytes = Vec::new();
+                pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+                bytes
+            };
+        let rest = pack_spear(0.0, UnitState::Idle, f32::INFINITY);
+        let thrust = pack_spear(0.0, UnitState::Attacking, 0.17);
+        let charge = pack_spear(1.0, UnitState::Moving, f32::INFINITY);
+        // 待机竖持：矛尖（部件 5）明显高于头部（部件 2）。
+        assert!(
+            f32_at(&rest, 5, 1) > f32_at(&rest, 2, 1) + 1.0,
+            "长矛兵待机应竖持长矛"
+        );
+        // 冲锋：长矛前指；戳刺：矛尖更靠前且角度更低（更接近水平）。
+        assert!(
+            f32_at(&charge, 5, 2) > f32_at(&rest, 5, 2) + 0.30,
+            "长矛兵冲锋应将长矛前指"
+        );
+        assert!(
+            f32_at(&charge, 5, 1) > f32_at(&thrust, 5, 1) + 0.15,
+            "长矛兵冲锋矛尖应高于戳刺角度（戳刺更接近水平）"
+        );
+        assert!(
+            f32_at(&thrust, 5, 2) > f32_at(&rest, 5, 2) + 1.0,
+            "长矛兵戳刺应把矛尖大幅前送"
         );
     }
 

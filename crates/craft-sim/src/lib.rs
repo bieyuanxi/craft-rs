@@ -71,6 +71,8 @@ pub enum UnitKind {
     Cannon,
     /// 高抛弓手（高抛物线吊射，射程更远、初速较慢、飞行时间长）。
     HighArcArcher,
+    /// 长矛兵（“叉”，反骑兵近战步兵：长矛克制骑兵、近战护甲高但远程护甲低）。
+    Spearman,
 }
 
 /// 单位数值配置。默认值由 `UnitKind::default_stats` 提供。
@@ -100,6 +102,10 @@ pub struct UnitStats {
     pub vision_range: f32,
     /// 是否采用高抛物线索解（true 时取大仰角弹道，主打越顶吊射）。
     pub high_arc: bool,
+    /// 近战护甲：受到近战/冲撞伤害时的减伤比例（0..=1）。
+    pub melee_armor: f32,
+    /// 远程护甲：受到箭矢/炮弹等远程伤害时的减伤比例（0..=1）。
+    pub ranged_armor: f32,
 }
 
 impl UnitKind {
@@ -118,6 +124,27 @@ impl UnitKind {
                 splash_radius: 0.0,
                 vision_range: 18.0,
                 high_arc: false,
+                // 剑士近战基准伤害保持不变（既有冲锋/近战测试按 20 点首击校验），
+                // 盾牌主要提供少量远程减伤。
+                melee_armor: 0.0,
+                ranged_armor: 0.15,
+            },
+            UnitKind::Spearman => UnitStats {
+                max_hp: 95.0,
+                speed: 3.0,
+                radius: 0.35,
+                attack_range: 2.3,
+                attack_damage: 14.0,
+                attack_interval: 0.9,
+                projectile_speed: 0.0,
+                projectile_gravity: 0.0,
+                spread: 0.0,
+                splash_radius: 0.0,
+                vision_range: 20.0,
+                high_arc: false,
+                // 长矛兵（叉）：高近战甲、低远程甲，近战克制骑兵。
+                melee_armor: 0.45,
+                ranged_armor: 0.10,
             },
             UnitKind::Archer => UnitStats {
                 max_hp: 60.0,
@@ -132,6 +159,9 @@ impl UnitKind {
                 splash_radius: 0.0,
                 vision_range: 42.0,
                 high_arc: false,
+                // 轻装弓手：近战略减伤，远程对射不额外拖慢清场。
+                melee_armor: 0.05,
+                ranged_armor: 0.0,
             },
             UnitKind::Cavalry => UnitStats {
                 max_hp: 140.0,
@@ -146,6 +176,9 @@ impl UnitKind {
                 splash_radius: 0.0,
                 vision_range: 26.0,
                 high_arc: false,
+                // 骑兵（马）：较高近战/远程护甲，冲锋克制弓兵但被长矛兵克制。
+                melee_armor: 0.30,
+                ranged_armor: 0.20,
             },
             UnitKind::Cannon => UnitStats {
                 max_hp: 80.0,
@@ -160,6 +193,8 @@ impl UnitKind {
                 splash_radius: 5.0,
                 vision_range: 60.0,
                 high_arc: false,
+                melee_armor: 0.10,
+                ranged_armor: 0.10,
             },
             UnitKind::HighArcArcher => UnitStats {
                 max_hp: 60.0,
@@ -174,6 +209,8 @@ impl UnitKind {
                 splash_radius: 0.0,
                 vision_range: 46.0,
                 high_arc: true,
+                melee_armor: 0.05,
+                ranged_armor: 0.0,
             },
         }
     }
@@ -181,10 +218,45 @@ impl UnitKind {
     pub fn display_name(self) -> &'static str {
         match self {
             UnitKind::Swordsman => "剑士",
+            UnitKind::Spearman => "长矛兵",
             UnitKind::Archer => "弓手",
             UnitKind::Cavalry => "骑兵",
             UnitKind::Cannon => "火炮",
             UnitKind::HighArcArcher => "抛射弓手",
+        }
+    }
+
+    /// 兵种定位（用于回归台 UI 与克制说明）。
+    pub fn role_label(self) -> &'static str {
+        match self {
+            UnitKind::Swordsman => "前排（通用近战）",
+            UnitKind::Spearman => "叉（反骑兵）",
+            UnitKind::Archer | UnitKind::HighArcArcher => "弓（远程）",
+            UnitKind::Cavalry => "马（冲阵）",
+            UnitKind::Cannon => "炮（范围溅射）",
+        }
+    }
+
+    /// “马叉弓”克制关系说明。
+    pub fn counter_summary(self) -> &'static str {
+        match self {
+            UnitKind::Swordsman => "无克制加成；持盾略抗远程",
+            UnitKind::Spearman => "克骑兵 ×2.5；被弓兵 ×1.35 克制",
+            UnitKind::Archer | UnitKind::HighArcArcher => {
+                "克长矛兵 ×1.35；被骑兵 ×1.6 克制"
+            }
+            UnitKind::Cavalry => "克弓兵 ×1.6；被长矛兵 ×2.5 克制",
+            UnitKind::Cannon => "范围溅射；无额外克制",
+        }
+    }
+
+    /// “马叉弓”克制倍率：长矛克骑兵、骑兵克弓兵、弓兵克长矛兵，其余 1.0。
+    pub fn counter_multiplier(self, target: UnitKind) -> f32 {
+        match (self, target) {
+            (UnitKind::Spearman, UnitKind::Cavalry) => 2.5,
+            (UnitKind::Cavalry, UnitKind::Archer | UnitKind::HighArcArcher) => 1.6,
+            (UnitKind::Archer | UnitKind::HighArcArcher, UnitKind::Spearman) => 1.35,
+            _ => 1.0,
         }
     }
 
@@ -194,11 +266,29 @@ impl UnitKind {
     pub fn mass(self) -> f32 {
         match self {
             UnitKind::Swordsman => 1.0,
+            UnitKind::Spearman => 1.1,
             UnitKind::Archer | UnitKind::HighArcArcher => 0.75,
             UnitKind::Cavalry => 4.5,
             UnitKind::Cannon => 4.0,
         }
     }
+}
+
+/// 计算一次攻击的最终伤害：先应用“马叉弓”克制倍率，再按目标对应护甲减伤。
+pub fn effective_damage(
+    attacker: UnitKind,
+    target: UnitKind,
+    raw_damage: f32,
+    ranged: bool,
+) -> f32 {
+    let stats = target.default_stats();
+    let armor = if ranged {
+        stats.ranged_armor
+    } else {
+        stats.melee_armor
+    }
+    .clamp(0.0, 0.95);
+    raw_damage.max(0.0) * attacker.counter_multiplier(target) * (1.0 - armor)
 }
 
 /// 典型交战距离下的弹道发射俯仰角（弧度，向上为正），供表现层/动作回归台
@@ -621,6 +711,8 @@ struct SepUnitAccum {
 
 struct Projectile {
     kind: ProjectileKind,
+    /// 发射者兵种（用于远程护甲与克制结算）。
+    attacker: UnitKind,
     team: TeamId,
     pos: Vec3,
     velocity: Vec3,
@@ -784,6 +876,8 @@ struct AcquireCtx<'a> {
 struct ImpactSpec {
     pos: Vec3,
     kind: ProjectileKind,
+    /// 发射者兵种（用于远程护甲与克制结算）。
+    attacker: UnitKind,
     team: TeamId,
     damage: f32,
     splash_radius: f32,
@@ -1439,9 +1533,9 @@ impl SimWorld {
             .count()
     }
 
-    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手]`。
-    pub fn alive_kind_counts(&self) -> [usize; 5] {
-        let mut counts = [0usize; 5];
+    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵]`。
+    pub fn alive_kind_counts(&self) -> [usize; 6] {
+        let mut counts = [0usize; 6];
         for u in &self.units {
             if !u.alive {
                 continue;
@@ -1452,6 +1546,7 @@ impl SimWorld {
                 UnitKind::Cavalry => 2,
                 UnitKind::Cannon => 3,
                 UnitKind::HighArcArcher => 4,
+                UnitKind::Spearman => 5,
             };
             counts[idx] += 1;
         }
@@ -1626,7 +1721,7 @@ impl SimWorld {
                 morale,
                 state: u.state,
                 attack_elapsed,
-                charge: if u.kind == UnitKind::Cavalry {
+                charge: if matches!(u.kind, UnitKind::Cavalry | UnitKind::Spearman) {
                     u.charge.clamp(0.0, 1.0)
                 } else {
                     0.0
@@ -3689,7 +3784,8 @@ impl SimWorld {
             } else {
                 UnitState::Idle
             };
-            if u.kind == UnitKind::Cavalry {
+            // 骑兵冲锋值同时驱动冲锋移速/伤害加成；长矛兵只借用该值表现平端长矛冲锋姿态。
+            if matches!(u.kind, UnitKind::Cavalry | UnitKind::Spearman) {
                 if moved {
                     u.charge = (u.charge + dt / CAVALRY_CHARGE_BUILD_TIME).min(1.0);
                 } else {
@@ -4423,7 +4519,14 @@ impl SimWorld {
                 } else {
                     1.0
                 };
-                self.apply_damage_to_unit(tid.0, stats.attack_damage * charge_mult);
+                let target_kind = self.units[tid.0 as usize].kind;
+                let final_damage = effective_damage(
+                    kind,
+                    target_kind,
+                    stats.attack_damage * charge_mult,
+                    false,
+                );
+                self.apply_damage_to_unit(tid.0, final_damage);
                 if kind == UnitKind::Cavalry {
                     // 冲锋撞击结算后消耗积累的冲锋值，需要重新加速才能再次获得加成。
                     self.units[idx].charge = 0.0;
@@ -4445,6 +4548,7 @@ impl SimWorld {
                 let kind_proj = projectile_kind_for(kind, &stats);
                 self.projectiles.push(Projectile {
                     kind: kind_proj,
+                    attacker: kind,
                     team,
                     pos: origin,
                     velocity,
@@ -4606,6 +4710,7 @@ impl SimWorld {
                         let impact = ImpactSpec {
                             pos: hit.point,
                             kind: proj.kind,
+                            attacker: proj.attacker,
                             team: proj.team,
                             damage: proj.damage,
                             splash_radius: proj.splash_radius,
@@ -4623,6 +4728,7 @@ impl SimWorld {
                     let impact = ImpactSpec {
                         pos: hit_pos,
                         kind: proj.kind,
+                        attacker: proj.attacker,
                         team: proj.team,
                         damage: proj.damage,
                         splash_radius: proj.splash_radius,
@@ -4727,8 +4833,12 @@ impl SimWorld {
                 radius: impact.splash_radius,
             });
             self.apply_splash_damage(impact, scratch);
-        } else if let Some(uid) = hit_unit {
-            self.apply_damage_to_unit(uid, impact.damage);
+        } else if let Some(uid) = hit_unit
+            && let Some(target_kind) = self.units.get(uid as usize).map(|u| u.kind)
+        {
+            let final_damage =
+                effective_damage(impact.attacker, target_kind, impact.damage, true);
+            self.apply_damage_to_unit(uid, final_damage);
         }
     }
 
@@ -4771,8 +4881,11 @@ impl SimWorld {
                 continue;
             }
             let squad = u.squad;
+            let target_kind = u.kind;
             if d2 <= radius2 + 1e-4 {
-                self.apply_damage_to_unit(uid, impact.damage);
+                let final_damage =
+                    effective_damage(impact.attacker, target_kind, impact.damage, true);
+                self.apply_damage_to_unit(uid, final_damage);
             }
             if d2 <= shock2
                 && let Some(sid) = squad
@@ -4958,7 +5071,7 @@ fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> ProjectileKind {
         UnitKind::Archer => ProjectileKind::Arrow,
         UnitKind::HighArcArcher => ProjectileKind::LongArrow,
         UnitKind::Cannon => ProjectileKind::Shell,
-        UnitKind::Swordsman | UnitKind::Cavalry => {
+        UnitKind::Swordsman | UnitKind::Cavalry | UnitKind::Spearman => {
             if stats.splash_radius > 0.0 {
                 ProjectileKind::Cannonball
             } else {
@@ -4976,6 +5089,7 @@ fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {
         UnitKind::Cavalry => 2u64,
         UnitKind::Cannon => 3u64,
         UnitKind::HighArcArcher => 4u64,
+        UnitKind::Spearman => 5u64,
     };
     let base = Rng::from_seed(seed);
     let stream = ((unit_id as u64) << 8) ^ kind_salt.wrapping_mul(0xD1B5_4A32_D192_ED03);
@@ -5179,9 +5293,12 @@ fn accumulate_sep_pair(
     out[i].impact += ratio_i;
     out[j].impact += ratio_j;
     if ui.team != uj.team {
-        // 撞击伤害：轻单位承受更大比例的冲量；友军碰撞只传递动量不造成伤害。
-        out[i].damage += impulse * (m_j * inv) * IMPACT_DAMAGE_COEF;
-        out[j].damage += impulse * (m_i * inv) * IMPACT_DAMAGE_COEF;
+        // 撞击伤害：轻单位承受更大比例的冲量；再按受击方近战护甲与“马叉弓”克制结算。
+        // 友军碰撞只传递动量不造成伤害。
+        let raw_i = impulse * (m_j * inv) * IMPACT_DAMAGE_COEF;
+        let raw_j = impulse * (m_i * inv) * IMPACT_DAMAGE_COEF;
+        out[i].damage += effective_damage(uj.kind, ui.kind, raw_i, false);
+        out[j].damage += effective_damage(ui.kind, uj.kind, raw_j, false);
     }
 }
 

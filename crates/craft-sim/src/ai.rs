@@ -143,7 +143,7 @@ pub fn default_group_role(kind: super::UnitKind) -> GroupRole {
         super::UnitKind::Archer
         | super::UnitKind::HighArcArcher
         | super::UnitKind::Cannon => GroupRole::RangedSupport,
-        super::UnitKind::Swordsman => GroupRole::Assault,
+        super::UnitKind::Swordsman | super::UnitKind::Spearman => GroupRole::Assault,
     }
 }
 

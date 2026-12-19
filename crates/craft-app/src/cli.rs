@@ -15,7 +15,7 @@ Craft-rs 命令行用法：
   craft-app --headless --scene <FILE> [选项]   无头运行场景并输出 JSON 报告
 
 图形界面选项：
-  --anim-lab                启动兵种动作回归台：A/D 切兵种，1-4 播放待机/移动/转向/攻击
+  --anim-lab                启动兵种动作回归台：Q/E 切兵种，A/D 旋转镜头，1-5 播放待机/移动/转向/攻击/冲锋
   --scene <FILE>            加载 RON 场景（缺省使用内嵌演示会战）
   --replay <FILE>           加载 RON 回放日志，在对应 tick 应用指令
   --record-replay <FILE>    将选区指令录制为 RON 回放日志（含选中单位 id）
@@ -321,7 +321,7 @@ pub struct HeadlessReport {
     pub routing_squads: usize,
     pub routing_units: usize,
     /// 存活兵种统计 `[剑士, 弓手, 骑兵, 炮兵, 抛射弓手]`。
-    pub alive_by_kind: [usize; 5],
+    pub alive_by_kind: [usize; 6],
     /// 存活单位状态统计 `[Idle, Moving, Attacking, Routing, Dead]`（仅统计存活单位，Dead 槽恒 0）。
     pub alive_by_state: [usize; 5],
     /// 存活单位模拟 LOD 分布 `[L0 精细, L1 简化, L2 低频简化]`。

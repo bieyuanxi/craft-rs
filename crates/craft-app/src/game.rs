@@ -807,6 +807,26 @@ fn spawn_armies(sim: &mut SimWorld) {
         }
     }
 
+    // 长矛兵（叉）：前排反骑兵屏障，每方 4 队 × 32 人，挡在剑士方阵前方。
+    for x in [32.0, 64.0, 128.0, 160.0] {
+        specs.push(SquadSpec {
+            kind: UnitKind::Spearman,
+            team: PLAYER_TEAM,
+            center: Vec2::new(x, 54.0),
+            count: 32,
+            formation: Formation::Square,
+            goal: Vec2::new(x, mirror_z(54.0)),
+        });
+        specs.push(SquadSpec {
+            kind: UnitKind::Spearman,
+            team: ENEMY_TEAM,
+            center: Vec2::new(x, mirror_z(54.0)),
+            count: 32,
+            formation: Formation::Square,
+            goal: Vec2::new(x, 54.0),
+        });
+    }
+
     // 弓手：5 个纵深散兵队，每队 48 人（每方 240），位于步兵线后方提供火力。
     for x in [32.0, 64.0, 96.0, 128.0, 160.0] {
         specs.push(SquadSpec {
@@ -942,6 +962,7 @@ fn spawn_armies(sim: &mut SimWorld) {
             UnitKind::Cavalry => 2,
             UnitKind::Cannon => 3,
             UnitKind::HighArcArcher => 4,
+            UnitKind::Spearman => 5,
         }
     };
     let mut groups: std::collections::BTreeMap<(u8, u8, i32, bool), (TeamId, GroupRole, Vec<SquadId>)> =

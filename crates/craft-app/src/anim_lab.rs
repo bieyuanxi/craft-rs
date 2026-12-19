@@ -37,12 +37,13 @@ const MOVE_CYCLE: f32 = 0.70;
 const TURN_RATE: f32 = 1.5;
 
 /// 回归台可切换的兵种顺序。
-pub const LAB_KINDS: [UnitKind; 5] = [
+pub const LAB_KINDS: [UnitKind; 6] = [
     UnitKind::Swordsman,
     UnitKind::Archer,
     UnitKind::Cavalry,
     UnitKind::Cannon,
     UnitKind::HighArcArcher,
+    UnitKind::Spearman,
 ];
 
 /// 回归台可播放的独立动作。
@@ -52,7 +53,7 @@ pub enum LabAction {
     Move,
     Turn,
     Attack,
-    /// 骑兵冲锋演示：以提速后的步频绕圈并保持冲锋值 1.0。
+    /// 骑兵/长矛兵冲锋演示：以提速后的步频原地播放并保持冲锋值 1.0。
     Charge,
 }
 
@@ -75,6 +76,7 @@ pub fn kind_label(kind: UnitKind) -> &'static str {
         UnitKind::Cavalry => "骑兵",
         UnitKind::Cannon => "炮兵",
         UnitKind::HighArcArcher => "高抛弓手",
+        UnitKind::Spearman => "长矛兵",
     }
 }
 
@@ -102,7 +104,7 @@ pub struct AnimLab {
     pub yaw: f32,
     pub state: UnitState,
     pub attack_elapsed: f32,
-    /// 骑兵冲锋值（0..=1），由冲锋动作或正常动作设为 0。
+    /// 冲锋值（0..=1，骑兵/长矛兵），由冲锋动作或正常动作设为 0。
     pub charge: f32,
     /// 弓手攻击演示时的实际发射俯仰角（弧度，向上为正），由兵种默认弹道在典型交战距离求得。
     pub aim_pitch: f32,
@@ -127,9 +129,9 @@ impl Default for AnimLab {
 }
 
 /// 从环境变量构造初始回归台状态，便于脚本化截图回归：
-/// `CRAFT_LAB_KIND=1..5`（或 swordsman/archer/cavalry/cannon/higharc）、
+/// `CRAFT_LAB_KIND=1..6`（或 swordsman/archer/cavalry/cannon/higharc/spearman）、
 /// `CRAFT_LAB_ACTION=1..5`（或 idle/move/turn/attack/charge）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
-/// 相机角度可用 `CRAFT_LAB_CAM_YAW` / `CRAFT_LAB_CAM_PITCH` / `CRAFT_LAB_CAM_DIST` 覆盖（等价于 Q/E/W/S/滚轮）。
+/// 相机角度可用 `CRAFT_LAB_CAM_YAW` / `CRAFT_LAB_CAM_PITCH` / `CRAFT_LAB_CAM_DIST` 覆盖（等价于 A/D/W/S/滚轮）。
 pub fn lab_from_env() -> AnimLab {
     let mut lab = AnimLab::default();
     if let Ok(raw) = std::env::var("CRAFT_LAB_KIND") {
@@ -140,6 +142,7 @@ pub fn lab_from_env() -> AnimLab {
             "3" | "cavalry" => UnitKind::Cavalry,
             "4" | "cannon" => UnitKind::Cannon,
             "5" | "higharc" | "higharcher" => UnitKind::HighArcArcher,
+            "6" | "spearman" | "spear" => UnitKind::Spearman,
             _ => lab.kind,
         };
     }
@@ -247,12 +250,12 @@ impl AnimLab {
                 };
             }
             LabAction::Charge => {
-                // 原地播放冲锋姿态（前倾、压枪、马腿大幅摆动），不实际移动位置。
+                // 原地播放冲锋姿态（骑兵前倾压枪、长矛兵平端长矛前指），不实际移动位置。
                 self.pos = Vec3::ZERO;
                 self.yaw = 0.0;
                 self.state = UnitState::Moving;
                 self.attack_elapsed = f32::INFINITY;
-                self.charge = if self.kind == UnitKind::Cavalry {
+                self.charge = if matches!(self.kind, UnitKind::Cavalry | UnitKind::Spearman) {
                     1.0
                 } else {
                     0.0
@@ -452,7 +455,7 @@ pub fn setup_lab_hud(mut commands: Commands, ui_font: Res<UiFont>) {
     ));
 }
 
-/// 键盘/滚轮输入：切换兵种与动作、暂停/重置、镜头旋转缩放。
+/// 键盘/滚轮输入：Q/E 切换兵种、A/D 旋转镜头，数字键切换动作，W/S 俯仰、滚轮缩放。
 pub fn lab_controls(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -475,10 +478,10 @@ pub fn lab_controls(
     if keys.just_pressed(KeyCode::Digit5) {
         lab.set_action(LabAction::Charge);
     }
-    if keys.just_pressed(KeyCode::KeyA) || keys.just_pressed(KeyCode::ArrowLeft) {
+    if keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::ArrowLeft) {
         lab.cycle_kind(-1);
     }
-    if keys.just_pressed(KeyCode::KeyD) || keys.just_pressed(KeyCode::ArrowRight) {
+    if keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(KeyCode::ArrowRight) {
         lab.cycle_kind(1);
     }
     if keys.just_pressed(KeyCode::Space) {
@@ -495,10 +498,10 @@ pub fn lab_controls(
     }
 
     let dt = time.delta_secs().min(0.1);
-    if keys.pressed(KeyCode::KeyQ) {
+    if keys.pressed(KeyCode::KeyA) {
         cam.yaw += 1.6 * dt;
     }
-    if keys.pressed(KeyCode::KeyE) {
+    if keys.pressed(KeyCode::KeyD) {
         cam.yaw -= 1.6 * dt;
     }
     if keys.pressed(KeyCode::KeyW) {
@@ -600,21 +603,38 @@ pub fn update_lab_hud(
     } else {
         "—".to_string()
     };
+    let stats = lab.kind.default_stats();
+    let stats_line = format!(
+        "数值：生命 {hp:.0}   速度 {speed:.1}   攻距 {range:.1}   伤害 {dmg:.0}   间隔 {interval:.2}s   近战甲 {melee:.0}%   远程甲 {ranged:.0}%\n\
+         定位：{role}   克制：{counter}",
+        hp = stats.max_hp,
+        speed = stats.speed,
+        range = stats.attack_range,
+        dmg = stats.attack_damage,
+        interval = stats.attack_interval,
+        melee = stats.melee_armor * 100.0,
+        ranged = stats.ranged_armor * 100.0,
+        role = lab.kind.role_label(),
+        counter = lab.kind.counter_summary(),
+    );
     let text = format!(
         "CRAFT-RS  |  兵种动作回归台\n\
-         兵种：{kind}（{kind_idx}/5，A/D 切换）    动作：{action}{pause}\n\
+         兵种：{kind}（{kind_idx}/{kind_total}，Q/E 切换）    动作：{action}{pause}\n\
+         {stats_line}\n\
          动作时间：{time:.2}s   进度：{progress:.0}%   速度：{speed:.2}x（[ ] 调速）\n\
          朝向：{yaw:.0}°   位置：({x:.2}, {z:.2})   状态：{state}   攻击计时：{attack}   冲锋：{charge:.0}%   仰角：{pitch:.0}°\n\
          渲染：实例 {inst}   LOD [{l0}/{l1}/{l2}]   打包 {pack:.2} ms   FPS {fps:.0}\n\
          \n\
          1 待机   2 移动   3 转向   4 攻击   5 冲锋（当前：{action}）\n\
-         A / D：切换兵种    Space：暂停/继续    R：重置动作\n\
-         Q / E：旋转镜头   W / S：俯仰   滚轮：缩放\n\
+         Q / E：切换兵种    A / D：旋转镜头    W / S：俯仰   滚轮：缩放\n\
+         Space：暂停/继续    R：重置动作    [ / ]：调速\n\
          地面黄色箭头指向世界 +Z（单位默认正面朝向）",
         kind = kind_label(lab.kind),
         kind_idx = kind_idx,
+        kind_total = LAB_KINDS.len(),
         action = lab.action.label(),
         pause = pause,
+        stats_line = stats_line,
         time = lab.time,
         progress = lab.action_progress() * 100.0,
         speed = lab.speed,
@@ -642,14 +662,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kind_cycling_wraps_all_five_kinds() {
+    fn kind_cycling_wraps_all_kinds() {
         let mut lab = AnimLab::default();
         assert_eq!(lab.kind, UnitKind::Swordsman);
         lab.cycle_kind(-1);
-        assert_eq!(lab.kind, UnitKind::HighArcArcher);
+        assert_eq!(lab.kind, UnitKind::Spearman);
         lab.cycle_kind(1);
         assert_eq!(lab.kind, UnitKind::Swordsman);
-        for _ in 0..5 {
+        for _ in 0..LAB_KINDS.len() {
             lab.cycle_kind(1);
         }
         assert_eq!(lab.kind, UnitKind::Swordsman);
@@ -740,7 +760,15 @@ mod tests {
             lab.action_progress() > move_progress,
             "冲锋步态周期应快于普通移动"
         );
-        // 非骑兵播放冲锋动作时不会获得冲锋值。
+        // 长矛兵冲锋动作同样获得冲锋值并原地播放。
+        lab.kind = UnitKind::Spearman;
+        lab.set_action(LabAction::Charge);
+        lab.advance(1.0);
+        let snap = lab.snapshot();
+        assert_eq!(snap.state, UnitState::Moving);
+        assert_eq!(snap.charge, 1.0);
+        assert_eq!(snap.pos, Vec3::ZERO);
+        // 非骑兵/长矛兵播放冲锋动作时不会获得冲锋值。
         lab.kind = UnitKind::Archer;
         lab.set_action(LabAction::Charge);
         assert_eq!(lab.snapshot().charge, 0.0);
