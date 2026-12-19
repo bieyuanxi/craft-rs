@@ -1155,9 +1155,10 @@ fn rotate_part_about(offset: &mut Vec3, rot: &mut Quat, pivot: Vec3, delta: Quat
 
 /// 弓手肩部俯仰枢轴（局部空间）：弓与持弓/拉弦手臂绕此点随实际发射俯仰角转动。
 const ARCHER_AIM_PIVOT: Vec3 = Vec3::new(0.0, 0.93, 0.0);
-/// 弓手表现层仰俯角下限/上限（弧度）：上限覆盖高抛弓手近垂直吊射。
+/// 弓手表现层仰俯角下限/上限（弧度）：高抛弓手实际弹道可接近垂直，
+/// 表现层限制在 60° 内，避免弓与手臂绕肩翻转过度导致穿模/姿势失真。
 const AIM_PITCH_MIN: f32 = -0.6;
-const AIM_PITCH_MAX: f32 = 1.50;
+const AIM_PITCH_MAX: f32 = 1.05;
 
 /// 把弓弦分段盒体摆放到“弓梢 tip ↔ 搭箭点 nock”之间（长度随拉弓距离伸缩）。
 fn place_string_segment(
@@ -1193,8 +1194,9 @@ fn apply_part_attack(
     };
     match kind {
         UnitKind::Swordsman => {
-            // 剑刃与剑柄绕右肩前挥下劈。
-            if index >= 6 && env > 0.0 {
+            // 仅剑刃（6）与剑柄（7）绕右肩前挥下劈；腿/臂由步态逻辑控制，
+            // 不能随剑一起旋转，否则会出现腿向后甩、双臂乱摆。
+            if (index == 6 || index == 7) && env > 0.0 {
                 let delta = Quat::from_rotation_x(env * 1.35);
                 rotate_part_about(offset, rot, Vec3::new(0.30, 0.72, 0.05), delta);
             }
@@ -1233,10 +1235,26 @@ fn apply_part_attack(
                 offset.y += 0.09 * aim;
                 offset.z += 0.08 * aim - 0.035 * recoil;
             }
-            // 按实际发射俯仰角（高抛大仰角 / 低伸小仰角/俯射）旋转弓与双臂。
-            if (4..=12).contains(&index) || (16..=17).contains(&index) {
+            // 按实际发射俯仰角（高抛大仰角 / 低伸小仰角/俯射）旋转弓与搭箭。
+            if (4..=12).contains(&index) {
                 let delta = Quat::from_rotation_x(-pitch * aim);
                 rotate_part_about(offset, rot, ARCHER_AIM_PIVOT, delta);
+            }
+            // 右臂（17）持弓前抬，左臂（16）随拉弓向后收肘；手臂不随大仰角整体翻转。
+            match index {
+                17 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(0.25, 0.93, 0.0),
+                    Quat::from_rotation_x(-(0.65 * aim + 0.25 * pitch * aim)),
+                ),
+                16 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(-0.25, 0.93, 0.0),
+                    Quat::from_rotation_x(-0.25 * aim + 1.15 * draw),
+                ),
+                _ => {}
             }
         }
         UnitKind::HighArcArcher => {
@@ -1271,10 +1289,26 @@ fn apply_part_attack(
                 offset.y += 0.09 * aim;
                 offset.z += 0.09 * aim - 0.035 * recoil;
             }
-            // 高抛弓手按真实高仰角抬弓搭箭。
-            if (5..=13).contains(&index) || (17..=18).contains(&index) {
+            // 高抛弓手按表现层仰角抬弓搭箭（角度已由 AIM_PITCH_MAX 限制）。
+            if (5..=13).contains(&index) {
                 let delta = Quat::from_rotation_x(-pitch * aim);
                 rotate_part_about(offset, rot, ARCHER_AIM_PIVOT, delta);
+            }
+            // 右臂（18）持长弓前抬，左臂（17）随拉弓向后收肘；避免双臂随大仰角水平前伸。
+            match index {
+                18 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(0.25, 0.93, 0.0),
+                    Quat::from_rotation_x(-(0.65 * aim + 0.25 * pitch * aim)),
+                ),
+                17 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(-0.25, 0.93, 0.0),
+                    Quat::from_rotation_x(-0.25 * aim + 1.15 * draw),
+                ),
+                _ => {}
             }
         }
         UnitKind::Cavalry => {
@@ -2636,6 +2670,22 @@ mod tests {
             z_of(&hit, 6) > z_of(&rest, 6) + 0.08,
             "挥剑应把剑刃向前挥出"
         );
+        // 挥剑只带动剑刃/剑柄，不能把右腿（8）和双臂（9/10）绕肩甩动；
+        // 整体前倾/前冲是刚体变换，肢体到躯干（部件 1）的距离应保持不变。
+        let dist_to_torso = |bytes: &[u8], part: usize| -> f32 {
+            Vec3::new(
+                f32_at(bytes, part, 0) - f32_at(bytes, 1, 0),
+                f32_at(bytes, part, 1) - f32_at(bytes, 1, 1),
+                f32_at(bytes, part, 2) - f32_at(bytes, 1, 2),
+            )
+            .length()
+        };
+        for part in [8usize, 9, 10] {
+            assert!(
+                (dist_to_torso(&hit, part) - dist_to_torso(&rest, part)).abs() < 1e-4,
+                "挥剑不应带动腿/臂部件 {part}"
+            );
+        }
         let y_of = |bytes: &[u8], part: usize| f32_at(bytes, part, 1);
         // 弓手：抬弓并从拉满弓弦（搭箭部件 11 明显后拉）到放箭时刻搭箭离弦。
         let rest = pack_one(UnitKind::Archer, f32::INFINITY);
@@ -2663,6 +2713,16 @@ mod tests {
         assert!(
             z_of(&drawn, 12) < z_of(&rest, 12) - 0.20,
             "高抛弓手拉弓应把搭箭拉回弦上"
+        );
+        // 高抛弓手双臂独立摆动：右臂（18）持弓前抬、左臂（17）拉弦后收，
+        // 不再随 81° 仰角整体水平前伸。
+        assert!(
+            z_of(&drawn, 18) > z_of(&rest, 18) + 0.05,
+            "高抛弓手持弓臂应向前抬起"
+        );
+        assert!(
+            z_of(&drawn, 17) < z_of(&rest, 17) - 0.05,
+            "高抛弓手拉弦臂应向后收肘"
         );
         // 骑兵：骑枪（部件 12）向前突刺。
         let rest = pack_one(UnitKind::Cavalry, f32::INFINITY);
