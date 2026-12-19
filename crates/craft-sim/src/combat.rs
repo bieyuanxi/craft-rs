@@ -155,23 +155,30 @@ impl SimWorld {
                     let u = &mut self.units[idx];
                     apply_spread(velocity, stats.spread, &mut u.rng)
                 };
-                let pitch = launch_pitch(velocity);
+                // 发射瞬间记录权威俯仰角（含下射负号），供表现层投影直接使用。
+                let shot_pitch = launch_pitch(velocity);
+                let owner = UnitId(idx as u32);
                 let kind_proj = projectile_kind_for(kind, &stats);
                 self.projectiles.push(Projectile {
                     kind: kind_proj,
+                    owner,
                     attacker: kind,
                     team,
                     pos: origin,
                     velocity,
+                    launch_pitch: shot_pitch,
                     gravity_multiplier: stats.projectile_gravity,
                     damage: stats.attack_damage,
                     splash_radius: stats.splash_radius,
                     age: 0.0,
                     alive: true,
                 });
+                self.events.push(SimEvent::Shot {
+                    owner,
+                    launch_pitch: shot_pitch,
+                });
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
-                self.units[idx].aim_pitch = if pitch.is_finite() { pitch } else { 0.0 };
             }
         }
     }

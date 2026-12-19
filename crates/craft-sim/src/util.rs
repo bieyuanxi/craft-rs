@@ -78,10 +78,6 @@ pub(crate) fn wrap_angle(angle: f32) -> f32 {
     (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
 }
 
-pub(crate) fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
-    wrap_angle(a + wrap_angle(b - a) * t)
-}
-
 /// 小队模拟 LOD 错峰相位（按 SquadId 哈希，与 `update_ai_and_movement` 保持一致）。
 #[inline]
 pub(crate) fn squad_lod_phase(sid: SquadId, stride: u64) -> u64 {

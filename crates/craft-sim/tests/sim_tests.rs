@@ -4,7 +4,7 @@ use craft_core::{RayHit, TerrainQuery, Vec2, Vec3};
 use craft_nav::NavGrid;
 use craft_sim::{
     CampaignOrders, Formation, GroupRole, Order, ProjectileKind, ProjectileSnapshot, SimConfig,
-    SimEvent, SimWorld, SquadId, Stance, TeamId, TeamStats, UnitId, UnitKind, UnitSnapshot,
+    SimEvent, SimWorld, SquadId, Stance, TeamId, TeamStats, UnitId, UnitKind, SimSnapshot,
     UnitState, effective_damage,
 };
 
@@ -538,7 +538,7 @@ fn archer_fires_arrow_with_gravity_and_damages_enemy() {
     w.issue_squad_order(target_sq, Order::Hold);
 
     let mut psnap: Vec<ProjectileSnapshot> = Vec::new();
-    let mut snap: Vec<UnitSnapshot> = Vec::new();
+    let mut snap: Vec<SimSnapshot> = Vec::new();
     let mut events = Vec::new();
     let mut first_arrow: Option<ProjectileSnapshot> = None;
     let mut prev_arrow: Option<ProjectileSnapshot> = None;
@@ -996,7 +996,7 @@ fn set_formation_updates_slots_and_stance_updates_behavior() {
 // ---------------------------------------------------------------------------
 
 type StepSnapshot = (
-    Vec<UnitSnapshot>,
+    Vec<SimSnapshot>,
     Vec<ProjectileSnapshot>,
     Vec<SimEvent>,
     Vec<(TeamId, TeamStats)>,
@@ -2239,7 +2239,7 @@ fn simulation_lod_quotas_assign_deterministic_strides_and_preserve_speed() {
 }
 
 #[test]
-fn l2_unit_snapshot_advances_smoothly_every_tick() {
+fn l2_authoritative_snapshot_steps_only_on_lod_boundaries() {
     let cfg = SimConfig {
         l0_quota: 0,
         l1_quota: 0,
@@ -2263,28 +2263,28 @@ fn l2_unit_snapshot_advances_smoothly_every_tick() {
     );
     w.assign_simulation_lod();
     assert_eq!(w.sim_lod_counts(), [0, 0, 1], "unit must be L2");
-
     let mut snap = Vec::new();
-    let mut prev_z: Option<f32> = None;
-    let mut steps = Vec::new();
+    w.units_snapshot(&mut snap);
+    assert_eq!(snap[0].lod_stride, 4, "权威快照应携带 LOD 元数据");
+    let mut prev_z = snap[0].pos.z;
+    let mut moved_steps = 0usize;
     for _ in 0..28 {
         w.tick(&terrain);
         w.units_snapshot(&mut snap);
+        let authoritative = w.unit_position(snap[0].id).unwrap();
+        assert_eq!(snap[0].pos, authoritative, "模拟快照应输出权威位置");
         let z = snap[0].pos.z;
-        if let Some(pz) = prev_z {
-            steps.push(z - pz);
+        if (z - prev_z).abs() > 1e-6 {
+            moved_steps += 1;
         }
-        prev_z = Some(z);
+        prev_z = z;
     }
-    let expected = UnitKind::Swordsman.default_stats().speed / 32.0;
-    // 跳过启动前几 tick 的边界建立期，之后每 tick 位移应接近匀速步长，
-    // 不应出现原实现“3 tick 静止 + 1 tick 跳 4 倍”的阶梯式推进。
-    for (i, &d) in steps.iter().enumerate().skip(10) {
-        assert!(
-            (d - expected).abs() < expected * 0.25,
-            "L2 快照应每 tick 平滑推进: step[{i}]={d}, expected≈{expected}, all={steps:?}"
-        );
-    }
+    // 模拟层不再做每 tick 平滑：L2 单位只在每 4 tick 的更新边界推进，渲染平滑由投影层负责。
+    assert!(
+        moved_steps <= 8,
+        "L2 权威快照应仅按 stride 边界更新，不应每 tick 平滑: moved_steps={moved_steps}"
+    );
+    assert!(moved_steps >= 5, "L2 单位仍应正常推进: moved_steps={moved_steps}");
 }
 
 #[test]
@@ -2408,33 +2408,24 @@ fn high_arc_archer_lobs_long_arrows_with_high_trajectory() {
 }
 
 #[test]
-fn archer_snapshot_aim_pitch_matches_actual_launch() {
+fn archer_projectile_snapshot_carries_owner_and_launch_arc() {
     let terrain = MockTerrain::flat();
-    let measure = |kind: UnitKind| -> (f32, Vec3) {
+    let measure = |kind: UnitKind| -> (UnitId, UnitKind, Vec3, f32) {
         let mut w = flat_world();
         let archer = w.spawn_unit(kind, TeamId(0), Vec2::new(10.0, 10.0));
         let target = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(26.0, 10.0));
         w.issue_order(&[archer], Order::Hold);
         w.issue_order(&[target], Order::Hold);
         let mut psnap = Vec::new();
-        let mut unsnap = Vec::new();
         for _ in 0..240 {
             w.tick(&terrain);
             w.projectiles_snapshot(&mut psnap);
             if let Some(p) = psnap.first().copied() {
-                w.units_snapshot(&mut unsnap);
-                let s = unsnap.iter().find(|s| s.id == archer).unwrap();
-                return (s.aim_pitch, p.velocity);
+                return (p.owner, p.attacker, p.velocity, p.launch_pitch);
             }
         }
         panic!("{kind:?} 应在射程内开火");
     };
-    // 未射击前快照仰角为 0。
-    let mut w0 = flat_world();
-    let id = w0.spawn_unit(UnitKind::HighArcArcher, TeamId(0), Vec2::new(10.0, 10.0));
-    let mut snap0 = Vec::new();
-    w0.units_snapshot(&mut snap0);
-    assert_eq!(snap0.iter().find(|s| s.id == id).unwrap().aim_pitch, 0.0);
 
     // 快照里的弹丸已受一 tick 重力影响，但水平分速度与初速大小守恒，可由其反推发射仰角。
     let launch_pitch_from_velocity = |kind: UnitKind, v: Vec3| -> f32 {
@@ -2443,22 +2434,26 @@ fn archer_snapshot_aim_pitch_matches_actual_launch() {
         let vy0 = (speed * speed - h * h).max(0.0).sqrt();
         vy0.atan2(h)
     };
-    let (low_pitch, low_v) = measure(UnitKind::Archer);
-    let low_expected = launch_pitch_from_velocity(UnitKind::Archer, low_v);
+    let (low_owner, low_attacker, low_v, low_launch_pitch) = measure(UnitKind::Archer);
+    assert_eq!(low_attacker, UnitKind::Archer);
+    let low_pitch = launch_pitch_from_velocity(low_attacker, low_v);
+    assert!(low_owner.0 == 0, "弹丸快照应携带发射者 UnitId");
     assert!(
-        (low_pitch - low_expected).abs() < 1e-3,
-        "低伸弓手仰角应与实际弹道一致: snap={low_pitch}, vel={low_expected}"
+        (low_launch_pitch - low_pitch).abs() < 1e-3,
+        "投射物快照应携带权威发射仰角: got={low_launch_pitch}, derived={low_pitch}"
     );
     assert!(
         low_pitch > 0.0 && low_pitch < 0.5,
         "低伸弓手实际仰角应较小: {low_pitch}"
     );
 
-    let (high_pitch, high_v) = measure(UnitKind::HighArcArcher);
-    let high_expected = launch_pitch_from_velocity(UnitKind::HighArcArcher, high_v);
+    let (high_owner, high_attacker, high_v, high_launch_pitch) = measure(UnitKind::HighArcArcher);
+    assert_eq!(high_attacker, UnitKind::HighArcArcher);
+    assert!(high_owner.0 == 0, "弹丸快照应携带发射者 UnitId");
+    let high_pitch = launch_pitch_from_velocity(high_attacker, high_v);
     assert!(
-        (high_pitch - high_expected).abs() < 1e-3,
-        "高抛弓手仰角应与实际弹道一致: snap={high_pitch}, vel={high_expected}"
+        (high_launch_pitch - high_pitch).abs() < 1e-3,
+        "投射物快照应携带权威发射仰角: got={high_launch_pitch}, derived={high_pitch}"
     );
     assert!(high_pitch > 1.0, "高抛弓手应有明显大仰角: {high_pitch}");
     assert!(

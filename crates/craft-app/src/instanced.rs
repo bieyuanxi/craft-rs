@@ -3024,8 +3024,11 @@ mod tests {
         let projectiles = [ProjectileSnapshot {
             kind: ProjectileKind::Arrow,
             team: TeamId(0),
+            owner: UnitId(0),
+            attacker: UnitKind::Archer,
             pos: Vec3::new(10.0, 12.0, 14.0),
             velocity: Vec3::new(5.0, 0.0, 0.0),
+            launch_pitch: 0.0,
         }];
         let mut bytes = Vec::new();
         let elapsed = 0.5;
@@ -3262,8 +3265,11 @@ mod tests {
         let proj = [ProjectileSnapshot {
             kind: ProjectileKind::Arrow,
             team: TeamId(0),
+            owner: UnitId(0),
+            attacker: UnitKind::Archer,
             pos: Vec3::new(2.0, 10.0, 0.0),
             velocity: Vec3::new(5.0, 0.0, 0.0),
+            launch_pitch: 0.0,
         }];
         let mut bytes = Vec::new();
         let count = pack_scene_into(&[], &[], 0.0, &proj, 0.025, &[], 0.0, &mut bytes);

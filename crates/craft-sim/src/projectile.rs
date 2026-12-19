@@ -12,11 +12,15 @@ pub enum ProjectileKind {
 
 pub(crate) struct Projectile {
     pub(crate) kind: ProjectileKind,
+    /// 发射者单位 id（供表现层投影关联瞄准角提示）。
+    pub(crate) owner: UnitId,
     /// 发射者兵种（用于远程护甲与克制结算）。
     pub(crate) attacker: UnitKind,
     pub(crate) team: TeamId,
     pub(crate) pos: Vec3,
     pub(crate) velocity: Vec3,
+    /// 发射瞬间的权威俯仰角（弧度，向上为正，向下为负），不随飞行中速度变化。
+    pub(crate) launch_pitch: f32,
     pub(crate) gravity_multiplier: f32,
     pub(crate) damage: f32,
     pub(crate) splash_radius: f32,

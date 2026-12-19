@@ -8,6 +8,7 @@ mod input;
 mod instanced;
 mod render;
 mod sim_worker;
+mod snapshot_projection;
 mod ui;
 
 use bevy::prelude::*;

@@ -1,13 +1,38 @@
 use super::*;
-use crate::util::{lerp_angle, squad_lod_phase};
+use crate::util::squad_lod_phase;
 
-/// 渲染快照：单位。
+/// 权威模拟快照：仅包含模拟状态与必要的 LOD 元数据，不包含表现层平滑/动画计时。
+///
+/// 表现层（craft-app 的投影层）基于本快照历史做跨 tick 插值，并从投射物快照推导瞄准角等提示。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimSnapshot {
+    pub id: UnitId,
+    pub team: TeamId,
+    pub kind: UnitKind,
+    /// 脚底中心世界坐标（Y 为地表高度），权威模拟位置。
+    pub pos: Vec3,
+    /// 水平朝向弧度：前向 = (sin(yaw), 0, cos(yaw))。
+    pub yaw: f32,
+    pub hp_ratio: f32,
+    /// 士气（0..=1，独立单位为 1）。
+    pub morale: f32,
+    pub state: UnitState,
+    /// 攻击冷却剩余秒数（权威玩法计时，供投影层推导攻击动画进度）。
+    pub attack_cooldown: f32,
+    /// 冲锋值（0..=1，权威玩法状态，同时供投影层生成表现提示）。
+    pub charge: f32,
+    /// 模拟 LOD 更新步长（1/2/4）与错峰相位，供表现层投影平滑。
+    pub lod_stride: u8,
+    pub lod_phase: u8,
+}
+
+/// 渲染快照：单位（由 craft-app 投影层根据权威 `SimSnapshot` 历史生成，字段布局兼容现有渲染器）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UnitSnapshot {
     pub id: UnitId,
     pub team: TeamId,
     pub kind: UnitKind,
-    /// 脚底中心世界坐标（Y 为地表高度）。
+    /// 脚底中心世界坐标（Y 为地表高度）；LOD 降频单位已由投影层跨 tick 平滑。
     pub pos: Vec3,
     /// 水平朝向弧度：前向 = (sin(yaw), 0, cos(yaw))。
     pub yaw: f32,
@@ -17,7 +42,7 @@ pub struct UnitSnapshot {
     pub state: UnitState,
     /// 距上次攻击经过的秒数（仅用于表现层攻击动作；冷却结束/未攻击时为 +∞）。
     pub attack_elapsed: f32,
-    /// 骑兵冲锋值（0..=1；非骑兵恒为 0），用于表现层冲锋前倾/压枪姿态。
+    /// 骑兵/长矛兵冲锋值（0..=1；其他兵种恒为 0），用于表现层冲锋前倾/压枪姿态。
     pub charge: f32,
     /// 最近一次弹道发射的实际俯仰角（弧度，向上为正；未发射/近战为 0）。
     pub aim_pitch: f32,
@@ -28,8 +53,14 @@ pub struct UnitSnapshot {
 pub struct ProjectileSnapshot {
     pub kind: ProjectileKind,
     pub team: TeamId,
+    /// 发射者单位 id 与兵种（供投影层关联瞄准角提示与调试）。
+    pub owner: UnitId,
+    pub attacker: UnitKind,
     pub pos: Vec3,
     pub velocity: Vec3,
+    /// 发射瞬间的权威俯仰角（弧度，向上为正，向下为负；已包含散布扰动后的实际方向）。
+    /// 投影层直接使用该值，避免从飞行中的速度反推时丢失下射符号。
+    pub launch_pitch: f32,
 }
 
 /// 模拟向玩法/表现层发出的事件。
@@ -48,6 +79,12 @@ pub enum SimEvent {
     Explosion {
         pos: Vec3,
         radius: f32,
+    },
+    /// 单位开火事件：携带发射者与权威发射俯仰角（含符号）。
+    /// 用于覆盖弹丸在发射同一 tick 即命中/销毁、未出现在投射物快照中的场景。
+    Shot {
+        owner: UnitId,
+        launch_pitch: f32,
     },
 }
 
@@ -99,7 +136,6 @@ impl SimWorld {
     /// 配额按阵营均分（各阵营独立累计 L0/L1 名额）并整队分配，保证双方配额公平且结果确定；
     /// 未设置配额（默认 u32::MAX）时全部保持 L0。部署完成后调用，并随伤亡周期重平衡。
     pub fn assign_simulation_lod(&mut self) {
-        let old_strides: Vec<u8> = self.squads.iter().map(|sq| sq.lod_stride).collect();
         for sq in &mut self.squads {
             sq.lod_stride = 1;
         }
@@ -157,16 +193,8 @@ impl SimWorld {
                 continue;
             };
             let idx = sid.0 as usize;
-            let old = old_strides.get(idx).copied().unwrap_or(1).max(1);
-            let new = new_strides.get(idx).copied().unwrap_or(1).max(1);
-            u.lod_stride = new;
+            u.lod_stride = new_strides.get(idx).copied().unwrap_or(1).max(1);
             u.lod_phase = new_phases.get(idx).copied().unwrap_or(0);
-            if old != new {
-                u.lod_prev_pos = u.pos;
-                u.lod_cur_pos = u.pos;
-                u.lod_prev_yaw = u.yaw;
-                u.lod_cur_yaw = u.yaw;
-            }
         }
     }
 
@@ -190,31 +218,6 @@ impl SimWorld {
             counts[idx] += 1;
         }
         counts
-    }
-
-    /// 在 LOD 活跃 tick 末尾记录单位本步的渲染平滑边界（供 `units_snapshot` 跨 stride 插值）。
-    pub(crate) fn update_lod_snapshot_bounds(&mut self) {
-        let elapsed = self.tick_index;
-        if elapsed == 0 {
-            return;
-        }
-        let processed_tick = elapsed - 1;
-        for idx in 0..self.units.len() {
-            let u = &self.units[idx];
-            if !u.alive {
-                continue;
-            }
-            let stride = u.lod_stride.max(1) as u64;
-            // 模拟 LOD 步长恒为 2 的幂（1/2/4），用位掩码替代按单位取模。
-            if stride <= 1 || (processed_tick & (stride - 1)) != u.lod_phase as u64 {
-                continue;
-            }
-            let u = &mut self.units[idx];
-            u.lod_prev_pos = u.lod_cur_pos;
-            u.lod_prev_yaw = u.lod_cur_yaw;
-            u.lod_cur_pos = u.pos;
-            u.lod_cur_yaw = u.yaw;
-        }
     }
 
     /// 小队当前士气（0..=1）；无效小队返回 None。
@@ -373,8 +376,9 @@ impl SimWorld {
             .collect()
     }
 
-    /// 覆盖写入所有存活单位快照（`out` 先 clear，按 UnitId 升序）。
-    pub fn units_snapshot(&self, out: &mut Vec<UnitSnapshot>) {
+    /// 覆盖写入所有存活单位的权威模拟快照（`out` 先 clear，按 UnitId 升序）。
+    /// 不包含表现层平滑/动画计时字段；这些由 craft-app 投影层根据本快照历史生成。
+    pub fn units_snapshot(&self, out: &mut Vec<SimSnapshot>) {
         out.clear();
         out.reserve(self.alive_unit_count);
         for (idx, u) in self.units.iter().enumerate() {
@@ -395,52 +399,19 @@ impl SimWorld {
                     .clamp(0.0, 1.0),
                 None => 1.0,
             };
-            let interval = u.stats.attack_interval;
-            let attack_elapsed = if u.attack_cooldown > 0.0 && interval.is_finite() && interval > 0.0
-            {
-                (interval - u.attack_cooldown).clamp(0.0, interval)
-            } else {
-                f32::INFINITY
-            };
-            // LOD 降频单位按 stride 周期的更新边界做线性插值，使渲染快照每 tick 平滑推进，
-            // 避免移动在 L2 档每 4 tick 才更新一次导致画面阶梯式卡顿。
-            let (pos, yaw) = if u.lod_stride > 1 {
-                let stride = u.lod_stride as u64;
-                let elapsed = self.tick_index;
-                let first_update = u.lod_phase as u64 + 1;
-                if elapsed < first_update {
-                    (u.lod_cur_pos, u.lod_cur_yaw)
-                } else {
-                    let age = (elapsed - first_update) % stride;
-                    let t = age as f32 / stride as f32;
-                    (
-                        u.lod_prev_pos.lerp(u.lod_cur_pos, t),
-                        lerp_angle(u.lod_prev_yaw, u.lod_cur_yaw, t),
-                    )
-                }
-            } else {
-                (u.pos, u.yaw)
-            };
-            out.push(UnitSnapshot {
+            out.push(SimSnapshot {
                 id: UnitId(idx as u32),
                 team: u.team,
                 kind: u.kind,
-                pos,
-                yaw,
+                pos: u.pos,
+                yaw: u.yaw,
                 hp_ratio,
                 morale,
                 state: u.state,
-                attack_elapsed,
-                charge: if matches!(u.kind, UnitKind::Cavalry | UnitKind::Spearman) {
-                    u.charge.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                },
-                aim_pitch: if u.aim_pitch.is_finite() {
-                    u.aim_pitch
-                } else {
-                    0.0
-                },
+                attack_cooldown: u.attack_cooldown,
+                charge: u.charge.clamp(0.0, 1.0),
+                lod_stride: u.lod_stride.max(1),
+                lod_phase: u.lod_phase,
             });
         }
     }
@@ -455,8 +426,11 @@ impl SimWorld {
             out.push(ProjectileSnapshot {
                 kind: p.kind,
                 team: p.team,
+                owner: p.owner,
+                attacker: p.attacker,
                 pos: p.pos,
                 velocity: p.velocity,
+                launch_pitch: p.launch_pitch,
             });
         }
     }

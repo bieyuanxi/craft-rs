@@ -4,7 +4,7 @@ use craft_core::{TeamId, Vec2};
 use craft_nav::NavGrid;
 use craft_sim::{
     CampaignOrders, GroupRole, Order, ProjectileKind, SimConfig, SimEvent, SimWorld, SquadId,
-    TeamStats, UnitId, UnitKind, UnitSnapshot, UnitState, default_group_role,
+    SimSnapshot, TeamStats, UnitId, UnitKind, UnitState, default_group_role,
 };
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
@@ -367,7 +367,7 @@ impl GameSession {
                     }
                 }
                 SimEvent::UnitDied { .. } => self.deaths += 1,
-                SimEvent::Impact { .. } => {}
+                SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
             }
         }
         if !removed_columns.is_empty() {
@@ -463,7 +463,7 @@ impl GameSession {
             h.write_u64(stats.alive as u64);
             h.write_u64(stats.casualties as u64);
         }
-        let mut units: Vec<UnitSnapshot> = Vec::new();
+        let mut units: Vec<SimSnapshot> = Vec::new();
         self.sim.units_snapshot(&mut units);
         h.write_u64(units.len() as u64);
         for u in &units {

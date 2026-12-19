@@ -275,18 +275,11 @@ pub(crate) struct Unit {
     pub(crate) target: Option<UnitId>,
     /// 攻击冷却剩余秒数。
     pub(crate) attack_cooldown: f32,
-    /// 骑兵冲锋值（0..=1）：连续移动积累，提供移速与下次近战伤害加成。
+    /// 骑兵/长矛兵冲锋值（0..=1）：连续移动积累，提供移速与下次近战伤害加成。
     pub(crate) charge: f32,
-    /// 最近一次弹道发射的实际俯仰角（弧度，向上为正），用于表现层弓手仰俯动作。
-    pub(crate) aim_pitch: f32,
     /// 本单位的模拟 LOD 更新步长与错峰相位（由 `assign_simulation_lod` 同步维护）。
     pub(crate) lod_stride: u8,
     pub(crate) lod_phase: u8,
-    /// 渲染快照平滑：上一条/当前 LOD 更新边界的位置与朝向（仅 stride > 1 使用）。
-    pub(crate) lod_prev_pos: Vec3,
-    pub(crate) lod_cur_pos: Vec3,
-    pub(crate) lod_prev_yaw: f32,
-    pub(crate) lod_cur_yaw: f32,
     /// 动量向量（质量 × 速度的等效值）：由实际移动持续跟踪，并在碰撞中按冲量守恒交换。
     pub(crate) momentum: Vec2,
     /// 撞击后的击退残余速度（m/s）：在分离阶段积分位移并随摩擦衰减。
