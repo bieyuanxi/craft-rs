@@ -1,0 +1,64 @@
+{
+  "date": "2026-12-19",
+  "platform": "Windows 11 (NT 10.0.26200)",
+  "cpu": "Intel Core i5-12490F (6C/12T)",
+  "memory_gb": 16,
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "ticks": 200,
+  "scenes": {
+    "10k": {
+      "scene_file": "scenes/alpha_10k.ron",
+      "tick_avg_ms": 2.72,
+      "tick_p50_ms": 2.57,
+      "tick_p95_ms": 3.24,
+      "tick_p99_ms": 5.40,
+      "tick_max_ms": 6.13,
+      "rss_kb": 44416,
+      "state_hash": "0x7e0632700be8c312"
+    },
+    "100k": {
+      "scene_file": "scenes/alpha_100k.ron",
+      "tick_avg_ms": 18.31,
+      "tick_p50_ms": 17.20,
+      "tick_p95_ms": 29.85,
+      "tick_p99_ms": 33.16,
+      "tick_max_ms": 38.06,
+      "rss_kb": 218248,
+      "state_hash": "0xe56fb501eea7f2a8"
+    }
+  },
+  "gui": {
+    "scene_file": "scenes/alpha_100k.ron",
+    "frames": 360,
+    "fps": 97.8,
+    "sim_ms": 26.94,
+    "pack_ms": 4.29,
+    "instances": 100594,
+    "lod": [0, 24707, 50028]
+  },
+  "gui_closeup": {
+    "scene_file": "scenes/alpha_100k.ron",
+    "camera": {
+      "focus_x": 256,
+      "focus_z": 110,
+      "yaw": 3.14159265,
+      "pitch": 0.45,
+      "dist": 70
+    },
+    "frames": 360,
+    "fps": 70.5,
+    "sim_ms": 22.65,
+    "pack_ms": 13.71,
+    "instances": 234734,
+    "lod": [14930, 22717, 25070],
+    "samples": 2
+  },
+  "thresholds": {
+    "max_10k_avg_ms": 8.0,
+    "max_100k_avg_ms": 40.0,
+    "max_100k_p95_ms": 55.0,
+    "max_gui_pack_ms": 50.0,
+    "max_gui_closeup_pack_ms": 30.0,
+    "min_gui_fps": 20.0
+  }
+}

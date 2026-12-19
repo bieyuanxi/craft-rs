@@ -25,3 +25,9 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# 发布/性能验收使用：thin LTO + 单 codegen-unit 以释放跨 crate 内联收益，
+# 同时保留合理编译时间与完整 panic 回溯（不启用 panic = "abort"）。
+[profile.release]
+lto = "thin"
+codegen-units = 1

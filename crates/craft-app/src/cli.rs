@@ -308,6 +308,8 @@ pub struct HeadlessReport {
     pub ticks_run: u64,
     pub build_ms: f64,
     pub wall_ms: f64,
+    /// 运行结束时进程常驻内存（RSS，KB）；平台不支持时为 null。
+    pub rss_kb: Option<u64>,
     pub tick_ms: TickStats,
     pub state_hash: String,
     pub winner: Option<u8>,
@@ -464,6 +466,7 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         ticks_run: durations_ms.len() as u64,
         build_ms,
         wall_ms,
+        rss_kb: read_rss_kb(),
         tick_ms: summarize_ticks(&mut durations_ms),
         state_hash: format!("0x{final_hash:016x}"),
         winner: session.winner().map(|t| t.0),
