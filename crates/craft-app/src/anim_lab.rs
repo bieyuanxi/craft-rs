@@ -132,14 +132,14 @@ pub fn lab_from_env() -> AnimLab {
             lab.set_action(action);
         }
     }
-    if let Ok(raw) = std::env::var("CRAFT_LAB_TIME") {
-        if let Ok(t) = raw.trim().parse::<f32>() {
-            if t.is_finite() && t >= 0.0 {
-                lab.time = t;
-                lab.paused = true;
-                lab.update_pose();
-            }
-        }
+    if let Ok(raw) = std::env::var("CRAFT_LAB_TIME")
+        && let Ok(t) = raw.trim().parse::<f32>()
+        && t.is_finite()
+        && t >= 0.0
+    {
+        lab.time = t;
+        lab.paused = true;
+        lab.update_pose();
     }
     lab
 }
@@ -603,10 +603,11 @@ mod tests {
         let snap = lab.snapshot();
         assert_eq!(snap.state, UnitState::Attacking);
         assert!((snap.attack_elapsed - 0.12).abs() < 1e-4);
-        // 超过攻击展示阶段进入待机，但随后周期循环重新开始攻击。
+        // 超过攻击展示阶段进入待机，随后周期循环重新开始攻击。
         lab.advance(0.8);
         assert_eq!(lab.snapshot().state, UnitState::Idle);
-        lab.advance(ATTACK_CYCLE);
+        // 时间 0.92 → 1.82，跨过 1.6 周期后回到攻击阶段（周期内 0.22s）。
+        lab.advance(0.9);
         let snap = lab.snapshot();
         assert_eq!(snap.state, UnitState::Attacking);
         assert!(snap.attack_elapsed < 0.5);
