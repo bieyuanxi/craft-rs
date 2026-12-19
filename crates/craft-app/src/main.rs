@@ -131,7 +131,7 @@ fn run_gui(
 /// 独立兵种动作回归台：不启动战斗模拟，仅渲染单个选中兵种的当前动作。
 fn run_anim_lab() {
     use anim_lab::{
-        LabCamera, lab_controls, lab_from_env, pack_lab_instances, setup_lab_hud,
+        lab_camera_from_env, lab_controls, lab_from_env, pack_lab_instances, setup_lab_hud,
         setup_lab_scene, update_lab_camera, update_lab_hud,
     };
     App::new()
@@ -146,7 +146,7 @@ fn run_anim_lab() {
         .add_plugins(InstancedRenderPlugin)
         .insert_resource(ClearColor(Color::srgb(0.56, 0.72, 0.88)))
         .insert_resource(lab_from_env())
-        .init_resource::<LabCamera>()
+        .insert_resource(lab_camera_from_env())
         .add_systems(
             Startup,
             (setup_lab_scene, setup_ui_font, setup_lab_hud).chain(),
