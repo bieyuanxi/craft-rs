@@ -227,6 +227,21 @@ pub struct TickStats {
     pub max: f64,
 }
 
+/// 无头基准分阶段耗时统计（毫秒）。
+///
+/// 模拟阶段来自 `SimWorld::tick` 内部计时；`snapshot` 为主线程每步提取权威单位/弹丸快照的耗时。
+/// 实例打包（`pack_ms`）属于渲染路径，由 GUI `[perf]` 日志与 `summary.json.gui` 记录。
+#[derive(Clone, Debug, Serialize)]
+pub struct StageReport {
+    pub ai: TickStats,
+    pub acquire: TickStats,
+    pub movement: TickStats,
+    pub separation: TickStats,
+    pub combat: TickStats,
+    pub projectile: TickStats,
+    pub snapshot: TickStats,
+}
+
 /// 阵营统计报告。
 #[derive(Clone, Debug, Serialize)]
 pub struct TeamReport {
@@ -311,6 +326,8 @@ pub struct HeadlessReport {
     /// 运行结束时进程常驻内存（RSS，KB）；平台不支持时为 null。
     pub rss_kb: Option<u64>,
     pub tick_ms: TickStats,
+    /// 分阶段耗时统计（AI/索敌/移动/分离/战斗/弹道/快照）。
+    pub stage_ms: StageReport,
     pub state_hash: String,
     pub winner: Option<u8>,
     pub teams: Vec<TeamReport>,
@@ -371,9 +388,14 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
     if args.soak {
         session.set_continue_after_winner(true);
     }
+    // 无头基准始终开启分阶段计时：仅增加轻量计时分支，不影响模拟状态与确定性。
+    session.set_stage_profiling(true);
 
     // 限制预分配，避免超大 --ticks 直接占满内存；实际采样仍按 args.ticks 执行。
     let mut durations_ms: Vec<f64> = Vec::with_capacity(args.ticks.min(100_000) as usize);
+    let mut snapshot_ms: Vec<f64> = Vec::with_capacity(args.ticks.min(100_000) as usize);
+    let mut snapshot_units = Vec::new();
+    let mut snapshot_projectiles = Vec::new();
     let mut replay_applied = 0usize;
     // 战斗前期会一次性填充共享流场缓存/导航/AI 工作集，内存基线取稳态起点（20%，最多 5000 步），
     // 以检测后续持续增长而非一次性缓存扩容。
@@ -406,6 +428,13 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         let tick_start = Instant::now();
         session.step();
         durations_ms.push(tick_start.elapsed().as_secs_f64() * 1000.0);
+        // 快照提取耗时独立统计（不计入 tick_ms，避免改变既有模拟单步基线）。
+        let snapshot_start = Instant::now();
+        session.sim().units_snapshot(&mut snapshot_units);
+        session
+            .sim()
+            .projectiles_snapshot(&mut snapshot_projectiles);
+        snapshot_ms.push(snapshot_start.elapsed().as_secs_f64() * 1000.0);
         if args.soak && session.tick_count() % soak_tracker.interval == 0 {
             soak_tracker.sample(&mut session);
         }
@@ -458,6 +487,30 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         .unwrap_or(0);
 
     let ai_stats = session.sim().ai_stats();
+    let stage_ms = {
+        let samples = session.sim().stage_samples();
+        let mut ai: Vec<f64> = samples.iter().map(|s| f64::from(s.ai_ms)).collect();
+        let mut acquire: Vec<f64> = samples.iter().map(|s| f64::from(s.acquire_ms)).collect();
+        let mut movement: Vec<f64> = samples.iter().map(|s| f64::from(s.movement_ms)).collect();
+        let mut separation: Vec<f64> = samples
+            .iter()
+            .map(|s| f64::from(s.separation_ms))
+            .collect();
+        let mut combat: Vec<f64> = samples.iter().map(|s| f64::from(s.combat_ms)).collect();
+        let mut projectile: Vec<f64> = samples
+            .iter()
+            .map(|s| f64::from(s.projectile_ms))
+            .collect();
+        StageReport {
+            ai: summarize_ticks(&mut ai),
+            acquire: summarize_ticks(&mut acquire),
+            movement: summarize_ticks(&mut movement),
+            separation: summarize_ticks(&mut separation),
+            combat: summarize_ticks(&mut combat),
+            projectile: summarize_ticks(&mut projectile),
+            snapshot: summarize_ticks(&mut snapshot_ms),
+        }
+    };
     let report = HeadlessReport {
         scene: scene.name.clone(),
         seed: session.seed(),
@@ -468,6 +521,7 @@ pub fn run_headless(args: &HeadlessArgs) -> Result<HeadlessReport, String> {
         wall_ms,
         rss_kb: read_rss_kb(),
         tick_ms: summarize_ticks(&mut durations_ms),
+        stage_ms,
         state_hash: format!("0x{final_hash:016x}"),
         winner: session.winner().map(|t| t.0),
         teams,

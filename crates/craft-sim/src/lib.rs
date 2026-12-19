@@ -17,6 +17,7 @@ mod order;
 mod projectile;
 mod separation;
 mod snapshot;
+mod stage_profile;
 mod unit;
 mod unit_def;
 mod util;
@@ -29,6 +30,7 @@ pub use projectile::ProjectileKind;
 pub use snapshot::{
     ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot, TeamStats,
 };
+pub use stage_profile::StageDurations;
 pub use unit::{UnitKind, UnitStats, effective_damage, typical_launch_pitch};
 pub use unit_def::{
     AttackEnvelope, UNIT_DEFS, UnitActionDef, UnitArchetype, UnitDef,
@@ -222,4 +224,8 @@ pub struct SimWorld {
     campaigns: BTreeMap<TeamId, CampaignRuntime>,
     /// 分层 AI 性能统计。
     ai_stats: AiStats,
+    /// 是否记录单步分阶段耗时（默认关闭，避免影响正常模拟热路径）。
+    stage_profiling: bool,
+    /// 开启分阶段计时后累计的每步耗时样本。
+    stage_samples: Vec<StageDurations>,
 }
