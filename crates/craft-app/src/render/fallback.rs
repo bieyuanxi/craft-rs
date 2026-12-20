@@ -9,12 +9,14 @@ use craft_sim::{UnitKind, UnitState};
 
 use crate::game::GameState;
 
-use super::animation::compute_unit_pose;
+use super::animation::{compute_unit_pose, death_pose};
 use super::instancing::RenderBackend;
 use super::models::{
     kind_index, part_color_linear, part_rotation, projectile_index, unit_parts,
 };
-use super::{ProjectileRenderState, UnitRenderState, UnitVisual, VisualAssets};
+use super::{
+    DeathRenderState, ProjectileRenderState, UnitRenderState, UnitVisual, VisualAssets,
+};
 /// 单位立方体六个面（外法线 + 逆时针 4 顶点，单位立方体 [-0.5, 0.5]^3）。
 const BOX_FACES: [([f32; 3], [[f32; 3]; 4]); 6] = [
     ([0.0, 0.0, 1.0], [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]]),
@@ -71,6 +73,7 @@ pub fn sync_units(
     game: Res<GameState>,
     assets: Res<VisualAssets>,
     mut state: ResMut<UnitRenderState>,
+    mut death_state: ResMut<DeathRenderState>,
     time: Res<Time>,
 ) {
     // GPU 实例化路径接管单位绘制时跳过逐实体同步（CPU 回退路径保持原行为）。
@@ -138,6 +141,64 @@ pub fn sync_units(
             commands.entity(entity).despawn();
         }
     }
+    sync_death_fx(
+        &mut commands,
+        &game,
+        &assets,
+        &mut death_state,
+    );
+}
+
+/// CPU 回退路径的阵亡尸体：复用同一兵种网格并整体倒地/下沉，退出生命期后销毁。
+fn sync_death_fx(
+    commands: &mut Commands,
+    game: &GameState,
+    assets: &VisualAssets,
+    state: &mut DeathRenderState,
+) {
+    if state.generation != game.generation {
+        for (_, entity) in state.entities.drain(..) {
+            commands.entity(entity).despawn();
+        }
+        state.generation = game.generation;
+    }
+    let mut old = std::mem::take(&mut state.entities).into_iter().peekable();
+    let mut kept = Vec::with_capacity(game.death_fx.len());
+    for fx in &game.death_fx {
+        let mut reuse = None;
+        while let Some(&(key, entity)) = old.peek() {
+            if key < fx.key {
+                old.next();
+                commands.entity(entity).despawn();
+            } else if key == fx.key {
+                old.next();
+                reuse = Some(entity);
+                break;
+            } else {
+                break;
+            }
+        }
+        let pose = death_pose(fx);
+        let transform = Transform::from_translation(pose.base)
+            .with_rotation(pose.rotation)
+            .with_scale(Vec3::splat(pose.scale));
+        if let Some(entity) = reuse {
+            commands.entity(entity).insert(transform);
+            kept.push((fx.key, entity));
+        } else {
+            let team = (fx.team.0 as usize).min(assets.unit_meshes.len() - 1);
+            let mesh = assets.unit_meshes[team][kind_index(fx.kind)].clone();
+            let material = assets.unit_material.clone();
+            let entity = commands
+                .spawn((Mesh3d(mesh), MeshMaterial3d(material), transform, UnitVisual))
+                .id();
+            kept.push((fx.key, entity));
+        }
+    }
+    for (_, entity) in old {
+        commands.entity(entity).despawn();
+    }
+    state.entities = kept;
 }
 
 pub fn sync_projectiles(

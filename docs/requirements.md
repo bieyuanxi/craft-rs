@@ -674,3 +674,18 @@ flowchart TB
    - 表现层通过 `SimSnapshot::spin_progress`（0..=1）→ `UnitSnapshot::spin_progress` → `UnitPose::spin_progress` 传递技能进度：`animation.rs` 的 `apply_greatsword_spin` 把大剑转为水平外展并双手握持，`compute_unit_pose` 将旋转进度叠加到角色 `yaw` 上，使整个角色绕竖轴旋转两周；`craft-app` 动作回归台可用 `CRAFT_LAB_KIND=RoseKnight`、`CRAFT_LAB_ACTION=skill`（或数字键 6）直接预览技能动作。
    - 技能测试位于 `craft-sim/tests/sim_tests/rose_knight.rs`，覆盖范围伤害、重斩倍率、技能冷却、确定性与快照进度；视觉测试位于 `render/models.rs` 与 `render/animation.rs`。
    - 出场场景：默认内置演示会战 `spawn_demo_armies`（每方 2 队 × 2 名，蓝方 x=56/72、红方 x=120/136）与 `scenes/alpha_100k_all_kinds.ron`（每方 2 队 × 4 名，蓝方 x=200/232、红方 x=280/312）均已部署玫瑰骑士；两军玫瑰骑士沿场地中心点中心对称且车道间距大于 28m 视野，不会互相对打，而是分别冲入敌方普通单位阵线。`scenes/alpha_10k.ron` / `alpha_100k.ron` 作为性能基准保持原兵力与基线哈希不变。
+
+---
+
+## 13. 阵亡动画（表现层，当前实现）
+
+模拟层只输出权威 `SimEvent::UnitDied { id, team, kind, pos }` 并立即将单位从存活快照移除；死亡动画完全位于 `craft-app` 表现层，不写回模拟状态，不改变 `state_hash` 与回放确定性。
+
+- **触发与生命周期**：`GameState::apply_step_output` 收到 `UnitDied` 时创建 `DeathFx`，位置取事件权威坐标，朝向承接上一步存活快照（通过 `UnitId` 二分查找）；`DeathFx` 按真实时间推进，总时长 `DEATH_FX_LIFE = 1.15s`，同时最多保留 `MAX_DEATH_FX = 1024` 条（超限丢弃最早触发者，避免极端伤亡下实例数失控）。
+- **动画分段**（`render/animation.rs` 的 `death_pose`，GPU 实例化与 CPU 回退共用）：
+  1. `0–0.16s` 受击后仰：向倒地反方向小幅仰起并轻跳；
+  2. `0.12–0.60s` 失力倒地：绕按模型厚度估算的脚踝枢轴加速倒下（`t^1.85`），伴随轻微水平扭转；倒地朝向由 `id/team/pos` 派生的确定性种子决定（多数向后倒，少数向侧/前方），同一回放画面可复现；
+  3. `0.60–0.82s` 落地回弹：触地后一次衰减回弹并稳定躺平；
+  4. `0.82–1.15s` 沉入消散：逐渐下沉并轻微收缩，生命期结束后移除。
+- **渲染**：`pack_scene_into_lod_with_deaths` 复用存活单位的模型目录、阵营调色板、视锥剔除与屏幕空间 LOD（LOD0 完整模型 / LOD1 简化模型 / LOD2 单盒代理），尸体不参与存活 LOD 配额排名；CPU 回退路径复用同兵种网格并按 `DeathFx.key` 复用实体，整体应用相同倒地姿态。
+- **测试**：`render/animation.rs` 覆盖姿态分段/确定性/全兵种有限值；`render/instancing_tests.rs` 覆盖死亡实例输出、倒地高度变化、LOD2、视锥剔除与过期回收；`game_tests.rs` 覆盖 `UnitDied` 触发、生命期回收与 1024 上限。
