@@ -687,6 +687,9 @@ impl SimWorld {
         if !speed.is_finite() || speed <= 0.0 || !dt.is_finite() || dt <= 0.0 {
             return SteerOutcome::Blocked;
         }
+        // 目标点（含阵型槽位偏移后的落点）可能越出地图：先夹到地图内部，
+        // 避免单位持续朝界外目标移动而在边界上无限滑步滞留。
+        let dest = self.clamp_to_map(dest);
         let delta = dest - cur;
         let dist = delta.length();
         if !dist.is_finite() {

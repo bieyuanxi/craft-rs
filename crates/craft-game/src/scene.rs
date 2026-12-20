@@ -697,6 +697,50 @@ SceneConfig(
     }
 
     #[test]
+    fn alpha_10k_cavalry_does_not_pile_on_map_edge() {
+        use crate::session::GameSession;
+        use craft_sim::UnitKind;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scenes/alpha_10k.ron");
+        let scene = load_scene(&path).expect("alpha_10k scene should load");
+        let mut session = GameSession::from_scene(&scene).expect("session builds");
+        for _ in 0..64 {
+            session.step();
+        }
+        // 战斗群目标必须全部落在地图内，侧翼群不能因叠加 FLANK_OFFSET 越界。
+        for group in session.sim().battle_groups() {
+            let p = group.objective;
+            assert!(
+                p.x >= 2.0 && p.x <= 254.0 && p.y >= 2.0 && p.y <= 254.0,
+                "AI 战斗群目标越出地图: role={:?} objective={p:?}",
+                group.role
+            );
+        }
+        let mut units = Vec::new();
+        session.sim().units_snapshot(&mut units);
+        for team in [0u8, 1u8] {
+            let cavalry: Vec<_> = units
+                .iter()
+                .filter(|u| u.kind == UnitKind::Cavalry && u.team.0 == team)
+                .collect();
+            assert!(!cavalry.is_empty(), "team {team} cavalry should exist");
+            let pinned = cavalry
+                .iter()
+                .filter(|u| {
+                    u.pos.x < 1.0 || u.pos.x > 255.0 || u.pos.z < 1.0 || u.pos.z > 255.0
+                })
+                .count();
+            assert_eq!(
+                pinned,
+                0,
+                "team {team} 不应有骑兵贴在地图边界滞留: {pinned}/{}",
+                cavalry.len()
+            );
+        }
+    }
+
+    #[test]
     fn alpha_scene_loads_with_expected_100k_roster() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scenes/alpha_100k.ron");

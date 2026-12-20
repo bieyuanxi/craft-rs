@@ -504,6 +504,14 @@ impl SimWorld {
             }
         };
 
+        // 约束战斗群目标点，保证群内所有小队偏移与阵型槽位都落在地图内：
+        // 侧翼群在自身车道基础上再叠加 FLANK_OFFSET 时，外侧翼很容易越过地图边界；
+        // 若不夹紧，单位会朝界外目标滑向边界并沿边滞留，无法进入正面交战。
+        let objective = self.clamp_group_objective(gi, objective);
+        let desired = match desired {
+            GroupAction::AttackMove(_) => GroupAction::AttackMove(objective),
+            GroupAction::Hold => GroupAction::Hold,
+        };
         self.battle_groups[gi].objective = objective;
         let unchanged = self.battle_groups[gi]
             .last_action
@@ -538,6 +546,63 @@ impl SimWorld {
             self.battle_groups[gi].last_action = Some(desired);
             self.ai_stats.orders_issued = self.ai_stats.orders_issued.saturating_add(applied);
         }
+    }
+
+    /// 将战斗群目标夹到地图可活动范围内，并按群内小队偏移 + 阵型槽位外扩预留边距，
+    /// 确保 `objective + squad_offset + slot_offset` 不会越出地图导致单位贴边滞留。
+    fn clamp_group_objective(&self, gi: usize, point: Vec2) -> Vec2 {
+        if !point.is_finite() {
+            return point;
+        }
+        let cell = self.nav_grid.cell_size();
+        let width = self.nav_grid.width() as f32 * cell;
+        let depth = self.nav_grid.depth() as f32 * cell;
+        if !cell.is_finite()
+            || cell <= 0.0
+            || !width.is_finite()
+            || !depth.is_finite()
+            || width <= 0.0
+            || depth <= 0.0
+        {
+            return point;
+        }
+        let origin = self.nav_grid.origin();
+        let mut margin_x = 2.0_f32.min(width * 0.5);
+        let mut margin_z = 2.0_f32.min(depth * 0.5);
+        if let Some(g) = self.battle_groups.get(gi) {
+            for (si, &sid) in g.squads.iter().enumerate() {
+                let Some(sq) = self.squads.get(sid.0 as usize) else {
+                    continue;
+                };
+                let mut has_alive = false;
+                let mut slot_x = 0.0_f32;
+                let mut slot_z = 0.0_f32;
+                for &mid in &sq.members {
+                    let Some(u) = self.units.get(mid.0 as usize) else {
+                        continue;
+                    };
+                    if !u.alive {
+                        continue;
+                    }
+                    has_alive = true;
+                    slot_x = slot_x.max(u.slot_offset.x.abs());
+                    slot_z = slot_z.max(u.slot_offset.y.abs());
+                }
+                if !has_alive {
+                    continue;
+                }
+                let off = g.squad_offsets.get(si).copied().unwrap_or(Vec2::ZERO);
+                let radius = sq.radius.max(0.0);
+                margin_x = margin_x.max(2.0 + off.x.abs() + slot_x + radius);
+                margin_z = margin_z.max(2.0 + off.y.abs() + slot_z + radius);
+            }
+        }
+        margin_x = margin_x.min(width * 0.5);
+        margin_z = margin_z.min(depth * 0.5);
+        Vec2::new(
+            point.x.clamp(origin.x + margin_x, origin.x + width - margin_x),
+            point.y.clamp(origin.y + margin_z, origin.y + depth - margin_z),
+        )
     }
 
     fn squad_has_alive(&self, sid: SquadId) -> bool {

@@ -268,6 +268,119 @@ fn hierarchy_flank_targets_weaker_enemy_wing() {
 }
 
 #[test]
+fn flank_group_objective_is_clamped_inside_map_and_cavalry_leaves_boundary() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    // 蓝方主力居中、骑兵位于地图左边界附近；战役推进轴近似沿 +Z，
+    // 使侧翼目标叠加 FLANK_OFFSET 后越过 x<0 边界（修复前会把骑兵压到 x=0 贴边滞留）。
+    let main = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(40.0, 10.0),
+        16,
+        Formation::Square,
+    );
+    let flank = w.spawn_squad(
+        UnitKind::Cavalry,
+        TeamId(0),
+        Vec2::new(2.0, 10.0),
+        24,
+        Formation::Wedge,
+    );
+    let enemy = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(1),
+        Vec2::new(17.2, 50.0),
+        8,
+        Formation::Line,
+    );
+    w.issue_squad_order(enemy, Order::Hold);
+    w.set_campaign_orders(TeamId(0), CampaignOrders::advance(Vec2::new(17.2, 50.0)));
+    w.create_battle_group(TeamId(0), GroupRole::Assault, vec![main]);
+    w.create_battle_group(TeamId(0), GroupRole::Flank, vec![flank]);
+    run_ticks(&mut w, &terrain, 2);
+
+    let flank_group = w
+        .battle_groups()
+        .iter()
+        .find(|g| g.role == GroupRole::Flank)
+        .expect("flank group exists");
+    let objective = flank_group.objective;
+    assert!(
+        (4.0..=60.0).contains(&objective.x) && (9.0..=55.0).contains(&objective.y),
+        "侧翼目标应被夹到地图内并预留阵型边距: {objective:?}"
+    );
+    match w.squad_order(flank) {
+        Some(Order::AttackMove { target }) => {
+            assert!(
+                (2.0..=62.0).contains(&target.x) && (2.0..=62.0).contains(&target.y),
+                "下发给小队的目标必须在可活动地图内: {target:?}"
+            );
+        }
+        other => panic!("expected flank AttackMove, got {other:?}"),
+    }
+
+    run_ticks(&mut w, &terrain, 120);
+    let mut min_x = f32::INFINITY;
+    let mut sum_z = 0.0;
+    let mut count = 0;
+    for id in w.squad_members(flank) {
+        if let Some(p) = w.unit_position(id) {
+            min_x = min_x.min(p.x);
+            sum_z += p.z;
+            count += 1;
+        }
+    }
+    assert!(count > 0, "flank cavalry should still be alive");
+    assert!(
+        min_x > 1.0,
+        "骑兵不应再贴在地图边界 x=0 上滞留: min_x={min_x}"
+    );
+    assert!(
+        sum_z / count as f32 > 15.0,
+        "侧翼骑兵应正常沿车道推进: avg_z={}",
+        sum_z / count as f32
+    );
+}
+
+#[test]
+fn out_of_bounds_order_target_is_clamped_to_map() {
+    let mut w = flat_world();
+    let terrain = MockTerrain::flat();
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(30.0, 30.0),
+        8,
+        Formation::Line,
+    );
+    w.issue_squad_order(
+        sq,
+        Order::AttackMove {
+            target: Vec2::new(-50.0, 30.0),
+        },
+    );
+    match w.squad_order(sq) {
+        Some(Order::AttackMove { target }) => {
+            assert!(
+                target.x >= 2.0 && target.x <= 62.0 && target.y >= 2.0 && target.y <= 62.0,
+                "界外指令目标应在下发时夹到地图内部: {target:?}"
+            );
+        }
+        other => panic!("expected clamped AttackMove, got {other:?}"),
+    }
+    run_ticks(&mut w, &terrain, 160);
+    for id in w.squad_members(sq) {
+        if let Some(p) = w.unit_position(id) {
+            assert!(
+                p.x >= 0.0 && p.x <= 64.0 && p.z >= 0.0 && p.z <= 64.0,
+                "单位不应被界外目标拖出地图或卡在边界外: {p:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn player_order_interrupts_hierarchy_ai_until_resumed() {
     let mut w = flat_world();
     let terrain = MockTerrain::flat();
