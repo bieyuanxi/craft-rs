@@ -241,7 +241,7 @@ impl SimWorld {
         }
         mark_stage(&mut clock, &mut stages.separation_ms);
         // 5. 结算近战/远程攻击（生成弹丸）。
-        self.update_combat(terrain, dt);
+        self.update_combat(terrain, dt, &mut scratch);
         mark_stage(&mut clock, &mut stages.combat_ms);
         // 6. 弹丸积分、碰撞与伤害结算：仅存在弹丸时按最新单位位置重建扁平查询网格
         //（分离阶段已构建时直接复用其紧凑快照；未启用分离时退回空间哈希）。

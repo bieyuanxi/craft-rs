@@ -118,16 +118,19 @@ fn rose_knight_heavy_strike_and_spin_cooldown_follow_design() {
 
     let mut last_hp = 1.0_f32;
     let mut damage_drops = Vec::new();
+    let mut damage_events: Vec<(usize, f32)> = Vec::new();
     let mut spin_windows: Vec<(usize, usize)> = Vec::new();
     let mut in_spin = false;
     let mut spin_start = 0usize;
-    for tick in 0..220 {
+    for tick in 0..280 {
         w.tick(&terrain);
         let mut units = Vec::new();
         w.units_snapshot(&mut units);
         let hp = hp_ratio_of(&units, dummy_id);
         if hp < last_hp - 1e-5 {
-            damage_drops.push(last_hp - hp);
+            let drop = last_hp - hp;
+            damage_drops.push(drop);
+            damage_events.push((tick, drop));
             last_hp = hp;
         }
         let knight = units
@@ -146,7 +149,7 @@ fn rose_knight_heavy_strike_and_spin_cooldown_follow_design() {
 
     assert!(
         damage_drops.len() >= 3,
-        "220 tick 内应至少结算旋转大剑、玫瑰重斩与一次普通攻击: {damage_drops:?}"
+        "280 tick 内应至少结算旋转大剑、玫瑰重斩与一次普通攻击: {damage_drops:?}"
     );
     // 旋转大剑 1.5x（42.9），玫瑰重斩 2.0x（57.2），普通攻击 1.0x（28.6）。
     assert!(
@@ -156,6 +159,22 @@ fn rose_knight_heavy_strike_and_spin_cooldown_follow_design() {
     assert!(
         damage_drops[2] < damage_drops[1] * 0.75,
         "玫瑰重斩进入冷却后应恢复普通攻击伤害: {damage_drops:?}"
+    );
+    // 玫瑰重斩冷却 4.5s（144 tick）：下一次重斩不早于冷却结束，且会在之后的攻击时机再次触发。
+    let heavy_threshold = damage_drops[1] * 0.85;
+    let heavy_ticks: Vec<usize> = damage_events
+        .iter()
+        .filter(|(_, drop)| *drop >= heavy_threshold)
+        .map(|(tick, _)| *tick)
+        .collect();
+    assert!(
+        heavy_ticks.len() >= 2,
+        "280 tick 内应观察到玫瑰重斩再次就绪: {damage_events:?}"
+    );
+    let heavy_gap = heavy_ticks[1] - heavy_ticks[0];
+    assert!(
+        (140..=230).contains(&heavy_gap),
+        "玫瑰重斩间隔应不早于 4.5s 冷却（144 tick），并在此后攻击时机再次触发，实际 {heavy_gap} tick"
     );
 
     assert!(
@@ -172,6 +191,47 @@ fn rose_knight_heavy_strike_and_spin_cooldown_follow_design() {
         (188..=196).contains(&gap),
         "旋转大剑冷却应约 6s（192 tick），实际 {gap}"
     );
+}
+
+#[test]
+fn rose_knight_spin_works_when_separation_disabled() {
+    // separation_strength=0 时分离网格不会构建，旋转大剑应通过重建空间哈希的兜底路径正确命中。
+    let terrain = MockTerrain::flat();
+    let config = SimConfig {
+        separation_strength: 0.0,
+        ..SimConfig::default()
+    };
+    let mut w = SimWorld::new(flat_grid(), config);
+    let knight_sq = w.spawn_squad(
+        UnitKind::RoseKnight,
+        TeamId(0),
+        Vec2::new(20.0, 20.0),
+        1,
+        Formation::Line,
+    );
+    let (_, near_a) = spawn_dummy(&mut w, UnitKind::Swordsman, Vec2::new(21.0, 20.0));
+    let (_, near_b) = spawn_dummy(&mut w, UnitKind::Swordsman, Vec2::new(20.0, 21.5));
+    let (_, far) = spawn_dummy(&mut w, UnitKind::Swordsman, Vec2::new(25.0, 20.0));
+    w.issue_squad_order(
+        knight_sq,
+        Order::AttackMove {
+            target: Vec2::new(22.0, 20.0),
+        },
+    );
+    let mut triggered = false;
+    for _ in 0..10 {
+        w.tick(&terrain);
+        let mut units = Vec::new();
+        w.units_snapshot(&mut units);
+        if hp_ratio_of(&units, near_a) < 0.99 {
+            assert!((hp_ratio_of(&units, near_a) - 0.22).abs() < 0.02);
+            assert!((hp_ratio_of(&units, near_b) - 0.22).abs() < 0.02);
+            assert!((hp_ratio_of(&units, far) - 1.0).abs() < 1e-6);
+            triggered = true;
+            break;
+        }
+    }
+    assert!(triggered, "关闭分离时旋转大剑仍应正常触发并命中范围内敌人");
 }
 
 #[test]

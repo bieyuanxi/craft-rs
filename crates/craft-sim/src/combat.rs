@@ -3,7 +3,12 @@ use crate::projectile::projectile_kind_for;
 use crate::util::*;
 
 impl SimWorld {
-    pub(crate) fn update_combat(&mut self, terrain: &dyn TerrainQuery, dt: f32) {
+    pub(crate) fn update_combat(
+        &mut self,
+        terrain: &dyn TerrainQuery,
+        dt: f32,
+        scratch: &mut Vec<u32>,
+    ) {
         let total = self.units.len();
         for idx in 0..total {
             if !self.units[idx].alive {
@@ -106,6 +111,8 @@ impl SimWorld {
                 continue;
             }
             // 玫瑰骑士「旋转大剑」：敌人进入技能半径且冷却就绪时优先触发（先于普攻距离判定）。
+            // 设计说明：以当前有效目标进入半径作为触发条件（与普攻共用小队集火目标），
+            // 避免无目标/隔墙时凭空触发；半径内其他敌人由空间查询统一收集结算，不要求逐个成为目标。
             if kind == UnitKind::RoseKnight
                 && spin_cooldown <= 0.0
                 && dist <= ROSE_SPIN_RADIUS
@@ -113,7 +120,7 @@ impl SimWorld {
             {
                 let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
                 self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
-                self.perform_rose_spin(idx, terrain, team, kind, stats, pos);
+                self.perform_rose_spin(idx, terrain, team, kind, stats, pos, dt, scratch);
                 continue;
             }
             if dist > stats.attack_range {
@@ -236,8 +243,9 @@ impl SimWorld {
         }
     }
 
-    /// 玫瑰骑士「旋转大剑」：对周围敌方单位造成范围伤害、径向击退、失调与士气冲击。
-    /// 触发与结算在当前 tick 一次性完成，后续 `ROSE_SPIN_DURATION` 秒内仅播放旋转动作。
+    /// 玫瑰骑士「旋转大剑」：通过空间索引收集周围敌方候选，按 `UnitId` 升序做确定性结算，
+    /// 造成范围伤害、径向击退、失调与士气冲击。触发与结算在当前 tick 一次性完成，
+    /// 后续 `ROSE_SPIN_DURATION` 秒内仅播放旋转动作；`scratch` 复用调用方缓冲避免每次分配。
     fn perform_rose_spin(
         &mut self,
         idx: usize,
@@ -246,15 +254,32 @@ impl SimWorld {
         kind: UnitKind,
         stats: UnitStats,
         pos: Vec3,
+        dt: f32,
+        scratch: &mut Vec<u32>,
     ) {
         self.units[idx].spin_timer = ROSE_SPIN_DURATION;
         self.units[idx].spin_cooldown = ROSE_SPIN_COOLDOWN;
         self.units[idx].state = UnitState::Attacking;
+        // 兜底：未启用分离（separation_strength=0）或分离网格未构建时，空间哈希可能停留在
+        // 上一 tick；仅在技能触发时按需重建一次，保证命中查询基于最新单位位置。
+        if !self.sep_grid_valid || self.sep_units.is_empty() || self.sep_grid.cols == 0 {
+            self.rebuild_spatial();
+        }
+        // 分离阶段快照在本 tick 内可能已有 ≤ SEP_MAX_SPEED*dt 的位移，查询半径留出余量，
+        // 随后仍以当前单位位置做精确距离/高度/视线过滤。
+        let query_radius = ROSE_SPIN_RADIUS + SEP_MAX_SPEED * dt.max(0.0);
+        self.query_units_radius(Vec2::new(pos.x, pos.z), query_radius, scratch);
+        // 空间查询本身已升序去重；这里显式再保证一次，避免未来索引实现变化破坏确定性。
+        scratch.sort_unstable();
+        scratch.dedup();
         let radius_sq = ROSE_SPIN_RADIUS * ROSE_SPIN_RADIUS;
-        // 按单位槽位升序收集受害者，保证范围伤害结算顺序确定。
-        let mut victims: Vec<u32> = Vec::new();
-        for (vidx, v) in self.units.iter().enumerate() {
-            if !v.alive || v.team == team {
+        let mut write = 0usize;
+        for read in 0..scratch.len() {
+            let vidx = scratch[read];
+            let Some(v) = self.units.get(vidx as usize) else {
+                continue;
+            };
+            if !v.alive || v.team == team || vidx as usize == idx {
                 continue;
             }
             let dx = v.pos.x - pos.x;
@@ -268,9 +293,12 @@ impl SimWorld {
             if !attack_line_clear(terrain, &stats, pos, v.pos) {
                 continue;
             }
-            victims.push(vidx as u32);
+            scratch[write] = vidx;
+            write += 1;
         }
-        for vidx in victims {
+        scratch.truncate(write);
+        for i in 0..scratch.len() {
+            let vidx = scratch[i];
             let victim = &self.units[vidx as usize];
             if !victim.alive {
                 continue;
