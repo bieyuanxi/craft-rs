@@ -120,7 +120,7 @@ impl SimWorld {
             {
                 let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
                 self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
-                self.perform_rose_spin(idx, terrain, team, kind, stats, pos, dt, scratch);
+                self.perform_rose_spin(idx, terrain, pos, dt, scratch);
                 continue;
             }
             if dist > stats.attack_range {
@@ -250,13 +250,14 @@ impl SimWorld {
         &mut self,
         idx: usize,
         terrain: &dyn TerrainQuery,
-        team: TeamId,
-        kind: UnitKind,
-        stats: UnitStats,
         pos: Vec3,
         dt: f32,
         scratch: &mut Vec<u32>,
     ) {
+        let (team, kind, stats) = {
+            let u = &self.units[idx];
+            (u.team, u.kind, u.stats)
+        };
         self.units[idx].spin_timer = ROSE_SPIN_DURATION;
         self.units[idx].spin_cooldown = ROSE_SPIN_COOLDOWN;
         self.units[idx].state = UnitState::Attacking;
@@ -265,9 +266,12 @@ impl SimWorld {
         if !self.sep_grid_valid || self.sep_units.is_empty() || self.sep_grid.cols == 0 {
             self.rebuild_spatial();
         }
-        // 分离阶段快照在本 tick 内可能已有 ≤ SEP_MAX_SPEED*dt 的位移，查询半径留出余量，
-        // 随后仍以当前单位位置做精确距离/高度/视线过滤。
-        let query_radius = ROSE_SPIN_RADIUS + SEP_MAX_SPEED * dt.max(0.0);
+        // 分离网格 bucket 按位移前位置建立，而分离阶段随后会把单位位置更新为
+        // `sep_disp + knockback * dt`；查询中心（施法者）与候选目标都可能发生位移。
+        // 单侧位移上界为 `(SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt`，双方相对位移
+        // 最多为其 2 倍；查询半径按该安全上界扩展，随后仍以当前坐标做精确距离/高度/视线过滤。
+        let max_unit_disp = (SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt.max(0.0);
+        let query_radius = ROSE_SPIN_RADIUS + 2.0 * max_unit_disp;
         self.query_units_radius(Vec2::new(pos.x, pos.z), query_radius, scratch);
         // 空间查询本身已升序去重；这里显式再保证一次，避免未来索引实现变化破坏确定性。
         scratch.sort_unstable();
@@ -297,8 +301,7 @@ impl SimWorld {
             write += 1;
         }
         scratch.truncate(write);
-        for i in 0..scratch.len() {
-            let vidx = scratch[i];
+        for &vidx in scratch.iter() {
             let victim = &self.units[vidx as usize];
             if !victim.alive {
                 continue;
@@ -415,4 +418,100 @@ impl SimWorld {
     // -----------------------------------------------------------------------
     // 弹丸模拟
     // -----------------------------------------------------------------------
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_core::RayHit;
+    use craft_nav::NavGrid;
+
+    struct FlatTerrain;
+
+    impl TerrainQuery for FlatTerrain {
+        fn is_solid(&self, _x: i32, y: i32, _z: i32) -> bool {
+            y < 0
+        }
+
+        fn surface_height(&self, _x: i32, _z: i32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn raycast(&self, _origin: Vec3, _dir: Vec3, _max_distance: f32) -> Option<RayHit> {
+            None
+        }
+    }
+
+    fn flat_nav() -> NavGrid {
+        NavGrid::from_surface_heights(
+            64,
+            64,
+            1.0,
+            Vec2::ZERO,
+            1.0,
+            vec![Some(0.0); 64 * 64],
+        )
+    }
+
+    #[test]
+    fn rose_spin_hits_edge_target_displaced_by_knockback_into_radius() {
+        let dt = 1.0 / 32.0;
+        let mut world = SimWorld::new(flat_nav(), SimConfig::default());
+        // 分离网格格宽 = max_radius(0.55) + 0.05 = 0.60，原点 (0, 0)。
+        // 位移前双方相距 3.97m；双方以最大击退速度 6 m/s 相向位移后，距离变为
+        // 3.97 - 2*6*dt = 3.595m（进入 3.6m 半径），且目标旧 bucket 落在“仅按
+        // SEP_MAX_SPEED*dt 扩展”的查询格之外，用于锁定击退位移漏命中回归。
+        let knight_old_x = 3.2775_f32;
+        let target_old_x = knight_old_x + 3.97;
+        let knight = world.spawn_unit(
+            UnitKind::RoseKnight,
+            TeamId(0),
+            Vec2::new(knight_old_x, 20.0),
+        );
+        let target = world.spawn_unit(
+            UnitKind::Swordsman,
+            TeamId(1),
+            Vec2::new(target_old_x, 20.0),
+        );
+        world.units[knight.0 as usize].knockback = Vec2::new(IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
+        world.units[target.0 as usize].knockback = Vec2::new(-IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
+        let moved = world.apply_separation(dt);
+        assert!(moved, "击退位移应更新单位位置");
+        let knight_pos = world.units[knight.0 as usize].pos;
+        let target_pos = world.units[target.0 as usize].pos;
+        let dist = (target_pos.x - knight_pos.x).abs();
+        assert!(
+            (ROSE_SPIN_RADIUS - 0.02..=ROSE_SPIN_RADIUS).contains(&dist),
+            "目标应处于技能半径边缘内侧: dist={dist}"
+        );
+
+        let center = Vec2::new(knight_pos.x, knight_pos.z);
+        let mut old_ids = Vec::new();
+        world.query_units_radius(center, ROSE_SPIN_RADIUS + SEP_MAX_SPEED * dt, &mut old_ids);
+        assert!(
+            !old_ids.contains(&target.0),
+            "该几何应复现旧余量漏查（仅覆盖分离位移）: {old_ids:?}"
+        );
+        let margin = 2.0 * (SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt;
+        let mut new_ids = Vec::new();
+        world.query_units_radius(center, ROSE_SPIN_RADIUS + margin, &mut new_ids);
+        assert!(
+            new_ids.contains(&target.0),
+            "扩大余量后应查询到半径边缘目标: {new_ids:?}"
+        );
+
+        let hp_before = world.units[target.0 as usize].hp;
+        let mut scratch = Vec::new();
+        world.perform_rose_spin(
+            knight.0 as usize,
+            &FlatTerrain,
+            knight_pos,
+            dt,
+            &mut scratch,
+        );
+        assert!(
+            world.units[target.0 as usize].hp < hp_before,
+            "被击退推入半径边缘的目标仍应被旋转大剑命中"
+        );
+    }
 }
