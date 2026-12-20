@@ -686,7 +686,7 @@ SceneConfig(
                 .filter(|d| d.team == team && d.kind == UnitKind::RoseKnight)
                 .map(|d| u32::from(d.squads_x) * u32::from(d.squads_z) * u32::from(d.count))
                 .sum();
-            assert_eq!(rose_units, 4, "全兵种场景 team {team} 应部署 4 名玫瑰骑士");
+            assert_eq!(rose_units, 8, "全兵种场景 team {team} 应部署 8 名玫瑰骑士");
         }
         let kinds: std::collections::BTreeSet<_> = scene
             .deployments
