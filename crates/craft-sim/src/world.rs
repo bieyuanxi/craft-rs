@@ -610,11 +610,31 @@ impl SimWorld {
         id
     }
 
+    /// 将行动类指令的目标点夹到地图内部，避免玩家/场景给出界外目标导致单位贴边滑步。
+    fn clamp_order_to_map(&self, order: &Order) -> Order {
+        match order {
+            Order::Move { target } => Order::Move {
+                target: self.clamp_to_map(*target),
+            },
+            Order::AttackMove { target } => Order::AttackMove {
+                target: self.clamp_to_map(*target),
+            },
+            Order::Charge { target } => Order::Charge {
+                target: self.clamp_to_map(*target),
+            },
+            Order::Retreat { target } => Order::Retreat {
+                target: self.clamp_to_map(*target),
+            },
+            other => other.clone(),
+        }
+    }
+
     pub(crate) fn apply_squad_order_with_offset(&mut self, squad: SquadId, order: &Order, order_offset: Vec2) {
         let Some(idx) = self.squads.get(squad.0 as usize).map(|_| squad.0 as usize) else {
             return;
         };
-        match order {
+        let order = self.clamp_order_to_map(order);
+        match &order {
             Order::Move { .. } | Order::AttackMove { .. } | Order::Charge { .. } | Order::Retreat { .. } => {
                 self.squads[idx].order_offset = if order_offset.is_finite() {
                     order_offset
@@ -642,7 +662,7 @@ impl SimWorld {
                 sq.morale = MORALE_RALLY_VALUE;
             }
         }
-        match order {
+        match &order {
             Order::SetStance(stance) => {
                 self.squads[idx].stance = *stance;
                 self.reset_squad_target(idx);
@@ -728,13 +748,14 @@ impl SimWorld {
     }
 
     pub(crate) fn apply_solo_order(&mut self, uid: UnitId, order: &Order) {
+        let order = self.clamp_order_to_map(order);
         let Some(unit) = self.units.get_mut(uid.0 as usize) else {
             return;
         };
         if !unit.alive {
             return;
         }
-        match order {
+        match &order {
             Order::SetStance(stance) => unit.stance = *stance,
             Order::SetFormation(_) => {}
             Order::Stop => {

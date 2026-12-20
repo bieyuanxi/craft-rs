@@ -687,6 +687,14 @@ impl SimWorld {
         if !speed.is_finite() || speed <= 0.0 || !dt.is_finite() || dt <= 0.0 {
             return SteerOutcome::Blocked;
         }
+        // 目标点（含阵型槽位偏移后的落点）可能越出地图：按单位半径夹到地图内部，
+        // 只压回真正越界的落点，保留距边缘仍合法的阵型槽位，避免把边缘横队压成一条线。
+        let unit_radius = self
+            .units
+            .get(idx)
+            .map(|u| u.stats.radius.max(0.0))
+            .unwrap_or(0.0);
+        let dest = self.clamp_to_map_with_margin(dest, unit_radius);
         let delta = dest - cur;
         let dist = delta.length();
         if !dist.is_finite() {
@@ -889,6 +897,14 @@ impl SimWorld {
 
     /// 将坐标夹到导航地图内部（留 2m 边距），用于溃逃目标。
     pub(crate) fn clamp_to_map(&self, p: Vec2) -> Vec2 {
+        self.clamp_to_map_with_margin(p, 2.0)
+    }
+
+    /// 将点夹到地图内，按 `margin` 内缩（用于指令目标 2m 安全边距 / 阵型槽位按单位半径夹紧）。
+    pub(crate) fn clamp_to_map_with_margin(&self, p: Vec2, margin: f32) -> Vec2 {
+        if !p.is_finite() {
+            return p;
+        }
         let cell = self.nav_grid.cell_size();
         let w = self.nav_grid.width() as f32 * cell;
         let d = self.nav_grid.depth() as f32 * cell;
@@ -897,8 +913,9 @@ impl SimWorld {
             return p;
         }
         let o = self.nav_grid.origin();
-        let mx = (w * 0.5).min(2.0);
-        let mz = (d * 0.5).min(2.0);
+        let margin = margin.max(0.0);
+        let mx = (w * 0.5).min(margin);
+        let mz = (d * 0.5).min(margin);
         Vec2::new(
             p.x.clamp(o.x + mx, o.x + w - mx),
             p.y.clamp(o.y + mz, o.y + d - mz),
