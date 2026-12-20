@@ -21,6 +21,8 @@ pub struct SimSnapshot {
     pub attack_cooldown: f32,
     /// 冲锋值（0..=1，权威玩法状态，同时供投影层生成表现提示）。
     pub charge: f32,
+    /// 玫瑰骑士旋转大剑技能进度（0..=1；未在旋转时为 0），供表现层播放旋转大剑动作。
+    pub spin_progress: f32,
     /// 模拟 LOD 更新步长（1/2/4）与错峰相位，供表现层投影平滑。
     pub lod_stride: u8,
     pub lod_phase: u8,
@@ -224,9 +226,9 @@ impl SimWorld {
             .count()
     }
 
-    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵]`。
-    pub fn alive_kind_counts(&self) -> [usize; 6] {
-        let mut counts = [0usize; 6];
+    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵, 玫瑰骑士]`。
+    pub fn alive_kind_counts(&self) -> [usize; 7] {
+        let mut counts = [0usize; 7];
         for u in &self.units {
             if !u.alive {
                 continue;
@@ -380,6 +382,11 @@ impl SimWorld {
                 state: u.state,
                 attack_cooldown: u.attack_cooldown,
                 charge: u.charge.clamp(0.0, 1.0),
+                spin_progress: if u.spin_timer > 0.0 {
+                    (1.0 - u.spin_timer / ROSE_SPIN_DURATION).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
                 lod_stride: u.lod_stride.max(1),
                 lod_phase: u.lod_phase,
             });

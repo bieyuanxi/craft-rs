@@ -434,7 +434,10 @@ impl SimWorld {
             if (!(u.momentum.x.is_finite() && u.momentum.y.is_finite())
                 || !(u.knockback.x.is_finite() && u.knockback.y.is_finite())
                 || !u.stagger.is_finite()
-                || !u.impact_cooldown.is_finite())
+                || !u.impact_cooldown.is_finite()
+                || !u.spin_timer.is_finite()
+                || !u.spin_cooldown.is_finite()
+                || !u.heavy_cooldown.is_finite())
                 && errors.len() < MAX_ERRORS
             {
                 errors.push(format!(
@@ -590,6 +593,9 @@ impl SimWorld {
             knockback: Vec2::ZERO,
             stagger: 0.0,
             impact_cooldown: 0.0,
+            spin_timer: 0.0,
+            spin_cooldown: 0.0,
+            heavy_cooldown: 0.0,
             rng,
             avoid_targets: Vec::new(),
             stuck_ticks: 0,

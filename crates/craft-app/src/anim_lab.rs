@@ -9,7 +9,7 @@ use bevy::text::{FontSize, FontSource};
 use bevy::window::PrimaryWindow;
 
 use craft_core::{TeamId, UnitId};
-use craft_sim::{UnitArchetype, UnitKind, UnitState, typical_launch_pitch};
+use craft_sim::{ROSE_SPIN_DURATION, UnitArchetype, UnitKind, UnitState, typical_launch_pitch};
 
 use crate::presentation::UnitSnapshot;
 
@@ -32,11 +32,13 @@ fn attack_cycle_for(kind: UnitKind) -> f32 {
 }
 /// 移动动作步态展示周期（秒）：回归台原地播放，不产生实际位移。
 const MOVE_CYCLE: f32 = 0.70;
+/// 玫瑰骑士技能演示循环（旋转大剑 0.65s + 收势 1.55s）。
+const SKILL_CYCLE: f32 = 2.20;
 /// 转向动作角速度（弧度/秒）。
 const TURN_RATE: f32 = 1.5;
 
 /// 回归台可切换的兵种顺序（直接复用兵种目录）。
-pub const LAB_KINDS: [UnitKind; 6] = UnitKind::ALL;
+pub const LAB_KINDS: [UnitKind; 7] = UnitKind::ALL;
 
 /// 回归台可播放的独立动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub enum LabAction {
     Attack,
     /// 骑兵/长矛兵冲锋演示：以提速后的步频原地播放并保持冲锋值 1.0。
     Charge,
+    /// 技能演示：玫瑰骑士播放「旋转大剑」完整旋转动作。
+    Skill,
 }
 
 impl LabAction {
@@ -57,6 +61,7 @@ impl LabAction {
             Self::Turn => "转向",
             Self::Attack => "攻击",
             Self::Charge => "冲锋",
+            Self::Skill => "技能",
         }
     }
 }
@@ -93,6 +98,8 @@ pub struct AnimLab {
     pub charge: f32,
     /// 弓手攻击演示时的实际发射俯仰角（弧度，向上为正），由兵种默认弹道在典型交战距离求得。
     pub aim_pitch: f32,
+    /// 玫瑰骑士旋转大剑进度（0..=1），仅在「技能」动作的旋转阶段非零。
+    pub spin_progress: f32,
 }
 
 impl Default for AnimLab {
@@ -109,13 +116,14 @@ impl Default for AnimLab {
             attack_elapsed: f32::INFINITY,
             charge: 0.0,
             aim_pitch: 0.0,
+            spin_progress: 0.0,
         }
     }
 }
 
 /// 从环境变量构造初始回归台状态，便于脚本化截图回归：
-/// `CRAFT_LAB_KIND=1..6`（或 swordsman/archer/cavalry/cannon/higharc/spearman）、
-/// `CRAFT_LAB_ACTION=1..5`（或 idle/move/turn/attack/charge）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
+/// `CRAFT_LAB_KIND=1..7`（或 swordsman/archer/cavalry/cannon/higharc/spearman/roseknight）、
+/// `CRAFT_LAB_ACTION=1..6`（或 idle/move/turn/attack/charge/skill）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
 /// 相机角度可用 `CRAFT_LAB_CAM_YAW` / `CRAFT_LAB_CAM_PITCH` / `CRAFT_LAB_CAM_DIST` 覆盖（等价于 A/D/W/S/滚轮）。
 pub fn lab_from_env() -> AnimLab {
     let mut lab = AnimLab::default();
@@ -134,6 +142,7 @@ pub fn lab_from_env() -> AnimLab {
             "3" | "turn" => Some(LabAction::Turn),
             "4" | "attack" => Some(LabAction::Attack),
             "5" | "charge" => Some(LabAction::Charge),
+            "6" | "skill" => Some(LabAction::Skill),
             _ => None,
         };
         if let Some(action) = action {
@@ -190,6 +199,7 @@ impl AnimLab {
     pub fn update_pose(&mut self) {
         self.charge = 0.0;
         self.aim_pitch = 0.0;
+        self.spin_progress = 0.0;
         match self.action {
             LabAction::Idle => {
                 self.pos = Vec3::ZERO;
@@ -239,6 +249,19 @@ impl AnimLab {
                 self.attack_elapsed = f32::INFINITY;
                 self.charge = if self.kind.def().can_charge { 1.0 } else { 0.0 };
             }
+            LabAction::Skill => {
+                // 原地演示旋转大剑：前 0.65s 为旋转阶段，其余时间收势待机。
+                self.pos = Vec3::ZERO;
+                self.yaw = 0.0;
+                self.attack_elapsed = f32::INFINITY;
+                let cycle = self.time.rem_euclid(SKILL_CYCLE);
+                if cycle < ROSE_SPIN_DURATION {
+                    self.spin_progress = (cycle / ROSE_SPIN_DURATION).clamp(0.0, 1.0);
+                    self.state = UnitState::Attacking;
+                } else {
+                    self.state = UnitState::Idle;
+                }
+            }
         }
     }
 
@@ -256,6 +279,7 @@ impl AnimLab {
             attack_elapsed: self.attack_elapsed,
             charge: self.charge,
             aim_pitch: self.aim_pitch,
+            spin_progress: self.spin_progress,
         }
     }
 
@@ -269,6 +293,7 @@ impl AnimLab {
             LabAction::Turn => (self.time * TURN_RATE).rem_euclid(TAU) / TAU,
             LabAction::Move => self.time.rem_euclid(MOVE_CYCLE) / MOVE_CYCLE,
             LabAction::Charge => (self.time * 1.35).rem_euclid(MOVE_CYCLE) / MOVE_CYCLE,
+            LabAction::Skill => self.time.rem_euclid(SKILL_CYCLE) / SKILL_CYCLE,
             LabAction::Idle => 0.0,
         }
     }
@@ -456,6 +481,9 @@ pub fn lab_controls(
     if keys.just_pressed(KeyCode::Digit5) {
         lab.set_action(LabAction::Charge);
     }
+    if keys.just_pressed(KeyCode::Digit6) {
+        lab.set_action(LabAction::Skill);
+    }
     if keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::ArrowLeft) {
         lab.cycle_kind(-1);
     }
@@ -608,10 +636,10 @@ pub fn update_lab_hud(
          兵种：{kind}（{kind_idx}/{kind_total}，Q/E 切换）    动作：{action}{pause}\n\
          {stats_line}\n\
          动作时间：{time:.2}s   进度：{progress:.0}%   速度：{speed:.2}x（[ ] 调速）\n\
-         朝向：{yaw:.0}°   位置：({x:.2}, {z:.2})   状态：{state}   攻击计时：{attack}   冲锋：{charge:.0}%   仰角：{pitch:.0}°\n\
+         朝向：{yaw:.0}°   位置：({x:.2}, {z:.2})   状态：{state}   攻击计时：{attack}   冲锋：{charge:.0}%   仰角：{pitch:.0}°   旋转：{spin:.0}%\n\
          渲染：实例 {inst}   LOD [{l0}/{l1}/{l2}]   打包 {pack:.2} ms   FPS {fps:.0}\n\
          \n\
-         1 待机   2 移动   3 转向   4 攻击   5 冲锋（当前：{action}）\n\
+         1 待机   2 移动   3 转向   4 攻击   5 冲锋   6 技能（当前：{action}）\n\
          Q / E：切换兵种    A / D：旋转镜头    W / S：俯仰   滚轮：缩放\n\
          Space：暂停/继续    R：重置动作    [ / ]：调速\n\
          地面黄色箭头指向世界 +Z（单位默认正面朝向）",
@@ -631,6 +659,7 @@ pub fn update_lab_hud(
         attack = attack_text,
         charge = lab.charge * 100.0,
         pitch = lab.aim_pitch.to_degrees(),
+        spin = lab.spin_progress * 100.0,
         inst = render.count,
         l0 = render.lod_counts[0],
         l1 = render.lod_counts[1],
@@ -652,7 +681,7 @@ mod tests {
         let mut lab = AnimLab::default();
         assert_eq!(lab.kind, UnitKind::Swordsman);
         lab.cycle_kind(-1);
-        assert_eq!(lab.kind, UnitKind::Spearman);
+        assert_eq!(lab.kind, UnitKind::RoseKnight);
         lab.cycle_kind(1);
         assert_eq!(lab.kind, UnitKind::Swordsman);
         for _ in 0..LAB_KINDS.len() {

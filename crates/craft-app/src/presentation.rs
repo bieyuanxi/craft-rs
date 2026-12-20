@@ -23,4 +23,6 @@ pub struct UnitSnapshot {
     pub charge: f32,
     /// 最近一次弹道发射的实际俯仰角（弧度，向上为正；未发射/近战为 0）。
     pub aim_pitch: f32,
+    /// 玫瑰骑士旋转大剑技能进度（0..=1；未在旋转时为 0）。
+    pub spin_progress: f32,
 }

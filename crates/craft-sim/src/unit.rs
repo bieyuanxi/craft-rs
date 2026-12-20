@@ -17,17 +17,20 @@ pub enum UnitKind {
     HighArcArcher,
     /// 长矛兵（“叉”，反骑兵近战步兵：长矛克制骑兵、近战护甲高但远程护甲低）。
     Spearman,
+    /// 玫瑰骑士（传说双手大剑单位：高生命重甲，拥有旋转大剑与玫瑰重斩技能）。
+    RoseKnight,
 }
 
 impl UnitKind {
     /// 全部兵种（顺序与枚举判别值 / 场景与回放 tag 一致）。
-    pub const ALL: [UnitKind; 6] = [
+    pub const ALL: [UnitKind; 7] = [
         UnitKind::Swordsman,
         UnitKind::Archer,
         UnitKind::Cavalry,
         UnitKind::Cannon,
         UnitKind::HighArcArcher,
         UnitKind::Spearman,
+        UnitKind::RoseKnight,
     ];
 
     /// 稳定索引 / tag（与枚举判别值一致）。
@@ -199,6 +202,12 @@ pub(crate) struct Unit {
     pub(crate) stagger: f32,
     /// 撞击冷却剩余秒数：冷却期内不再触发新的撞击结算。
     pub(crate) impact_cooldown: f32,
+    /// 玫瑰骑士旋转大剑剩余持续时间（秒；0 表示未在旋转）。
+    pub(crate) spin_timer: f32,
+    /// 玫瑰骑士旋转大剑冷却剩余秒数。
+    pub(crate) spin_cooldown: f32,
+    /// 玫瑰骑士玫瑰重斩冷却剩余秒数。
+    pub(crate) heavy_cooldown: f32,
     /// 本单位的独立随机流（用于武器散布）。
     pub(crate) rng: Rng,
     /// 暂时避开的目标及过期 tick（不可达 / LOS 受阻）。

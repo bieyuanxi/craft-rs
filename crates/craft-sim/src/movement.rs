@@ -1317,6 +1317,13 @@ impl SimWorld {
                 self.units[idx].charge = 0.0;
                 continue;
             }
+            // 旋转大剑期间原地施放：不移动、不转向，仅保留动量/失调衰减。
+            if self.units[idx].spin_timer > 0.0 {
+                self.update_unit_momentum(idx, start_xz, momentum_step);
+                self.units[idx].state = UnitState::Attacking;
+                self.units[idx].charge = 0.0;
+                continue;
+            }
 
             let (
                 order,

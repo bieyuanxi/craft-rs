@@ -9,8 +9,17 @@ impl SimWorld {
             if !self.units[idx].alive {
                 continue;
             }
-            // 攻击冷却对全部存活单位按真实 tick dt 递减（不随 LOD 降频），保证攻击频率准确。
-            self.units[idx].attack_cooldown = (self.units[idx].attack_cooldown - dt).max(0.0);
+            // 攻击冷却对全部存活单位按真实 tick dt 递减（不随 LOD 降频），保证攻击频率准确；
+            // 玫瑰骑士的技能计时同样每 tick 递减，避免 LOD 降频改变技能节奏。
+            {
+                let u = &mut self.units[idx];
+                u.attack_cooldown = (u.attack_cooldown - dt).max(0.0);
+                if u.kind == UnitKind::RoseKnight {
+                    u.spin_timer = (u.spin_timer - dt).max(0.0);
+                    u.spin_cooldown = (u.spin_cooldown - dt).max(0.0);
+                    u.heavy_cooldown = (u.heavy_cooldown - dt).max(0.0);
+                }
+            }
             let (
                 stance,
                 routing,
@@ -25,6 +34,9 @@ impl SimWorld {
                 charge,
                 stagger,
                 impact_cooldown,
+                spin_timer,
+                spin_cooldown,
+                heavy_cooldown,
             ) = {
                 let u = &self.units[idx];
                 let (stance, routing, order_is_charge) = match u.squad {
@@ -63,9 +75,21 @@ impl SimWorld {
                     u.charge,
                     u.stagger,
                     u.impact_cooldown,
+                    u.spin_timer,
+                    u.spin_cooldown,
+                    u.heavy_cooldown,
                 )
             };
             if stance == Stance::HoldFire || routing {
+                // 收火/溃逃时立即中断旋转大剑，避免技能状态残留。
+                if spin_timer > 0.0 {
+                    self.units[idx].spin_timer = 0.0;
+                }
+                continue;
+            }
+            // 旋转大剑进行中：保持攻击姿态并跳过普通攻击，技能伤害在触发 tick 一次性结算。
+            if spin_timer > 0.0 {
+                self.units[idx].state = UnitState::Attacking;
                 continue;
             }
             let Some(tid) = target else {
@@ -78,7 +102,21 @@ impl SimWorld {
             let dx = target_pos.x - pos.x;
             let dz = target_pos.z - pos.z;
             let dist = (dx * dx + dz * dz).sqrt();
-            if !dist.is_finite() || dist > stats.attack_range {
+            if !dist.is_finite() {
+                continue;
+            }
+            // 玫瑰骑士「旋转大剑」：敌人进入技能半径且冷却就绪时优先触发（先于普攻距离判定）。
+            if kind == UnitKind::RoseKnight
+                && spin_cooldown <= 0.0
+                && dist <= ROSE_SPIN_RADIUS
+                && attack_line_clear(terrain, &stats, pos, target_pos)
+            {
+                let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
+                self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
+                self.perform_rose_spin(idx, terrain, team, kind, stats, pos);
+                continue;
+            }
+            if dist > stats.attack_range {
                 continue;
             }
             // 面向目标（平滑转向）。
@@ -131,13 +169,28 @@ impl SimWorld {
                     1.0
                 };
                 let target_kind = self.units[tid.0 as usize].kind;
+                // 玫瑰骑士「玫瑰重斩」：冷却就绪的普通攻击强化为重斩，附加失调与士气冲击。
+                let heavy = kind == UnitKind::RoseKnight && heavy_cooldown <= 0.0;
+                let heavy_mult = if heavy {
+                    ROSE_HEAVY_DAMAGE_MULT
+                } else {
+                    1.0
+                };
                 let final_damage = effective_damage(
                     kind,
                     target_kind,
-                    stats.attack_damage * charge_mult,
+                    stats.attack_damage * charge_mult * heavy_mult,
                     false,
                 );
                 self.apply_damage_to_unit(tid.0, final_damage);
+                if heavy {
+                    self.units[idx].heavy_cooldown = ROSE_HEAVY_COOLDOWN;
+                    if self.units[tid.0 as usize].alive {
+                        let target = &mut self.units[tid.0 as usize];
+                        target.stagger = (target.stagger + ROSE_HEAVY_STAGGER).clamp(0.0, 1.0);
+                    }
+                    self.apply_morale_damage_to_unit(tid.0, 0.08);
+                }
                 if kind == UnitKind::Cavalry {
                     // 冲锋撞击结算后消耗积累的冲锋值，需要重新加速才能再次获得加成。
                     self.units[idx].charge = 0.0;
@@ -180,6 +233,69 @@ impl SimWorld {
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
             }
+        }
+    }
+
+    /// 玫瑰骑士「旋转大剑」：对周围敌方单位造成范围伤害、径向击退、失调与士气冲击。
+    /// 触发与结算在当前 tick 一次性完成，后续 `ROSE_SPIN_DURATION` 秒内仅播放旋转动作。
+    fn perform_rose_spin(
+        &mut self,
+        idx: usize,
+        terrain: &dyn TerrainQuery,
+        team: TeamId,
+        kind: UnitKind,
+        stats: UnitStats,
+        pos: Vec3,
+    ) {
+        self.units[idx].spin_timer = ROSE_SPIN_DURATION;
+        self.units[idx].spin_cooldown = ROSE_SPIN_COOLDOWN;
+        self.units[idx].state = UnitState::Attacking;
+        let radius_sq = ROSE_SPIN_RADIUS * ROSE_SPIN_RADIUS;
+        // 按单位槽位升序收集受害者，保证范围伤害结算顺序确定。
+        let mut victims: Vec<u32> = Vec::new();
+        for (vidx, v) in self.units.iter().enumerate() {
+            if !v.alive || v.team == team {
+                continue;
+            }
+            let dx = v.pos.x - pos.x;
+            let dz = v.pos.z - pos.z;
+            if dx * dx + dz * dz > radius_sq {
+                continue;
+            }
+            if (v.pos.y - pos.y).abs() > SPLASH_VERTICAL_TOLERANCE {
+                continue;
+            }
+            if !attack_line_clear(terrain, &stats, pos, v.pos) {
+                continue;
+            }
+            victims.push(vidx as u32);
+        }
+        for vidx in victims {
+            let victim = &self.units[vidx as usize];
+            if !victim.alive {
+                continue;
+            }
+            let target_kind = victim.kind;
+            let dx = victim.pos.x - pos.x;
+            let dz = victim.pos.z - pos.z;
+            let dist = (dx * dx + dz * dz).sqrt();
+            let raw = stats.attack_damage * ROSE_SPIN_DAMAGE_MULT;
+            let final_damage = effective_damage(kind, target_kind, raw, false);
+            self.apply_damage_to_unit(vidx, final_damage);
+            if !self.units[vidx as usize].alive {
+                continue;
+            }
+            let dir = if dist > 1e-6 {
+                Vec2::new(dx / dist, dz / dist)
+            } else {
+                Vec2::ZERO
+            };
+            {
+                let u = &mut self.units[vidx as usize];
+                u.knockback += dir * ROSE_SPIN_KNOCKBACK;
+                u.stagger = (u.stagger + ROSE_SPIN_STAGGER).clamp(0.0, 1.0);
+            }
+            self.apply_morale_damage_to_unit(vidx, ROSE_SPIN_MORALE_SHOCK);
         }
     }
 

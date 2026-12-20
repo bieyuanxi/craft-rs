@@ -274,6 +274,7 @@ mod tests {
             attack_elapsed: f32::INFINITY,
             charge: 0.0,
             aim_pitch: 0.0,
+            spin_progress: 0.0,
         });
         first.projectiles.reserve(64);
         first.events.reserve(32);
