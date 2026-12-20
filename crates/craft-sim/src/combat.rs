@@ -3,14 +3,28 @@ use crate::projectile::projectile_kind_for;
 use crate::util::*;
 
 impl SimWorld {
-    pub(crate) fn update_combat(&mut self, terrain: &dyn TerrainQuery, dt: f32) {
+    pub(crate) fn update_combat(
+        &mut self,
+        terrain: &dyn TerrainQuery,
+        dt: f32,
+        scratch: &mut Vec<u32>,
+    ) {
         let total = self.units.len();
         for idx in 0..total {
             if !self.units[idx].alive {
                 continue;
             }
-            // 攻击冷却对全部存活单位按真实 tick dt 递减（不随 LOD 降频），保证攻击频率准确。
-            self.units[idx].attack_cooldown = (self.units[idx].attack_cooldown - dt).max(0.0);
+            // 攻击冷却对全部存活单位按真实 tick dt 递减（不随 LOD 降频），保证攻击频率准确；
+            // 玫瑰骑士的技能计时同样每 tick 递减，避免 LOD 降频改变技能节奏。
+            {
+                let u = &mut self.units[idx];
+                u.attack_cooldown = (u.attack_cooldown - dt).max(0.0);
+                if u.kind == UnitKind::RoseKnight {
+                    u.spin_timer = (u.spin_timer - dt).max(0.0);
+                    u.spin_cooldown = (u.spin_cooldown - dt).max(0.0);
+                    u.heavy_cooldown = (u.heavy_cooldown - dt).max(0.0);
+                }
+            }
             let (
                 stance,
                 routing,
@@ -25,6 +39,9 @@ impl SimWorld {
                 charge,
                 stagger,
                 impact_cooldown,
+                spin_timer,
+                spin_cooldown,
+                heavy_cooldown,
             ) = {
                 let u = &self.units[idx];
                 let (stance, routing, order_is_charge) = match u.squad {
@@ -63,9 +80,21 @@ impl SimWorld {
                     u.charge,
                     u.stagger,
                     u.impact_cooldown,
+                    u.spin_timer,
+                    u.spin_cooldown,
+                    u.heavy_cooldown,
                 )
             };
             if stance == Stance::HoldFire || routing {
+                // 收火/溃逃时立即中断旋转大剑，避免技能状态残留。
+                if spin_timer > 0.0 {
+                    self.units[idx].spin_timer = 0.0;
+                }
+                continue;
+            }
+            // 旋转大剑进行中：保持攻击姿态并跳过普通攻击，技能伤害在触发 tick 一次性结算。
+            if spin_timer > 0.0 {
+                self.units[idx].state = UnitState::Attacking;
                 continue;
             }
             let Some(tid) = target else {
@@ -78,7 +107,23 @@ impl SimWorld {
             let dx = target_pos.x - pos.x;
             let dz = target_pos.z - pos.z;
             let dist = (dx * dx + dz * dz).sqrt();
-            if !dist.is_finite() || dist > stats.attack_range {
+            if !dist.is_finite() {
+                continue;
+            }
+            // 玫瑰骑士「旋转大剑」：敌人进入技能半径且冷却就绪时优先触发（先于普攻距离判定）。
+            // 设计说明：以当前有效目标进入半径作为触发条件（与普攻共用小队集火目标），
+            // 避免无目标/隔墙时凭空触发；半径内其他敌人由空间查询统一收集结算，不要求逐个成为目标。
+            if kind == UnitKind::RoseKnight
+                && spin_cooldown <= 0.0
+                && dist <= ROSE_SPIN_RADIUS
+                && attack_line_clear(terrain, &stats, pos, target_pos)
+            {
+                let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
+                self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
+                self.perform_rose_spin(idx, terrain, pos, dt, scratch);
+                continue;
+            }
+            if dist > stats.attack_range {
                 continue;
             }
             // 面向目标（平滑转向）。
@@ -131,13 +176,28 @@ impl SimWorld {
                     1.0
                 };
                 let target_kind = self.units[tid.0 as usize].kind;
+                // 玫瑰骑士「玫瑰重斩」：冷却就绪的普通攻击强化为重斩，附加失调与士气冲击。
+                let heavy = kind == UnitKind::RoseKnight && heavy_cooldown <= 0.0;
+                let heavy_mult = if heavy {
+                    ROSE_HEAVY_DAMAGE_MULT
+                } else {
+                    1.0
+                };
                 let final_damage = effective_damage(
                     kind,
                     target_kind,
-                    stats.attack_damage * charge_mult,
+                    stats.attack_damage * charge_mult * heavy_mult,
                     false,
                 );
                 self.apply_damage_to_unit(tid.0, final_damage);
+                if heavy {
+                    self.units[idx].heavy_cooldown = ROSE_HEAVY_COOLDOWN;
+                    if self.units[tid.0 as usize].alive {
+                        let target = &mut self.units[tid.0 as usize];
+                        target.stagger = (target.stagger + ROSE_HEAVY_STAGGER).clamp(0.0, 1.0);
+                    }
+                    self.apply_morale_damage_to_unit(tid.0, 0.08);
+                }
                 if kind == UnitKind::Cavalry {
                     // 冲锋撞击结算后消耗积累的冲锋值，需要重新加速才能再次获得加成。
                     self.units[idx].charge = 0.0;
@@ -180,6 +240,93 @@ impl SimWorld {
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
             }
+        }
+    }
+
+    /// 玫瑰骑士「旋转大剑」：通过空间索引收集周围敌方候选，按 `UnitId` 升序做确定性结算，
+    /// 造成范围伤害、径向击退、失调与士气冲击。触发与结算在当前 tick 一次性完成，
+    /// 后续 `ROSE_SPIN_DURATION` 秒内仅播放旋转动作；`scratch` 复用调用方缓冲避免每次分配。
+    fn perform_rose_spin(
+        &mut self,
+        idx: usize,
+        terrain: &dyn TerrainQuery,
+        pos: Vec3,
+        dt: f32,
+        scratch: &mut Vec<u32>,
+    ) {
+        let (team, kind, stats) = {
+            let u = &self.units[idx];
+            (u.team, u.kind, u.stats)
+        };
+        self.units[idx].spin_timer = ROSE_SPIN_DURATION;
+        self.units[idx].spin_cooldown = ROSE_SPIN_COOLDOWN;
+        self.units[idx].state = UnitState::Attacking;
+        // 兜底：未启用分离（separation_strength=0）或分离网格未构建时，空间哈希可能停留在
+        // 上一 tick；仅在技能触发时按需重建一次，保证命中查询基于最新单位位置。
+        if !self.sep_grid_valid || self.sep_units.is_empty() || self.sep_grid.cols == 0 {
+            self.rebuild_spatial();
+        }
+        // 分离网格 bucket 按位移前位置建立，而分离阶段随后会把单位位置更新为
+        // `sep_disp + knockback * dt`；查询中心（施法者）与候选目标都可能发生位移。
+        // 单侧位移上界为 `(SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt`，双方相对位移
+        // 最多为其 2 倍；查询半径按该安全上界扩展，随后仍以当前坐标做精确距离/高度/视线过滤。
+        let max_unit_disp = (SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt.max(0.0);
+        let query_radius = ROSE_SPIN_RADIUS + 2.0 * max_unit_disp;
+        self.query_units_radius(Vec2::new(pos.x, pos.z), query_radius, scratch);
+        // 空间查询本身已升序去重；这里显式再保证一次，避免未来索引实现变化破坏确定性。
+        scratch.sort_unstable();
+        scratch.dedup();
+        let radius_sq = ROSE_SPIN_RADIUS * ROSE_SPIN_RADIUS;
+        let mut write = 0usize;
+        for read in 0..scratch.len() {
+            let vidx = scratch[read];
+            let Some(v) = self.units.get(vidx as usize) else {
+                continue;
+            };
+            if !v.alive || v.team == team || vidx as usize == idx {
+                continue;
+            }
+            let dx = v.pos.x - pos.x;
+            let dz = v.pos.z - pos.z;
+            if dx * dx + dz * dz > radius_sq {
+                continue;
+            }
+            if (v.pos.y - pos.y).abs() > SPLASH_VERTICAL_TOLERANCE {
+                continue;
+            }
+            if !attack_line_clear(terrain, &stats, pos, v.pos) {
+                continue;
+            }
+            scratch[write] = vidx;
+            write += 1;
+        }
+        scratch.truncate(write);
+        for &vidx in scratch.iter() {
+            let victim = &self.units[vidx as usize];
+            if !victim.alive {
+                continue;
+            }
+            let target_kind = victim.kind;
+            let dx = victim.pos.x - pos.x;
+            let dz = victim.pos.z - pos.z;
+            let dist = (dx * dx + dz * dz).sqrt();
+            let raw = stats.attack_damage * ROSE_SPIN_DAMAGE_MULT;
+            let final_damage = effective_damage(kind, target_kind, raw, false);
+            self.apply_damage_to_unit(vidx, final_damage);
+            if !self.units[vidx as usize].alive {
+                continue;
+            }
+            let dir = if dist > 1e-6 {
+                Vec2::new(dx / dist, dz / dist)
+            } else {
+                Vec2::ZERO
+            };
+            {
+                let u = &mut self.units[vidx as usize];
+                u.knockback += dir * ROSE_SPIN_KNOCKBACK;
+                u.stagger = (u.stagger + ROSE_SPIN_STAGGER).clamp(0.0, 1.0);
+            }
+            self.apply_morale_damage_to_unit(vidx, ROSE_SPIN_MORALE_SHOCK);
         }
     }
 
@@ -271,4 +418,100 @@ impl SimWorld {
     // -----------------------------------------------------------------------
     // 弹丸模拟
     // -----------------------------------------------------------------------
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_core::RayHit;
+    use craft_nav::NavGrid;
+
+    struct FlatTerrain;
+
+    impl TerrainQuery for FlatTerrain {
+        fn is_solid(&self, _x: i32, y: i32, _z: i32) -> bool {
+            y < 0
+        }
+
+        fn surface_height(&self, _x: i32, _z: i32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn raycast(&self, _origin: Vec3, _dir: Vec3, _max_distance: f32) -> Option<RayHit> {
+            None
+        }
+    }
+
+    fn flat_nav() -> NavGrid {
+        NavGrid::from_surface_heights(
+            64,
+            64,
+            1.0,
+            Vec2::ZERO,
+            1.0,
+            vec![Some(0.0); 64 * 64],
+        )
+    }
+
+    #[test]
+    fn rose_spin_hits_edge_target_displaced_by_knockback_into_radius() {
+        let dt = 1.0 / 32.0;
+        let mut world = SimWorld::new(flat_nav(), SimConfig::default());
+        // 分离网格格宽 = max_radius(0.55) + 0.05 = 0.60，原点 (0, 0)。
+        // 位移前双方相距 3.97m；双方以最大击退速度 6 m/s 相向位移后，距离变为
+        // 3.97 - 2*6*dt = 3.595m（进入 3.6m 半径），且目标旧 bucket 落在“仅按
+        // SEP_MAX_SPEED*dt 扩展”的查询格之外，用于锁定击退位移漏命中回归。
+        let knight_old_x = 3.2775_f32;
+        let target_old_x = knight_old_x + 3.97;
+        let knight = world.spawn_unit(
+            UnitKind::RoseKnight,
+            TeamId(0),
+            Vec2::new(knight_old_x, 20.0),
+        );
+        let target = world.spawn_unit(
+            UnitKind::Swordsman,
+            TeamId(1),
+            Vec2::new(target_old_x, 20.0),
+        );
+        world.units[knight.0 as usize].knockback = Vec2::new(IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
+        world.units[target.0 as usize].knockback = Vec2::new(-IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
+        let moved = world.apply_separation(dt);
+        assert!(moved, "击退位移应更新单位位置");
+        let knight_pos = world.units[knight.0 as usize].pos;
+        let target_pos = world.units[target.0 as usize].pos;
+        let dist = (target_pos.x - knight_pos.x).abs();
+        assert!(
+            (ROSE_SPIN_RADIUS - 0.02..=ROSE_SPIN_RADIUS).contains(&dist),
+            "目标应处于技能半径边缘内侧: dist={dist}"
+        );
+
+        let center = Vec2::new(knight_pos.x, knight_pos.z);
+        let mut old_ids = Vec::new();
+        world.query_units_radius(center, ROSE_SPIN_RADIUS + SEP_MAX_SPEED * dt, &mut old_ids);
+        assert!(
+            !old_ids.contains(&target.0),
+            "该几何应复现旧余量漏查（仅覆盖分离位移）: {old_ids:?}"
+        );
+        let margin = 2.0 * (SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt;
+        let mut new_ids = Vec::new();
+        world.query_units_radius(center, ROSE_SPIN_RADIUS + margin, &mut new_ids);
+        assert!(
+            new_ids.contains(&target.0),
+            "扩大余量后应查询到半径边缘目标: {new_ids:?}"
+        );
+
+        let hp_before = world.units[target.0 as usize].hp;
+        let mut scratch = Vec::new();
+        world.perform_rose_spin(
+            knight.0 as usize,
+            &FlatTerrain,
+            knight_pos,
+            dt,
+            &mut scratch,
+        );
+        assert!(
+            world.units[target.0 as usize].hp < hp_before,
+            "被击退推入半径边缘的目标仍应被旋转大剑命中"
+        );
+    }
 }

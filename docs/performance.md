@@ -26,7 +26,7 @@ target\release\craft-app.exe --scene scenes\alpha_100k.ron
 target\release\craft-app.exe --headless --scene scenes\alpha_100k.ron --ticks 200 --report target\perf-bench\100k.json
 ```
 
-`--headless --report` 输出的 JSON 包含：`tick_ms`（avg/p50/p95/p99/max）、`stage_ms`（AI/索敌/移动/分离/战斗/弹道/快照各阶段的 avg/min/p50/p95/p99/max）、`wall_ms`、`build_ms`、`rss_kb`、`state_hash`、`alive_units`、`ai_max_ms` 等字段。其中 `stage_ms.snapshot` 为主线程每步提取权威单位/弹丸快照的耗时；实例打包 `pack_ms` 属于渲染路径，由 GUI `[perf]` 日志和 `summary.json.gui` 记录。
+`--headless --report` 输出的 JSON 包含：`tick_ms`（avg/p50/p95/p99/max）、`stage_ms`（AI/索敌/移动/分离/战斗/弹道/快照各阶段的 avg/min/p50/p95/p99/max）、`wall_ms`、`build_ms`、`rss_kb`、`state_hash`、`alive_units`、`alive_by_kind`、`ai_max_ms` 等字段。`alive_by_kind` / `alive_kind_counts()` 自新增玫瑰骑士起为 7 槽固定顺序：`[剑士, 弓手, 骑兵, 炮兵, 高抛弓手, 长矛兵, 玫瑰骑士]`，外部脚本解析时请按 7 槽处理。其中 `stage_ms.snapshot` 为主线程每步提取权威单位/弹丸快照的耗时；实例打包 `pack_ms` 属于渲染路径，由 GUI `[perf]` 日志和 `summary.json.gui` 记录。
 
 ---
 

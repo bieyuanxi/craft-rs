@@ -20,6 +20,8 @@ pub(crate) struct RenderHints {
     pub(crate) charge: f32,
     /// 最近一次弹道发射的实际俯仰角（弧度，向上为正）。
     pub(crate) aim_pitch: f32,
+    /// 玫瑰骑士旋转大剑技能进度（0..=1）。
+    pub(crate) spin_progress: f32,
 }
 
 impl Default for RenderHints {
@@ -28,6 +30,7 @@ impl Default for RenderHints {
             attack_elapsed: f32::INFINITY,
             charge: 0.0,
             aim_pitch: 0.0,
+            spin_progress: 0.0,
         }
     }
 }
@@ -181,6 +184,7 @@ impl SnapshotProjector {
                 attack_elapsed: hints.attack_elapsed,
                 charge: hints.charge,
                 aim_pitch: hints.aim_pitch,
+                spin_progress: hints.spin_progress,
             });
         }
     }
@@ -203,6 +207,11 @@ fn project_hints(s: &SimSnapshot, aim_pitch: f32) -> RenderHints {
         attack_elapsed,
         charge,
         aim_pitch: if aim_pitch.is_finite() { aim_pitch } else { 0.0 },
+        spin_progress: if s.spin_progress.is_finite() {
+            s.spin_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
     }
 }
 
@@ -308,6 +317,7 @@ mod tests {
             state: UnitState::Moving,
             attack_cooldown: 0.0,
             charge: 0.0,
+            spin_progress: 0.0,
             lod_stride: stride,
             lod_phase: phase,
         }
@@ -577,6 +587,7 @@ mod tests {
             state: UnitState::Attacking,
             attack_cooldown: 0.25,
             charge: 0.6,
+            spin_progress: 0.0,
             lod_stride: 1,
             lod_phase: 0,
         }];

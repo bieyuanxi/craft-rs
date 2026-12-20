@@ -78,6 +78,10 @@ pub(crate) enum PartColor {
     Leather,
     Horse,
     Gold,
+    /// 玫瑰红（玫瑰骑士的玫瑰饰物、胸前缎带）。
+    Rose,
+    /// 银蓝发色（玫瑰骑士长发与银色饰边）。
+    Hair,
 }
 
 /// 单位模型部件：偏移/尺寸均为局部空间（原点在脚底、+Z 朝向正面），
@@ -242,6 +246,211 @@ const SPEARMAN_PARTS: [ModelPart; 10] = [
         size: Vec3::new(0.10, 0.12, 0.34),
         rot: ZERO_ROT,
         color: PartColor::TeamLight,
+    },
+];
+
+/// 玫瑰骑士（传说双手大剑）：参考银蓝长发、白/蓝灰兜帽与十字纹、两侧红玫瑰、
+/// 重甲披风与超长深色大剑。模型整体比普通步兵高大，突出传说单位体量。
+/// 部件索引：0 左腿、1 躯干、2 脸、3 长发、4 兜帽、5 兜帽十字竖条、6/7 两侧玫瑰、
+/// 8 胸前玫瑰、9 披风、10 左臂、11 右臂、12 右腿、13 剑身、14 剑刃高光、15 护手、
+/// 16 剑柄、17 剑首、18 剑身十字竖条、19 剑身十字横条、20 腰甲金边、21/22 肩甲、
+/// 23 裙甲、24 兜帽十字横条、25 刘海、26/27 两侧鬓发。
+const ROSE_KNIGHT_PARTS: [ModelPart; 28] = [
+    // 0 左腿（深色钢甲长靴）。
+    ModelPart {
+        offset: Vec3::new(-0.15, 0.36, 0.0),
+        size: Vec3::new(0.20, 0.68, 0.26),
+        rot: ZERO_ROT,
+        color: PartColor::MetalDark,
+    },
+    // 1 躯干（阵营色战袍胸甲）。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.02, 0.0),
+        size: Vec3::new(0.58, 0.66, 0.40),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    // 2 脸。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.48, 0.06),
+        size: Vec3::new(0.30, 0.30, 0.28),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    // 3 银蓝长发（后发垂至肩背）。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.46, -0.08),
+        size: Vec3::new(0.42, 0.50, 0.32),
+        rot: ZERO_ROT,
+        color: PartColor::Hair,
+    },
+    // 4 兜帽/头盔（白蓝灰布面，包住头顶与后脑）。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.68, -0.04),
+        size: Vec3::new(0.48, 0.20, 0.42),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+    // 5 兜帽十字纹竖条（金）。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.78, 0.19),
+        size: Vec3::new(0.07, 0.24, 0.05),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    // 6 左侧玫瑰饰物。
+    ModelPart {
+        offset: Vec3::new(-0.32, 1.56, 0.02),
+        size: Vec3::new(0.18, 0.18, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::Rose,
+    },
+    // 7 右侧玫瑰饰物。
+    ModelPart {
+        offset: Vec3::new(0.32, 1.56, 0.02),
+        size: Vec3::new(0.18, 0.18, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::Rose,
+    },
+    // 8 胸前玫瑰/缎带。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.12, 0.22),
+        size: Vec3::new(0.24, 0.13, 0.08),
+        rot: ZERO_ROT,
+        color: PartColor::Rose,
+    },
+    // 9 白色披风（垂至小腿，背后）。
+    ModelPart {
+        offset: Vec3::new(0.0, 0.98, -0.25),
+        size: Vec3::new(0.66, 1.04, 0.10),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+    // 10 左臂（待机自然下垂，攻击/旋转时由动画逻辑重定位到握点）。
+    ModelPart {
+        offset: Vec3::new(-0.37, 1.02, 0.04),
+        size: Vec3::new(0.15, 0.46, 0.17),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    // 11 右臂。
+    ModelPart {
+        offset: Vec3::new(0.37, 1.02, 0.06),
+        size: Vec3::new(0.15, 0.46, 0.17),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    // 12 右腿。
+    ModelPart {
+        offset: Vec3::new(0.15, 0.36, 0.0),
+        size: Vec3::new(0.20, 0.68, 0.26),
+        rot: ZERO_ROT,
+        color: PartColor::MetalDark,
+    },
+    // 13 大剑剑身（深色钢，长度超过普通剑士身高）。
+    ModelPart {
+        offset: Vec3::new(0.46, 1.81, 0.16),
+        size: Vec3::new(0.17, 1.38, 0.09),
+        rot: ZERO_ROT,
+        color: PartColor::MetalDark,
+    },
+    // 14 剑刃高光/开刃线。
+    ModelPart {
+        offset: Vec3::new(0.46, 1.81, 0.21),
+        size: Vec3::new(0.06, 1.30, 0.03),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    // 15 护手（宽大金色十字护手）。
+    ModelPart {
+        offset: Vec3::new(0.46, 1.06, 0.16),
+        size: Vec3::new(0.52, 0.11, 0.14),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    // 16 剑柄。
+    ModelPart {
+        offset: Vec3::new(0.46, 0.84, 0.16),
+        size: Vec3::new(0.10, 0.36, 0.10),
+        rot: ZERO_ROT,
+        color: PartColor::Leather,
+    },
+    // 17 剑首。
+    ModelPart {
+        offset: Vec3::new(0.46, 0.61, 0.16),
+        size: Vec3::new(0.16, 0.16, 0.16),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    // 18 剑身十字纹竖条。
+    ModelPart {
+        offset: Vec3::new(0.46, 1.80, 0.215),
+        size: Vec3::new(0.065, 0.36, 0.025),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    // 19 剑身十字纹横条。
+    ModelPart {
+        offset: Vec3::new(0.46, 1.90, 0.215),
+        size: Vec3::new(0.22, 0.065, 0.025),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    // 20 腰甲金边。
+    ModelPart {
+        offset: Vec3::new(0.0, 0.72, 0.02),
+        size: Vec3::new(0.60, 0.12, 0.44),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    // 21 左肩甲。
+    ModelPart {
+        offset: Vec3::new(-0.36, 1.27, 0.02),
+        size: Vec3::new(0.24, 0.18, 0.34),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    // 22 右肩甲。
+    ModelPart {
+        offset: Vec3::new(0.36, 1.27, 0.02),
+        size: Vec3::new(0.24, 0.18, 0.34),
+        rot: ZERO_ROT,
+        color: PartColor::Metal,
+    },
+    // 23 裙甲。
+    ModelPart {
+        offset: Vec3::new(0.0, 0.70, 0.0),
+        size: Vec3::new(0.54, 0.34, 0.42),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    // 24 兜帽十字纹横条（金）。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.85, 0.195),
+        size: Vec3::new(0.22, 0.065, 0.05),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    // 25 银蓝刘海（露在兜帽前缘，遮住额头上部）。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.65, 0.14),
+        size: Vec3::new(0.30, 0.12, 0.10),
+        rot: ZERO_ROT,
+        color: PartColor::Hair,
+    },
+    // 26 左侧鬓发（垂在脸侧，参考图银蓝长发特征）。
+    ModelPart {
+        offset: Vec3::new(-0.18, 1.42, 0.12),
+        size: Vec3::new(0.08, 0.38, 0.12),
+        rot: ZERO_ROT,
+        color: PartColor::Hair,
+    },
+    // 27 右侧鬓发。
+    ModelPart {
+        offset: Vec3::new(0.18, 1.42, 0.12),
+        size: Vec3::new(0.08, 0.38, 0.12),
+        rot: ZERO_ROT,
+        color: PartColor::Hair,
     },
 ];
 
@@ -515,6 +724,39 @@ const SPEARMAN_LOD1: [ModelPart; 3] = [
     },
 ];
 
+const ROSE_KNIGHT_LOD1: [ModelPart; 5] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.96, 0.0),
+        size: Vec3::new(0.62, 1.52, 0.50),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.62, 0.04),
+        size: Vec3::new(0.30, 0.30, 0.30),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.10, -0.24),
+        size: Vec3::new(0.56, 0.96, 0.12),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+    ModelPart {
+        offset: Vec3::new(0.46, 1.70, 0.16),
+        size: Vec3::new(0.17, 1.46, 0.10),
+        rot: ZERO_ROT,
+        color: PartColor::MetalDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.46, 1.02, 0.16),
+        size: Vec3::new(0.50, 0.12, 0.15),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+];
+
 const ARCHER_LOD1: [ModelPart; 3] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.60, 0.0),
@@ -775,7 +1017,7 @@ pub(crate) struct UnitVisualDef {
 }
 
 /// 视觉目录：下标与 `UnitKind::index()` 一致，由完整性测试校验。
-static UNIT_VISUALS: [UnitVisualDef; 6] = [
+static UNIT_VISUALS: [UnitVisualDef; 7] = [
     UnitVisualDef {
         parts: &SWORDSMAN_PARTS,
         lod1_parts: &SWORDSMAN_LOD1,
@@ -812,6 +1054,12 @@ static UNIT_VISUALS: [UnitVisualDef; 6] = [
         lod2_size: Vec3::new(0.55, 1.35, 0.46),
         lod2_offset: Vec3::new(0.0, 0.68, 0.0),
     },
+    UnitVisualDef {
+        parts: &ROSE_KNIGHT_PARTS,
+        lod1_parts: &ROSE_KNIGHT_LOD1,
+        lod2_size: Vec3::new(0.78, 1.95, 0.62),
+        lod2_offset: Vec3::new(0.0, 0.98, 0.0),
+    },
 ];
 
 pub(crate) fn unit_visual_def(kind: UnitKind) -> &'static UnitVisualDef {
@@ -835,13 +1083,15 @@ fn part_color_index(color: PartColor) -> usize {
         PartColor::Leather => 7,
         PartColor::Horse => 8,
         PartColor::Gold => 9,
+        PartColor::Rose => 10,
+        PartColor::Hair => 11,
     }
 }
 
 /// 预计算的线性颜色调色板：`[阵营][PartColor]`。
 /// 避免每帧为数十万实例重复做 sRGB→linear 的 `powf` 转换。
-pub(crate) fn color_palette() -> &'static [[[f32; 3]; 10]; 2] {
-    static PALETTE: OnceLock<[[[f32; 3]; 10]; 2]> = OnceLock::new();
+pub(crate) fn color_palette() -> &'static [[[f32; 3]; 12]; 2] {
+    static PALETTE: OnceLock<[[[f32; 3]; 12]; 2]> = OnceLock::new();
     PALETTE.get_or_init(|| {
         std::array::from_fn(|team| {
             let base = linear_rgb(team_linear_color(team));
@@ -860,6 +1110,9 @@ pub(crate) fn color_palette() -> &'static [[[f32; 3]; 10]; 2] {
                 linear_rgb([0.30, 0.21, 0.13]),
                 linear_rgb([0.38, 0.26, 0.17]),
                 linear_rgb([0.88, 0.70, 0.28]),
+                // 玫瑰红与银蓝发色（固定材质色，不随阵营变化）。
+                linear_rgb([0.78, 0.13, 0.26]),
+                linear_rgb([0.68, 0.78, 0.90]),
             ]
         })
     })
@@ -908,7 +1161,7 @@ fn build_part_templates(parts: &[ModelPart]) -> Vec<PartTemplate> {
 
 /// 按兵种返回 LOD0 完整模型的预计算模板。
 pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
-    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 6]> = OnceLock::new();
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 7]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
         std::array::from_fn(|slot| build_part_templates(unit_parts(UnitKind::ALL[slot])))
     });
@@ -917,7 +1170,7 @@ pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
 
 /// 按兵种返回 LOD1 简化模型的预计算模板。
 pub(crate) fn unit_lod1_templates(kind: UnitKind) -> &'static [PartTemplate] {
-    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 6]> = OnceLock::new();
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 7]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
         std::array::from_fn(|slot| build_part_templates(unit_lod1_parts(UnitKind::ALL[slot])))
     });
@@ -958,5 +1211,30 @@ mod tests {
             assert!(!unit_part_templates(kind).is_empty());
             assert!(!unit_lod1_templates(kind).is_empty());
         }
+    }
+
+    #[test]
+    fn rose_knight_visual_matches_greatsword_layout() {
+        let def = unit_visual_def(UnitKind::RoseKnight);
+        assert_eq!(def.parts.len(), 28, "玫瑰骑士部件索引布局应与动画常量一致");
+        // 大剑 13..=19、双臂 10/11、双腿 0/12。
+        assert_eq!(def.parts[13].color, PartColor::MetalDark);
+        assert_eq!(def.parts[15].color, PartColor::Gold);
+        assert_eq!(def.parts[10].color, PartColor::TeamDark);
+        assert_eq!(def.parts[11].color, PartColor::TeamDark);
+        assert_eq!(def.parts[0].color, PartColor::MetalDark);
+        assert_eq!(def.parts[12].color, PartColor::MetalDark);
+        // 参考图特征：红玫瑰、银蓝长发、白/阵营色披风与兜帽十字纹。
+        assert!(def.parts.iter().any(|p| p.color == PartColor::Rose));
+        assert!(def.parts.iter().any(|p| p.color == PartColor::Hair));
+        assert!(def.parts.iter().any(|p| p.color == PartColor::TeamLight));
+        assert!(def.parts.iter().any(|p| p.color == PartColor::Gold));
+        // 传说单位模型应明显高于普通步兵。
+        let max_y = def
+            .parts
+            .iter()
+            .map(|p| p.offset.y + p.size.y * 0.5)
+            .fold(0.0_f32, f32::max);
+        assert!(max_y > 2.2, "玫瑰骑士应携带超过 2.2m 高的大剑轮廓: {max_y}");
     }
 }

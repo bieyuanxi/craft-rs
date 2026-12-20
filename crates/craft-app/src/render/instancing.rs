@@ -621,7 +621,7 @@ struct UnitPackContext<'a> {
     prev_units: &'a [UnitSnapshot],
     alpha: f32,
     elapsed: f32,
-    palette: &'a [[[f32; 3]; 10]; 2],
+    palette: &'a [[[f32; 3]; 12]; 2],
 }
 
 /// 渲染线程/主线程共享的并行打包线程数（上限 8，避免过多线程在 10 万单位下反而增加调度开销）。
@@ -687,15 +687,19 @@ fn pack_visible_range<W: InstanceWriter>(
                     let mut local_offset = part.offset;
                     let mut local_rot = part.rot;
                     let mut local_size = part.size;
-                    if let Some(anim) = attack_env {
+                    let spinning = pose.spin_progress > 0.0;
+                    if attack_env.is_some() || spinning {
                         apply_part_attack(
                             s.kind,
                             index,
                             &mut local_offset,
                             &mut local_rot,
                             &mut local_size,
-                            anim,
-                            s.aim_pitch,
+                            AttackMotion {
+                                anim: attack_env,
+                                aim_pitch: s.aim_pitch,
+                                spin_progress: pose.spin_progress,
+                            },
                         );
                     } else {
                         apply_charge_pose(
@@ -714,7 +718,7 @@ fn pack_visible_range<W: InstanceWriter>(
                         &mut local_rot,
                         walk_swing,
                         charge,
-                        attack_env.is_some(),
+                        attack_env.is_some() || spinning,
                     );
                     let p = base + body_q * local_offset;
                     let rot = body_q * local_rot;

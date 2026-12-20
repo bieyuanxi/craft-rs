@@ -6,6 +6,7 @@
 //! - `combat`：导航绕路、LOS/隔墙、溅射与士气、RNG 独立流、溃逃与交战推进
 //! - `snapshot_lod`：模拟 LOD 配额与权威快照步进
 //! - `ai_momentum`：分层 AI、动量与碰撞冲量
+//! - `rose_knight`：传说单位玫瑰骑士的旋转大剑、玫瑰重斩与确定性
 
 #[path = "sim_tests/ai_momentum.rs"]
 mod ai_momentum;
@@ -17,5 +18,7 @@ mod common;
 mod core;
 #[path = "sim_tests/determinism.rs"]
 mod determinism;
+#[path = "sim_tests/rose_knight.rs"]
+mod rose_knight;
 #[path = "sim_tests/snapshot_lod.rs"]
 mod snapshot_lod;

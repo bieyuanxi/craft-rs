@@ -18,6 +18,8 @@ pub enum UnitArchetype {
     RangedBow,
     /// 高抛弓手：长弓吊射拉弓循环。
     RangedHighArc,
+    /// 玫瑰骑士：双手大剑斜劈与旋转大剑技能。
+    InfantryGreatsword,
 }
 
 /// 攻击动作包络形状。
@@ -86,7 +88,7 @@ impl UnitKind {
 }
 
 /// 兵种目录（数组下标必须与 `UnitKind` 枚举判别值一致，由目录完整性测试校验）。
-pub static UNIT_DEFS: [UnitDef; 6] = [
+pub static UNIT_DEFS: [UnitDef; 7] = [
     UnitDef {
         kind: UnitKind::Swordsman,
         id: "Swordsman",
@@ -314,6 +316,44 @@ pub static UNIT_DEFS: [UnitDef; 6] = [
             envelope: AttackEnvelope::Sine,
         },
     },
+    UnitDef {
+        kind: UnitKind::RoseKnight,
+        id: "RoseKnight",
+        aliases: &["rose", "greatsword", "legend"],
+        display_name: "玫瑰骑士",
+        role_label: "传说（双手大剑）",
+        counter_summary: "无额外克制；旋转大剑范围伤害与玫瑰重斩",
+        archetype: UnitArchetype::InfantryGreatsword,
+        stats: UnitStats {
+            // 传说单位：高生命、重甲、双手大剑高单次伤害但攻击间隔较长。
+            max_hp: 1200.0,
+            speed: 3.4,
+            radius: 0.55,
+            attack_range: 2.5,
+            attack_damage: 52.0,
+            attack_interval: 1.35,
+            projectile_speed: 0.0,
+            projectile_gravity: 0.0,
+            spread: 0.0,
+            splash_radius: 0.0,
+            vision_range: 28.0,
+            high_arc: false,
+            melee_armor: 0.45,
+            ranged_armor: 0.30,
+        },
+        mass: 5.5,
+        counters: &[],
+        rng_salt: 6,
+        can_charge: false,
+        projectile_kind: None,
+        group_role: GroupRole::Assault,
+        action: UnitActionDef {
+            fixed_attack_duration: Some(0.55),
+            body_lunge: 0.14,
+            body_lean: 0.16,
+            envelope: AttackEnvelope::Sine,
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -388,5 +428,12 @@ mod tests {
         assert!(UnitKind::Cavalry.def().can_charge);
         assert!(UnitKind::Spearman.def().can_charge);
         assert!(!UnitKind::Archer.def().can_charge);
+        // 传说单位玫瑰骑士：高生命、双手大剑动作类型。
+        assert!(UnitKind::RoseKnight.default_stats().max_hp >= 1000.0);
+        assert_eq!(
+            UnitKind::RoseKnight.def().archetype,
+            UnitArchetype::InfantryGreatsword
+        );
+        assert_eq!(UnitKind::RoseKnight.display_name(), "玫瑰骑士");
     }
 }

@@ -24,6 +24,7 @@
                 attack_elapsed: f32::INFINITY,
                 charge: 0.0,
                 aim_pitch: 0.0,
+                spin_progress: 0.0,
             },
             UnitSnapshot {
                 id: UnitId(1),
@@ -37,6 +38,7 @@
                 attack_elapsed: f32::INFINITY,
                 charge: 0.0,
                 aim_pitch: 0.0,
+                spin_progress: 0.0,
             },
             UnitSnapshot {
                 id: UnitId(2),
@@ -50,6 +52,7 @@
                 attack_elapsed: f32::INFINITY,
                 charge: 0.0,
                 aim_pitch: 0.0,
+                spin_progress: 0.0,
             },
         ];
         let projectiles = [ProjectileSnapshot {
@@ -165,6 +168,7 @@
             UnitKind::Cannon,
             UnitKind::HighArcArcher,
             UnitKind::Spearman,
+            UnitKind::RoseKnight,
         ];
         let mut signatures = Vec::new();
         for kind in kinds {
@@ -187,7 +191,7 @@
         }
         signatures.sort_unstable();
         signatures.dedup();
-        assert_eq!(signatures.len(), 6, "各兵种模型轮廓应互不相同: {signatures:?}");
+        assert_eq!(signatures.len(), 7, "各兵种模型轮廓应互不相同: {signatures:?}");
         // 部件配色解析对两个阵营均有效且不产生非法值。
         for team in 0..2 {
             for kind in kinds {
@@ -266,6 +270,7 @@
             attack_elapsed: f32::INFINITY,
             charge: 0.0,
             aim_pitch: 0.0,
+            spin_progress: 0.0,
         }];
         let cur = [UnitSnapshot {
             pos: Vec3::new(4.0, 10.0, 0.0),
@@ -328,6 +333,7 @@
                 attack_elapsed,
                 charge: 0.0,
                 aim_pitch: 0.0,
+                spin_progress: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -465,6 +471,7 @@
                 attack_elapsed,
                 charge: 0.0,
                 aim_pitch,
+                spin_progress: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -518,6 +525,7 @@
                 attack_elapsed: f32::INFINITY,
                 charge: 0.0,
                 aim_pitch: 0.0,
+                spin_progress: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], elapsed, &mut bytes);
@@ -572,6 +580,7 @@
                 attack_elapsed: f32::INFINITY,
                 charge,
                 aim_pitch: 0.0,
+                spin_progress: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -606,6 +615,7 @@
                     attack_elapsed,
                     charge,
                     aim_pitch: 0.0,
+                    spin_progress: 0.0,
                 }];
                 let mut bytes = Vec::new();
                 pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -648,6 +658,7 @@
             attack_elapsed: f32::INFINITY,
             charge: 0.0,
             aim_pitch: 0.0,
+            spin_progress: 0.0,
         };
         // 相机位于 z=-50 沿 +Z 观察，单位 z=0/10/20/30 对应前向深度 50/60/70/80。
         let camera = RenderCamera {
@@ -733,6 +744,7 @@
             UnitKind::Cannon,
             UnitKind::HighArcArcher,
             UnitKind::Spearman,
+            UnitKind::RoseKnight,
         ];
         let make_unit = |i: u32, prev: bool| UnitSnapshot {
             id: UnitId(i),
@@ -764,6 +776,7 @@
                 0.0
             },
             aim_pitch: 0.0,
+            spin_progress: 0.0,
         };
         // 单位实例总数需超过 PARALLEL_PACK_MIN_INSTANCES，确保 Some(4) 真正走并行路径。
         let units: Vec<UnitSnapshot> = (0..20_000).map(|i| make_unit(i, false)).collect();

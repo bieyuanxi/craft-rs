@@ -39,8 +39,8 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
     }
 
     let mut specs = Vec::new();
-    // 以战场中线 z=96 镜像布阵：每方约 2368 人（双方合计约 4700 单位），
-    // 保留剑士主力方阵、弓手/抛射弓手散兵线、两翼骑兵与后方炮兵的标准会战结构。
+    // 以战场中线 z=96 镜像布阵：每方 2,500 人（双方合计 5,000 单位，含每方 4 名传说玫瑰骑士），
+    // 保留剑士主力方阵、弓手/抛射弓手散兵线、两翼骑兵、后方炮兵与两翼传说先锋的标准会战结构。
     let mirror_z = |z: f32| DEMO_MAP_SIZE as f32 - z;
 
     // 剑士：10 列 × 4 排近战方阵，每队 48 人（每方 1920）。
@@ -85,6 +85,26 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
             formation: Formation::Square,
             goal: Vec2::new(x, 54.0),
         });
+    }
+
+    // 传说单位玫瑰骑士：每方 2 队 × 2 名，沿场地中心点 (96, 96) 中心对称布置：
+    // 蓝方占左半场（x=56/72），红方占右半场（x=120/136）。两军车道最小间距 48m，
+    // 大于玫瑰骑士 28m 视野，因此双方玫瑰骑士不会互相索敌对打，而是分别冲入敌方普通单位阵线，
+    // 展示旋转大剑与玫瑰重斩对普通兵种的实战效果。
+    for (blue_x, red_x) in [(56.0_f32, 136.0_f32), (72.0, 120.0)] {
+        for (team, x, z, goal_z) in [
+            (DEMO_PLAYER_TEAM, blue_x, 48.0, mirror_z(48.0)),
+            (DEMO_ENEMY_TEAM, red_x, mirror_z(48.0), 48.0),
+        ] {
+            specs.push(SquadSpec {
+                kind: UnitKind::RoseKnight,
+                team,
+                center: Vec2::new(x, z),
+                count: 2,
+                formation: Formation::Line,
+                goal: Vec2::new(x, goal_z),
+            });
+        }
     }
 
     // 弓手：5 个纵深散兵队，每队 48 人（每方 240），位于步兵线后方提供火力。
@@ -233,5 +253,62 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
     }
     for (_, (team, role, squads)) in groups {
         sim.create_battle_group(team, role, squads);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::build_nav;
+    use craft_sim::SimConfig;
+    use craft_voxel::{BlockRegistry, VoxelWorld};
+
+    #[test]
+    fn demo_armies_include_rose_knights_for_both_teams() {
+        let cfg = demo_world_config();
+        let world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
+        let nav = build_nav(&world, cfg.size_x, cfg.size_z, cfg.max_height);
+        let mut sim = SimWorld::new(nav, SimConfig::default());
+        spawn_demo_armies(&mut sim);
+        let mut units = Vec::new();
+        sim.units_snapshot(&mut units);
+        let rose_knights: Vec<_> = units
+            .iter()
+            .filter(|u| u.kind == UnitKind::RoseKnight)
+            .collect();
+        let blue: Vec<_> = rose_knights
+            .iter()
+            .filter(|u| u.team == DEMO_PLAYER_TEAM)
+            .collect();
+        let red: Vec<_> = rose_knights
+            .iter()
+            .filter(|u| u.team == DEMO_ENEMY_TEAM)
+            .collect();
+        assert_eq!(blue.len(), 4, "蓝方应部署 4 名玫瑰骑士");
+        assert_eq!(red.len(), 4, "红方应部署 4 名玫瑰骑士");
+        // 双方玫瑰骑士应沿场地中心点 (96, 96) 中心对称，且分处左右半场避免正面对打。
+        let map = DEMO_MAP_SIZE as f32;
+        for b in &blue {
+            assert!(
+                red.iter().any(|r| {
+                    ((r.pos.x + b.pos.x) - map).abs() < 0.05
+                        && ((r.pos.z + b.pos.z) - map).abs() < 0.05
+                }),
+                "红方玫瑰骑士应与蓝方 {:?} 关于场地中心点对称",
+                b.pos
+            );
+        }
+        let blue_max_x = blue.iter().map(|u| u.pos.x).fold(f32::MIN, f32::max);
+        let red_min_x = red.iter().map(|u| u.pos.x).fold(f32::MAX, f32::min);
+        assert!(
+            red_min_x - blue_max_x > 28.0,
+            "双方玫瑰骑士车道间距应大于 28m 视野，避免互相索敌对打: blue_max_x={blue_max_x}, red_min_x={red_min_x}"
+        );
+        // 默认演示对局应覆盖全部 7 个兵种，避免新兵种只存在于目录却不可见。
+        let counts = sim.alive_kind_counts();
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "演示会战应包含全部兵种: {counts:?}"
+        );
     }
 }

@@ -666,3 +666,11 @@ flowchart TB
 3. **动作类型**：优先复用 `UnitArchetype`（剑/矛/骑/炮/弓/高抛弓）与 `UnitActionDef`；仅当确有新动作策略时在 `render/animation.rs` 增加对应分支。
 4. **场景/回放/回归台**：场景 RON 的 `kind` 直接使用目录 `id`（serde 变体名）；CLI/动作回归台通过 `UnitKind::ALL` 与 `UnitKind::from_id` 自动获得序号、别名与显示名，无需再改多处映射。
 5. **完整性校验**：`craft-sim` 的 `catalog_covers_all_kinds_and_is_consistent`、`craft-game` 的 `scene_kind_ids_cover_full_catalog`、`craft-app` 的 `visual_catalog_covers_all_unit_kinds` / `pose_and_attack_cover_all_catalog_kinds` 会自动覆盖新兵种；运行 `cargo test --offline --workspace` 确认全部通过。
+6. **带技能单位（示例：玫瑰骑士）**：
+   - `UnitKind::RoseKnight`（tag 6，`id = "RoseKnight"`）为传说双手大剑单位，`UnitArchetype::InfantryGreatsword` 负责大剑斜劈与旋转技能动作；`models.rs` 中 `ROSE_KNIGHT_PARTS`（28 部件）使用新增固定材质色 `PartColor::Rose`（玫瑰红）与 `PartColor::Hair`（银蓝发色），并保留阵营色躯干/披风以区分敌我。
+   - 技能状态由 `Unit` 上的 `spin_timer` / `spin_cooldown` / `heavy_cooldown` 驱动，常量见 `craft-sim/src/lib.rs` 的 `ROSE_*`：
+     - 「旋转大剑」：目标进入 `ROSE_SPIN_RADIUS`（3.6m）且冷却就绪时触发，对半径内敌人造成 1.5x 范围伤害、径向击退、失调与士气冲击，并在 `ROSE_SPIN_DURATION`（0.65s）内原地旋转，冷却 6s；
+     - 「玫瑰重斩」：冷却就绪的普通攻击强化为 2.0x 单体伤害，附加失调与士气冲击，冷却 4.5s。
+   - 表现层通过 `SimSnapshot::spin_progress`（0..=1）→ `UnitSnapshot::spin_progress` → `UnitPose::spin_progress` 传递技能进度：`animation.rs` 的 `apply_greatsword_spin` 把大剑转为水平外展并双手握持，`compute_unit_pose` 将旋转进度叠加到角色 `yaw` 上，使整个角色绕竖轴旋转两周；`craft-app` 动作回归台可用 `CRAFT_LAB_KIND=RoseKnight`、`CRAFT_LAB_ACTION=skill`（或数字键 6）直接预览技能动作。
+   - 技能测试位于 `craft-sim/tests/sim_tests/rose_knight.rs`，覆盖范围伤害、重斩倍率、技能冷却、确定性与快照进度；视觉测试位于 `render/models.rs` 与 `render/animation.rs`。
+   - 出场场景：默认内置演示会战 `spawn_demo_armies`（每方 2 队 × 2 名，蓝方 x=56/72、红方 x=120/136）与 `scenes/alpha_100k_all_kinds.ron`（每方 2 队 × 4 名，蓝方 x=200/232、红方 x=280/312）均已部署玫瑰骑士；两军玫瑰骑士沿场地中心点中心对称且车道间距大于 28m 视野，不会互相对打，而是分别冲入敌方普通单位阵线。`scenes/alpha_10k.ron` / `alpha_100k.ron` 作为性能基准保持原兵力与基线哈希不变。
