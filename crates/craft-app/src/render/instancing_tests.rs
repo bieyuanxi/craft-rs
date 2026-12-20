@@ -804,6 +804,7 @@
             Some(camera),
             &mut seq_counts,
             &mut seq_bytes,
+            &[],
             Some(1),
         );
         let mut par_bytes = Vec::new();
@@ -819,6 +820,7 @@
             Some(camera),
             &mut par_counts,
             &mut par_bytes,
+            &[],
             Some(4),
         );
         assert!(
@@ -829,6 +831,99 @@
         assert_eq!(par_counts, seq_counts);
         assert_eq!(par_bytes, seq_bytes, "并行打包必须与串行逐字节一致");
         assert_eq!(par_bytes.len(), par as usize * INSTANCE_STRIDE);
+    }
+
+    #[test]
+    fn death_fx_animates_and_respects_age_and_lod() {
+        let camera = RenderCamera {
+            eye: Vec3::new(0.0, 10.0, -50.0),
+            forward: Vec3::Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            tan_half_v: 1.0,
+            tan_half_h: 1.0,
+            lod0_depth: 170.0,
+            lod1_depth: 300.0,
+        };
+        let death = DeathFx {
+            key: 1,
+            team: TeamId(0),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            yaw: 0.0,
+            age: 0.0,
+            life: crate::game::DEATH_FX_LIFE,
+            seed: 42,
+        };
+        let parts = unit_part_templates(UnitKind::Swordsman).len();
+        let render = |fx: &DeathFx| {
+            let mut bytes = Vec::new();
+            let mut counts = [0usize; 3];
+            let n = pack_scene_into_lod_inner(
+                &[],
+                &[],
+                0.0,
+                &[],
+                0.0,
+                &[],
+                0.0,
+                Some(camera),
+                &mut counts,
+                &mut bytes,
+                &[*fx],
+                None,
+            );
+            (n, bytes, counts)
+        };
+
+        let (n0, upright_bytes, _) = render(&death);
+        assert_eq!(n0 as usize, parts, "死亡初始帧应输出完整 LOD0 模型");
+        assert_eq!(upright_bytes.len(), n0 as usize * INSTANCE_STRIDE);
+        let max_y = |bytes: &[u8], count: usize| {
+            (0..count)
+                .map(|i| f32_at(bytes, i, 1))
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        let upright_top = max_y(&upright_bytes, n0 as usize);
+        assert!(upright_top > 1.0, "直立时模型顶部应高于 1m: {upright_top}");
+        // 所有部位均为受光照材质（alpha=0）。
+        for i in 0..n0 as usize {
+            assert!(f32_at(&upright_bytes, i, 11).abs() < 1e-6);
+        }
+
+        let mut fallen = death;
+        fallen.age = 0.80;
+        let (n1, fallen_bytes, _) = render(&fallen);
+        assert_eq!(n1, n0);
+        assert_ne!(fallen_bytes, upright_bytes, "倒地过程中实例姿态应随时间变化");
+        let fallen_top = max_y(&fallen_bytes, n1 as usize);
+        assert!(
+            fallen_top < upright_top - 0.25,
+            "倒地后模型顶部应明显降低: upright={upright_top} fallen={fallen_top}"
+        );
+
+        // 同输入重复打包结果逐字节一致。
+        let (_, repeat_bytes, _) = render(&fallen);
+        assert_eq!(repeat_bytes, fallen_bytes);
+
+        // 超过生命期的尸体不再输出实例。
+        let mut expired = death;
+        expired.age = expired.life;
+        let (n_expired, expired_bytes, _) = render(&expired);
+        assert_eq!(n_expired, 0);
+        assert!(expired_bytes.is_empty());
+
+        // 远景走 LOD2 单盒代理；视锥外直接剔除。
+        let mut far = death;
+        far.pos = Vec3::new(0.0, 0.0, 350.0);
+        let (n_far, far_bytes, _) = render(&far);
+        assert_eq!(n_far, 1, "超出 LOD1 深度后应使用 LOD2 单盒代理");
+        assert_eq!(far_bytes.len(), INSTANCE_STRIDE);
+        let mut offscreen = death;
+        offscreen.pos = Vec3::new(500.0, 0.0, 0.0);
+        let (n_off, off_bytes, _) = render(&offscreen);
+        assert_eq!(n_off, 0);
+        assert!(off_bytes.is_empty());
     }
 
     #[test]

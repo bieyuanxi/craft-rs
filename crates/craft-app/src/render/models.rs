@@ -1177,12 +1177,16 @@ pub(crate) fn unit_lod1_templates(kind: UnitKind) -> &'static [PartTemplate] {
     &all[kind.index()]
 }
 
-pub(crate) fn unit_instance_count(s: &UnitSnapshot, lod: usize) -> usize {
+pub(crate) fn unit_instance_count_for_kind(kind: UnitKind, lod: usize) -> usize {
     match lod {
-        0 => unit_part_templates(s.kind).len(),
-        1 => unit_lod1_templates(s.kind).len(),
+        0 => unit_part_templates(kind).len(),
+        1 => unit_lod1_templates(kind).len(),
         _ => 1,
     }
+}
+
+pub(crate) fn unit_instance_count(s: &UnitSnapshot, lod: usize) -> usize {
+    unit_instance_count_for_kind(s.kind, lod)
 }
 
 #[cfg(test)]

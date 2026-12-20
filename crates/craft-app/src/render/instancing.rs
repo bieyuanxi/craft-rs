@@ -36,7 +36,7 @@ use bevy::window::PrimaryWindow;
 
 use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitState};
 
-use crate::game::{ExplosionFx, GameState};
+use crate::game::{DeathFx, ExplosionFx, GameState};
 use crate::presentation::UnitSnapshot;
 use super::animation::*;
 use super::models::*;
@@ -879,8 +879,136 @@ pub fn pack_scene_into_lod(
         camera,
         lod_counts,
         bytes,
+        &[],
         None,
     )
+}
+
+/// 带阵亡尸体动画的完整场景打包（游戏主循环使用）。
+#[allow(clippy::too_many_arguments)]
+pub fn pack_scene_into_lod_with_deaths(
+    units: &[UnitSnapshot],
+    prev_units: &[UnitSnapshot],
+    alpha: f32,
+    projectiles: &[ProjectileSnapshot],
+    proj_advance: f32,
+    explosions: &[ExplosionFx],
+    elapsed: f32,
+    deaths: &[DeathFx],
+    camera: Option<RenderCamera>,
+    lod_counts: &mut [usize; 3],
+    bytes: &mut Vec<u8>,
+) -> u32 {
+    pack_scene_into_lod_inner(
+        units,
+        prev_units,
+        alpha,
+        projectiles,
+        proj_advance,
+        explosions,
+        elapsed,
+        camera,
+        lod_counts,
+        bytes,
+        deaths,
+        None,
+    )
+}
+
+/// 阵亡尸体在当前相机下的可见性与渲染 LOD（复用存活单位的深度阈值与视锥剔除）。
+fn death_visible_lod(fx: &DeathFx, camera: Option<RenderCamera>) -> Option<u8> {
+    if !fx.age.is_finite()
+        || !fx.life.is_finite()
+        || fx.life <= 0.0
+        || fx.age < 0.0
+        || fx.age >= fx.life
+    {
+        return None;
+    }
+    let Some(cam) = camera else {
+        return Some(0);
+    };
+    let depth = cam.visible_depth(fx.pos)?;
+    if depth <= cam.lod0_depth {
+        Some(0)
+    } else if depth <= cam.lod1_depth {
+        Some(1)
+    } else {
+        Some(2)
+    }
+}
+
+fn death_instance_count(deaths: &[DeathFx], camera: Option<RenderCamera>) -> usize {
+    let mut total = 0usize;
+    for fx in deaths {
+        if let Some(lod) = death_visible_lod(fx, camera) {
+            total += unit_instance_count_for_kind(fx.kind, lod as usize);
+        }
+    }
+    total
+}
+
+/// 把阵亡尸体动画展开为与存活单位同源的模型实例（受击后仰/倒地/回弹/沉入）。
+fn pack_death_fx_instances(
+    bytes: &mut Vec<u8>,
+    deaths: &[DeathFx],
+    camera: Option<RenderCamera>,
+) -> u32 {
+    let palette = color_palette();
+    let mut count = 0u32;
+    for fx in deaths {
+        let Some(lod) = death_visible_lod(fx, camera) else {
+            continue;
+        };
+        let pose = death_pose(fx);
+        let team_palette = &palette[fx.team.0.min(1) as usize];
+        match lod {
+            0 => {
+                for part in unit_part_templates(fx.kind) {
+                    let p = pose.base + pose.rotation * (part.offset * pose.scale);
+                    let rot = pose.rotation * part.rot;
+                    let c = team_palette[part.color];
+                    push_instance(
+                        bytes,
+                        p,
+                        rot,
+                        [c[0], c[1], c[2], 0.0],
+                        part.size * pose.scale,
+                    );
+                    count += 1;
+                }
+            }
+            1 => {
+                for part in unit_lod1_templates(fx.kind) {
+                    let p = pose.base + pose.rotation * (part.offset * pose.scale);
+                    let rot = pose.rotation * part.rot;
+                    let c = team_palette[part.color];
+                    push_instance(
+                        bytes,
+                        p,
+                        rot,
+                        [c[0], c[1], c[2], 0.0],
+                        part.size * pose.scale,
+                    );
+                    count += 1;
+                }
+            }
+            _ => {
+                let (shape, offset) = unit_lod2_shape(fx.kind);
+                let c = team_palette[0];
+                let p = pose.base + pose.rotation * (offset * pose.scale);
+                push_instance(
+                    bytes,
+                    p,
+                    pose.rotation,
+                    [c[0], c[1], c[2], 0.0],
+                    shape * pose.scale,
+                );
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -895,6 +1023,7 @@ fn pack_scene_into_lod_inner(
     camera: Option<RenderCamera>,
     lod_counts: &mut [usize; 3],
     bytes: &mut Vec<u8>,
+    deaths: &[DeathFx],
     threads_override: Option<usize>,
 ) -> u32 {
     let alpha = alpha.clamp(0.0, 1.0);
@@ -962,6 +1091,7 @@ fn pack_scene_into_lod_inner(
         total_unit_instances += unit_instance_count(&units[v.idx as usize], v.lod as usize);
     }
     let unit_bytes = total_unit_instances * INSTANCE_STRIDE;
+    let death_instances = death_instance_count(deaths, camera);
     let projectile_instances = projectiles
         .iter()
         .map(|p| match p.kind {
@@ -970,6 +1100,7 @@ fn pack_scene_into_lod_inner(
         })
         .sum::<usize>();
     let reserve_instances = total_unit_instances
+        + death_instances
         + projectile_instances
         + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
     bytes.reserve(reserve_instances * INSTANCE_STRIDE);
@@ -994,6 +1125,7 @@ fn pack_scene_into_lod_inner(
         pack_visible_parallel(&ctx, &visible, &mut bytes[..unit_bytes], threads)
     };
     debug_assert_eq!(bytes.len(), unit_bytes, "单位实例写入字节数与预估不一致");
+    count += pack_death_fx_instances(bytes, deaths, camera);
     for p in projectiles {
         let dir = p.velocity.normalize_or_zero();
         let rot = if dir.length_squared() > 0.0 {
@@ -1088,7 +1220,7 @@ pub fn pack_instances(
     let mut counts = [0usize; 3];
     let count = {
         let target = data.writable_spare();
-        pack_scene_into_lod(
+        pack_scene_into_lod_with_deaths(
             &game.units,
             &game.prev_units,
             alpha,
@@ -1096,6 +1228,7 @@ pub fn pack_instances(
             proj_advance,
             &game.explosion_fx,
             elapsed,
+            &game.death_fx,
             Some(render_camera),
             &mut counts,
             target,

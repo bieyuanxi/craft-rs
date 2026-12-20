@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use bevy::prelude::*;
 
-use craft_core::{TeamId, UnitId, Vec2};
+use craft_core::{TeamId, UnitId, Vec2, Vec3};
 use craft_game::session::build_scene;
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, apply_terrain_patch};
 use craft_game::{
@@ -13,7 +13,7 @@ use craft_game::{
 };
 use craft_sim::{
     AiStats, Formation, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld, Stance,
-    TeamStats,
+    TeamStats, UnitKind,
 };
 use craft_voxel::{BlockRegistry, VoxelWorld};
 
@@ -117,6 +117,40 @@ pub const MAX_EXPLOSION_FX: usize = 256;
 /// 爆炸特效持续时间（秒）。
 pub const EXPLOSION_FX_LIFE: f32 = 0.8;
 
+/// 阵亡单位尸体动画实例（纯表现层，不参与模拟确定性）。
+#[derive(Clone, Copy, Debug)]
+pub struct DeathFx {
+    /// 单调递增序号，用于 CPU 回退路径稳定复用实体。
+    pub key: u64,
+    pub team: TeamId,
+    pub kind: UnitKind,
+    /// 阵亡位置（脚底世界坐标，来自权威事件）。
+    pub pos: Vec3,
+    /// 阵亡前最后朝向弧度。
+    pub yaw: f32,
+    /// 已播放时间（秒，按真实时间推进）。
+    pub age: f32,
+    pub life: f32,
+    /// 确定性种子：决定倒地朝向与轻微差异，不影响模拟。
+    pub seed: u32,
+}
+
+/// 死亡动画总时长（秒）：受击后仰 → 失力倒地 → 落地回弹 → 沉入地面。
+pub const DEATH_FX_LIFE: f32 = 1.15;
+/// 同时播放的死亡动画上限：超限丢弃最早触发者，保证极端伤亡下开销有界。
+pub const MAX_DEATH_FX: usize = 1024;
+
+fn death_seed(id: UnitId, team: TeamId, pos: Vec3) -> u32 {
+    let mut h = id.0.wrapping_mul(0x9E37_79B9);
+    h ^= u32::from(team.0).wrapping_mul(0x85EB_CA6B);
+    h ^= pos.x.to_bits().rotate_left(7) ^ pos.z.to_bits().rotate_left(17);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^ (h >> 16)
+}
+
 #[derive(Resource)]
 pub struct GameState {
     /// 渲染侧地形副本：只按 worker 回传的 `TerrainPatch` 更新，不自行计算开坑规则。
@@ -172,6 +206,10 @@ pub struct GameState {
     pub generation: u32,
     /// 活跃爆炸特效（仅渲染使用，按真实时间衰减）。
     pub explosion_fx: Vec<ExplosionFx>,
+    /// 活跃阵亡动画（仅渲染使用，按真实时间推进，最多 `MAX_DEATH_FX` 个）。
+    pub death_fx: Vec<DeathFx>,
+    /// 下一条阵亡动画的稳定序号。
+    next_death_fx_key: u64,
     /// 当前地图边长（格，支持不同尺寸场景）。
     pub map_size: usize,
     /// 当前地图最大高度（格）。
@@ -242,6 +280,8 @@ impl GameState {
             death_count: 0,
             generation: 0,
             explosion_fx: Vec::new(),
+            death_fx: Vec::new(),
+            next_death_fx_key: 0,
             map_size: MAP_SIZE,
             world_height: WORLD_HEIGHT,
             scene_name: "内置演示会战".into(),
@@ -305,6 +345,8 @@ impl GameState {
             death_count: 0,
             generation: 0,
             explosion_fx: Vec::new(),
+            death_fx: Vec::new(),
+            next_death_fx_key: 0,
             map_size: scene.map.size_x.max(scene.map.size_z),
             world_height,
             scene_name: scene.name.clone(),
@@ -335,6 +377,30 @@ impl GameState {
             age: 0.0,
             life: EXPLOSION_FX_LIFE,
             seed,
+        });
+    }
+
+    /// 在权威 `UnitDied` 事件到达时生成尸体动画；朝向取自上一步仍存活的快照，
+    /// 位置使用事件携带的最终权威坐标，保证与上一步画面连续衔接。
+    fn spawn_death_fx(&mut self, id: UnitId, team: TeamId, kind: UnitKind, pos: Vec3) {
+        let yaw = self
+            .units
+            .binary_search_by_key(&id.0, |u| u.id.0)
+            .ok()
+            .and_then(|idx| self.units.get(idx))
+            .map(|u| u.yaw)
+            .filter(|yaw| yaw.is_finite())
+            .unwrap_or(0.0);
+        self.next_death_fx_key = self.next_death_fx_key.wrapping_add(1);
+        self.death_fx.push(DeathFx {
+            key: self.next_death_fx_key,
+            team,
+            kind,
+            pos,
+            yaw,
+            age: 0.0,
+            life: DEATH_FX_LIFE,
+            seed: death_seed(id, team, pos),
         });
     }
 
@@ -572,11 +638,22 @@ impl GameState {
                     self.explosion_count += 1;
                     self.spawn_explosion_fx(*pos, *radius);
                 }
-                SimEvent::UnitDied { .. } => {
+                SimEvent::UnitDied {
+                    id,
+                    team,
+                    kind,
+                    pos,
+                } => {
                     self.death_count += 1;
+                    self.spawn_death_fx(*id, *team, *kind, *pos);
                 }
                 SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
             }
+        }
+        // 极端伤亡时一次只裁剪一次，保留最新触发的尸体动画，避免逐条 remove(0) 退化。
+        if self.death_fx.len() > MAX_DEATH_FX {
+            let excess = self.death_fx.len() - MAX_DEATH_FX;
+            self.death_fx.drain(..excess);
         }
         // 地形唯一权威在 worker：主线程只按补丁移除方块并校验版本/内容一致。
         if let Some(patch) = terrain_patch {
@@ -661,6 +738,25 @@ impl GameState {
         self.wait_worker_step();
     }
 
+    /// 按真实时间推进纯视觉特效（爆炸/阵亡动画），与固定模拟步及暂停状态解耦。
+    pub(crate) fn advance_visual_fx(&mut self, real_dt: f32) {
+        let dt = if real_dt.is_finite() {
+            real_dt.max(0.0)
+        } else {
+            0.0
+        };
+        for fx in &mut self.explosion_fx {
+            fx.age += dt;
+        }
+        self.explosion_fx
+            .retain(|fx| fx.age < fx.life && fx.life > 0.0);
+        for fx in &mut self.death_fx {
+            fx.age += dt;
+        }
+        self.death_fx
+            .retain(|fx| fx.age < fx.life && fx.life > 0.0);
+    }
+
     /// 按当前胜负规则更新 winner（歼灭 / 士气崩溃）。
     fn update_victory(&mut self) {
         if self.winner.is_some() {
@@ -698,12 +794,8 @@ pub fn setup_battle(mut commands: Commands, startup: Res<StartupScene>) {
 
 pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
     let real_dt = time.delta_secs().min(0.1);
-    // 爆炸特效按真实时间推进（不依赖固定模拟步），暂停/结束后仍自然消散。
-    for fx in &mut game.explosion_fx {
-        fx.age += real_dt;
-    }
-    game.explosion_fx
-        .retain(|fx| fx.age < fx.life && fx.life > 0.0);
+    // 爆炸特效与阵亡动画按真实时间推进（不依赖固定模拟步），暂停/结束后仍自然消散。
+    game.advance_visual_fx(real_dt);
     if let Some(marker) = &mut game.marker {
         marker.ttl -= real_dt;
         if marker.ttl <= 0.0 {

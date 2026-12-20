@@ -43,6 +43,13 @@ pub struct ProjectileRenderState {
     pub kinds: Vec<ProjectileKind>,
 }
 
+/// CPU 回退路径的阵亡尸体实体（按 `DeathFx.key` 升序复用）。
+#[derive(Resource, Default)]
+pub struct DeathRenderState {
+    pub generation: u32,
+    pub entities: Vec<(u64, Entity)>,
+}
+
 #[derive(Component)]
 struct UnitVisual;
 
@@ -104,6 +111,7 @@ pub fn setup_visuals(
     commands.insert_resource(VoxelRenderState::default());
     commands.insert_resource(UnitRenderState::default());
     commands.insert_resource(ProjectileRenderState::default());
+    commands.insert_resource(DeathRenderState::default());
 }
 
 pub(crate) mod animation;

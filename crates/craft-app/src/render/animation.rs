@@ -7,8 +7,9 @@ use crate::presentation::UnitSnapshot;
 
 use super::models::{
     SPEAR_CHARGE_TILT, SPEAR_GRIP_FRONT_Y, SPEAR_GRIP_REAR_Y, SPEAR_REST_PIVOT,
-    SPEAR_SHOULDER_LEFT, SPEAR_SHOULDER_RIGHT, SPEAR_THRUST_TILT,
+    SPEAR_SHOULDER_LEFT, SPEAR_SHOULDER_RIGHT, SPEAR_THRUST_TILT, unit_visual_def,
 };
+use crate::game::{DEATH_FX_LIFE, DeathFx};
 /// 最短路径角度插值（处理 -π/π 跨界）。
 pub(crate) fn lerp_yaw(a: f32, b: f32, t: f32) -> f32 {
     let mut delta = b - a;
@@ -785,6 +786,121 @@ pub(crate) fn compute_unit_pose(
     }
 }
 
+/// 死亡动画分段（秒）：
+/// 受击后仰 `0..DEATH_HIT_TIME` → 失力倒地 `DEATH_FALL_START..0.60` →
+/// 落地回弹 `0.60..0.82` → 沉入地面 `DEATH_SINK_START..life`。
+const DEATH_HIT_TIME: f32 = 0.16;
+const DEATH_FALL_START: f32 = 0.12;
+const DEATH_FALL_TIME: f32 = 0.48;
+const DEATH_SETTLE_TIME: f32 = 0.22;
+const DEATH_SINK_START: f32 = 0.82;
+
+/// 死亡动画的共享姿态：GPU 实例化与 CPU 回退都从同一结果计算根节点平移/旋转/缩放。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeathPose {
+    /// 局部原点（脚底）的世界位置；已包含绕倒地枢轴的补偿、受击弹起与沉入位移。
+    pub(crate) base: Vec3,
+    /// 世界旋转：单位朝向 × 倒地旋转（含倒地时的轻微扭转）。
+    pub(crate) rotation: Quat,
+    /// 沉入阶段轻微收缩，配合下沉让尸体彻底没入地面。
+    pub(crate) scale: f32,
+}
+
+fn death_hash01(x: u32, index: u32) -> f32 {
+    let mut h = x ^ index.wrapping_mul(0x9E37_79B9);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+/// 计算单个阵亡单位的尸体姿态（纯表现层）：
+/// 1. 受击瞬间轻微向倒地反方向仰起并小跳；
+/// 2. 随后失力向一侧/后方加速倒下，倒地时伴随轻微水平扭转；
+/// 3. 触地后小幅回弹一次再稳定躺平；
+/// 4. 最后阶段下沉并略收缩，彻底沉入地面后由调用方移除。
+///
+/// 倒地方向由确定性种子决定（多数向后倒，其余向侧方/前方），同一对局回放画面一致。
+pub(crate) fn death_pose(fx: &DeathFx) -> DeathPose {
+    let life = if fx.life.is_finite() && fx.life > 0.0 {
+        fx.life
+    } else {
+        DEATH_FX_LIFE
+    };
+    let age = if fx.age.is_finite() {
+        fx.age.clamp(0.0, life)
+    } else {
+        0.0
+    };
+    let yaw = if fx.yaw.is_finite() { fx.yaw } else { 0.0 };
+
+    let hit_t = (age / DEATH_HIT_TIME).clamp(0.0, 1.0);
+    let hit_lean = if age < DEATH_HIT_TIME {
+        (std::f32::consts::PI * hit_t).sin() * -0.16
+    } else {
+        0.0
+    };
+    let hit_hop = if age < DEATH_HIT_TIME {
+        (std::f32::consts::PI * hit_t).sin() * 0.06
+    } else {
+        0.0
+    };
+
+    // 多数单位被正面命中后向后倒（相对朝向 π），少数向侧/前方倒，增加混战层次。
+    let fall_dir_local = match fx.seed % 10 {
+        0..=5 => std::f32::consts::PI,
+        6 | 7 => std::f32::consts::FRAC_PI_2,
+        8 => -std::f32::consts::FRAC_PI_2,
+        _ => 0.0,
+    } + (death_hash01(fx.seed, 11) - 0.5) * 0.6;
+    let target_angle = 1.40 + death_hash01(fx.seed, 37) * 0.14;
+    let twist = (death_hash01(fx.seed, 23) - 0.5) * 0.35;
+
+    let fall_t = ((age - DEATH_FALL_START) / DEATH_FALL_TIME).clamp(0.0, 1.0);
+    // 加速下落（t^1.85）比匀速更接近失力倒地的重力感。
+    let fall_curve = fall_t.powf(1.85);
+    let settle_start = DEATH_FALL_START + DEATH_FALL_TIME;
+    let settle_t = ((age - settle_start) / DEATH_SETTLE_TIME).clamp(0.0, 1.0);
+    let bounce_wave = if settle_t > 0.0 && settle_t < 1.0 {
+        (std::f32::consts::PI * settle_t).sin() * (1.0 - settle_t)
+    } else {
+        0.0
+    };
+    let angle = hit_lean + fall_curve * target_angle - bounce_wave * 0.13;
+    let hop = hit_hop + bounce_wave * 0.035;
+
+    let sink_span = (life - DEATH_SINK_START).max(0.05);
+    let sink_t = ((age - DEATH_SINK_START) / sink_span).clamp(0.0, 1.0);
+    let sink_ease = sink_t * sink_t * (3.0 - 2.0 * sink_t);
+    let visual = unit_visual_def(fx.kind);
+    let model_height = visual.lod2_size.y.max(1.0);
+    let sink_depth = (0.45 + model_height * 0.35) * sink_ease;
+    let scale = 1.0 - 0.08 * sink_ease;
+
+    // 绕脚踝上方的枢轴倒地：枢轴高度按模型厚度估算，使躺平后身体贴近地面。
+    let pivot = Vec3::new(
+        0.0,
+        (visual.lod2_size.z * 0.45).clamp(0.16, 0.42),
+        0.0,
+    );
+    let dir_local = Vec3::new(fall_dir_local.sin(), 0.0, fall_dir_local.cos());
+    let axis_local = Vec3::Y.cross(dir_local).normalize_or_zero();
+    let fall_rot = Quat::from_rotation_y(twist * fall_curve)
+        * Quat::from_axis_angle(axis_local, angle);
+    let yaw_q = Quat::from_rotation_y(yaw);
+    let rotation = yaw_q * fall_rot;
+    let base = fx.pos
+        + yaw_q * (pivot - fall_rot * pivot)
+        + Vec3::new(0.0, hop - sink_depth, 0.0);
+    DeathPose {
+        base,
+        rotation,
+        scale,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,5 +1058,81 @@ mod tests {
             (end_q.dot(base_q).abs() - 1.0).abs() < 1e-4,
             "旋转结束应回到起始朝向"
         );
+    }
+
+    fn death_fx(kind: UnitKind, age: f32, seed: u32, yaw: f32) -> DeathFx {
+        DeathFx {
+            key: 1,
+            team: TeamId(0),
+            kind,
+            pos: Vec3::new(2.0, 10.0, 3.0),
+            yaw,
+            age,
+            life: DEATH_FX_LIFE,
+            seed,
+        }
+    }
+
+    #[test]
+    fn death_pose_topples_settles_and_sinks_deterministically() {
+        let start_fx = death_fx(UnitKind::Swordsman, 0.0, 42, 0.6);
+        let start = death_pose(&start_fx);
+        assert!((start.base - start_fx.pos).length() < 1e-6, "0 时刻应保持原位直立");
+        assert!((start.scale - 1.0).abs() < 1e-6);
+        let start_q = Quat::from_rotation_y(start_fx.yaw);
+        assert!(
+            (start.rotation.dot(start_q).abs() - 1.0).abs() < 1e-5,
+            "起始旋转应只包含单位朝向"
+        );
+
+        let mid_fx = death_fx(UnitKind::Swordsman, 0.45, 42, 0.6);
+        let mid = death_pose(&mid_fx);
+        let mid_up = mid.rotation * Vec3::Y;
+        assert!(mid_up.y < 0.9, "0.45s 时应明显向一侧倾倒: {mid_up:?}");
+
+        let settle_fx = death_fx(UnitKind::Swordsman, 0.80, 42, 0.6);
+        let settle = death_pose(&settle_fx);
+        let settle_up = settle.rotation * Vec3::Y;
+        assert!(settle_up.y < 0.2, "0.80s 时应基本躺平: {settle_up:?}");
+
+        let sink_fx = death_fx(UnitKind::Swordsman, DEATH_FX_LIFE - 0.05, 42, 0.6);
+        let sink = death_pose(&sink_fx);
+        assert!(
+            sink.base.y < settle.base.y - 0.2,
+            "末段应明显沉入地面: settle={} sink={}",
+            settle.base.y,
+            sink.base.y
+        );
+        assert!(sink.scale < 1.0, "沉入阶段应轻微收缩");
+        let sink_up = sink.rotation * Vec3::Y;
+        assert!(sink_up.y < 0.3, "末段仍应保持躺平姿态");
+
+        // 相同输入产生逐位一致的姿态，保证回放画面稳定。
+        let repeat = death_pose(&mid_fx);
+        assert_eq!(repeat.base.to_array(), mid.base.to_array());
+        assert_eq!(repeat.rotation.to_array(), mid.rotation.to_array());
+        assert_eq!(repeat.scale.to_bits(), mid.scale.to_bits());
+
+        // 不同种子产生不同倒地方向，同时所有兵种姿态均为有限值。
+        let mut distinct = Vec::new();
+        for seed in 0..8u32 {
+            let fx = death_fx(UnitKind::RoseKnight, 0.5, seed, -0.4);
+            let pose = death_pose(&fx);
+            assert!(pose.base.is_finite() && pose.scale.is_finite());
+            let dir = (pose.rotation * Vec3::Y).to_array();
+            if !distinct.iter().any(|d: &[f32; 3]| {
+                d.iter().zip(dir).all(|(a, b)| (a - b).abs() < 1e-3)
+            }) {
+                distinct.push(dir);
+            }
+        }
+        assert!(distinct.len() >= 2, "死亡种子应带来可见的倒地方向差异");
+        for kind in UnitKind::ALL {
+            let fx = death_fx(kind, 0.5, 7, 1.0);
+            let pose = death_pose(&fx);
+            assert!(pose.base.is_finite(), "{kind:?} 死亡姿态平移应为有限值");
+            assert!(pose.rotation.is_finite(), "{kind:?} 死亡姿态旋转应为有限值");
+            assert!(pose.scale > 0.0 && pose.scale <= 1.0);
+        }
     }
 }

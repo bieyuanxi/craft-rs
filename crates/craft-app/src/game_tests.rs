@@ -513,3 +513,89 @@
             "主线程副本应用补丁后应与权威世界一致"
         );
     }
+
+    #[test]
+    fn unit_died_event_spawns_and_expires_death_animation() {
+        let ron = r#"SceneConfig(
+            name: "死亡动画事件测试",
+            seed: 18,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: Hold),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (40.0, 20.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        let previous = game.units[0];
+        let death_pos = previous.pos + Vec3::new(0.5, 0.0, -0.25);
+        assert!(game.dispatch_step());
+        let mut out = game.worker.recv().expect("worker 应返回一步结果");
+        out.events = vec![SimEvent::UnitDied {
+            id: previous.id,
+            team: previous.team,
+            kind: previous.kind,
+            pos: death_pos,
+        }];
+        game.apply_step_output(out);
+
+        assert_eq!(game.death_count, 1);
+        assert_eq!(game.death_fx.len(), 1, "UnitDied 事件应生成一条尸体动画");
+        let fx = game.death_fx[0];
+        assert_eq!(fx.team, previous.team);
+        assert_eq!(fx.kind, previous.kind);
+        assert_eq!(fx.pos, death_pos);
+        assert!((fx.yaw - previous.yaw).abs() < 1e-6, "朝向应承接上一步存活快照");
+        assert_eq!(fx.age, 0.0);
+        assert_eq!(fx.life, DEATH_FX_LIFE);
+
+        game.advance_visual_fx(0.25);
+        assert_eq!(game.death_fx.len(), 1);
+        assert!((game.death_fx[0].age - 0.25).abs() < 1e-6);
+        game.advance_visual_fx(DEATH_FX_LIFE + 0.01);
+        assert!(game.death_fx.is_empty(), "超过生命期后尸体动画应被回收");
+    }
+
+    #[test]
+    fn death_animation_cap_keeps_latest_events() {
+        let ron = r#"SceneConfig(
+            name: "死亡动画上限测试",
+            seed: 19,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: Hold),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (40.0, 20.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
+        assert!(game.dispatch_step());
+        let mut out = game.worker.recv().expect("worker 应返回一步结果");
+        let extra = 50usize;
+        out.events = (0..MAX_DEATH_FX + extra)
+            .map(|i| SimEvent::UnitDied {
+                id: UnitId(900_000 + i as u32),
+                team: TeamId((i % 2) as u8),
+                kind: UnitKind::Swordsman,
+                pos: Vec3::ZERO,
+            })
+            .collect();
+        game.apply_step_output(out);
+
+        assert_eq!(game.death_fx.len(), MAX_DEATH_FX);
+        assert_eq!(game.death_fx[0].key, (extra + 1) as u64);
+        assert_eq!(
+            game.death_fx.last().map(|fx| fx.key),
+            Some((MAX_DEATH_FX + extra) as u64)
+        );
+    }
