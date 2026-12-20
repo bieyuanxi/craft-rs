@@ -132,7 +132,9 @@ const GREATSWORD_GRIP_HAND_L: Vec3 = Vec3::new(0.42, 0.90, 0.20);
 const GREATSWORD_GRIP_HAND_R: Vec3 = Vec3::new(0.46, 1.06, 0.20);
 const GREATSWORD_SHOULDER_L: Vec3 = Vec3::new(-0.30, 1.24, 0.0);
 const GREATSWORD_SHOULDER_R: Vec3 = Vec3::new(0.30, 1.24, 0.0);
-const GREATSWORD_SPIN_CENTER: Vec3 = Vec3::new(0.0, 1.08, 0.0);
+/// 旋转大剑时双手握点：大剑已转为水平外展（剑柄朝身体内侧，剑身向 +X 伸出）。
+const GREATSWORD_SPIN_HAND_L: Vec3 = Vec3::new(0.24, 1.06, 0.22);
+const GREATSWORD_SPIN_HAND_R: Vec3 = Vec3::new(0.40, 1.06, 0.22);
 
 /// 玫瑰骑士普通攻击：双手大剑绕右肩前挥下劈，双臂随握点前送。
 fn apply_greatsword_slash(
@@ -173,36 +175,30 @@ fn apply_greatsword_slash(
     }
 }
 
-/// 玫瑰骑士「旋转大剑」：大剑由竖持转为水平外展，绕身体竖轴旋转两周（0.65s）。
-fn apply_greatsword_spin(
-    index: usize,
-    offset: &mut Vec3,
-    rot: &mut Quat,
-    size: &mut Vec3,
-    spin_progress: f32,
-) {
-    let p = spin_progress.clamp(0.0, 1.0);
-    let angle = p * std::f32::consts::TAU * 2.0;
-    let orbit = Quat::from_rotation_y(angle);
-    // 绕护手局部 Z 轴 -90°：剑身从 +Y 转为径向 +X 外展。
+/// 玫瑰骑士「旋转大剑」：大剑由竖持转为水平外展并双手握持；
+/// 旋转由 `compute_unit_pose` 把整周角度叠加到角色 yaw 上实现，使角色整体绕竖轴旋转两周（0.65s）。
+fn apply_greatsword_spin(index: usize, offset: &mut Vec3, rot: &mut Quat, size: &mut Vec3) {
+    // 绕护手局部 Z 轴 -90°：剑身从 +Y 转为径向 +X 外展，剑柄朝向身体内侧。
     let tilt = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
-    let sword_point = |pt: Vec3| {
-        let local = pt - GREATSWORD_REST_PIVOT;
-        GREATSWORD_SPIN_CENTER + orbit * (Vec3::new(0.55, 0.0, 0.0) + tilt * local)
-    };
     match index {
         GREATSWORD_SWORD_START..=GREATSWORD_SWORD_END => {
-            *offset = sword_point(*offset);
-            *rot = orbit * tilt * *rot;
+            *offset = GREATSWORD_REST_PIVOT + tilt * (*offset - GREATSWORD_REST_PIVOT);
+            *rot = tilt * *rot;
         }
-        GREATSWORD_LEFT_ARM => {
-            let hand = GREATSWORD_SPIN_CENTER + orbit * Vec3::new(0.30, -0.04, 0.0);
-            place_segment_between(offset, rot, size, GREATSWORD_SHOULDER_L, hand);
-        }
-        GREATSWORD_RIGHT_ARM => {
-            let hand = GREATSWORD_SPIN_CENTER + orbit * Vec3::new(0.48, 0.02, 0.0);
-            place_segment_between(offset, rot, size, GREATSWORD_SHOULDER_R, hand);
-        }
+        GREATSWORD_LEFT_ARM => place_segment_between(
+            offset,
+            rot,
+            size,
+            GREATSWORD_SHOULDER_L,
+            GREATSWORD_SPIN_HAND_L,
+        ),
+        GREATSWORD_RIGHT_ARM => place_segment_between(
+            offset,
+            rot,
+            size,
+            GREATSWORD_SHOULDER_R,
+            GREATSWORD_SPIN_HAND_R,
+        ),
         _ => {}
     }
 }
@@ -243,7 +239,7 @@ pub(crate) fn apply_part_attack(
     let aim_pitch = motion.aim_pitch;
     let spin_progress = motion.spin_progress;
     if kind.def().archetype == UnitArchetype::InfantryGreatsword && spin_progress > 0.0 {
-        apply_greatsword_spin(index, offset, rot, size, spin_progress);
+        apply_greatsword_spin(index, offset, rot, size);
         return;
     }
     let Some(anim) = motion.anim else {
@@ -733,7 +729,7 @@ pub(crate) fn compute_unit_pose(
     alpha: f32,
     elapsed: f32,
 ) -> UnitPose {
-    let (pos, yaw) = match prev {
+    let (pos, mut yaw) = match prev {
         Some(p) => (p.pos.lerp(s.pos, alpha), lerp_yaw(p.yaw, s.yaw, alpha)),
         None => (s.pos, s.yaw),
     };
@@ -742,6 +738,10 @@ pub(crate) fn compute_unit_pose(
     } else {
         0.0
     };
+    // 旋转大剑：角色整体随技能进度绕竖轴旋转两周（首尾均回到原朝向，衔接无跳变）。
+    if spin_progress > 0.0 {
+        yaw += spin_progress * std::f32::consts::TAU * 2.0;
+    }
     // 溃逃单位同样在持续移动，应继续播放行走/奔跑摆动动画；旋转大剑期间原地不动。
     let moving = spin_progress <= 0.0 && matches!(s.state, UnitState::Moving | UnitState::Routing);
     // 骑兵/长矛兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
@@ -861,48 +861,36 @@ mod tests {
     }
 
     #[test]
-    fn rose_knight_spin_rotates_sword_and_arms_around_body() {
+    fn rose_knight_spin_rotates_whole_body_with_sword_held_out() {
         use crate::render::models::{part_rotation, unit_visual_def};
         let def = unit_visual_def(UnitKind::RoseKnight);
-        // 剑身（13）在不同旋转进度下应绕身体中心公转并保持水平外展姿态。
+        // 剑身（13）在技能姿态下转为水平外展（+X），双手重定位到剑柄/护手握点。
         let part = &def.parts[13];
-        let mut o1 = part.offset;
-        let mut r1 = part_rotation(part.rot);
-        let mut s1 = part.size;
-        let mut o2 = part.offset;
-        let mut r2 = part_rotation(part.rot);
-        let mut s2 = part.size;
+        let mut sword_offset = part.offset;
+        let mut sword_rot = part_rotation(part.rot);
+        let mut sword_size = part.size;
         apply_part_attack(
             UnitKind::RoseKnight,
             13,
-            &mut o1,
-            &mut r1,
-            &mut s1,
+            &mut sword_offset,
+            &mut sword_rot,
+            &mut sword_size,
             AttackMotion {
                 anim: None,
                 aim_pitch: 0.0,
                 spin_progress: 0.25,
             },
         );
-        apply_part_attack(
-            UnitKind::RoseKnight,
-            13,
-            &mut o2,
-            &mut r2,
-            &mut s2,
-            AttackMotion {
-                anim: None,
-                aim_pitch: 0.0,
-                spin_progress: 0.50,
-            },
-        );
         assert!(
-            (o1 - o2).length() > 0.8,
-            "旋转进度变化应使剑身沿圆周运动: {o1:?} vs {o2:?}"
+            (sword_offset.y - GREATSWORD_REST_PIVOT.y).abs() < 1e-4
+                && sword_offset.x > GREATSWORD_REST_PIVOT.x + 0.5,
+            "旋转大剑应水平外展到角色右侧: {sword_offset:?}"
         );
-        let (_, angle) = (r1 * r2.inverse()).to_axis_angle();
-        assert!(angle.abs() > 1.0, "旋转进度应带来明显朝向变化");
-        // 双臂（10/11）随旋转重定位到握点附近，不再停在身体两侧。
+        let blade_dir = sword_rot * Vec3::Y;
+        assert!(
+            blade_dir.x > 0.95,
+            "剑身朝向应从竖直转为指向 +X: {blade_dir:?}"
+        );
         for index in [GREATSWORD_LEFT_ARM, GREATSWORD_RIGHT_ARM] {
             let arm = &def.parts[index];
             let mut o = arm.offset;
@@ -925,7 +913,7 @@ mod tests {
                 "旋转大剑时手臂 {index} 应随握点移动"
             );
         }
-        // 姿态计算应透传技能进度并屏蔽普通攻击包络。
+        // 姿态计算应把旋转角度叠加到角色 yaw 上，使整个角色一起旋转。
         let mut snap = snapshot(
             UnitKind::RoseKnight,
             0.0,
@@ -933,10 +921,26 @@ mod tests {
             0.0,
             f32::INFINITY,
         );
+        snap.yaw = 0.5;
         snap.spin_progress = 0.25;
         let pose = compute_unit_pose(&snap, None, 0.0, 0.0);
         assert!((pose.spin_progress - 0.25).abs() < 1e-6);
+        let expected_yaw = 0.5 + 0.25 * std::f32::consts::TAU * 2.0;
+        assert!(
+            (pose.yaw - expected_yaw).abs() < 1e-5,
+            "旋转大剑应驱动整个角色旋转: yaw={} expected={expected_yaw}",
+            pose.yaw
+        );
         assert!(pose.attack.is_none(), "旋转大剑期间不应叠加普通攻击包络");
         assert_eq!(pose.walk_swing, 0.0, "旋转大剑期间应原地不动");
+        // 进度从 0 到 1 恰好转两周，首尾朝向一致（循环无缝）。
+        snap.spin_progress = 1.0;
+        let end_pose = compute_unit_pose(&snap, None, 0.0, 0.0);
+        let end_q = Quat::from_rotation_y(end_pose.yaw);
+        let base_q = Quat::from_rotation_y(0.5);
+        assert!(
+            (end_q.dot(base_q).abs() - 1.0).abs() < 1e-4,
+            "旋转结束应回到起始朝向"
+        );
     }
 }
