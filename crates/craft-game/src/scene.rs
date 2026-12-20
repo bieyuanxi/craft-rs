@@ -675,6 +675,28 @@ SceneConfig(
     }
 
     #[test]
+    fn all_kinds_scene_includes_rose_knight_for_both_teams() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scenes/alpha_100k_all_kinds.ron");
+        let scene = load_scene(&path).expect("all-kinds scene should load and validate");
+        for team in [0u8, 1u8] {
+            let rose_units: u32 = scene
+                .deployments
+                .iter()
+                .filter(|d| d.team == team && d.kind == UnitKind::RoseKnight)
+                .map(|d| u32::from(d.squads_x) * u32::from(d.squads_z) * u32::from(d.count))
+                .sum();
+            assert_eq!(rose_units, 4, "全兵种场景 team {team} 应部署 4 名玫瑰骑士");
+        }
+        let kinds: std::collections::BTreeSet<_> = scene
+            .deployments
+            .iter()
+            .map(|d| d.kind.tag())
+            .collect();
+        assert_eq!(kinds.len(), UnitKind::ALL.len(), "全兵种场景应覆盖全部兵种");
+    }
+
+    #[test]
     fn alpha_scene_loads_with_expected_100k_roster() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scenes/alpha_100k.ron");

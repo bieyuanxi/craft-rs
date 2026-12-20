@@ -673,3 +673,4 @@ flowchart TB
      - 「玫瑰重斩」：冷却就绪的普通攻击强化为 2.0x 单体伤害，附加失调与士气冲击，冷却 4.5s。
    - 表现层通过 `SimSnapshot::spin_progress`（0..=1）→ `UnitSnapshot::spin_progress` → `UnitPose::spin_progress` 传递技能进度：`animation.rs` 的 `apply_greatsword_spin` 把大剑转为水平外展并双手握持，`compute_unit_pose` 将旋转进度叠加到角色 `yaw` 上，使整个角色绕竖轴旋转两周；`craft-app` 动作回归台可用 `CRAFT_LAB_KIND=RoseKnight`、`CRAFT_LAB_ACTION=skill`（或数字键 6）直接预览技能动作。
    - 技能测试位于 `craft-sim/tests/sim_tests/rose_knight.rs`，覆盖范围伤害、重斩倍率、技能冷却、确定性与快照进度；视觉测试位于 `render/models.rs` 与 `render/animation.rs`。
+   - 出场场景：默认内置演示会战 `spawn_demo_armies`（每方 2 名居中先锋）与 `scenes/alpha_100k_all_kinds.ron`（每方 1 队 4 名居中先锋）均已部署玫瑰骑士；`scenes/alpha_10k.ron` / `alpha_100k.ron` 作为性能基准保持原兵力与基线哈希不变。

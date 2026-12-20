@@ -39,8 +39,8 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
     }
 
     let mut specs = Vec::new();
-    // 以战场中线 z=96 镜像布阵：每方约 2368 人（双方合计约 4700 单位），
-    // 保留剑士主力方阵、弓手/抛射弓手散兵线、两翼骑兵与后方炮兵的标准会战结构。
+    // 以战场中线 z=96 镜像布阵：每方 2,498 人（双方合计 4,996 单位，含每方 2 名传说玫瑰骑士），
+    // 保留剑士主力方阵、弓手/抛射弓手散兵线、两翼骑兵、后方炮兵与中路传说先锋的标准会战结构。
     let mirror_z = |z: f32| DEMO_MAP_SIZE as f32 - z;
 
     // 剑士：10 列 × 4 排近战方阵，每队 48 人（每方 1920）。
@@ -84,6 +84,22 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
             count: 32,
             formation: Formation::Square,
             goal: Vec2::new(x, 54.0),
+        });
+    }
+
+    // 传说单位玫瑰骑士：每方 1 队 × 2 名居中前置为先锋（双方合计 4 名），
+    // 自动推进接敌后触发旋转大剑与玫瑰重斩，作为战场视觉与突破核心。
+    for (team, z, goal_z) in [
+        (DEMO_PLAYER_TEAM, 56.0, mirror_z(56.0)),
+        (DEMO_ENEMY_TEAM, mirror_z(56.0), 56.0),
+    ] {
+        specs.push(SquadSpec {
+            kind: UnitKind::RoseKnight,
+            team,
+            center: Vec2::new(96.0, z),
+            count: 2,
+            formation: Formation::Line,
+            goal: Vec2::new(96.0, goal_z),
         });
     }
 
@@ -233,5 +249,43 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
     }
     for (_, (team, role, squads)) in groups {
         sim.create_battle_group(team, role, squads);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::build_nav;
+    use craft_sim::SimConfig;
+    use craft_voxel::{BlockRegistry, VoxelWorld};
+
+    #[test]
+    fn demo_armies_include_rose_knights_for_both_teams() {
+        let cfg = demo_world_config();
+        let world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
+        let nav = build_nav(&world, cfg.size_x, cfg.size_z, cfg.max_height);
+        let mut sim = SimWorld::new(nav, SimConfig::default());
+        spawn_demo_armies(&mut sim);
+        let mut units = Vec::new();
+        sim.units_snapshot(&mut units);
+        let rose_knights: Vec<_> = units
+            .iter()
+            .filter(|u| u.kind == UnitKind::RoseKnight)
+            .collect();
+        assert_eq!(rose_knights.len(), 4, "内置演示会战双方应各含 2 名玫瑰骑士");
+        assert!(
+            rose_knights.iter().any(|u| u.team == DEMO_PLAYER_TEAM),
+            "蓝方应部署玫瑰骑士"
+        );
+        assert!(
+            rose_knights.iter().any(|u| u.team == DEMO_ENEMY_TEAM),
+            "红方应部署玫瑰骑士"
+        );
+        // 默认演示对局应覆盖全部 7 个兵种，避免新兵种只存在于目录却不可见。
+        let counts = sim.alive_kind_counts();
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "演示会战应包含全部兵种: {counts:?}"
+        );
     }
 }
