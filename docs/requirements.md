@@ -689,3 +689,15 @@ flowchart TB
   4. `0.82–1.15s` 沉入消散：逐渐下沉并轻微收缩，生命期结束后移除。
 - **渲染**：`pack_scene_into_lod_with_deaths` 复用存活单位的模型目录、阵营调色板、视锥剔除与屏幕空间 LOD（LOD0 完整模型 / LOD1 简化模型 / LOD2 单盒代理），尸体不参与存活 LOD 配额排名；CPU 回退路径复用同兵种网格并按 `DeathFx.key` 复用实体，整体应用相同倒地姿态。
 - **测试**：`render/animation.rs` 覆盖姿态分段/确定性/全兵种有限值；`render/instancing_tests.rs` 覆盖死亡实例输出、倒地高度变化、LOD2、视锥剔除与过期回收；`game_tests.rs` 覆盖 `UnitDied` 触发、生命期回收与 1024 上限。
+
+---
+
+## 14. 单位指令验证与单兵独立控制（当前实现）
+
+- **选择语义**：`SimWorld::issue_order` 仅当某小队全部存活成员都被选中时才按整队指令下发（保留阵型槽位与相对编组偏移，并接管 AI）；只选中部分成员时仅对选中成员写入单兵独立指令，同队其余成员继续执行原小队指令/AI 控制。全队行动指令会清理成员的单兵独立指令与独立姿态；单兵独立指令不会把整支小队标记为手动控制。
+- **单兵覆盖字段**：`Unit.manual_order`（独立指令覆盖，忽略小队指令/阵型槽位/溃逃）、`Unit.manual_stance`（独立姿态覆盖）、`Unit.charge_arrived`（冲锋抵达持久标记）。`unit_order`/`unit_stance`/`unit_is_individually_controlled` 用于观测有效指令与归属；`resume_squad_ai` 与 `create_battle_group` 会将小队交还 AI 并清理单兵覆盖。
+- **冲锋稳定性**：
+  - 冲锋抵达判定使用持久 `charge_arrived`，抵达后不再逐 tick 在“追击附近敌人”和“返回冲锋目标点”之间切换；
+  - 移动与战斗共用同一压入判定（`!charge_arrived && Order::Charge` 或高冲锋值骑兵），抵达后恢复常规攻击；
+  - 冲锋抵达后的近战交战中，若攻击冷却未结束且目标仅因击退/漂移短暂超出攻击距离（`ATTACK_HOLD_MARGIN = 0.75m`），单位原地保持目标等待冷却，避免逐 tick 进退抽搐。
+- **指令回归台（无头）**：`craft-app --command-lab [--report lab.json]` 运行确定性微场景，逐 tick 采集位置/朝向并统计方向反转、滑动窗口反转、原地高频抖动窗口、选中/未选中位移隔离、AI 决策下指令保持与骑兵冲锋交战结果；核心场景包括部分选中单兵控制、单兵指令抗 AI 覆盖、单骑兵冲锋、骑兵小队冲锋。实现位于 `craft-sim/src/command_lab.rs`，对应测试位于 `craft-sim/tests/sim_tests/commands.rs`，输出指标可写入 JSON 报告用于趋势对比。

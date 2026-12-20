@@ -318,28 +318,60 @@ impl SimWorld {
         squad_id
     }
 
-    /// 对一组单位下达指令（按小队聚合应用）。
+    /// 对一组单位下达指令。
+    ///
+    /// 仅当某个小队的全部存活成员都被选中时才按整队下发指令（保留阵型与相对偏移并接管 AI）；
+    /// 只选中小队部分成员时仅对选中单位下发单兵独立指令，不移动/打断同队其余成员。
     pub fn issue_order(&mut self, units: &[UnitId], order: Order) {
-        let mut squad_ids: Vec<SquadId> = Vec::new();
-        let mut solo_ids: Vec<UnitId> = Vec::new();
+        let mut ids: Vec<UnitId> = Vec::new();
         for &uid in units {
             let Some(unit) = self.units.get(uid.0 as usize) else {
                 continue;
             };
-            if !unit.alive {
-                continue;
+            if unit.alive {
+                ids.push(uid);
             }
-            if let Some(sid) = unit.squad {
-                squad_ids.push(sid);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        let mut squad_selected: BTreeMap<SquadId, Vec<UnitId>> = BTreeMap::new();
+        let mut solo_ids: Vec<UnitId> = Vec::new();
+        for uid in ids {
+            if let Some(sid) = self.units[uid.0 as usize].squad {
+                squad_selected.entry(sid).or_default().push(uid);
             } else {
                 solo_ids.push(uid);
             }
         }
-        squad_ids.sort_unstable();
-        squad_ids.dedup();
-        solo_ids.sort_unstable();
-        solo_ids.dedup();
-        self.issue_squad_selection_orders(&squad_ids, &order, true);
+        let mut whole_squads: Vec<SquadId> = Vec::new();
+        let mut individual_ids: Vec<UnitId> = Vec::new();
+        for (sid, selected) in squad_selected {
+            let alive_members = self.squads.get(sid.0 as usize).map_or(0, |sq| {
+                sq.members
+                    .iter()
+                    .filter(|id| {
+                        self.units
+                            .get(id.0 as usize)
+                            .is_some_and(|u| u.alive)
+                    })
+                    .count()
+            });
+            if alive_members > 0 && selected.len() == alive_members {
+                whole_squads.push(sid);
+            } else {
+                individual_ids.extend(selected);
+            }
+        }
+        individual_ids.sort_unstable();
+        if !whole_squads.is_empty() {
+            self.issue_squad_selection_orders(&whole_squads, &order, true);
+        }
+        for uid in individual_ids {
+            self.apply_manual_unit_order(uid, &order);
+        }
         for uid in solo_ids {
             self.apply_solo_order(uid, &order);
         }
@@ -399,9 +431,54 @@ impl SimWorld {
                 center - group_center
             };
             self.apply_squad_order_with_offset(sid, order, offset);
-            if manual && let Some(sq) = self.squads.get_mut(sid.0 as usize) {
-                sq.manual_control = true;
+            if manual {
+                if let Some(sq) = self.squads.get_mut(sid.0 as usize) {
+                    sq.manual_control = true;
+                }
+                self.clear_unit_overrides_for_squad_order(sid, order);
             }
+        }
+    }
+
+    /// 整队玩家指令下发后清理对应成员的单兵覆盖：
+    /// 行动指令清除单兵指令与姿态覆盖；姿态指令仅清除姿态覆盖并保留单兵行动指令；
+    /// 阵型指令不影响单兵指令（单兵无独立队形）。
+    fn clear_unit_overrides_for_squad_order(&mut self, squad: SquadId, order: &Order) {
+        let Some(sq) = self.squads.get(squad.0 as usize) else {
+            return;
+        };
+        let members = sq.members.clone();
+        let clear_order = !matches!(order, Order::SetStance(_) | Order::SetFormation(_));
+        let clear_stance = !matches!(order, Order::SetFormation(_));
+        for uid in members {
+            let Some(u) = self.units.get_mut(uid.0 as usize) else {
+                continue;
+            };
+            if clear_order && u.manual_order {
+                u.manual_order = false;
+                u.order = None;
+                u.charge_arrived = false;
+            }
+            if clear_stance {
+                u.manual_stance = None;
+            }
+        }
+    }
+
+    /// 清除某小队全部成员的单兵独立控制，使其重新完全遵循小队指令（交还 AI 时使用）。
+    pub(crate) fn clear_squad_manual_overrides(&mut self, squad: SquadId) {
+        let Some(sq) = self.squads.get(squad.0 as usize) else {
+            return;
+        };
+        let members = sq.members.clone();
+        for uid in members {
+            let Some(u) = self.units.get_mut(uid.0 as usize) else {
+                continue;
+            };
+            u.manual_order = false;
+            u.order = None;
+            u.manual_stance = None;
+            u.charge_arrived = false;
         }
     }
 
@@ -599,6 +676,10 @@ impl SimWorld {
             rng,
             avoid_targets: Vec::new(),
             stuck_ticks: 0,
+            manual_order: false,
+            manual_stance: None,
+            manual_tracked: false,
+            charge_arrived: false,
         });
         self.alive_unit_count += 1;
         if squad.is_none() {
@@ -704,6 +785,7 @@ impl SimWorld {
                         u.state = UnitState::Idle;
                         u.stuck_ticks = 0;
                         u.avoid_targets.clear();
+                        u.charge_arrived = false;
                     }
                 }
             }
@@ -719,6 +801,7 @@ impl SimWorld {
                         u.state = UnitState::Idle;
                         u.stuck_ticks = 0;
                         u.avoid_targets.clear();
+                        u.charge_arrived = false;
                     }
                 }
             }
@@ -731,6 +814,7 @@ impl SimWorld {
                         u.target = None;
                         u.stuck_ticks = 0;
                         u.avoid_targets.clear();
+                        u.charge_arrived = false;
                     }
                 }
             }
@@ -764,6 +848,7 @@ impl SimWorld {
                 unit.state = UnitState::Idle;
                 unit.stuck_ticks = 0;
                 unit.avoid_targets.clear();
+                unit.charge_arrived = false;
             }
             Order::Hold => {
                 unit.order = Some(Order::Hold);
@@ -771,13 +856,66 @@ impl SimWorld {
                 unit.state = UnitState::Idle;
                 unit.stuck_ticks = 0;
                 unit.avoid_targets.clear();
+                unit.charge_arrived = false;
             }
             other => {
                 unit.order = Some(other.clone());
                 unit.target = None;
                 unit.stuck_ticks = 0;
                 unit.avoid_targets.clear();
+                unit.charge_arrived = false;
             }
+        }
+    }
+
+    /// 对小队中的单个/部分选中成员下发独立指令，不影响同队其余成员与 AI 控制。
+    pub(crate) fn apply_manual_unit_order(&mut self, uid: UnitId, order: &Order) {
+        let order = self.clamp_order_to_map(order);
+        let idx = uid.0 as usize;
+        let mut register = false;
+        {
+            let Some(unit) = self.units.get_mut(idx) else {
+                return;
+            };
+            if !unit.alive {
+                return;
+            }
+            match &order {
+                Order::SetStance(stance) => {
+                    unit.manual_stance = Some(*stance);
+                    unit.stance = *stance;
+                    return;
+                }
+                Order::SetFormation(_) => {
+                    // 单兵没有独立阵型：忽略，避免无意改动整队阵型或移动其他成员。
+                    return;
+                }
+                Order::Stop | Order::Hold => {
+                    unit.manual_order = true;
+                    unit.order = Some(order.clone());
+                    unit.target = None;
+                    unit.state = UnitState::Idle;
+                    unit.stuck_ticks = 0;
+                    unit.avoid_targets.clear();
+                    unit.charge_arrived = false;
+                }
+                other => {
+                    unit.manual_order = true;
+                    unit.order = Some(other.clone());
+                    unit.target = None;
+                    unit.state = UnitState::Idle;
+                    unit.stuck_ticks = 0;
+                    unit.avoid_targets.clear();
+                    unit.charge_arrived = false;
+                }
+            }
+            if !unit.manual_tracked {
+                unit.manual_tracked = true;
+                register = true;
+            }
+        }
+        if register {
+            self.solo_units.push(uid.0);
         }
     }
 

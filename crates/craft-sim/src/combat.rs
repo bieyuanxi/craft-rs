@@ -42,29 +42,25 @@ impl SimWorld {
                 spin_timer,
                 spin_cooldown,
                 heavy_cooldown,
+                charge_arrived,
             ) = {
                 let u = &self.units[idx];
-                let (stance, routing, order_is_charge) = match u.squad {
-                    Some(sid) => self
-                        .squads
+                let stance = u.effective_stance(&self.squads);
+                let (routing, order_is_charge) = if u.uses_solo_order() {
+                    // 独立单位/单兵独立指令：按自身指令判断冲锋，且不受小队溃逃状态压制。
+                    (false, matches!(u.order, Some(Order::Charge { .. })))
+                } else if let Some(sid) = u.squad {
+                    self.squads
                         .get(sid.0 as usize)
                         .map(|sq| {
                             (
-                                sq.stance,
                                 sq.routing,
                                 matches!(sq.order, Some(Order::Charge { .. })),
                             )
                         })
-                        .unwrap_or((
-                            u.stance,
-                            false,
-                            matches!(u.order, Some(Order::Charge { .. })),
-                        )),
-                    None => (
-                        u.stance,
-                        false,
-                        matches!(u.order, Some(Order::Charge { .. })),
-                    ),
+                        .unwrap_or((false, matches!(u.order, Some(Order::Charge { .. }))))
+                } else {
+                    (false, matches!(u.order, Some(Order::Charge { .. })))
                 };
                 (
                     stance,
@@ -83,6 +79,7 @@ impl SimWorld {
                     u.spin_timer,
                     u.spin_cooldown,
                     u.heavy_cooldown,
+                    u.charge_arrived,
                 )
             };
             if stance == Stance::HoldFire || routing {
@@ -146,10 +143,11 @@ impl SimWorld {
             if !is_ranged {
                 // 冲锋压入阶段：高冲锋骑兵或冲锋指令下的近战单位尚未接触目标身体时保持冲势，
                 // 先由分离阶段的动量碰撞结算冲撞伤害/击退/减速，再进入常规近战挥砍。
-                if stagger < PRESS_STAGGER_LIMIT
+                let pressing = stagger < PRESS_STAGGER_LIMIT
                     && impact_cooldown <= 0.0
                     && ((kind == UnitKind::Cavalry && charge.clamp(0.0, 1.0) >= PRESS_CHARGE_MIN)
-                        || order_is_charge)
+                        || (!charge_arrived && order_is_charge));
+                if pressing
                     && dist > stats.radius + self.units[tid.0 as usize].stats.radius
                 {
                     continue;

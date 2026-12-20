@@ -214,6 +214,37 @@ pub(crate) struct Unit {
     pub(crate) avoid_targets: Vec<(UnitId, u64)>,
     /// 连续移动受阻 tick 计数（卡死检测）。
     pub(crate) stuck_ticks: u32,
+    /// 是否存在单兵独立指令覆盖：启用后忽略小队指令/阵型槽位/溃逃，按自身 `order` 行动，
+    /// 小队其余成员仍执行小队指令。整队指令或交还 AI 时清除。
+    pub(crate) manual_order: bool,
+    /// 单兵独立姿态覆盖；None 时沿用所属小队姿态（独立单位为自身 `stance`）。
+    pub(crate) manual_stance: Option<Stance>,
+    /// 单兵独立状态是否已加入 `solo_units` 校验列表（避免重复注册）。
+    pub(crate) manual_tracked: bool,
+    /// Charge 指令是否已抵达冲锋目标：持久化后不再在“追击敌人/返回目标点”之间逐 tick 切换。
+    pub(crate) charge_arrived: bool,
+}
+
+impl Unit {
+    /// 单位是否按独立指令移动（不属于小队，或存在单兵独立指令覆盖）。
+    #[inline]
+    pub(crate) fn uses_solo_order(&self) -> bool {
+        self.squad.is_none() || self.manual_order
+    }
+
+    /// 当前有效姿态：单兵姿态覆盖优先，其次小队姿态，最后自身姿态。
+    #[inline]
+    pub(crate) fn effective_stance(&self, squads: &[Squad]) -> Stance {
+        if let Some(stance) = self.manual_stance {
+            return stance;
+        }
+        if let Some(sid) = self.squad
+            && let Some(sq) = squads.get(sid.0 as usize)
+        {
+            return sq.stance;
+        }
+        self.stance
+    }
 }
 
 pub(crate) struct Squad {

@@ -10,6 +10,7 @@
 mod acquire;
 mod ai;
 mod ballistic;
+pub mod command_lab;
 mod combat;
 mod formation;
 mod movement;
@@ -76,6 +77,8 @@ const SEPARATION_FACTOR: f32 = 0.5;
 const SEP_MAX_SPEED: f32 = 4.0;
 /// 冲锋速度倍率。
 const CHARGE_SPEED_MULT: f32 = 1.4;
+/// 冲锋指令抵达判定半径（m）：一旦进入即持久化，避免抵达后在追击/返回间来回切换。
+const CHARGE_ARRIVE_RADIUS: f32 = 0.5;
 /// 移动到达判定 epsilon。
 const ARRIVE_EPS: f32 = 1e-3;
 /// 距离目标点该范围内直接朝阵型槽位/终点收敛，不再采样流场。

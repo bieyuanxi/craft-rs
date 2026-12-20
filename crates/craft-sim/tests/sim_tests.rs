@@ -7,11 +7,14 @@
 //! - `snapshot_lod`：模拟 LOD 配额与权威快照步进
 //! - `ai_momentum`：分层 AI、动量与碰撞冲量
 //! - `rose_knight`：传说单位玫瑰骑士的旋转大剑、玫瑰重斩与确定性
+//! - `commands`：指令回归台与单兵/整队指令隔离、骑兵冲锋稳定性
 
 #[path = "sim_tests/ai_momentum.rs"]
 mod ai_momentum;
 #[path = "sim_tests/combat.rs"]
 mod combat;
+#[path = "sim_tests/commands.rs"]
+mod commands;
 #[path = "sim_tests/common.rs"]
 mod common;
 #[path = "sim_tests/core.rs"]

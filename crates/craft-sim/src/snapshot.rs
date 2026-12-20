@@ -319,6 +319,34 @@ impl SimWorld {
         u.alive.then_some(u.stagger)
     }
 
+    /// 指定单位的当前有效指令（单兵独立指令优先，否则小队指令/独立单位指令）。
+    pub fn unit_order(&self, id: UnitId) -> Option<&Order> {
+        let u = self.units.get(id.0 as usize)?;
+        if !u.alive {
+            return None;
+        }
+        if u.manual_order || u.squad.is_none() {
+            return u.order.as_ref();
+        }
+        let sid = u.squad?;
+        self.squads
+            .get(sid.0 as usize)
+            .and_then(|sq| sq.order.as_ref())
+    }
+
+    /// 指定单位的当前有效姿态（单兵姿态覆盖 > 小队姿态 > 自身姿态）。
+    pub fn unit_stance(&self, id: UnitId) -> Option<Stance> {
+        let u = self.units.get(id.0 as usize)?;
+        u.alive.then(|| u.effective_stance(&self.squads))
+    }
+
+    /// 指定单位是否处于单兵独立控制（存在独立指令或独立姿态覆盖）。
+    pub fn unit_is_individually_controlled(&self, id: UnitId) -> Option<bool> {
+        let u = self.units.get(id.0 as usize)?;
+        u.alive
+            .then_some(u.manual_order || u.manual_stance.is_some())
+    }
+
     /// 指定阵营的全部存活单位 id（按 UnitId 升序），供后台模拟线程展开整队指令。
     pub fn alive_unit_ids_for_team(&self, team: TeamId) -> Vec<UnitId> {
         self.units
