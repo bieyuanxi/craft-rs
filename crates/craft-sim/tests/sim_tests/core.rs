@@ -5,6 +5,47 @@ use super::common::*;
 // ---------------------------------------------------------------------------
 
 #[test]
+fn edge_formation_slots_are_not_compressed_by_movement_clamp() {
+    let terrain = MockTerrain::flat();
+    let mut w = SimWorld::new(
+        flat_grid(),
+        SimConfig {
+            separation_strength: 0.0,
+            ..SimConfig::default()
+        },
+    );
+    let sq = w.spawn_squad(
+        UnitKind::Swordsman,
+        TeamId(0),
+        Vec2::new(30.0, 30.0),
+        4,
+        Formation::Line,
+    );
+    // 目标放在距左边界 2m 的合法位置：横队槽位会横跨 x≈0.35..3.65。
+    // 越界槽位只应按单位半径夹紧，而不是把 2m 内仍合法的槽位也压到同一条线上。
+    w.issue_squad_order(
+        sq,
+        Order::Move {
+            target: Vec2::new(2.0, 20.0),
+        },
+    );
+    run_ticks(&mut w, &terrain, 400);
+    let positions = squad_positions(&w, sq);
+    assert_eq!(positions.len(), 4);
+    let min_x = positions.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+    let max_x = positions.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+    assert!(min_x >= 0.3, "单位中心不应越出地图边界: min_x={min_x}");
+    assert!(
+        min_x < 1.2,
+        "边缘槽位应按单位半径夹紧而非被压到 2m 内缩线: min_x={min_x}"
+    );
+    assert!(
+        max_x > 2.8,
+        "内侧合法槽位不应被压缩到边界线上: max_x={max_x}"
+    );
+}
+
+#[test]
 fn default_stats_are_self_consistent() {
     let sw = UnitKind::Swordsman.default_stats();
     assert_eq!(
