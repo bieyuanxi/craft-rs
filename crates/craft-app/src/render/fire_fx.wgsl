@@ -92,7 +92,9 @@ fn vs_main(
     let up = view.camera_up.xyz;
 
     var active_cards = 0u;
-    if (kind > 0.5 && kind < 1.5) {
+    if (kind < 0.5) {
+        active_cards = 1u; // 地面焦痕 decal
+    } else if (kind > 0.5 && kind < 1.5) {
         active_cards = 26u; // 24 团随机位置的小像素火舌 + 2 颗余烬
     } else if (kind > 2.5) {
         active_cards = 6u; // 5 团单位小火舌 + 1 颗余烬
@@ -113,7 +115,15 @@ fn vs_main(
     var card_seed = seed;
     var ember = 0.0;
 
-    if (kind > 0.5 && kind < 1.5 && card_index >= 24u) {
+    if (kind < 0.5) {
+        // 地面焦痕 decal：水平贴地，抬高 0.18m 并使用深度偏移避免与地形深度条纹；
+        // 按世界尺寸计算像素格数量（约 0.32m/格）编码进 detail.y 传给片元。
+        let r = radius * 1.22;
+        let grid = clamp(round(radius * 2.44 / 0.32), 8.0, 28.0);
+        world = center + vec3<f32>(corner.x * r, 0.18, corner.y * r);
+        uv = corner;
+        card_seed = grid * 1000.0 + seed;
+    } else if (kind > 0.5 && kind < 1.5 && card_index >= 24u) {
         // 地面火场余烬：从火场各小火焰之间向上飘散的亮色像素点。
         let ec = card - 24.0;
         let h1 = hash11(seed * 1.71 + ec * 8.23 + 13.0);
@@ -229,8 +239,32 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     if (kind < 0.5) {
-        // 不再渲染地面 decal，避免贴地透明层出现深度条纹/阴影伪影。
-        discard;
+        // ---- 地面焦痕：按世界尺寸划分像素格（约 0.32m/格），低透明簇状炭化斑块 ----
+        let grid = clamp(floor(seed / 1000.0), 8.0, 28.0);
+        let dseed = seed - grid * 1000.0;
+        let cell = floor((in.uv * 0.5 + 0.5) * grid);
+        if (cell.x < 0.0 || cell.y < 0.0 || cell.x >= grid || cell.y >= grid) {
+            discard;
+        }
+        let cq = (cell + 0.5) / grid * 2.0 - 1.0;
+        let r = length(cq);
+        if (r > 1.02) {
+            discard;
+        }
+        let n = hash21(cell + vec2<f32>(dseed * 13.1, 7.0));
+        let cluster = fbm(cell * 0.42 + vec2<f32>(dseed * 0.31, dseed * 0.17));
+        let ragged = (cluster - 0.5) * 0.42 + (n - 0.5) * 0.10;
+        let edge = r + ragged;
+        if (edge > 0.70 || edge < 0.0) {
+            discard;
+        }
+        let char_col = select(
+            vec3<f32>(0.10, 0.072, 0.048),
+            vec3<f32>(0.17, 0.125, 0.085),
+            cluster > 0.58,
+        );
+        let alpha = 0.46 * fade;
+        return vec4<f32>(char_col * alpha, alpha);
     }
 
     if (kind > 1.5 && kind < 2.5) {
