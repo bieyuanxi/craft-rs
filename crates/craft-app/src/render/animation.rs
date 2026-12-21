@@ -1135,4 +1135,36 @@ mod tests {
             assert!(pose.scale > 0.0 && pose.scale <= 1.0);
         }
     }
+
+    #[test]
+    fn melee_attack_animation_peaks_at_windup_hit_frame() {
+        for kind in [
+            UnitKind::Swordsman,
+            UnitKind::Cavalry,
+            UnitKind::Spearman,
+            UnitKind::RoseKnight,
+        ] {
+            let windup = kind.windup_time();
+            let duration = kind
+                .def()
+                .action
+                .fixed_attack_duration
+                .expect("近战兵种应有固定攻击动作周期");
+            assert!(windup > 0.0);
+            let at_hit = attack_anim(kind, windup).expect("命中帧应仍在动作周期内");
+            assert!(
+                (at_hit.envelope - 1.0).abs() < 1e-4,
+                "{kind:?} 命中帧应对应挥砍包络峰值: envelope={}",
+                at_hit.envelope
+            );
+            assert!(
+                (at_hit.progress - 0.5).abs() < 1e-4,
+                "{kind:?} 命中帧应位于动作中点: progress={}",
+                at_hit.progress
+            );
+            // 前摇开始（elapsed=0）与动作收尾（elapsed=duration）包络应回到 0。
+            assert!(attack_anim(kind, 0.0).unwrap().envelope.abs() < 1e-4);
+            assert!(attack_anim(kind, duration).is_none());
+        }
+    }
 }

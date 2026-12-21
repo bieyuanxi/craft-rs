@@ -19,6 +19,10 @@ pub struct SimSnapshot {
     pub state: UnitState,
     /// 攻击冷却剩余秒数（权威玩法计时，供投影层推导攻击动画进度）。
     pub attack_cooldown: f32,
+    /// 普通攻击阶段（Idle / Windup / Recovery）。
+    pub attack_phase: AttackPhase,
+    /// 近战前摇进度（0..=1；仅 Windup 阶段有效，其他阶段为 0）。
+    pub windup_progress: f32,
     /// 冲锋值（0..=1，权威玩法状态，同时供投影层生成表现提示）。
     pub charge: f32,
     /// 玫瑰骑士旋转大剑技能进度（0..=1；未在旋转时为 0），供表现层播放旋转大剑动作。
@@ -409,6 +413,12 @@ impl SimWorld {
                 morale,
                 state: u.state,
                 attack_cooldown: u.attack_cooldown,
+                attack_phase: u.attack_phase,
+                windup_progress: if u.attack_phase == AttackPhase::Windup && u.windup_total > 0.0 {
+                    (1.0 - u.windup_timer / u.windup_total).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
                 charge: u.charge.clamp(0.0, 1.0),
                 spin_progress: if u.spin_timer > 0.0 {
                     (1.0 - u.spin_timer / ROSE_SPIN_DURATION).clamp(0.0, 1.0)

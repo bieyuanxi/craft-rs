@@ -701,3 +701,24 @@ flowchart TB
   - 移动与战斗共用同一压入判定（`!charge_arrived && Order::Charge` 或高冲锋值骑兵），抵达后恢复常规攻击；
   - 冲锋抵达后的近战交战中，若攻击冷却未结束且目标仅因击退/漂移短暂超出攻击距离（`ATTACK_HOLD_MARGIN = 0.75m`），单位原地保持目标等待冷却，避免逐 tick 进退抽搐。
 - **指令回归台（无头）**：`craft-app --command-lab [--report lab.json]` 运行确定性微场景，逐 tick 采集位置/朝向并统计方向反转、滑动窗口反转、原地高频抖动窗口、选中/未选中位移隔离、AI 决策下指令保持与骑兵冲锋交战结果；核心场景包括部分选中单兵控制、单兵指令抗 AI 覆盖、单骑兵冲锋、骑兵小队冲锋。实现位于 `craft-sim/src/command_lab.rs`，对应测试位于 `craft-sim/tests/sim_tests/commands.rs`，输出指标可写入 JSON 报告用于趋势对比。
+
+---
+
+## 15. 近战攻击前摇与命中帧（方案 A，当前实现）
+
+- **决策**：采用方案 A，在权威模拟层引入普通攻击阶段状态机；不采用仅调整表现层动画的方案 B。范围限定为近战普通攻击（剑士、骑兵、长矛兵、玫瑰骑士普攻/玫瑰重斩）；远程弓箭/高抛弓/火炮保持开火当 tick 发射弹丸（弹丸飞行时间提供命中延迟，弓手拉弓循环在周期回绕放箭），玫瑰骑士「旋转大剑」保持触发 tick 一次性结算范围伤害与 `0.65s` 锁位，不额外增加前摇。
+- **阶段与命中帧**：`Unit.attack_phase` 取值 `AttackPhase { Idle, Windup, Recovery }`；`Release` 是前摇计时归零当 tick 的瞬时命中帧，在同一 tick 内完成校验与结算后进入 `Recovery`，不作为可观测快照状态。`SimSnapshot` 输出 `attack_phase` 与 `windup_progress`（0..=1，仅 `Windup` 有效），表现层据此而非冷却反推前摇进度。
+- **前摇参数与动画对齐**：`UnitActionDef.windup_time = fixed_attack_duration / 2`：
+  - 剑士 `0.15s / 0.30s`
+  - 骑兵 `0.16s / 0.32s`
+  - 长矛兵 `0.17s / 0.34s`
+  - 玫瑰骑士 `0.275s / 0.55s`
+  - 远程/火炮 `None`
+  表现层在 `Windup` 阶段使用 `attack_elapsed = windup_progress × windup_time`，命中帧进入 `Recovery` 时使用 `attack_elapsed = attack_interval - attack_cooldown`，两者在命中帧衔接为动作周期中点（`sin(πp)` 包络峰值），使挥砍峰值与伤害生效帧一致。
+- **攻击周期**：`attack_interval` 包含前摇时长。起手时进入 `Windup` 且不立即设置冷却；命中帧（无论命中或挥空）设置 `attack_cooldown = max(0, attack_interval - windup_time)`，无干扰时命中到命中周期仍为 `attack_interval`，不改变整体 DPS。
+- **校验与打断规则**：
+  - 前摇期间每 tick 校验：单位死亡、锁定的 `windup_target` 失效/变化（含新指令清空目标）、收火/溃逃、或前摇期间发生新的撞击事件（`Unit.impact_seq` 变化）→ 立即取消前摇，清空阶段，不产生伤害也不扣除攻击冷却（冷却仅在命中帧设置）。
+  - 前摇开始前已存在的失调只影响移速/压入，不阻止起手；前摇期间发生的新撞击失稳会打断起手。前摇不锁定位移（保留常规追击与受击推挤，避免停走抽搐）。
+  - 命中帧重新校验目标存活、距离 `≤ attack_range` 与近战视线；仅因目标离开射程/失去视线导致失配时判定**挥空**：不造成伤害，但仍进入 `Recovery` 并消耗冷却，使走位躲避与掩体规避有实际代价。
+- **LOD 一致性**：`windup_timer`、`attack_cooldown` 与技能计时均在 `update_combat` 中按真实 tick `dt` 对全部存活单位递减，不随模拟 LOD 步长降频；命中帧不会推迟到下一次 LOD 活跃 tick，不同 LOD 下攻击节奏一致。
+- **测试与基线**：`craft-sim/tests/sim_tests/melee_windup.rs` 覆盖前摇触发/命中帧时序/攻击周期不变、取消空挥与冷却语义；`combat.rs` 单元测试覆盖新撞击打断与命中帧脱离射程挥空；`snapshot_projection.rs` 与 `render/animation.rs` 测试覆盖前摇进度到动作包络峰值对齐；玫瑰骑士旋转大剑与重斩由既有 `rose_knight` 测试及新增技能即时结算测试覆盖。该时序改动会改变 `alpha_*` 场景的 `state_hash` 与相关性能基线，需按平台复测刷新。

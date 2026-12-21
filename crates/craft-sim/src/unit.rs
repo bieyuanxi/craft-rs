@@ -169,6 +169,20 @@ pub fn typical_launch_pitch(kind: UnitKind, target_distance: f32, gravity: f32) 
     launch_pitch(velocity)
 }
 
+/// 普通攻击阶段（模拟层权威状态）。
+///
+/// `Release` 为命中帧瞬时事件：前摇计时归零的同一 tick 内完成校验与结算，
+/// 因此快照中可观测状态为 `Idle / Windup / Recovery`。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttackPhase {
+    #[default]
+    Idle,
+    /// 前摇蓄力中，命中帧尚未到来。
+    Windup,
+    /// 命中帧已结算（或挥空），处于收招/攻击冷却阶段。
+    Recovery,
+}
+
 pub(crate) struct Unit {
     pub(crate) team: TeamId,
     pub(crate) kind: UnitKind,
@@ -189,6 +203,18 @@ pub(crate) struct Unit {
     pub(crate) target: Option<UnitId>,
     /// 攻击冷却剩余秒数。
     pub(crate) attack_cooldown: f32,
+    /// 普通攻击当前阶段。
+    pub(crate) attack_phase: AttackPhase,
+    /// 前摇剩余秒数（仅 `Windup` 期间 > 0）。
+    pub(crate) windup_timer: f32,
+    /// 本次前摇总时长（用于快照进度，非前摇阶段为 0）。
+    pub(crate) windup_total: f32,
+    /// 前摇锁定的目标：目标切换/指令变更时取消前摇。
+    pub(crate) windup_target: Option<UnitId>,
+    /// 前摇开始时的冲撞事件序号：前摇期间发生新的撞击失稳时打断。
+    pub(crate) windup_impact_seq: u32,
+    /// 冲撞事件序号：分离阶段每次对该单位结算撞击时递增。
+    pub(crate) impact_seq: u32,
     /// 骑兵/长矛兵冲锋值（0..=1）：连续移动积累，提供移速与下次近战伤害加成。
     pub(crate) charge: f32,
     /// 本单位的模拟 LOD 更新步长与错峰相位（由 `assign_simulation_lod` 同步维护）。
