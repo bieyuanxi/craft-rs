@@ -317,10 +317,9 @@ fn pipeline_descriptor(shader: Handle<Shader>, key: FirePipelineKey) -> RenderPi
                 read_mask: 0,
                 write_mask: 0,
             },
-            // 贴地焦痕与地形深度非常接近，给火场特效少量正向深度偏移（reverse-Z 更靠近相机）避免条纹。
             bias: DepthBiasState {
-                constant: 16_384,
-                slope_scale: 16_384.0,
+                constant: 0,
+                slope_scale: 0.0,
                 clamp: 0.0,
             },
         }),

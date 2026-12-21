@@ -120,7 +120,7 @@ fn vs_main(
         // 按世界尺寸计算像素格数量（约 0.32m/格）编码进 detail.y 传给片元。
         let r = radius * 1.22;
         let grid = clamp(round(radius * 2.44 / 0.32), 8.0, 28.0);
-        world = center + vec3<f32>(corner.x * r, 0.18, corner.y * r);
+        world = center + vec3<f32>(corner.x * r, 0.025, corner.y * r);
         uv = corner;
         card_seed = grid * 1000.0 + seed;
     } else if (kind > 0.5 && kind < 1.5 && card_index >= 24u) {
@@ -239,7 +239,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     if (kind < 0.5) {
-        // ---- 地面焦痕：按世界尺寸划分像素格（约 0.32m/格），低透明簇状炭化斑块 ----
+        // ---- 地面焦痕：按世界尺寸划分像素格（约 0.32m/格），不透明像素炭化斑块 ----
+        // 内部不挖洞、不依赖透明度叠加：多个火场集群重叠时同调色板直接覆盖，
+        // 不会产生半透明叠加/漏底造成的横向条纹。
         let grid = clamp(floor(seed / 1000.0), 8.0, 28.0);
         let dseed = seed - grid * 1000.0;
         let cell = floor((in.uv * 0.5 + 0.5) * grid);
@@ -253,18 +255,17 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
         let n = hash21(cell + vec2<f32>(dseed * 13.1, 7.0));
         let cluster = fbm(cell * 0.42 + vec2<f32>(dseed * 0.31, dseed * 0.17));
-        let ragged = (cluster - 0.5) * 0.42 + (n - 0.5) * 0.10;
+        let ragged = (cluster - 0.5) * 0.48 + (n - 0.5) * 0.06;
         let edge = r + ragged;
-        if (edge > 0.70 || edge < 0.0) {
+        if (edge > 0.72) {
             discard;
         }
         let char_col = select(
-            vec3<f32>(0.10, 0.072, 0.048),
-            vec3<f32>(0.17, 0.125, 0.085),
+            vec3<f32>(0.085, 0.062, 0.040),
+            vec3<f32>(0.135, 0.098, 0.063),
             cluster > 0.58,
         );
-        let alpha = 0.46 * fade;
-        return vec4<f32>(char_col * alpha, alpha);
+        return vec4<f32>(char_col, 1.0);
     }
 
     if (kind > 1.5 && kind < 2.5) {
