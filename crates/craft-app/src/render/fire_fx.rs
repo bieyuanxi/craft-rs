@@ -37,8 +37,8 @@ use super::instancing::draw_instanced_units;
 
 /// 单条火场/灼烧元数据实例字节数：2 × vec4<f32>（位置+半径、种子/寿命/类型）。
 pub const FIRE_FX_STRIDE: usize = 32;
-/// 每实例最大卡片数：地面火场 5 火焰 + 2 余烬（其余类型使用前 1/2/6 张）。
-pub const FIRE_FX_MAX_CARDS: u32 = 7;
+/// 每实例最大卡片数：地面火场 10 小火焰 + 2 余烬（其余类型使用前 1/4 张）。
+pub const FIRE_FX_MAX_CARDS: u32 = 12;
 /// 每卡片 2 个三角形 = 6 顶点。
 pub const FIRE_FX_VERTEX_COUNT: u32 = FIRE_FX_MAX_CARDS * 6;
 /// 同时渲染的灼烧单位上限（火焰动画在 GPU 展开，元数据上限保护极端场景）。
@@ -118,7 +118,7 @@ pub fn pack_fire_fx(
     let dst = data.writable_spare();
     dst.clear();
     dst.reserve(
-        patches.len() * 3 * FIRE_FX_STRIDE
+        patches.len() * 2 * FIRE_FX_STRIDE
             + units.iter().filter(|u| u.burn_ratio > 0.0).count().min(MAX_BURN_SPRITES)
                 * FIRE_FX_STRIDE,
     );
@@ -175,11 +175,11 @@ pub fn pack_fire_fx(
         let life = (c.remaining / 4.0).clamp(0.0, 1.0);
         let seed = c.seed as f32 + 1.0;
         let pos = Vec3::new(c.x, c.y, c.z);
-        // 焦痕 decal + 地面火焰 + 烟柱：每火场集群 3 条元数据，GPU 端展开 1+7+2 张卡片。
+        // 焦痕 decal + 地面火焰群：每火场集群 2 条元数据，GPU 端展开 1+12 张卡片。
+        // 不再上传烟柱，避免深色 billboard 在草地背景上呈现奇怪的条形阴影。
         encode_fire_instance(dst, pos, c.radius, seed, life, 0.0);
         encode_fire_instance(dst, pos, c.radius, seed, life, 1.0);
-        encode_fire_instance(dst, pos, c.radius, seed, life, 2.0);
-        count += 3;
+        count += 2;
     }
     let mut burning = 0usize;
     for s in units {
@@ -596,11 +596,11 @@ mod tests {
         let mut b = FireFxRenderData::default();
         pack_fire_fx(&[patch], &units, 1.25, Vec3::X, Vec3::Y, &mut a);
         pack_fire_fx(&[patch], &units, 1.25, Vec3::X, Vec3::Y, &mut b);
-        assert_eq!(a.count, 4, "1 个火场 = 3 条元数据 + 1 个灼烧单位 = 1 条");
+        assert_eq!(a.count, 3, "1 个火场 = 2 条元数据 + 1 个灼烧单位 = 1 条");
         assert_eq!(a.bytes, b.bytes);
-        assert_eq!(a.bytes.len(), 4 * FIRE_FX_STRIDE);
-        // 每个火场在 GPU 端展开 1+7+2 张卡片、单位灼烧展开 6 张，均不超过顶点上限。
-        assert!(FIRE_FX_VERTEX_COUNT >= 6 * 7);
+        assert_eq!(a.bytes.len(), 3 * FIRE_FX_STRIDE);
+        // 每个火场在 GPU 端展开 1 张焦痕 + 12 张火焰/余烬卡片，单位灼烧展开 4 张。
+        assert!(FIRE_FX_VERTEX_COUNT >= 6 * 12);
     }
 
     #[test]
@@ -619,8 +619,8 @@ mod tests {
             })
             .collect();
         pack_fire_fx(&patches, &[], 0.0, Vec3::X, Vec3::Y, &mut data);
-        assert_eq!(data.count, 256 * 3);
-        assert_eq!(data.bytes.len(), 256 * 3 * FIRE_FX_STRIDE);
+        assert_eq!(data.count, 256 * 2);
+        assert_eq!(data.bytes.len(), 256 * 2 * FIRE_FX_STRIDE);
     }
     #[test]
     fn overlapping_patches_merge_into_single_visual_cluster() {
@@ -634,7 +634,7 @@ mod tests {
         let patches = [patch(0, 0.0), patch(1, 0.8), patch(2, -0.8), patch(3, 22.0)];
         let mut data = FireFxRenderData::default();
         pack_fire_fx(&patches, &[], 0.0, Vec3::X, Vec3::Y, &mut data);
-        assert_eq!(data.count, 6, "前三个重叠火场合并为 1 个集群，第四个独立 => 2×3 条");
+        assert_eq!(data.count, 4, "前三个重叠火场合并为 1 个集群，第四个独立 => 2×2 条");
     }
 
 }
