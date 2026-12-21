@@ -755,3 +755,16 @@ flowchart TB
 - **风筝 AI**：`SkirmisherDef` 参数 `kite_start = 9m`、`kite_stop = 14m`、`leash_radius = 18m`、威胁刷新步长 4 tick（按活跃 tick 错峰查询 `acquire_grid` 并缓存 `skirmish_threat`）。威胁进入 9m 沿远离方向 `steer_unit` 后撤，退到 14m/leash 上限或受阻（`stuck_ticks ≥ 8`）后停止后撤；被贴身（≤2.2m）切短剑原地反击，目标撤离 ≥3.0m 切回弓。指令优先级：`None/Aggressive`、`AttackMove`、`AttackTarget`、`Defensive` 允许在 leash 内后撤；`Move` / `Retreat` 严格沿路线但可按当前武器开火；`Hold` / `Stop` 原地射击不后撤；`Charge` 放弃风筝全速压上；`HoldFire` 不索敌不攻击。新指令/姿态/恢复 AI 时重置风筝锚点与缓存。
 - **表现层**：新增 `UnitArchetype::MountedArcher`、`HORSE_ARCHER_PARTS`（21 部件：马匹、轻甲骑手、背负复合短弓/箭袋、腰间短剑）与 LOD1/LOD2 代形；`UNIT_VISUALS`、`LAB_KINDS`、`alive_by_kind` 与 `Scene` 全兵种目录均扩为 8 项。动画按 `weapon_mode` 切换拉弓（复用 `archer_pose` 拉弓循环与 `launch_pitch`）与短剑挥砍（0.32s 周期、峰值对齐 0.16s 命中帧），`weapon_swap_progress` 以半周正弦驱动过渡；`anim_lab` 新增 `CRAFT_LAB_WEAPON=bow|sword`、`CRAFT_LAB_SWAP` 与 `X` 键切换武器预览。`snapshot_projection` 按当前武器间隔/前摇/动作反推动画进度。
 - **场景与测试**：新增 `scenes/horse_archer_demo.ron` 演示骑射风筝与 Hold 切剑；`tests/sim_tests/horse_archer.rs` 覆盖目录/克制、双武器切换与 0.30s 锁定、后撤移动射击、Hold 不后撤、Charge 无冲锋加速、边界受阻停止后撤切剑、L2 降频下仍可风筝；`combat.rs` 覆盖移动散布缩放/夹紧与短剑命中帧挥空；`render/animation.rs` 覆盖弓/短剑动作周期与部件驱动。既有 `alpha_10k` / `alpha_100k` 未部署弓骑兵时哈希保持不变；`alpha_100k_all_kinds.ron` 与内置演示会战已加入弓骑兵，需按平台复测刷新基线（`alive_by_kind` 为 8 槽）。
+
+---
+
+## 18. 马叉弓（骑兵 / 长矛兵 / 弓手）演示与测试场景（#38 后续）
+
+为覆盖经典“马→弓→叉→马”三角克制与基础兵种行为，新增 4 个轻量演示/回归场景（均为 32Hz、LOD 默认高配额、`MoraleCollapse`）：
+
+- `scenes/cavalry_charge_demo.ron`（马→弓）：64×64，蓝方 32 名骑兵 `Wedge` + `Charge` 冲红方 48 名 `Loose Hold` 弓手（初始间隔约 34m，跨过弓手 28m 射程先手区）。展示骑兵 `CHARGE_SPEED_MULT` 提速、冲撞压入与对弓手 ×1.6 克制；1000 tick 后蓝方 21 / 红方 4 存活。
+- `scenes/spearman_hold_demo.ron`（叉→马）：64×64，蓝方 80 名长矛兵 `Square Hold` 反制红方 28 名骑兵 `Wedge Charge`。展示长矛兵对骑兵 ×2.5 克制、高近战甲与反骑方阵；1000 tick 后蓝方 68 / 红方 2 存活。
+- `scenes/archer_volley_demo.ron`（弓→叉）：64×64，蓝方 40 名直射弓手 `Loose Hold` 在 32 名剑士盾墙后方（前列 z=28、弓手 z=14）齐射红方 32 名长矛兵 `Square AttackMove`。展示 28m 直射程齐射、弓手对长矛兵 ×1.35 克制与盾墙保护；1000 tick 后蓝方 55 / 红方 3 存活。
+- `scenes/rps_triangle_demo.ron`（三角综合）：48×48 紧凑场景，三路同时交战——左上路蓝骑冲红弓（马→弓）、右上路蓝矛阵反红骑（叉→马）、下方蓝弓+剑士克红矛（弓→叉）。1000 tick 后蓝方 17 / 红方 3 存活，三路克制关系均按预期收敛。
+
+以上场景仅使用现有场景配置与模拟规则，不新增模拟/渲染逻辑；`--headless` 运行确定性哈希固定（`cavalry_charge_demo` `0x6dfe806b40defc0b`、`spearman_hold_demo` `0x92269ae1d0753ba1`、`archer_volley_demo` `0x90a560b23a6ebe0c`、`rps_triangle_demo` `0x421c945cf32ac26c`，均 1000 tick），可用于快速验证兵种克制与平衡回归。
