@@ -2,7 +2,7 @@
 
     use super::*;
     use craft_core::{TeamId, UnitId, Vec3};
-    use craft_sim::{FirePatchSnapshot, ProjectileKind, ProjectileSnapshot, UnitKind, UnitState};
+    use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitKind, UnitState};
 
     fn f32_at(bytes: &[u8], index: usize, lane: usize) -> f32 {
         let base = index * INSTANCE_STRIDE + lane * 4;
@@ -833,7 +833,6 @@
             &[],
             0.0,
             &[],
-            &[],
             1.25,
             Some(camera),
             &mut seq_counts,
@@ -849,7 +848,6 @@
             0.35,
             &[],
             0.0,
-            &[],
             &[],
             1.25,
             Some(camera),
@@ -900,7 +898,6 @@
                 0.0,
                 &[],
                 0.0,
-                &[],
                 &[],
                 0.0,
                 Some(camera),
@@ -1007,51 +1004,4 @@
         assert_eq!(first, 1.0);
         let sun_y = f32::from_le_bytes(bytes[17 * 4..17 * 4 + 4].try_into().unwrap());
         assert!(sun_y > 0.0, "太阳方向应朝上照亮顶面");
-    }
-
-    #[test]
-    fn fire_patch_instances_are_deterministic_and_capped_by_input() {
-        let patch = FirePatchSnapshot {
-            pos: Vec3::new(4.0, 0.0, 6.0),
-            radius: 2.8,
-            remaining: 2.5,
-            owner_team: TeamId(0),
-            seed: 7,
-        };
-        let mut counts_a = [0usize; 3];
-        let mut counts_b = [0usize; 3];
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        let n_a = pack_scene_into_lod_with_deaths(
-            &[],
-            &[],
-            0.0,
-            &[],
-            0.0,
-            &[],
-            &[patch],
-            1.25,
-            &[],
-            None,
-            &mut counts_a,
-            &mut a,
-        );
-        let n_b = pack_scene_into_lod_with_deaths(
-            &[],
-            &[],
-            0.0,
-            &[],
-            0.0,
-            &[],
-            &[patch],
-            1.25,
-            &[],
-            None,
-            &mut counts_b,
-            &mut b,
-        );
-        assert_eq!(n_a, FIRE_PATCH_INSTANCES as u32);
-        assert_eq!(n_b, n_a);
-        assert_eq!(a, b, "相同火场与时间应生成逐字节一致的实例");
-        assert_eq!(a.len(), n_a as usize * INSTANCE_STRIDE);
     }

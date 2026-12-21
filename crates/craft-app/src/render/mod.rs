@@ -118,6 +118,7 @@ pub fn setup_visuals(
 
 pub(crate) mod animation;
 pub(crate) mod fallback;
+pub(crate) mod fire_fx;
 pub(crate) mod instancing;
 pub(crate) mod models;
 

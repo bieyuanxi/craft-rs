@@ -254,5 +254,6 @@ Windows 下将 `target/release/craft-app` 替换为 `target\release\craft-app.ex
 ### #43 火油投手（FirePotThrower）
 
 - 新增火场 `Vec<FirePatch>` 与 `burning_units` 升序索引；无火场/无灼烧时每 tick 仅空分支判断，不遍历全部单位，既有 `alpha_10k` 200 tick 哈希保持 `0x30e917f82dc33578`。
-- 有火场时每 4 tick 重建一次空间哈希并查询 2.8m 半径；最多 256 个火场，灼烧仅遍历 `burning_units`；渲染端每火场最多 6 个实例（焦痕 1 + 火焰 4 + 烟 1），随 `SimSnapshot.fire_patches` 上限封顶。
+- 有火场时每 4 tick 重建一次空间哈希并查询 2.8m 半径；最多 256 个火场，灼烧仅遍历 `burning_units`。
+- 渲染端（GPU 特效优先）CPU 每帧只打包轻量元数据：视觉合并后的火场集群 3 条 × 32 字节 + 每个灼烧单位 1 条 × 32 字节（灼烧单位上限 4096）；火焰/烟/焦痕在 `fire_fx.wgsl` 顶点/片元着色器中展开为程序化 billboard 并由 GPU 时间 uniform 驱动动画，单次透明 instanced draw（深度测试不写深度）；相比旧方案每火场 6 个方块实例（384 字节、72 三角形）降为 96 字节元数据、约 20 三角形，且不再每帧在 CPU 端重复打包/计算每团火焰。
 - `alpha_100k_all_kinds.ron` 与内置演示会战已加入火油投手，`alive_by_kind` 扩为 9 槽，其 `state_hash` / 性能基线需按平台复测后刷新。

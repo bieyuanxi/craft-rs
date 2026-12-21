@@ -34,7 +34,7 @@ use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::shader::Shader;
 use bevy::window::PrimaryWindow;
 
-use craft_sim::{FirePatchSnapshot, ProjectileKind, ProjectileSnapshot, UnitState};
+use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitState};
 
 use crate::game::{DeathFx, ExplosionFx, GameState};
 use crate::presentation::UnitSnapshot;
@@ -681,24 +681,6 @@ fn pack_visible_range<W: InstanceWriter>(
         };
         let team = s.team.0.min(1) as usize;
         let palette = &ctx.palette[team];
-        let burn = if s.burn_ratio.is_finite() {
-            s.burn_ratio.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let tint_burn = |c: [f32; 3]| -> [f32; 4] {
-            if burn > 0.0 {
-                let b = (burn * 0.65).clamp(0.0, 1.0);
-                [
-                    c[0] + (1.45 - c[0]) * b,
-                    c[1] + (0.42 - c[1]) * b,
-                    c[2] + (0.06 - c[2]) * b,
-                    0.0,
-                ]
-            } else {
-                [c[0], c[1], c[2], 0.0]
-            }
-        };
         match v.lod {
             0 => {
                 for (index, part) in unit_part_templates(s.kind).iter().enumerate() {
@@ -746,7 +728,7 @@ fn pack_visible_range<W: InstanceWriter>(
                     let p = base + body_q * local_offset;
                     let rot = body_q * local_rot;
                     let c = palette[part.color];
-                    writer.write_instance(p, rot, tint_burn(c), local_size);
+                    writer.write_instance(p, rot, [c[0], c[1], c[2], 0.0], local_size);
                     written += 1;
                 }
             }
@@ -755,7 +737,7 @@ fn pack_visible_range<W: InstanceWriter>(
                     let p = base + body_q * part.offset;
                     let rot = body_q * part.rot;
                     let c = palette[part.color];
-                    writer.write_instance(p, rot, tint_burn(c), part.size);
+                    writer.write_instance(p, rot, [c[0], c[1], c[2], 0.0], part.size);
                     written += 1;
                 }
             }
@@ -763,7 +745,7 @@ fn pack_visible_range<W: InstanceWriter>(
                 let (shape, offset) = unit_lod2_shape(s.kind);
                 let c = palette[0];
                 let p = base + yaw_q * offset;
-                writer.write_instance(p, yaw_q, tint_burn(c), shape);
+                writer.write_instance(p, yaw_q, [c[0], c[1], c[2], 0.0], shape);
                 written += 1;
             }
         }
@@ -898,7 +880,6 @@ pub fn pack_scene_into_lod(
         projectiles,
         proj_advance,
         explosions,
-        &[],
         elapsed,
         camera,
         lod_counts,
@@ -917,7 +898,6 @@ pub fn pack_scene_into_lod_with_deaths(
     projectiles: &[ProjectileSnapshot],
     proj_advance: f32,
     explosions: &[ExplosionFx],
-    fire_patches: &[FirePatchSnapshot],
     elapsed: f32,
     deaths: &[DeathFx],
     camera: Option<RenderCamera>,
@@ -931,7 +911,6 @@ pub fn pack_scene_into_lod_with_deaths(
         projectiles,
         proj_advance,
         explosions,
-        fire_patches,
         elapsed,
         camera,
         lod_counts,
@@ -1037,88 +1016,6 @@ fn pack_death_fx_instances(
     count
 }
 
-/// 每个火场实例数：焦痕 1 + 火焰 4 + 烟柱 1。
-const FIRE_PATCH_INSTANCES: usize = 6;
-
-/// 把活跃火场展开为自发光火焰/焦痕/烟柱实例（与单位共用单批次 GPU 管线）。
-fn pack_fire_patch_instances(
-    bytes: &mut Vec<u8>,
-    patches: &[FirePatchSnapshot],
-    elapsed: f32,
-) -> u32 {
-    let mut written = 0u32;
-    for p in patches {
-        let r = p.radius.max(0.1);
-        let rem = if p.remaining.is_finite() {
-            (p.remaining / 4.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let fade = (rem * 6.0).min(1.0);
-        // 焦痕：贴地深色薄片。
-        push_instance(
-            bytes,
-            Vec3::new(p.pos.x, p.pos.y + 0.03, p.pos.z),
-            Quat::from_rotation_y(hash01(p.seed, 0) * std::f32::consts::TAU),
-            [0.23, 0.16, 0.10, 0.0],
-            Vec3::new(r * 1.55, 0.035, r * 1.55),
-        );
-        written += 1;
-        // 4 团火焰：外圈 3 团橙红 + 中心 1 团亮黄，随真实时间跳动。
-        for i in 0..4u32 {
-            let k = 10 + i * 5;
-            let outer = i < 3;
-            let angle = if outer {
-                (i as f32) * std::f32::consts::TAU / 3.0 + hash01(p.seed, k) * 0.7
-            } else {
-                hash01(p.seed, k) * std::f32::consts::TAU
-            };
-            let dist = if outer {
-                r * (0.45 + 0.20 * hash01(p.seed, k + 1))
-            } else {
-                r * (0.08 + 0.10 * hash01(p.seed, k + 1))
-            };
-            let flicker = 0.5
-                + 0.5
-                    * (elapsed * (7.0 + 3.0 * hash01(p.seed, k + 2))
-                        + hash01(p.seed, k + 3) * std::f32::consts::TAU)
-                        .sin();
-            let height = (0.30 + 0.26 * flicker) * fade * (if outer { 1.0 } else { 1.15 });
-            let width =
-                (0.28 + 0.16 * hash01(p.seed, k + 4)) * fade * (if outer { 1.0 } else { 0.65 });
-            let pos = Vec3::new(
-                p.pos.x + angle.cos() * dist,
-                p.pos.y + 0.20 + height * 0.55,
-                p.pos.z + angle.sin() * dist,
-            );
-            let c = if outer {
-                mix_rgb([1.75, 0.78, 0.16], [0.85, 0.16, 0.02], 1.0 - flicker)
-            } else {
-                mix_rgb([2.2, 1.45, 0.45], [1.5, 0.62, 0.10], 1.0 - flicker)
-            };
-            push_instance(
-                bytes,
-                pos,
-                Quat::from_rotation_y(angle + hash01(p.seed, k) * std::f32::consts::TAU),
-                [c[0], c[1], c[2], 1.0],
-                Vec3::new(width, height, width),
-            );
-            written += 1;
-        }
-        // 烟柱：暗色半透明感方块（受光照暗色），缓慢上升。
-        let smoke_h = (0.55 + 0.25 * (elapsed * 2.0 + hash01(p.seed, 90)).sin()) * fade;
-        push_instance(
-            bytes,
-            Vec3::new(p.pos.x, p.pos.y + 0.75 + smoke_h * 0.4, p.pos.z),
-            Quat::from_rotation_y(elapsed * 0.4 + hash01(p.seed, 91) * std::f32::consts::TAU),
-            [0.10, 0.095, 0.09, 0.0],
-            Vec3::new(0.38 * fade, smoke_h, 0.38 * fade),
-        );
-        written += 1;
-    }
-    written
-}
-
 #[allow(clippy::too_many_arguments)]
 fn pack_scene_into_lod_inner(
     units: &[UnitSnapshot],
@@ -1127,7 +1024,6 @@ fn pack_scene_into_lod_inner(
     projectiles: &[ProjectileSnapshot],
     proj_advance: f32,
     explosions: &[ExplosionFx],
-    fire_patches: &[FirePatchSnapshot],
     elapsed: f32,
     camera: Option<RenderCamera>,
     lod_counts: &mut [usize; 3],
@@ -1211,8 +1107,7 @@ fn pack_scene_into_lod_inner(
     let reserve_instances = total_unit_instances
         + death_instances
         + projectile_instances
-        + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION
-        + fire_patches.len() * FIRE_PATCH_INSTANCES;
+        + explosions.len() * MAX_FX_INSTANCES_PER_EXPLOSION;
     bytes.reserve(reserve_instances * INSTANCE_STRIDE);
     let ctx = UnitPackContext {
         units,
@@ -1258,7 +1153,6 @@ fn pack_scene_into_lod_inner(
     for fx in explosions {
         count += pack_explosion_instances(fx, bytes);
     }
-    count += pack_fire_patch_instances(bytes, fire_patches, elapsed);
     count
 }
 
@@ -1302,9 +1196,11 @@ pub fn pack_instances(
     windows: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
     mut data: ResMut<InstancedRenderData>,
+    mut fire: ResMut<super::fire_fx::FireFxRenderData>,
 ) {
     if *backend != RenderBackend::GpuInstanced {
         data.count = 0;
+        fire.count = 0;
         return;
     }
     let start = std::time::Instant::now();
@@ -1339,7 +1235,6 @@ pub fn pack_instances(
             &game.projectiles,
             proj_advance,
             &game.explosion_fx,
-            &game.fire_patches,
             elapsed,
             &game.death_fx,
             Some(render_camera),
@@ -1351,6 +1246,18 @@ pub fn pack_instances(
     data.count = count;
     data.lod_counts = counts;
     data.pack_ms = start.elapsed().as_secs_f32() * 1000.0;
+    // 火场/灼烧只打包轻量元数据，卡片展开、噪声与摆动全部交给 GPU。
+    let rotation = transform.rotation;
+    let camera_right = rotation * Vec3::X;
+    let camera_up = rotation * Vec3::Y;
+    super::fire_fx::pack_fire_fx(
+        &game.fire_patches,
+        &game.units,
+        elapsed,
+        camera_right,
+        camera_up,
+        &mut fire,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,7 +1295,7 @@ struct PreparedView {
 }
 
 #[derive(Resource, Default)]
-struct InstancedGpu {
+pub(super) struct InstancedGpu {
     buffer: Option<Buffer>,
     capacity: u32,
     buffer_generation: u64,
@@ -1616,7 +1523,7 @@ fn prepare_instanced(
     gpu.views.retain(|entity, _| seen.contains(entity));
 }
 
-fn draw_instanced_units(
+pub(super) fn draw_instanced_units(
     view: ViewQuery<(
         &ExtractedCamera,
         &ExtractedView,
@@ -1688,6 +1595,7 @@ impl Plugin for InstancedRenderPlugin {
                         .before(main_transparent_pass_3d),
                 );
         }
+        super::fire_fx::register_fire_fx(app);
     }
 }
 
