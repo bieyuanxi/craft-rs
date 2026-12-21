@@ -1,0 +1,59 @@
+// 玫瑰骑士冲火炮/弓阵演示（64×64）：蓝方 3 名玫瑰骑士孤军冲击红方 8 门火炮与 32 名直射弓手，
+// 展示传说单位 1200 生命与 30% 远程减伤穿过炮火箭雨，贴近后以旋转大剑与玫瑰重斩瓦解远程阵地。
+SceneConfig(
+    name: "玫瑰骑士冲火炮弓阵演示",
+    seed: 37081,
+    tick_hz: 32,
+    map: MapConfig(
+        seed: 37082,
+        size_x: 64,
+        size_z: 64,
+        max_height: 24,
+        base_height: 6.0,
+        hill_amplitude: 0.5,
+    ),
+    teams: [
+        TeamConfig(id: 0, name: "蓝方", color: (0.20, 0.45, 0.95)),
+        TeamConfig(id: 1, name: "红方", color: (0.92, 0.25, 0.20)),
+    ],
+    lod: LodConfig(
+        l0_quota: 2000,
+        l1_quota: 20000,
+    ),
+    victory: MoraleCollapse,
+    deployments: [
+        DeploymentConfig(
+            team: 0,
+            kind: RoseKnight,
+            formation: Line,
+            count: 1,
+            squads_x: 3,
+            squads_z: 1,
+            origin: (24.0, 12.0),
+            stride: (8.0, 8.0),
+            order: AttackMove(30.0, 46.0),
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Archer,
+            formation: Loose,
+            count: 16,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (22.0, 44.0),
+            stride: (10.0, 10.0),
+            order: Hold,
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Cannon,
+            formation: Column,
+            count: 4,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (24.0, 50.0),
+            stride: (8.0, 8.0),
+            order: Hold,
+        ),
+    ],
+)
