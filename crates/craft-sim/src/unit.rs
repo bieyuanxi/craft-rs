@@ -75,11 +75,15 @@ pub struct UnitStats {
     /// 攻击间隔（秒）。
     pub attack_interval: f32,
     /// 0 表示近战；> 0 为弹丸初速（m/s）。
+    /// 高抛单位（`high_arc`）下作为固定 45° 分段解算的最大初速 `v_max`。
     pub projectile_speed: f32,
+    /// 高抛单位最低初速 `v_min`（m/s）：近距离固定该初速并退化为低弧；非高抛忽略。
+    pub projectile_speed_min: f32,
+    /// 高抛齐射速度相对散布半幅（0..=1）：纵向落点散布；非高抛忽略。
+    pub speed_spread: f32,
     /// 弹丸重力系数（1.0 为正常重力）。
     pub projectile_gravity: f32,
-    /// 发射散布角（弧度，全角或半角由实现约定并测试）。
-    /// 本实现约定为半角：水平瞄准方向偏航在 `[-spread, +spread]` 内均匀扰动。
+    /// 发射散布角（弧度，半角）：水平瞄准方向偏航在 `[-spread, +spread]` 内均匀扰动。
     pub spread: f32,
     /// 溅射半径（m），0 表示单体伤害。
     pub splash_radius: f32,
@@ -162,7 +166,14 @@ pub fn typical_launch_pitch(kind: UnitKind, target_distance: f32, gravity: f32) 
     let aim = Vec3::new(0.0, EYE_HEIGHT, target_distance);
     let g = gravity * stats.projectile_gravity;
     let velocity = if stats.high_arc {
-        solve_launch_velocity_arc(origin, aim, stats.projectile_speed, g, true)
+        solve_high_arc_velocity(
+            origin,
+            aim,
+            stats.projectile_speed_min,
+            stats.projectile_speed,
+            g,
+        )
+        .unwrap_or(Vec3::ZERO)
     } else {
         solve_launch_velocity(origin, aim, stats.projectile_speed, g)
     };

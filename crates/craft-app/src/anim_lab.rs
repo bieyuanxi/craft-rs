@@ -743,9 +743,10 @@ mod tests {
         lab.set_action(LabAction::Attack);
         let high = lab.snapshot().aim_pitch;
         assert!(
-            high > 1.0 && high > low + 0.5,
-            "高抛弓手演示仰角应明显更大: {high}"
+            (high - std::f32::consts::FRAC_PI_4).abs() < 0.05,
+            "高抛弓手演示仰角应稳定在 45° 齐射角: {high}"
         );
+        assert!(high > low + 0.3, "高抛弓手演示仰角应明显大于低伸弓: {high} vs {low}");
         // 非弓手与待机动作不设置仰角。
         lab.kind = UnitKind::Cavalry;
         lab.set_action(LabAction::Attack);

@@ -422,9 +422,10 @@ mod tests {
             projector.project(tick, &sim_snap, &proj_snap, &events, &mut out);
             if let Some(p) = proj_snap.iter().find(|p| p.owner == archer) {
                 let s = out.iter().find(|s| s.id == archer).unwrap();
-                let speed = p.attacker.default_stats().projectile_speed;
+                let g = 9.8 * p.attacker.default_stats().projectile_gravity;
                 let h = (p.velocity.x * p.velocity.x + p.velocity.z * p.velocity.z).sqrt();
-                let vy0 = (speed * speed - h * h).max(0.0).sqrt();
+                // 快照弹丸已经过一 tick 重力，还原初速竖直分量后反推发射仰角。
+                let vy0 = p.velocity.y + g / 32.0;
                 let expected = vy0.atan2(h);
                 assert!(
                     (p.launch_pitch - expected).abs() < 1e-3,
@@ -437,7 +438,11 @@ mod tests {
                     s.aim_pitch,
                     p.launch_pitch
                 );
-                assert!(s.aim_pitch > 1.0, "高抛弓手应明显仰射: {}", s.aim_pitch);
+                assert!(
+                    s.aim_pitch > 0.15 && s.aim_pitch <= std::f32::consts::FRAC_PI_4 + 0.02,
+                    "近距高抛弓手应使用低弧兜底且不超过 45°: {}",
+                    s.aim_pitch
+                );
                 assert!(
                     s.attack_elapsed.is_finite(),
                     "开火后应生成有限攻击计时提示"
