@@ -92,12 +92,10 @@ fn vs_main(
     let up = view.camera_up.xyz;
 
     var active_cards = 0u;
-    if (kind < 0.5) {
-        active_cards = 1u;
-    } else if (kind > 0.5 && kind < 1.5) {
-        active_cards = 12u; // 10 团小像素火舌 + 2 颗余烬
+    if (kind > 0.5 && kind < 1.5) {
+        active_cards = 26u; // 24 团随机位置的小像素火舌 + 2 颗余烬
     } else if (kind > 2.5) {
-        active_cards = 4u; // 3 团单位小火舌 + 1 颗余烬
+        active_cards = 6u; // 5 团单位小火舌 + 1 颗余烬
     }
     if (card_index >= active_cards) {
         out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -115,9 +113,9 @@ fn vs_main(
     var card_seed = seed;
     var ember = 0.0;
 
-    if (kind > 0.5 && kind < 1.5 && card_index >= 10u) {
+    if (kind > 0.5 && kind < 1.5 && card_index >= 24u) {
         // 地面火场余烬：从火场各小火焰之间向上飘散的亮色像素点。
-        let ec = card - 10.0;
+        let ec = card - 24.0;
         let h1 = hash11(seed * 1.71 + ec * 8.23 + 13.0);
         let h2 = hash11(seed * 2.37 + ec * 4.51 + 17.0);
         let rise = fract(t * (0.46 + 0.24 * h1) + h2);
@@ -133,9 +131,9 @@ fn vs_main(
         uv = corner;
         card_seed = seed + ec * 5.31;
         ember = 1.0;
-    } else if (kind > 2.5 && card_index >= 3u) {
+    } else if (kind > 2.5 && card_index >= 5u) {
         // 灼烧单位余烬：从单位脚底火团上方飘起的小亮点。
-        let ec = card - 3.0;
+        let ec = card - 5.0;
         let h1 = hash11(seed * 1.43 + ec * 7.67 + 19.0);
         let h2 = hash11(seed * 2.83 + ec * 3.29 + 23.0);
         let rise = fract(t * (0.7 + 0.3 * h1) + h2);
@@ -151,41 +149,56 @@ fn vs_main(
         uv = corner;
         card_seed = seed + ec * 6.17;
         ember = 1.0;
-    } else if (kind < 0.5) {
-        // 地面焦痕 decal：水平贴地像素斑块。
-        let r = radius * 1.22;
-        world = center + vec3<f32>(corner.x * r, 0.055, corner.y * r);
-        uv = corner;
-    } else if (kind < 1.5) {
-        // 地面火场：10 团分散的小像素火舌铺满火场范围，单团 0.9–2.1m 高。
-        let h1 = hash11(seed * 1.37 + card * 7.13 + 1.0);
-        let h2 = hash11(seed * 2.11 + card * 3.71 + 5.0);
-        let h3 = hash11(seed * 0.73 + card * 9.37 + 11.0);
-        let angle = h1 * TAU + card * 0.7;
-        let dist = radius * sqrt(h2) * 0.84;
-        let base = center + vec3<f32>(cos(angle) * dist, 0.02, sin(angle) * dist);
-        let height = flame_scale * (0.36 + 0.42 * h3) * fade;
-        let width = flame_scale * (0.11 + 0.10 * h2) * fade;
-        // 只做极轻微的整体摆动，火焰跳动主要来自片元逐帧像素噪声，避免像树一样摇摆。
-        let sway = sin(t * (4.0 + 1.5 * h3) + card * 1.7 + h1 * 5.0) * width * 0.09;
-        let v = corner.y * 0.5 + 0.5;
-        world = base + right * (corner.x * width + sway * v) + up * (v * height);
-        uv = vec2<f32>(corner.x, v);
-        card_seed = seed + card * 3.17;
+    } else if (kind > 0.5 && kind < 1.5) {
+        // 地面火场：24 团小火舌在火场范围内随机位置/随机大小/分时明灭，单团约 0.55–1.35m 高。
+        let rate = 0.9 + 0.6 * hash11(seed * 0.91 + card * 3.17);
+        let cycle = floor(t * rate + hash11(seed * 5.31 + card * 2.63) * 11.0);
+        let alive = hash11(seed * 4.37 + card * 6.71 + cycle * 7.3) > 0.16;
+        let h1 = hash11(seed * 1.37 + card * 7.13 + cycle * 13.7 + 1.0);
+        let h2 = hash11(seed * 2.11 + card * 3.71 + cycle * 5.3 + 5.0);
+        let h3 = hash11(seed * 0.73 + card * 9.37 + cycle * 7.9 + 11.0);
+        if (alive) {
+            let angle = h1 * TAU;
+            let dist = radius * sqrt(h2) * 0.88;
+            let base = center + vec3<f32>(cos(angle) * dist, 0.02, sin(angle) * dist);
+            let height = flame_scale * (0.20 + 0.28 * h3) * fade;
+            let width = flame_scale * (0.070 + 0.060 * h2) * fade;
+            // 只做极轻微的整体摆动，火焰跳动主要来自片元逐帧像素噪声与分时随机位置。
+            let sway = sin(t * (4.0 + 1.5 * h3) + card * 1.7 + h1 * 5.0) * width * 0.08;
+            let v = corner.y * 0.5 + 0.5;
+            world = base + right * (corner.x * width + sway * v) + up * (v * height);
+            uv = vec2<f32>(corner.x, v);
+            card_seed = seed + card * 3.17 + cycle * 2.13;
+        } else {
+            out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+            out.uv = vec2<f32>(0.0);
+            out.detail = vec4<f32>(kind, seed, life, 0.0);
+            return out;
+        }
     } else {
-        // 灼烧单位：3 团贴脚小火舌，围绕单位底部轻微错开。
-        let h1 = hash11(seed * 1.57 + card * 4.33 + 3.0);
-        let h2 = hash11(seed * 2.29 + card * 6.17 + 7.0);
-        let angle = h1 * TAU;
-        let dist = radius * (0.14 + 0.32 * h2);
-        let base = center + vec3<f32>(cos(angle) * dist, 0.01, sin(angle) * dist);
-        let height = radius * (1.5 + 0.85 * h2) * (0.5 + 0.5 * life);
-        let width = radius * (0.52 + 0.24 * h2) * (0.75 + 0.25 * life);
-        let sway = sin(t * (4.4 + 1.2 * h2) + card * 1.9 + h1 * 5.0) * width * 0.10;
-        let v = corner.y * 0.5 + 0.5;
-        world = base + right * (corner.x * width + sway * v) + up * (v * height);
-        uv = vec2<f32>(corner.x, v);
-        card_seed = seed + card * 2.41;
+        // 灼烧单位：5 团贴脚小火舌随机围绕单位底部错开、分时跳动。
+        let rate = 1.8 + 0.9 * hash11(seed * 0.77 + card * 4.13);
+        let cycle = floor(t * rate + hash11(seed * 3.91 + card * 2.27) * 9.0);
+        let alive = hash11(seed * 5.17 + card * 6.43 + cycle * 8.1) > 0.12;
+        let h1 = hash11(seed * 1.57 + card * 4.33 + cycle * 11.3 + 3.0);
+        let h2 = hash11(seed * 2.29 + card * 6.17 + cycle * 4.7 + 7.0);
+        if (alive) {
+            let angle = h1 * TAU;
+            let dist = radius * (0.08 + 0.36 * sqrt(h2));
+            let base = center + vec3<f32>(cos(angle) * dist, 0.01, sin(angle) * dist);
+            let height = radius * (1.05 + 0.70 * h2) * (0.5 + 0.5 * life);
+            let width = radius * (0.36 + 0.20 * h2) * (0.7 + 0.3 * life);
+            let sway = sin(t * (4.4 + 1.2 * h2) + card * 1.9 + h1 * 5.0) * width * 0.09;
+            let v = corner.y * 0.5 + 0.5;
+            world = base + right * (corner.x * width + sway * v) + up * (v * height);
+            uv = vec2<f32>(corner.x, v);
+            card_seed = seed + card * 2.41 + cycle * 1.77;
+        } else {
+            out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+            out.uv = vec2<f32>(0.0);
+            out.detail = vec4<f32>(kind, seed, life, 0.0);
+            return out;
+        }
     }
 
     out.clip_position = view.clip_from_world * vec4<f32>(world, 1.0);
@@ -216,36 +229,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     if (kind < 0.5) {
-        // ---- 地面焦痕：11×11 粗像素簇状炭化斑块 + 少量余烬像素，低调不抢火焰 ----
-        let grid = 11.0;
-        let cell = floor((in.uv * 0.5 + 0.5) * grid);
-        if (cell.x < 0.0 || cell.y < 0.0 || cell.x >= grid || cell.y >= grid) {
-            discard;
-        }
-        let cq = (cell + 0.5) / grid * 2.0 - 1.0;
-        let r = length(cq);
-        if (r > 1.02) {
-            discard;
-        }
-        let n = hash21(cell + vec2<f32>(seed * 13.1, 7.0));
-        let cluster = fbm(cell * 0.55 + vec2<f32>(seed * 0.31, seed * 0.17));
-        let ragged = (cluster - 0.5) * 0.38 + (n - 0.5) * 0.08;
-        let edge = r + ragged;
-        if (edge > 0.64 || edge < 0.0) {
-            discard;
-        }
-        let ember_frame = floor(t * 4.0);
-        let ember = n > 0.90
-            && r < 0.40
-            && hash21(cell.yx + vec2<f32>(ember_frame, seed * 5.3)) > 0.35;
-        let char_col = select(
-            vec3<f32>(0.14, 0.092, 0.055),
-            vec3<f32>(0.24, 0.16, 0.095),
-            cluster > 0.56,
-        );
-        let col = select(char_col, vec3<f32>(2.1, 0.5, 0.06), ember);
-        let alpha = select(0.38, 1.0, ember);
-        return vec4<f32>(col * alpha, alpha);
+        // 不再渲染地面 decal，避免贴地透明层出现深度条纹/阴影伪影。
+        discard;
     }
 
     if (kind > 1.5 && kind < 2.5) {
@@ -253,8 +238,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     // ---- 像素火舌：小网格 + 硬边 4 档色带，跳动来自逐格噪声而非整体倾斜 ----
-    let cols = select(6.0, 5.0, kind > 2.5);
-    let rows = select(8.0, 7.0, kind > 2.5);
+    let cols = select(5.0, 4.0, kind > 2.5);
+    let rows = select(7.0, 5.0, kind > 2.5);
     let cell = floor(vec2<f32>((in.uv.x * 0.5 + 0.5) * cols, in.uv.y * rows));
     let cx = (cell.x + 0.5) / cols * 2.0 - 1.0;
     let cy = (cell.y + 0.5) / rows;
