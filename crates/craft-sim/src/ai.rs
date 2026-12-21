@@ -188,6 +188,9 @@ impl SimWorld {
                 valid.push(sid);
             }
         }
+        for &sid in &valid {
+            self.clear_squad_manual_overrides(sid);
+        }
         let home = self.group_centroid(&valid);
         let squad_offsets: Vec<Vec2> = valid
             .iter()
@@ -220,6 +223,7 @@ impl SimWorld {
         if let Some(sq) = self.squads.get_mut(squad.0 as usize) {
             sq.manual_control = false;
         }
+        self.clear_squad_manual_overrides(squad);
         for g in &mut self.battle_groups {
             if g.squads.contains(&squad) {
                 g.last_action = None;

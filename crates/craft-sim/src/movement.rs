@@ -1,6 +1,10 @@
 use super::*;
 use crate::util::*;
 
+/// 近战攻击冷却期间的“保持交战”容差：目标仅因击退/漂移短暂超出攻击距离时原地等待，
+/// 避免每个 tick 在“进入射程停步/被击退出射程再追一步”之间高频往返抽搐。
+const ATTACK_HOLD_MARGIN: f32 = 0.75;
+
 /// 确定性快速整数哈希器（流场缓存热路径查找）。
 #[derive(Default)]
 pub(crate) struct FastKeyHasher(u64);
@@ -933,7 +937,7 @@ impl SimWorld {
                 sq.members.iter().copied().find_map(|id| {
                     self.units
                         .get(id.0 as usize)
-                        .filter(|u| u.alive)
+                        .filter(|u| u.alive && !u.manual_order)
                         .map(|_| id.0 as usize)
                 })
             };
@@ -1102,7 +1106,7 @@ impl SimWorld {
             let leader = self.squads[sid].members.iter().copied().find(|id| {
                 self.units
                     .get(id.0 as usize)
-                    .map(|u| u.alive)
+                    .map(|u| u.alive && !u.manual_order)
                     .unwrap_or(false)
             });
             let Some(leader_id) = leader else {
@@ -1261,7 +1265,7 @@ impl SimWorld {
     /// 小队当前的清剿集结点（无则返回 None）。
     pub(crate) fn cleanup_sweep_for(&self, idx: usize) -> Option<Vec2> {
         let u = self.units.get(idx)?;
-        if !u.alive {
+        if !u.alive || u.manual_order {
             return None;
         }
         let sid = u.squad?;
@@ -1278,7 +1282,7 @@ impl SimWorld {
     /// 成员是否可执行小队登记的清剿目标（已到达目标后由小队统一登记，成员直接执行）。
     pub(crate) fn cleanup_target_for(&self, idx: usize, tick_index: u64) -> Option<UnitId> {
         let u = self.units.get(idx)?;
-        if !u.alive {
+        if !u.alive || u.manual_order {
             return None;
         }
         let sid = u.squad?;
@@ -1354,50 +1358,44 @@ impl SimWorld {
                 team,
                 mut stats,
                 cur_target,
+                attack_cooldown,
                 charge,
                 stagger,
                 impact_cooldown,
                 kind,
+                solo_control,
+                charge_arrived,
             ) = {
                 let u = &self.units[idx];
+                let squad = u.squad.and_then(|sid| self.squads.get(sid.0 as usize));
+                let stance = u.effective_stance(&self.squads);
+                let solo_control = u.uses_solo_order();
                 let (
                     order,
-                    stance,
                     formation_radius,
                     routing,
                     rout_target,
                     order_offset,
                     reached_dest,
-                ) = match u.squad {
-                    Some(sid) => match self.squads.get(sid.0 as usize) {
-                        Some(sq) => (
-                            sq.order.clone(),
-                            sq.stance,
-                            sq.formation_radius,
-                            sq.routing,
-                            sq.rout_target,
-                            sq.order_offset,
-                            sq.reached_dest,
-                        ),
-                        None => (
-                            u.order.clone(),
-                            u.stance,
-                            0.0,
-                            false,
-                            Vec2::ZERO,
-                            Vec2::ZERO,
-                            false,
-                        ),
-                    },
-                    None => (
-                        u.order.clone(),
-                        u.stance,
-                        0.0,
-                        false,
-                        Vec2::ZERO,
-                        Vec2::ZERO,
-                        false,
-                    ),
+                ) = if solo_control {
+                    // 独立单位或单兵独立指令：忽略小队阵型/偏移/溃逃状态，按自身指令行动。
+                    (u.order.clone(), 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
+                } else if let Some(sq) = squad {
+                    (
+                        sq.order.clone(),
+                        sq.formation_radius,
+                        sq.routing,
+                        sq.rout_target,
+                        sq.order_offset,
+                        sq.reached_dest,
+                    )
+                } else {
+                    (u.order.clone(), 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
+                };
+                let slot = if u.manual_order {
+                    Vec2::ZERO
+                } else {
+                    u.slot_offset
                 };
                 (
                     order,
@@ -1407,14 +1405,17 @@ impl SimWorld {
                     rout_target,
                     order_offset,
                     reached_dest,
-                    u.slot_offset,
+                    slot,
                     u.team,
                     u.stats,
                     u.target,
+                    u.attack_cooldown,
                     u.charge,
                     u.stagger,
                     u.impact_cooldown,
                     u.kind,
+                    solo_control,
+                    u.charge_arrived,
                 )
             };
             let cur_pos = start_pos;
@@ -1430,9 +1431,10 @@ impl SimWorld {
             let pressing = stats.projectile_speed <= 0.0
                 && stagger < PRESS_STAGGER_LIMIT
                 && impact_cooldown <= 0.0
-                && (order
-                    .as_ref()
-                    .is_some_and(|o| matches!(o, Order::Charge { .. }))
+                && ((!charge_arrived
+                    && order
+                        .as_ref()
+                        .is_some_and(|o| matches!(o, Order::Charge { .. })))
                     || (kind == UnitKind::Cavalry && charge >= PRESS_CHARGE_MIN));
             let pos2 = start_xz;
             // 单位相对共享指令目标的总偏移 = 小队编组偏移 + 小队内阵型槽位。
@@ -1517,10 +1519,10 @@ impl SimWorld {
                     // 就让全体成员脱离阵型追向同一个敌人坐标，否则整队会挤成一条长队/团块。
                     let dest_slot = *dest + slot_total;
                     let at_dest = (((pos2 - slot_total) - *dest).length()) <= DIRECT_NEAR;
-                    let still_marching = if self.units[idx].squad.is_some() {
-                        !reached_dest
-                    } else {
+                    let still_marching = if solo_control {
                         !at_dest
+                    } else {
+                        !reached_dest
                     };
                     let in_cleanup = self.cleanup_sweep_for(idx).is_some()
                         || self.cleanup_target_for(idx, tick_index).is_some();
@@ -1714,9 +1716,15 @@ impl SimWorld {
                 Some(Order::Charge { target: dest }) => {
                     let charge_speed = stats.speed * CHARGE_SPEED_MULT;
                     let dest_slot = *dest + slot_total;
-                    let at_dest = ((pos2 - slot_total) - *dest).length() <= 0.5;
+                    // 抵达标记必须持久化：若每 tick 用瞬时距离重建 `at_dest`，单位在抵达点附近
+                    // 追击敌人离开 0.5m 后又会返回阵位，随后再追击，形成高频左右抽搐。
+                    let mut arrived = charge_arrived;
+                    if !arrived && ((pos2 - slot_total) - *dest).length() <= CHARGE_ARRIVE_RADIUS {
+                        arrived = true;
+                        self.units[idx].charge_arrived = true;
+                    }
                     if stance == Stance::HoldFire {
-                        if !at_dest {
+                        if !arrived {
                             let outcome = self.steer_formation(
                                 idx,
                                 dest_slot,
@@ -1745,13 +1753,19 @@ impl SimWorld {
                             let epos3 = self.units[enemy.0 as usize].pos;
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
-                            let can_hit = !pressing
-                                && dist <= stats.attack_range
-                                && attack_line_clear(terrain, &stats, cur_pos, epos3);
-                            if can_hit {
+                            let line_clear =
+                                attack_line_clear(terrain, &stats, cur_pos, epos3);
+                            let can_hit =
+                                !pressing && dist <= stats.attack_range && line_clear;
+                            let hold_attack = !pressing
+                                && cur_target == Some(enemy)
+                                && attack_cooldown > 0.0
+                                && dist <= stats.attack_range + ATTACK_HOLD_MARGIN
+                                && line_clear;
+                            if can_hit || hold_attack {
                                 new_target = Some(enemy);
-                            } else if at_dest {
-                                // 抵达冲锋目标后继续追击附近敌人，清理残敌。
+                            } else if arrived {
+                                // 已抵达冲锋目标：持续追击附近敌人，不再因离开抵达圈而折返。
                                 let outcome = self.steer_pursuit(
                                     idx,
                                     epos,
@@ -1778,7 +1792,7 @@ impl SimWorld {
                                 );
                                 moved |= self.resolve_order_steer(idx, outcome, *dest);
                             }
-                        } else if !at_dest {
+                        } else if !arrived {
                             let outcome = self.steer_formation(
                                 idx,
                                 dest_slot,
@@ -2159,15 +2173,22 @@ impl SimWorld {
         if !(radius > 0.0 && radius.is_finite()) {
             return None;
         }
-        let (cur_pos, stats, squad) = {
+        let (cur_pos, stats, squad, manual_targeting) = {
             let u = &self.units[idx];
-            (u.pos, u.stats, u.squad)
+            (
+                u.pos,
+                u.stats,
+                u.squad,
+                u.manual_order || u.manual_stance.is_some(),
+            )
         };
         if !cur_pos.is_finite() {
             return None;
         }
 
-        if let Some(sid) = squad
+        // 单兵独立指令/姿态不共享小队目标缓存，避免被小队姿态/目标刷新节奏牵制。
+        if !manual_targeting
+            && let Some(sid) = squad
             && let Some(squad) = self.squads.get(sid.0 as usize)
         {
             // 小队成员优先复用共享目标，避免每单位重复索敌。

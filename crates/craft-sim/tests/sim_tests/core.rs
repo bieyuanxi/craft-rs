@@ -189,7 +189,7 @@ fn spawn_squad_generates_members_spacing_and_stats() {
 }
 
 #[test]
-fn move_order_moves_squad_and_converges_to_target() {
+fn move_order_partial_selection_moves_only_selected_and_full_selection_moves_squad() {
     let mut w = flat_world();
     let terrain = MockTerrain::flat();
     let sq = w.spawn_squad(
@@ -202,27 +202,55 @@ fn move_order_moves_squad_and_converges_to_target() {
     let members = w.squad_members(sq);
     let start = squad_positions(&w, sq);
     let target = Vec2::new(25.0, 18.0);
-    // 仅选中一名成员下令，应按小队聚合生效。
+    // 仅选中一名成员下令：只应移动该成员，不劫持整支小队。
     w.issue_order(&[members[0]], Order::Move { target });
 
     w.tick(&terrain);
     let after_one = squad_positions(&w, sq);
-    for (a, b) in start.iter().zip(after_one.iter()) {
-        assert!(xz_distance(*a, *b) > 0.01, "unit should start moving");
+    assert!(
+        xz_distance(after_one[0], start[0]) > 0.01,
+        "selected unit should start moving"
+    );
+    for (p, s) in after_one.iter().zip(start.iter()).skip(1) {
+        assert!(
+            xz_distance(*p, *s) < 0.02,
+            "unselected squad member should stay put: {p:?} vs {s:?}"
+        );
     }
 
     run_ticks(&mut w, &terrain, 400);
     let end = squad_positions(&w, sq);
-    let center = centroid(&end);
+    let selected = end[0];
     assert!(
-        (center.x - target.x).abs() < 1.5 && (center.z - target.y).abs() < 1.5,
-        "squad centroid {center:?} should converge to target {target:?}"
+        xz_distance(selected, Vec3::new(target.x, 0.0, target.y)) < 0.6,
+        "selected unit {selected:?} should reach target {target:?}"
     );
-    for p in &end {
+    for (p, s) in end.iter().zip(start.iter()).skip(1) {
+        assert!(
+            xz_distance(*p, *s) < 0.05,
+            "unselected squad member should remain near start: {p:?} vs {s:?}"
+        );
+    }
+
+    // 选中整队存活成员时，应恢复整队移动并保持阵型收敛。
+    let all = w.squad_members(sq);
+    let target_all = Vec2::new(24.0, 20.0);
+    w.issue_order(&all, Order::Move { target: target_all });
+    run_ticks(&mut w, &terrain, 400);
+    let end_all = squad_positions(&w, sq);
+    let center = centroid(&end_all);
+    assert!(
+        (center.x - target_all.x).abs() < 1.5 && (center.z - target_all.y).abs() < 1.5,
+        "squad centroid {center:?} should converge to target {target_all:?}"
+    );
+    for (p, s) in end_all.iter().zip(end.iter()) {
+        assert!(
+            xz_distance(*p, *s) > 1.0,
+            "all selected squad members should move toward new target"
+        );
         assert!(p.x > 0.0 && p.x < GRID as f32);
         assert!(p.z > 0.0 && p.z < GRID as f32);
         assert!(p.is_finite());
-        assert!(xz_distance(*p, Vec3::new(target.x, 0.0, target.y)) < 8.0);
     }
     let mut snap = Vec::new();
     w.units_snapshot(&mut snap);

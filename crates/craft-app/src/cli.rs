@@ -12,7 +12,12 @@ pub const USAGE: &str = "\
 Craft-rs 命令行用法：
   craft-app [图形界面选项]                     启动图形界面（默认内嵌演示会战）
   craft-app --anim-lab                         启动兵种动作回归台（单兵动作查看/回归）
+  craft-app --command-lab [选项]               运行无头指令回归台（确定性场景 + 抖动/服从性检测）
   craft-app --headless --scene <FILE> [选项]   无头运行场景并输出 JSON 报告
+
+指令回归台选项：
+  --command-lab             运行单位指令微场景：单兵/整队选择隔离、AI 下指令保持、骑兵冲锋抖动检测
+  --report <FILE>           可选：将逐场景指标写入 JSON 报告
 
 图形界面选项：
   --anim-lab                启动兵种动作回归台：Q/E 切兵种，A/D 旋转镜头，1-6 播放待机/移动/转向/攻击/冲锋/技能
@@ -43,6 +48,8 @@ pub enum Command {
     },
     /// 独立兵种动作回归台（不启动战斗模拟）。
     AnimLab,
+    /// 无头指令回归台：确定性微场景验证指令服从性、隔离性与冲锋稳定性。
+    Lab { report: Option<PathBuf> },
     Headless(HeadlessArgs),
     Help,
 }
@@ -96,6 +103,8 @@ where
 
     let mut headless = false;
     let mut anim_lab = false;
+    let mut command_lab = false;
+    let mut command_lab_extra_opt = false;
     let mut scene: Option<PathBuf> = None;
     let mut ticks: u64 = 1000;
     let mut seed: Option<u64> = None;
@@ -119,9 +128,11 @@ where
         match arg.as_str() {
             "--headless" => headless = true,
             "--anim-lab" => anim_lab = true,
+            "--command-lab" => command_lab = true,
             "--scene" => scene = Some(PathBuf::from(take_value("--scene")?)),
             "--ticks" => {
                 headless_opt_used = true;
+                command_lab_extra_opt = true;
                 let raw = take_value("--ticks")?;
                 ticks = raw
                     .parse::<u64>()
@@ -129,6 +140,7 @@ where
             }
             "--seed" => {
                 headless_opt_used = true;
+                command_lab_extra_opt = true;
                 let raw = take_value("--seed")?;
                 seed = Some(parse_u64(&raw).ok_or_else(|| {
                     format!("--seed 取值非法: `{raw}`（支持十进制或 0x 十六进制）")
@@ -144,6 +156,7 @@ where
             }
             "--expect-hash" => {
                 headless_opt_used = true;
+                command_lab_extra_opt = true;
                 let raw = take_value("--expect-hash")?;
                 expect_hash = Some(parse_u64(&raw).ok_or_else(|| {
                     format!("--expect-hash 取值非法: `{raw}`（支持十进制或 0x 十六进制）")
@@ -151,10 +164,12 @@ where
             }
             "--soak" => {
                 headless_opt_used = true;
+                command_lab_extra_opt = true;
                 soak = true;
             }
             "--sample-interval" => {
                 headless_opt_used = true;
+                command_lab_extra_opt = true;
                 let raw = take_value("--sample-interval")?;
                 sample_interval = raw
                     .parse::<u64>()
@@ -167,6 +182,19 @@ where
             other => return Err(format!("未知参数 `{other}`")),
         }
         i += 1;
+    }
+
+    if command_lab {
+        if headless || anim_lab {
+            return Err("--command-lab 不能与 --headless / --anim-lab 同时使用".into());
+        }
+        if scene.is_some() || replay.is_some() || record_replay.is_some() {
+            return Err("--command-lab 不能与 --scene / --replay / --record-replay 同时使用".into());
+        }
+        if command_lab_extra_opt {
+            return Err("--command-lab 仅支持可选的 --report <FILE> 参数".into());
+        }
+        return Ok(Command::Lab { report });
     }
 
     if !headless {
@@ -837,6 +865,16 @@ mod tests {
             })
         );
         assert_eq!(parse_args(s(&["--anim-lab"])), Ok(Command::AnimLab));
+        assert_eq!(
+            parse_args(s(&["--command-lab"])),
+            Ok(Command::Lab { report: None })
+        );
+        assert_eq!(
+            parse_args(s(&["--command-lab", "--report", "lab.json"])),
+            Ok(Command::Lab {
+                report: Some(PathBuf::from("lab.json"))
+            })
+        );
         assert_eq!(parse_args(s(&["--help"])), Ok(Command::Help));
         assert_eq!(parse_args(s(&["-h"])), Ok(Command::Help));
     }
@@ -930,5 +968,8 @@ mod tests {
         );
         assert!(parse_args(s(&["--anim-lab", "--scene", "a.ron"])).is_err());
         assert!(parse_args(s(&["--anim-lab", "--headless", "--scene", "a.ron"])).is_err());
+        assert!(parse_args(s(&["--command-lab", "--headless", "--scene", "a.ron"])).is_err());
+        assert!(parse_args(s(&["--command-lab", "--scene", "a.ron"])).is_err());
+        assert!(parse_args(s(&["--command-lab", "--ticks", "10"])).is_err());
     }
 }
