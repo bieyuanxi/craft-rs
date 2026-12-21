@@ -1,0 +1,71 @@
+// #37 弓骑兵演示场景：左翼骑射风筝（边退边射）、右翼 Hold 反击（近身切短剑）。
+SceneConfig(
+    name: "弓骑兵骑射演示",
+    seed: 37001,
+    tick_hz: 32,
+    map: MapConfig(
+        seed: 37002,
+        size_x: 48,
+        size_z: 48,
+        max_height: 24,
+        base_height: 6.0,
+        hill_amplitude: 0.4,
+    ),
+    teams: [
+        TeamConfig(id: 0, name: "蓝方", color: (0.20, 0.45, 0.95)),
+        TeamConfig(id: 1, name: "红方", color: (0.92, 0.25, 0.20)),
+    ],
+    lod: LodConfig(
+        l0_quota: 2000,
+        l1_quota: 20000,
+    ),
+    victory: MoraleCollapse,
+    deployments: [
+        // 左翼：蓝方弓骑兵遭遇红方剑士推进，触发 9m 风筝与移动射击。
+        DeploymentConfig(
+            team: 0,
+            kind: HorseArcher,
+            formation: Loose,
+            count: 12,
+            squads_x: 3,
+            squads_z: 1,
+            origin: (12.0, 19.0),
+            stride: (2.5, 2.5),
+            order: AttackMove(12.0, 34.0),
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Swordsman,
+            formation: Line,
+            count: 16,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (10.0, 29.0),
+            stride: (3.5, 3.5),
+            order: AttackMove(12.0, 11.0),
+        ),
+        // 右翼：蓝方弓骑兵 Hold 原地射击，红方剑士贴身时切换短剑反击。
+        DeploymentConfig(
+            team: 0,
+            kind: HorseArcher,
+            formation: Line,
+            count: 8,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (35.0, 21.0),
+            stride: (2.5, 2.5),
+            order: Hold,
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Swordsman,
+            formation: Line,
+            count: 12,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (34.0, 26.0),
+            stride: (2.5, 2.5),
+            order: AttackMove(35.0, 20.0),
+        ),
+    ],
+)

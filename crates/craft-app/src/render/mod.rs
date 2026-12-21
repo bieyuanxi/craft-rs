@@ -18,7 +18,7 @@ use crate::game::GameState;
 pub struct VisualAssets {
     pub voxel_material: Handle<StandardMaterial>,
     /// CPU 回退路径的单位网格：`[阵营][兵种]`，顶点色已烘焙阵营配色。
-    pub unit_meshes: [[Handle<Mesh>; 7]; 2],
+    pub unit_meshes: [[Handle<Mesh>; 8]; 2],
     pub unit_material: Handle<StandardMaterial>,
     pub projectile_meshes: [Handle<Mesh>; 5],
     pub projectile_materials: [Handle<StandardMaterial>; 5],

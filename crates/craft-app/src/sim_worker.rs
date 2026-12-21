@@ -275,6 +275,8 @@ mod tests {
             charge: 0.0,
             aim_pitch: 0.0,
             spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
         });
         first.projectiles.reserve(64);
         first.events.reserve(32);

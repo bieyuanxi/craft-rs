@@ -1,7 +1,7 @@
 //! 兵种目录（单一事实源）：统一描述属性、克制、名称/定位、场景 id、回放 tag、
 //! 随机流盐值、战斗群角色与表现层动作参数。新增兵种优先只改本文件。
 
-use super::{GroupRole, ProjectileKind, UnitKind, UnitStats};
+use super::{ActiveWeapon, GroupRole, ProjectileKind, UnitKind, UnitStats, WeaponMode};
 
 /// 表现层动作类型：决定部件动画策略（模型部件索引相关行为仍由表现层按类型实现）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -20,6 +20,8 @@ pub enum UnitArchetype {
     RangedHighArc,
     /// 玫瑰骑士：双手大剑斜劈与旋转大剑技能。
     InfantryGreatsword,
+    /// 弓骑兵：马匹步态 + 骑射拉弓 / 短剑自卫双武器动作。
+    MountedArcher,
 }
 
 /// 攻击动作包络形状。
@@ -46,6 +48,36 @@ pub struct UnitActionDef {
     pub envelope: AttackEnvelope,
 }
 
+/// 副武器（近战自卫）配置：目前用于弓骑兵短剑。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MeleeWeaponDef {
+    pub attack_range: f32,
+    pub attack_damage: f32,
+    pub attack_interval: f32,
+    pub action: UnitActionDef,
+}
+
+/// 骑射/风筝与移动射击扩展配置。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SkirmisherDef {
+    /// 目标进入该距离切短剑。
+    pub melee_enter_distance: f32,
+    /// 目标拉开超过该距离切回弓。
+    pub melee_exit_distance: f32,
+    /// 换武器锁定时间（秒）。
+    pub swap_time: f32,
+    /// 最近威胁进入该距离开始后撤。
+    pub kite_start: f32,
+    /// 后撤到该距离停止后撤。
+    pub kite_stop: f32,
+    /// 相对风筝锚点的最大后撤距离。
+    pub leash_radius: f32,
+    /// 移动射击附加散布半角（按实际速度比例叠加）。
+    pub move_spread: f32,
+    /// 威胁缓存刷新间隔（活跃 tick）。
+    pub threat_refresh_ticks: u64,
+}
+
 /// 兵种完整定义（静态目录条目）。
 #[derive(Copy, Clone, Debug)]
 pub struct UnitDef {
@@ -70,8 +102,12 @@ pub struct UnitDef {
     pub projectile_kind: Option<ProjectileKind>,
     /// 战斗群默认角色（AI 编组）。
     pub group_role: GroupRole,
-    /// 表现层动作参数。
+    /// 表现层动作参数（主武器）。
     pub action: UnitActionDef,
+    /// 副武器（近战自卫）；无副武器为 `None`。
+    pub secondary_weapon: Option<MeleeWeaponDef>,
+    /// 骑射/风筝参数；非骑射单位为 `None`。
+    pub skirmisher: Option<SkirmisherDef>,
 }
 
 impl UnitDef {
@@ -88,15 +124,47 @@ impl UnitKind {
         &UNIT_DEFS[self.index()]
     }
 
-    /// 近战普通攻击前摇时长（秒）；0 表示无前摇（远程/火炮开火即发射）。
+    /// 主武器近战普通攻击前摇时长（秒）；0 表示无前摇（远程/火炮开火即发射）。
     #[inline]
     pub fn windup_time(self) -> f32 {
         self.def().action.windup_time.unwrap_or(0.0).max(0.0)
     }
+
+    /// 按当前武器模式解析实际战斗档案（射程/伤害/间隔/前摇/视线高度/动作参数）。
+    pub fn active_weapon(self, mode: WeaponMode) -> ActiveWeapon {
+        let def = self.def();
+        if mode == WeaponMode::Sword
+            && let Some(sec) = def.secondary_weapon
+        {
+            return ActiveWeapon {
+                mode: WeaponMode::Sword,
+                is_ranged: false,
+                range: sec.attack_range,
+                damage: sec.attack_damage,
+                interval: sec.attack_interval,
+                windup: sec.action.windup_time.unwrap_or(0.0).max(0.0),
+                action: sec.action,
+            };
+        }
+        let is_ranged = def.stats.projectile_speed.is_finite() && def.stats.projectile_speed > 0.0;
+        ActiveWeapon {
+            mode: WeaponMode::Bow,
+            is_ranged,
+            range: def.stats.attack_range,
+            damage: def.stats.attack_damage,
+            interval: def.stats.attack_interval,
+            windup: if is_ranged {
+                0.0
+            } else {
+                def.action.windup_time.unwrap_or(0.0).max(0.0)
+            },
+            action: def.action,
+        }
+    }
 }
 
 /// 兵种目录（数组下标必须与 `UnitKind` 枚举判别值一致，由目录完整性测试校验）。
-pub static UNIT_DEFS: [UnitDef; 7] = [
+pub static UNIT_DEFS: [UnitDef; 8] = [
     UnitDef {
         kind: UnitKind::Swordsman,
         id: "Swordsman",
@@ -138,6 +206,8 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             body_lean: 0.10,
             envelope: AttackEnvelope::Sine,
         },
+        secondary_weapon: None,
+        skirmisher: None,
     },
     UnitDef {
         kind: UnitKind::Archer,
@@ -179,6 +249,8 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             body_lean: 0.04,
             envelope: AttackEnvelope::Sine,
         },
+        secondary_weapon: None,
+        skirmisher: None,
     },
     UnitDef {
         kind: UnitKind::Cavalry,
@@ -186,7 +258,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         aliases: &["cav", "horse"],
         display_name: "骑兵",
         role_label: "马（冲阵）",
-        counter_summary: "克弓兵 ×1.6；被长矛兵 ×2.5 克制",
+        counter_summary: "克弓兵/弓骑兵 ×1.6、×1.4；被长矛兵 ×2.5 克制",
         archetype: UnitArchetype::Cavalry,
         stats: UnitStats {
             max_hp: 140.0,
@@ -208,7 +280,11 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             ranged_armor: 0.20,
         },
         mass: 4.5,
-        counters: &[(UnitKind::Archer, 1.6), (UnitKind::HighArcArcher, 1.6)],
+        counters: &[
+            (UnitKind::Archer, 1.6),
+            (UnitKind::HighArcArcher, 1.6),
+            (UnitKind::HorseArcher, 1.4),
+        ],
         rng_salt: 2,
         can_charge: true,
         projectile_kind: None,
@@ -220,6 +296,8 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             body_lean: 0.06,
             envelope: AttackEnvelope::Sine,
         },
+        secondary_weapon: None,
+        skirmisher: None,
     },
     UnitDef {
         kind: UnitKind::Cannon,
@@ -260,6 +338,8 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             body_lean: -0.03,
             envelope: AttackEnvelope::Decay,
         },
+        secondary_weapon: None,
+        skirmisher: None,
     },
     UnitDef {
         kind: UnitKind::HighArcArcher,
@@ -300,6 +380,8 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             body_lean: 0.04,
             envelope: AttackEnvelope::Sine,
         },
+        secondary_weapon: None,
+        skirmisher: None,
     },
     UnitDef {
         kind: UnitKind::Spearman,
@@ -307,7 +389,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         aliases: &["spear"],
         display_name: "长矛兵",
         role_label: "叉（反骑兵）",
-        counter_summary: "克骑兵 ×2.5；被弓兵 ×1.35 克制",
+        counter_summary: "克骑兵 ×2.5、弓骑兵 ×1.5；被弓兵 ×1.35 克制",
         archetype: UnitArchetype::InfantrySpear,
         stats: UnitStats {
             max_hp: 95.0,
@@ -329,7 +411,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             ranged_armor: 0.10,
         },
         mass: 1.1,
-        counters: &[(UnitKind::Cavalry, 2.5)],
+        counters: &[(UnitKind::Cavalry, 2.5), (UnitKind::HorseArcher, 1.5)],
         rng_salt: 5,
         can_charge: true,
         projectile_kind: None,
@@ -341,6 +423,8 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             body_lean: 0.08,
             envelope: AttackEnvelope::Sine,
         },
+        secondary_weapon: None,
+        skirmisher: None,
     },
     UnitDef {
         kind: UnitKind::RoseKnight,
@@ -382,6 +466,74 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
             body_lean: 0.16,
             envelope: AttackEnvelope::Sine,
         },
+        secondary_weapon: None,
+        skirmisher: None,
+    },
+    UnitDef {
+        kind: UnitKind::HorseArcher,
+        id: "HorseArcher",
+        aliases: &["horse_archer", "mountedarcher", "ranger", "horsebow"],
+        display_name: "弓骑兵",
+        role_label: "游骑（骑射风筝 + 短剑）",
+        counter_summary: "克弓手/抛射弓手 ×1.2、火炮 ×1.5；被长矛兵 ×1.5、骑兵 ×1.4 克制",
+        archetype: UnitArchetype::MountedArcher,
+        stats: UnitStats {
+            max_hp: 100.0,
+            speed: 5.6,
+            radius: 0.55,
+            attack_range: 24.0,
+            attack_damage: 9.0,
+            attack_interval: 1.5,
+            projectile_speed: 30.0,
+            projectile_speed_min: 0.0,
+            speed_spread: 0.0,
+            projectile_gravity: 1.0,
+            spread: 0.04,
+            splash_radius: 0.0,
+            vision_range: 36.0,
+            high_arc: false,
+            melee_armor: 0.15,
+            ranged_armor: 0.10,
+        },
+        mass: 4.0,
+        counters: &[
+            (UnitKind::Archer, 1.2),
+            (UnitKind::HighArcArcher, 1.2),
+            (UnitKind::Cannon, 1.5),
+        ],
+        rng_salt: 7,
+        can_charge: false,
+        projectile_kind: Some(ProjectileKind::Arrow),
+        group_role: GroupRole::RangedSupport,
+        action: UnitActionDef {
+            fixed_attack_duration: None,
+            windup_time: None,
+            body_lunge: 0.03,
+            body_lean: 0.04,
+            envelope: AttackEnvelope::Sine,
+        },
+        secondary_weapon: Some(MeleeWeaponDef {
+            attack_range: 2.0,
+            attack_damage: 10.0,
+            attack_interval: 0.8,
+            action: UnitActionDef {
+                fixed_attack_duration: Some(0.32),
+                windup_time: Some(0.16),
+                body_lunge: 0.14,
+                body_lean: 0.06,
+                envelope: AttackEnvelope::Sine,
+            },
+        }),
+        skirmisher: Some(SkirmisherDef {
+            melee_enter_distance: 2.2,
+            melee_exit_distance: 3.0,
+            swap_time: 0.30,
+            kite_start: 9.0,
+            kite_stop: 14.0,
+            leash_radius: 18.0,
+            move_spread: 0.04,
+            threat_refresh_ticks: 4,
+        }),
     },
 ];
 
@@ -412,6 +564,45 @@ mod tests {
             assert!(!def.counter_summary.is_empty());
             assert!(def.stats.max_hp > 0.0);
             assert!(def.stats.speed > 0.0);
+            // 双武器 + 骑射参数必须成对出现且数值自洽。
+            assert_eq!(
+                def.secondary_weapon.is_some(),
+                def.skirmisher.is_some(),
+                "{:?} 的副武器与骑射配置应成对出现",
+                kind
+            );
+            if let Some(sec) = def.secondary_weapon {
+                assert!(sec.attack_range > 0.0 && sec.attack_damage > 0.0);
+                assert!(sec.attack_interval > 0.0);
+                let fixed = sec
+                    .action
+                    .fixed_attack_duration
+                    .expect("副武器应有固定动作时长");
+                let windup = sec.action.windup_time.expect("副武器应有前摇");
+                assert!((windup - fixed * 0.5).abs() < 1e-6, "副武器前摇应为动作时长一半");
+                assert!(
+                    fixed <= sec.attack_interval + 1e-6,
+                    "副武器动作周期应不超过攻击间隔"
+                );
+                assert_eq!(kind.active_weapon(WeaponMode::Sword).windup, windup);
+                assert!(!kind.active_weapon(WeaponMode::Sword).is_ranged);
+                // 主武器近战动作保留原有约束；双武器主武器为远程，无近战前摇。
+                if def.stats.projectile_speed > 0.0 {
+                    assert_eq!(def.action.fixed_attack_duration, None);
+                    assert_eq!(def.action.windup_time, None);
+                }
+            }
+            if let Some(sk) = def.skirmisher {
+                assert!(sk.melee_enter_distance > 0.0);
+                assert!(sk.melee_enter_distance < sk.melee_exit_distance);
+                assert!(sk.swap_time > 0.0);
+                assert!(sk.kite_start < sk.kite_stop);
+                assert!(sk.kite_stop <= sk.leash_radius);
+                assert!(sk.move_spread >= 0.0);
+                assert!(sk.threat_refresh_ticks > 0);
+                assert!(def.stats.projectile_speed > 0.0, "骑射主武器应为远程");
+                assert_eq!(kind.active_weapon(WeaponMode::Bow).mode, WeaponMode::Bow);
+            }
             assert!(def.stats.radius > 0.0);
             assert!(def.stats.attack_range > 0.0);
             assert!(def.stats.attack_damage > 0.0);

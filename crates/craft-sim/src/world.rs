@@ -479,6 +479,7 @@ impl SimWorld {
             u.order = None;
             u.manual_stance = None;
             u.charge_arrived = false;
+            u.reset_skirmish_state();
         }
     }
 
@@ -688,6 +689,14 @@ impl SimWorld {
             manual_stance: None,
             manual_tracked: false,
             charge_arrived: false,
+            weapon_mode: WeaponMode::Bow,
+            weapon_swap_timer: 0.0,
+            weapon_swap_total: 0.0,
+            skirmish_threat: None,
+            next_threat_refresh: (id.0 as u64).wrapping_add(kind.index() as u64) % 4,
+            kite_retreating: false,
+            kite_blocked: false,
+            kite_anchor: pos,
         });
         self.alive_unit_count += 1;
         if squad.is_none() {
@@ -749,6 +758,15 @@ impl SimWorld {
             sq.calm_ticks = 0;
             if sq.morale < MORALE_RALLY_VALUE {
                 sq.morale = MORALE_RALLY_VALUE;
+            }
+        }
+        // 新指令重置弓骑兵骑射状态（风筝锚点/威胁缓存），避免沿用旧路线继续后撤。
+        let member_ids = self.squads[idx].members.clone();
+        for uid in member_ids {
+            if let Some(u) = self.units.get_mut(uid.0 as usize)
+                && u.alive
+            {
+                u.reset_skirmish_state();
             }
         }
         match &order {
@@ -847,6 +865,7 @@ impl SimWorld {
         if !unit.alive {
             return;
         }
+        unit.reset_skirmish_state();
         match &order {
             Order::SetStance(stance) => unit.stance = *stance,
             Order::SetFormation(_) => {}
@@ -888,6 +907,7 @@ impl SimWorld {
             if !unit.alive {
                 return;
             }
+            unit.reset_skirmish_state();
             match &order {
                 Order::SetStance(stance) => {
                     unit.manual_stance = Some(*stance);

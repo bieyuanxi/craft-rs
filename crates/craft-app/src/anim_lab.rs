@@ -9,7 +9,9 @@ use bevy::text::{FontSize, FontSource};
 use bevy::window::PrimaryWindow;
 
 use craft_core::{TeamId, UnitId};
-use craft_sim::{ROSE_SPIN_DURATION, UnitArchetype, UnitKind, UnitState, typical_launch_pitch};
+use craft_sim::{
+    ROSE_SPIN_DURATION, UnitArchetype, UnitKind, UnitState, WeaponMode, typical_launch_pitch,
+};
 
 use crate::presentation::UnitSnapshot;
 
@@ -20,10 +22,10 @@ use crate::ui::UiFont;
 const ATTACK_CYCLE: f32 = 1.6;
 
 /// 各兵种攻击展示周期：弓手与真实攻击间隔一致，回车动作正好在放箭时刻回绕。
-fn attack_cycle_for(kind: UnitKind) -> f32 {
-    let def = kind.def();
-    if def.action.fixed_attack_duration.is_none() {
-        let interval = def.stats.attack_interval;
+fn attack_cycle_for(kind: UnitKind, weapon_mode: WeaponMode) -> f32 {
+    let weapon = kind.active_weapon(weapon_mode);
+    if weapon.action.fixed_attack_duration.is_none() {
+        let interval = weapon.interval;
         if interval.is_finite() && interval > 0.0 {
             return interval;
         }
@@ -38,7 +40,7 @@ const SKILL_CYCLE: f32 = 2.20;
 const TURN_RATE: f32 = 1.5;
 
 /// 回归台可切换的兵种顺序（直接复用兵种目录）。
-pub const LAB_KINDS: [UnitKind; 7] = UnitKind::ALL;
+pub const LAB_KINDS: [UnitKind; 8] = UnitKind::ALL;
 
 /// 回归台可播放的独立动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +102,12 @@ pub struct AnimLab {
     pub aim_pitch: f32,
     /// 玫瑰骑士旋转大剑进度（0..=1），仅在「技能」动作的旋转阶段非零。
     pub spin_progress: f32,
+    /// 当前武器模式（弓骑兵可切换弓/短剑）。
+    pub weapon_mode: WeaponMode,
+    /// 换武器过渡进度（0..=1）。
+    pub weapon_swap_progress: f32,
+    /// 换武器过渡剩余时间（秒）。
+    pub swap_timer: f32,
 }
 
 impl Default for AnimLab {
@@ -117,12 +125,16 @@ impl Default for AnimLab {
             charge: 0.0,
             aim_pitch: 0.0,
             spin_progress: 0.0,
+            weapon_mode: WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
+            swap_timer: 0.0,
         }
     }
 }
 
 /// 从环境变量构造初始回归台状态，便于脚本化截图回归：
-/// `CRAFT_LAB_KIND=1..7`（或 swordsman/archer/cavalry/cannon/higharc/spearman/roseknight）、
+/// `CRAFT_LAB_KIND=1..8`（或 swordsman/archer/cavalry/cannon/higharc/spearman/roseknight/horsearcher），
+/// 双武器兵种可用 `CRAFT_LAB_WEAPON=bow|sword` 与 `CRAFT_LAB_SWAP=0..1` 预览换武器、
 /// `CRAFT_LAB_ACTION=1..6`（或 idle/move/turn/attack/charge/skill）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
 /// 相机角度可用 `CRAFT_LAB_CAM_YAW` / `CRAFT_LAB_CAM_PITCH` / `CRAFT_LAB_CAM_DIST` 覆盖（等价于 A/D/W/S/滚轮）。
 pub fn lab_from_env() -> AnimLab {
@@ -148,6 +160,19 @@ pub fn lab_from_env() -> AnimLab {
         if let Some(action) = action {
             lab.set_action(action);
         }
+    }
+    if let Ok(raw) = std::env::var("CRAFT_LAB_WEAPON") {
+        if raw.trim().eq_ignore_ascii_case("sword") {
+            lab.weapon_mode = WeaponMode::Sword;
+        } else if raw.trim().eq_ignore_ascii_case("bow") {
+            lab.weapon_mode = WeaponMode::Bow;
+        }
+    }
+    if let Ok(raw) = std::env::var("CRAFT_LAB_SWAP")
+        && let Ok(v) = raw.trim().parse::<f32>()
+        && v.is_finite()
+    {
+        lab.weapon_swap_progress = v.clamp(0.0, 1.0);
     }
     if let Ok(raw) = std::env::var("CRAFT_LAB_TIME")
         && let Ok(t) = raw.trim().parse::<f32>()
@@ -186,12 +211,48 @@ impl AnimLab {
         self.reset_action();
     }
 
+    /// 切换双武器兵种的当前武器模式并播放换武器过渡。
+    pub fn toggle_weapon(&mut self) {
+        if self.kind.def().secondary_weapon.is_none() {
+            return;
+        }
+        self.weapon_mode = match self.weapon_mode {
+            WeaponMode::Bow => WeaponMode::Sword,
+            WeaponMode::Sword => WeaponMode::Bow,
+        };
+        let swap_time = self
+            .kind
+            .def()
+            .skirmisher
+            .map(|sk| sk.swap_time)
+            .unwrap_or(0.30)
+            .max(0.05);
+        self.swap_timer = swap_time;
+        self.weapon_swap_progress = 0.0;
+    }
+
     /// 推进动作时间（暂停时不推进）。
     pub fn advance(&mut self, dt: f32) {
         if self.paused {
             return;
         }
-        self.time += dt.max(0.0) * self.speed;
+        let step = dt.max(0.0) * self.speed;
+        self.time += step;
+        if self.swap_timer > 0.0 {
+            let swap_time = self
+                .kind
+                .def()
+                .skirmisher
+                .map(|sk| sk.swap_time)
+                .unwrap_or(0.30)
+                .max(0.05);
+            self.swap_timer = (self.swap_timer - step).max(0.0);
+            self.weapon_swap_progress = if self.swap_timer > 0.0 {
+                (1.0 - self.swap_timer / swap_time).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
         self.update_pose();
     }
 
@@ -223,7 +284,7 @@ impl AnimLab {
             LabAction::Attack => {
                 self.pos = Vec3::ZERO;
                 self.yaw = 0.0;
-                let cycle_time = attack_cycle_for(self.kind);
+                let cycle_time = attack_cycle_for(self.kind, self.weapon_mode);
                 let cycle = self.time.rem_euclid(cycle_time);
                 self.attack_elapsed = cycle;
                 self.state = if cycle < 0.5 {
@@ -234,7 +295,9 @@ impl AnimLab {
                 self.aim_pitch = if matches!(
                     self.kind.def().archetype,
                     UnitArchetype::RangedBow | UnitArchetype::RangedHighArc
-                ) {
+                ) || (self.kind.def().archetype == UnitArchetype::MountedArcher
+                    && self.weapon_mode == WeaponMode::Bow)
+                {
                     let distance = self.kind.default_stats().attack_range * 0.7;
                     typical_launch_pitch(self.kind, distance, 9.8)
                 } else {
@@ -280,6 +343,8 @@ impl AnimLab {
             charge: self.charge,
             aim_pitch: self.aim_pitch,
             spin_progress: self.spin_progress,
+            weapon_mode: self.weapon_mode,
+            weapon_swap_progress: self.weapon_swap_progress,
         }
     }
 
@@ -287,7 +352,7 @@ impl AnimLab {
     pub fn action_progress(&self) -> f32 {
         match self.action {
             LabAction::Attack => {
-                let cycle_time = attack_cycle_for(self.kind);
+                let cycle_time = attack_cycle_for(self.kind, self.weapon_mode);
                 self.time.rem_euclid(cycle_time) / cycle_time
             }
             LabAction::Turn => (self.time * TURN_RATE).rem_euclid(TAU) / TAU,
@@ -496,6 +561,9 @@ pub fn lab_controls(
     if keys.just_pressed(KeyCode::KeyR) {
         lab.reset_action();
     }
+    if keys.just_pressed(KeyCode::KeyX) {
+        lab.toggle_weapon();
+    }
     if keys.just_pressed(KeyCode::BracketLeft) {
         lab.speed = (lab.speed * 0.5).max(0.25);
     }
@@ -640,13 +708,19 @@ pub fn update_lab_hud(
          渲染：实例 {inst}   LOD [{l0}/{l1}/{l2}]   打包 {pack:.2} ms   FPS {fps:.0}\n\
          \n\
          1 待机   2 移动   3 转向   4 攻击   5 冲锋   6 技能（当前：{action}）\n\
+         武器：{weapon}   换武器：{swap:.0}%（X 切换弓/短剑）\n\
          Q / E：切换兵种    A / D：旋转镜头    W / S：俯仰   滚轮：缩放\n\
-         Space：暂停/继续    R：重置动作    [ / ]：调速\n\
+         Space：暂停/继续    R：重置动作    [ / ]：调速    X：切换武器\n\
          地面黄色箭头指向世界 +Z（单位默认正面朝向）",
         kind = kind_label(lab.kind),
         kind_idx = kind_idx,
         kind_total = LAB_KINDS.len(),
         action = lab.action.label(),
+        weapon = match lab.weapon_mode {
+            WeaponMode::Bow => "弓",
+            WeaponMode::Sword => "短剑",
+        },
+        swap = lab.weapon_swap_progress * 100.0,
         pause = pause,
         stats_line = stats_line,
         time = lab.time,
@@ -681,7 +755,7 @@ mod tests {
         let mut lab = AnimLab::default();
         assert_eq!(lab.kind, UnitKind::Swordsman);
         lab.cycle_kind(-1);
-        assert_eq!(lab.kind, UnitKind::RoseKnight);
+        assert_eq!(lab.kind, UnitKind::HorseArcher);
         lab.cycle_kind(1);
         assert_eq!(lab.kind, UnitKind::Swordsman);
         for _ in 0..LAB_KINDS.len() {

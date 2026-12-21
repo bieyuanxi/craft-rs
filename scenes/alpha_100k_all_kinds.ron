@@ -1,6 +1,6 @@
 // Craft-rs 10 万单位全兵种会战场景（马叉弓 + 炮兵 + 高抛弓手）。
 //
-// 每方 50,008 人，双方合计 100,016 人（100k 量级）；包含当前全部 7 个兵种（含传说玫瑰骑士）：
+// 每方 50,392 人，双方合计 100,784 人（100k 量级）；包含当前全部 8 个兵种（含传说玫瑰骑士与弓骑兵）：
 //   剑士       4 块 × (10×15 小队 × 64) = 38,400
 //   长矛兵     1 块 × (32× 4 小队 × 32) =  4,096
 //   弓手       1 块 × (32× 4 小队 × 32) =  4,096
@@ -8,7 +8,8 @@
 //   骑兵       2 块 × ( 5× 5 小队 × 24) =  1,200
 //   火炮       1 块 × (20× 2 小队 ×  4) =    160
 //   玫瑰骑士   2 块 × ( 1× 1 小队 ×  4) =      8
-//   合计每方 50,008 人（1,012 支小队），双方共 100,016 人（2,024 支小队）。
+//   弓骑兵     2 块 × ( 4× 2 小队 × 24) =    384
+//   合计每方 50,392 人（1,028 支小队），双方共 100,784 人（2,056 支小队）。
 //
 // 布阵思路（蓝方南侧 z 小向 +Z 推进，红方北侧镜像）：
 //   - 剑士 4 个方阵构成主战线，覆盖 x≈56..435；
@@ -171,6 +172,29 @@ SceneConfig(
             order: AttackMove(256.0, 330.0),
         ),
 
+        // 弓骑兵：两翼轻游骑，骑射风筝并绕侧袭扰炮弓，4×2 小队 × 24 人 × 2 块 = 384。
+        DeploymentConfig(
+            team: 0,
+            kind: HorseArcher,
+            formation: Loose,
+            count: 24,
+            squads_x: 4,
+            squads_z: 2,
+            origin: (64.0, 100.0),
+            stride: (6.0, 6.0),
+            order: AttackMove(64.0, 250.0),
+        ),
+        DeploymentConfig(
+            team: 0,
+            kind: HorseArcher,
+            formation: Loose,
+            count: 24,
+            squads_x: 4,
+            squads_z: 2,
+            origin: (384.0, 100.0),
+            stride: (6.0, 6.0),
+            order: AttackMove(384.0, 250.0),
+        ),
         // 玫瑰骑士（传说）：左半场两路先锋，与红方右半场沿中心点 (256,256) 中心对称。
         DeploymentConfig(
             team: 0,
@@ -321,6 +345,29 @@ SceneConfig(
             origin: (142.0, 450.0),
             stride: (12.0, 8.0),
             order: AttackMove(256.0, 182.0),
+        ),
+        // 弓骑兵：两翼轻游骑，与蓝方左半场关于中心点 (256,256) 中心对称。
+        DeploymentConfig(
+            team: 1,
+            kind: HorseArcher,
+            formation: Loose,
+            count: 24,
+            squads_x: 4,
+            squads_z: 2,
+            origin: (64.0, 412.0),
+            stride: (6.0, 6.0),
+            order: AttackMove(64.0, 262.0),
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: HorseArcher,
+            formation: Loose,
+            count: 24,
+            squads_x: 4,
+            squads_z: 2,
+            origin: (384.0, 412.0),
+            stride: (6.0, 6.0),
+            order: AttackMove(384.0, 262.0),
         ),
         // 玫瑰骑士（传说）：右半场两路先锋，与蓝方左半场关于中心点 (256,256) 中心对称。
         DeploymentConfig(

@@ -50,6 +50,14 @@ pub(crate) enum SteerOutcome {
     Unreachable,
 }
 
+/// 骑射风筝决策：后撤 / 原地停步（达到 leash 或后撤受阻）/ 正常执行原指令。
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum KiteCommand {
+    None,
+    Retreat(Vec2),
+    Hold,
+}
+
 /// 动量更新步进预计算参数（按 LOD stride 预先算好，避免热路径逐单位求 exp/除法）。
 #[derive(Clone, Copy)]
 pub(crate) struct MomentumStep {
@@ -1310,6 +1318,124 @@ impl SimWorld {
         Some(target)
     }
 
+    /// 刷新并评估骑射威胁/风筝决策：返回后撤方向或原地停步（leash 上限/受阻）。
+    fn update_skirmish_decision(
+        &mut self,
+        idx: usize,
+        active_tick: u64,
+        sk: SkirmisherDef,
+        scratch: &mut Vec<u32>,
+    ) -> KiteCommand {
+        let (team, pos2, retreating, next_refresh) = {
+            let u = &self.units[idx];
+            (
+                u.team,
+                Vec2::new(u.pos.x, u.pos.z),
+                u.kite_retreating,
+                u.next_threat_refresh,
+            )
+        };
+        if active_tick >= next_refresh {
+            self.acquire_grid
+                .collect_enemies(team, pos2, sk.kite_stop, scratch);
+            let mut best: Option<(f32, u32)> = None;
+            for &uid in scratch.iter() {
+                if uid as usize == idx {
+                    continue;
+                }
+                let Some(v) = self.units.get(uid as usize) else {
+                    continue;
+                };
+                if !v.alive || v.team == team || !v.pos.is_finite() {
+                    continue;
+                }
+                let dx = v.pos.x - pos2.x;
+                let dz = v.pos.z - pos2.y;
+                let d2 = dx * dx + dz * dz;
+                if !d2.is_finite() || d2 > sk.kite_stop * sk.kite_stop {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((bd, bid)) => d2 < bd || (d2 == bd && uid < bid),
+                };
+                if better {
+                    best = Some((d2, uid));
+                }
+            }
+            let u = &mut self.units[idx];
+            u.skirmish_threat = best.map(|(_, uid)| UnitId(uid));
+            u.next_threat_refresh =
+                active_tick.saturating_add(sk.threat_refresh_ticks.max(1));
+        }
+        let cached = self.units[idx].skirmish_threat;
+        let mut threat: Option<(UnitId, f32, Vec2)> = None;
+        if let Some(tid) = cached
+            && let Some(v) = self.units.get(tid.0 as usize)
+            && v.alive
+            && v.team != team
+            && v.pos.is_finite()
+        {
+            let tp = Vec2::new(v.pos.x, v.pos.z);
+            let dist = (tp - pos2).length();
+            if dist.is_finite()
+                && dist < sk.kite_stop
+                && (retreating || dist <= sk.kite_start)
+            {
+                threat = Some((tid, dist, tp));
+            }
+        }
+        let Some((tid, dist, threat_pos)) = threat else {
+            let u = &mut self.units[idx];
+            u.skirmish_threat = None;
+            u.kite_retreating = false;
+            u.kite_blocked = false;
+            u.kite_anchor = pos2;
+            return KiteCommand::None;
+        };
+        let (mut retreating, blocked, anchor) = {
+            let u = &self.units[idx];
+            (u.kite_retreating, u.kite_blocked, u.kite_anchor)
+        };
+        if blocked {
+            let u = &mut self.units[idx];
+            u.skirmish_threat = Some(tid);
+            u.kite_retreating = false;
+            u.kite_blocked = true;
+            return KiteCommand::Hold;
+        }
+        if dist <= sk.kite_start {
+            retreating = true;
+        }
+        if dist >= sk.kite_stop {
+            let u = &mut self.units[idx];
+            u.skirmish_threat = None;
+            u.kite_retreating = false;
+            u.kite_blocked = false;
+            u.kite_anchor = pos2;
+            return KiteCommand::None;
+        }
+        if !retreating {
+            let u = &mut self.units[idx];
+            u.kite_retreating = false;
+            u.kite_anchor = pos2;
+            return KiteCommand::None;
+        }
+        self.units[idx].skirmish_threat = Some(tid);
+        self.units[idx].kite_retreating = true;
+        if (pos2 - anchor).length() >= sk.leash_radius {
+            return KiteCommand::Hold;
+        }
+        let d = pos2 - threat_pos;
+        let len = d.length();
+        let away = if len.is_finite() && len > 1e-4 {
+            d / len
+        } else {
+            Vec2::new(1.0, 0.0)
+        };
+        KiteCommand::Retreat(away)
+    }
+
     pub(crate) fn update_ai_and_movement(
         &mut self,
         terrain: &dyn TerrainQuery,
@@ -1371,6 +1497,7 @@ impl SimWorld {
                 kind,
                 solo_control,
                 charge_arrived,
+                weapon_mode,
             ) = {
                 let u = &self.units[idx];
                 let squad = u.squad.and_then(|sid| self.squads.get(sid.0 as usize));
@@ -1422,8 +1549,13 @@ impl SimWorld {
                     u.kind,
                     solo_control,
                     u.charge_arrived,
+                    u.weapon_mode,
                 )
             };
+            let skirmisher = kind.def().skirmisher;
+            let active = kind.active_weapon(weapon_mode);
+            let weapon_range = active.range;
+            let weapon_is_ranged = active.is_ranged;
             let cur_pos = start_pos;
             // 动量系统：碰撞失调降低移速（所有兵种通用）；骑兵冲锋再叠加移速加成。
             if stagger > 0.0 {
@@ -1434,7 +1566,8 @@ impl SimWorld {
             }
             // 压入接触：高冲锋骑兵或冲锋指令下的近战单位不提前停在攻击距离外，
             // 而是保持冲势直到身体接触，由动量碰撞结算冲撞伤害、击退与减速。
-            let pressing = stats.projectile_speed <= 0.0
+            let pressing = !weapon_is_ranged
+                && skirmisher.is_none()
                 && stagger < PRESS_STAGGER_LIMIT
                 && impact_cooldown <= 0.0
                 && ((!charge_arrived
@@ -1475,6 +1608,65 @@ impl SimWorld {
             let mut new_target: Option<UnitId> = None;
             let mut moved = false;
 
+            // 骑射风筝：仅弓模式、非 HoldFire、且指令允许自动后撤时生效；
+            // Move/Retreat/Hold/Stop/Charge 保持原指令行为，不被风筝覆盖。
+            let kite_command = match (&order, skirmisher, weapon_mode, stance) {
+                (None, Some(sk), WeaponMode::Bow, st) if st != Stance::HoldFire => {
+                    self.update_skirmish_decision(idx, active_tick, sk, scratch)
+                }
+                (Some(Order::AttackMove { .. }), Some(sk), WeaponMode::Bow, st)
+                    if st != Stance::HoldFire =>
+                {
+                    self.update_skirmish_decision(idx, active_tick, sk, scratch)
+                }
+                (Some(Order::AttackTarget { .. }), Some(sk), WeaponMode::Bow, st)
+                    if st != Stance::HoldFire =>
+                {
+                    self.update_skirmish_decision(idx, active_tick, sk, scratch)
+                }
+                _ => KiteCommand::None,
+            };
+            if kite_command != KiteCommand::None {
+                // 后撤/停步时仍保持自动索敌（移动中可开火，回马箭依赖该目标）。
+                new_target = match &order {
+                    Some(Order::AttackTarget { target: tid })
+                        if is_valid_enemy_target(&self.units, team, *tid) =>
+                    {
+                        Some(*tid)
+                    }
+                    _ => self.acquire_auto(
+                        AcquireCtx {
+                            terrain,
+                            idx,
+                            cur_target,
+                            refresh,
+                            radius: auto_radius,
+                            tick_index,
+                            active_tick,
+                        },
+                        scratch,
+                    ),
+                };
+                if let KiteCommand::Retreat(away) = kite_command {
+                    let retreat_speed = stats.speed;
+                    let dest = self.clamp_to_map(pos2 + away * (skirmisher.map_or(8.0, |s| s.kite_stop) + 2.0));
+                    let outcome = self.steer_unit(idx, dest, None, 0.0, retreat_speed, dt);
+                    match outcome {
+                        SteerOutcome::Moved => moved = true,
+                        SteerOutcome::Arrived => {}
+                        SteerOutcome::Blocked | SteerOutcome::Unreachable => {
+                            if self.units[idx].stuck_ticks >= SKIRMISH_STUCK_LIMIT
+                                || outcome == SteerOutcome::Unreachable
+                            {
+                                let u = &mut self.units[idx];
+                                u.kite_blocked = true;
+                                u.kite_retreating = false;
+                                u.stuck_ticks = 0;
+                            }
+                        }
+                    }
+                }
+            } else {
             match &order {
                 Some(Order::Hold) | Some(Order::Stop) => {
                     if stance != Stance::HoldFire {
@@ -1539,7 +1731,7 @@ impl SimWorld {
                                 idx,
                                 cur_target,
                                 refresh,
-                                radius: stats.attack_range,
+                                radius: weapon_range,
                                 tick_index,
                                 active_tick,
                             },
@@ -1551,8 +1743,14 @@ impl SimWorld {
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
                             can_hit = !pressing
-                                && dist <= stats.attack_range
-                                && attack_los_clear(terrain, &stats, cur_pos, epos3);
+                                && dist <= weapon_range
+                                && attack_los_clear_with_ranged(
+                                    terrain,
+                                    &stats,
+                                    weapon_is_ranged,
+                                    cur_pos,
+                                    epos3,
+                                );
                             new_target = Some(enemy);
                         }
                         if !can_hit {
@@ -1603,8 +1801,14 @@ impl SimWorld {
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
                             let can_hit = !(pressing && stance == Stance::Aggressive)
-                                && dist <= stats.attack_range
-                                && attack_los_clear(terrain, &stats, cur_pos, epos3);
+                                && dist <= weapon_range
+                                && attack_los_clear_with_ranged(
+                                    terrain,
+                                    &stats,
+                                    weapon_is_ranged,
+                                    cur_pos,
+                                    epos3,
+                                );
                             if can_hit {
                                 new_target = Some(enemy);
                             } else if stance == Stance::Aggressive {
@@ -1684,8 +1888,14 @@ impl SimWorld {
                         let tpos = Vec2::new(tpos3.x, tpos3.z);
                         let dist = (tpos - pos2).length();
                         let can_hit = !pressing
-                            && dist <= stats.attack_range
-                            && attack_los_clear(terrain, &stats, cur_pos, tpos3);
+                            && dist <= weapon_range
+                            && attack_los_clear_with_ranged(
+                                terrain,
+                                &stats,
+                                weapon_is_ranged,
+                                cur_pos,
+                                tpos3,
+                            );
                         if !can_hit {
                             let outcome =
                                 self.steer_pursuit(idx, tpos, Some(tpos), 0.0, stats.speed, dt);
@@ -1720,7 +1930,12 @@ impl SimWorld {
                     }
                 }
                 Some(Order::Charge { target: dest }) => {
-                    let charge_speed = stats.speed * CHARGE_SPEED_MULT;
+                    // 弓骑兵 Charge 语义为放弃自动风筝、以基础全速压上，不享受骑兵冲锋加成。
+                    let charge_speed = if skirmisher.is_some() {
+                        stats.speed
+                    } else {
+                        stats.speed * CHARGE_SPEED_MULT
+                    };
                     let dest_slot = *dest + slot_total;
                     // 抵达标记必须持久化：若每 tick 用瞬时距离重建 `at_dest`，单位在抵达点附近
                     // 追击敌人离开 0.5m 后又会返回阵位，随后再追击，形成高频左右抽搐。
@@ -1759,18 +1974,25 @@ impl SimWorld {
                             let epos3 = self.units[enemy.0 as usize].pos;
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
-                            let line_clear =
-                                attack_los_clear(terrain, &stats, cur_pos, epos3);
+                            let line_clear = attack_los_clear_with_ranged(
+                                terrain,
+                                &stats,
+                                weapon_is_ranged,
+                                cur_pos,
+                                epos3,
+                            );
                             let can_hit =
-                                !pressing && dist <= stats.attack_range && line_clear;
+                                !pressing && dist <= weapon_range && line_clear;
                             let hold_attack = !pressing
                                 && cur_target == Some(enemy)
                                 && attack_cooldown > 0.0
-                                && dist <= stats.attack_range + ATTACK_HOLD_MARGIN
+                                && dist <= weapon_range + ATTACK_HOLD_MARGIN
                                 && line_clear;
-                            if can_hit || hold_attack {
+                            // 弓骑兵 Charge 语义为全速压上：射程内也不停步，边压边射。
+                            let keep_pressing = skirmisher.is_some();
+                            if (can_hit || hold_attack) && !keep_pressing {
                                 new_target = Some(enemy);
-                            } else if arrived {
+                            } else if arrived && !keep_pressing {
                                 // 已抵达冲锋目标：持续追击附近敌人，不再因离开抵达圈而折返。
                                 let outcome = self.steer_pursuit(
                                     idx,
@@ -1813,7 +2035,23 @@ impl SimWorld {
                     }
                 }
                 Some(Order::Retreat { target: dest }) => {
-                    new_target = None;
+                    // 弓骑兵在强制撤退途中仍可对射程内自动索敌目标开火（不改变路线）。
+                    new_target = if skirmisher.is_some() && stance != Stance::HoldFire {
+                        self.acquire_auto(
+                            AcquireCtx {
+                                terrain,
+                                idx,
+                                cur_target,
+                                refresh,
+                                radius: auto_radius,
+                                tick_index,
+                                active_tick,
+                            },
+                            scratch,
+                        )
+                    } else {
+                        None
+                    };
                     let dest_slot = *dest + slot_total;
                     let outcome = self.steer_formation(
                         idx,
@@ -1849,8 +2087,16 @@ impl SimWorld {
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
                             let can_hit = !pressing
-                                && dist <= stats.attack_range
-                                && attack_los_clear(terrain, &stats, cur_pos, epos3);
+                                && dist <= weapon_range
+                                && attack_los_clear_with_ranged(
+                                    terrain,
+                                    &stats,
+                                    weapon_is_ranged,
+                                    cur_pos,
+                                    epos3,
+                                );
+                            // 当前武器射程判定（Sword 模式为 2.0m）：2.0–3.0m 滞回区间内仍继续贴近，
+                            // 避免停在原地打不到；拉开到 3.0m 后战斗阶段会切回弓并按骑射规则行动。
                             if !can_hit {
                                 let outcome =
                                     self.steer_pursuit(idx, epos, Some(epos), 0.0, stats.speed, dt);
@@ -1864,6 +2110,7 @@ impl SimWorld {
                         }
                     }
                 }
+            }
             }
 
             let u = &mut self.units[idx];
@@ -2043,10 +2290,14 @@ impl SimWorld {
         if !(radius > 0.0 && radius.is_finite()) {
             return None;
         }
-        let (team, cur_pos, stats, alive) = {
+        let (team, cur_pos, stats, alive, weapon_mode) = {
             let u = self.units.get(origin_idx)?;
-            (u.team, u.pos, u.stats, u.alive)
+            (u.team, u.pos, u.stats, u.alive, u.weapon_mode)
         };
+        let is_ranged = self.units[origin_idx]
+            .kind
+            .active_weapon(weapon_mode)
+            .is_ranged;
         if !alive || !cur_pos.is_finite() {
             return None;
         }
@@ -2060,7 +2311,7 @@ impl SimWorld {
             && self.quick_target_usable(origin_idx, t, radius, tick_index)
         {
             let tp = self.units[t.0 as usize].pos;
-            if attack_los_clear(terrain, &stats, cur_pos, tp) {
+            if attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp) {
                 return Some(t);
             }
             self.mark_target_avoid(origin_idx, t, tick_index, LOS_AVOID_TICKS);
@@ -2108,7 +2359,7 @@ impl SimWorld {
         };
         if let Some(uid) = nearest {
             let tp = self.units[uid as usize].pos;
-            if attack_los_clear(terrain, &stats, cur_pos, tp) {
+            if attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp) {
                 return Some(UnitId(uid));
             }
         }
@@ -2150,7 +2401,7 @@ impl SimWorld {
             if avoid_active(&self.units[origin_idx].avoid_targets, tid, tick_index) {
                 continue;
             }
-            if !attack_los_clear(terrain, &stats, cur_pos, u.pos) {
+            if !attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, u.pos) {
                 if blocked_len < blocked.len() {
                     blocked[blocked_len] = tid;
                     blocked_len += 1;
@@ -2179,15 +2430,17 @@ impl SimWorld {
         if !(radius > 0.0 && radius.is_finite()) {
             return None;
         }
-        let (cur_pos, stats, squad, manual_targeting) = {
+        let (cur_pos, stats, squad, manual_targeting, weapon_mode) = {
             let u = &self.units[idx];
             (
                 u.pos,
                 u.stats,
                 u.squad,
                 u.manual_order || u.manual_stance.is_some(),
+                u.weapon_mode,
             )
         };
+        let is_ranged = self.units[idx].kind.active_weapon(weapon_mode).is_ranged;
         if !cur_pos.is_finite() {
             return None;
         }
@@ -2204,7 +2457,9 @@ impl SimWorld {
                         .wrapping_add((idx as u64).wrapping_mul(7))
                         .is_multiple_of(MEMBER_LOS_CHECK_STRIDE);
                     let tp = self.units[t.0 as usize].pos;
-                    if !(los_due && !attack_los_clear(terrain, &stats, cur_pos, tp)) {
+                    if !(los_due
+                        && !attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp))
+                    {
                         return Some(t);
                     }
                     self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);
@@ -2217,7 +2472,7 @@ impl SimWorld {
                         return Some(t);
                     }
                     let tp = self.units[t.0 as usize].pos;
-                    if attack_los_clear(terrain, &stats, cur_pos, tp) {
+                    if attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp) {
                         return Some(t);
                     }
                     self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);
@@ -2240,7 +2495,7 @@ impl SimWorld {
                 return Some(t);
             }
             let tp = self.units[t.0 as usize].pos;
-            if attack_los_clear(terrain, &stats, cur_pos, tp) {
+            if attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp) {
                 return Some(t);
             }
             self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);

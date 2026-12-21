@@ -1,5 +1,6 @@
 use super::*;
 use crate::util::squad_lod_phase;
+use crate::{WeaponMode};
 
 /// 权威模拟快照：仅包含模拟状态与必要的 LOD 元数据，不包含表现层平滑/动画计时。
 ///
@@ -27,6 +28,10 @@ pub struct SimSnapshot {
     pub charge: f32,
     /// 玫瑰骑士旋转大剑技能进度（0..=1；未在旋转时为 0），供表现层播放旋转大剑动作。
     pub spin_progress: f32,
+    /// 当前武器模式（弓/短剑；单武器单位恒为默认 Bow）。
+    pub weapon_mode: WeaponMode,
+    /// 换武器过渡进度（0..=1；未换武器为 0）。
+    pub weapon_swap_progress: f32,
     /// 模拟 LOD 更新步长（1/2/4）与错峰相位，供表现层投影平滑。
     pub lod_stride: u8,
     pub lod_phase: u8,
@@ -230,9 +235,9 @@ impl SimWorld {
             .count()
     }
 
-    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵, 玫瑰骑士]`。
-    pub fn alive_kind_counts(&self) -> [usize; 7] {
-        let mut counts = [0usize; 7];
+    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵, 玫瑰骑士, 弓骑兵]`。
+    pub fn alive_kind_counts(&self) -> [usize; 8] {
+        let mut counts = [0usize; 8];
         for u in &self.units {
             if !u.alive {
                 continue;
@@ -422,6 +427,12 @@ impl SimWorld {
                 charge: u.charge.clamp(0.0, 1.0),
                 spin_progress: if u.spin_timer > 0.0 {
                     (1.0 - u.spin_timer / ROSE_SPIN_DURATION).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                weapon_mode: u.weapon_mode,
+                weapon_swap_progress: if u.weapon_swap_timer > 0.0 && u.weapon_swap_total > 0.0 {
+                    (1.0 - u.weapon_swap_timer / u.weapon_swap_total).clamp(0.0, 1.0)
                 } else {
                     0.0
                 },

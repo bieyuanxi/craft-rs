@@ -1,7 +1,7 @@
 //! 表现层共享快照类型：由模拟权威快照投影生成，仅被窗口渲染/动作回归台/worker 消费。
 
 use craft_core::{TeamId, UnitId, Vec3};
-use craft_sim::{UnitKind, UnitState};
+use craft_sim::{UnitKind, UnitState, WeaponMode};
 
 /// 渲染快照：单位（由 `snapshot_projection` 根据权威 `SimSnapshot` 历史生成）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,4 +25,8 @@ pub struct UnitSnapshot {
     pub aim_pitch: f32,
     /// 玫瑰骑士旋转大剑技能进度（0..=1；未在旋转时为 0）。
     pub spin_progress: f32,
+    /// 当前武器模式（双武器单位：弓/短剑；其余单位恒为默认 Bow）。
+    pub weapon_mode: WeaponMode,
+    /// 换武器过渡进度（0..=1；未换武器为 0）。
+    pub weapon_swap_progress: f32,
 }

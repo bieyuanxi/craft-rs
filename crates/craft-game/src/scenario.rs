@@ -187,6 +187,27 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
         });
     }
 
+    // 弓骑兵：两翼轻游骑各 24 骑（每方 48），骑射风筝、袭扰炮兵与落单步兵。
+    // 追加在既有部署之后，保持原兵种单位的 id 与随机流稳定。
+    for (x, gx, gz) in [(22.0, 18.0, 104.0), (170.0, 174.0, 104.0)] {
+        specs.push(SquadSpec {
+            kind: UnitKind::HorseArcher,
+            team: DEMO_PLAYER_TEAM,
+            center: Vec2::new(x, 68.0),
+            count: 24,
+            formation: Formation::Loose,
+            goal: Vec2::new(gx, gz),
+        });
+        specs.push(SquadSpec {
+            kind: UnitKind::HorseArcher,
+            team: DEMO_ENEMY_TEAM,
+            center: Vec2::new(x, mirror_z(68.0)),
+            count: 24,
+            formation: Formation::Loose,
+            goal: Vec2::new(gx, mirror_z(gz)),
+        });
+    }
+
     // 按兵种/列与后排划分战斗群，保留各列推进车道并演示预备队：
     // 剑士第 0 排（最后方）为预备队，其余按列为主攻群；弓手/抛射弓手/炮兵按列编为火力支援群；
     // 骑兵按翼编为包抄群。
@@ -304,7 +325,7 @@ mod tests {
             red_min_x - blue_max_x > 28.0,
             "双方玫瑰骑士车道间距应大于 28m 视野，避免互相索敌对打: blue_max_x={blue_max_x}, red_min_x={red_min_x}"
         );
-        // 默认演示对局应覆盖全部 7 个兵种，避免新兵种只存在于目录却不可见。
+        // 默认演示对局应覆盖全部 8 个兵种，避免新兵种只存在于目录却不可见。
         let counts = sim.alive_kind_counts();
         assert!(
             counts.iter().all(|&c| c > 0),

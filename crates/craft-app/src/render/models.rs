@@ -820,6 +820,161 @@ const CAVALRY_LOD1: [ModelPart; 2] = [
     },
 ];
 
+/// 弓骑兵：马匹 + 轻甲骑手 + 背负短弓/箭袋 + 腰间短剑（双武器切换由动画驱动）。
+const HORSE_ARCHER_PARTS: [ModelPart; 21] = [
+    // 0..=7 马匹（与骑兵相同的马体/马颈/马头/马尾与四腿）。
+    ModelPart {
+        offset: Vec3::new(0.0, 0.78, 0.0),
+        size: Vec3::new(0.48, 0.44, 0.98),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.02, 0.46),
+        size: Vec3::new(0.24, 0.46, 0.30),
+        rot: Vec3::new(0.35, 0.0, 0.0),
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.21, 0.68),
+        size: Vec3::new(0.22, 0.24, 0.38),
+        rot: Vec3::new(0.10, 0.0, 0.0),
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.86, -0.53),
+        size: Vec3::new(0.10, 0.34, 0.12),
+        rot: Vec3::new(-0.45, 0.0, 0.0),
+        color: PartColor::Leather,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.17, 0.30, 0.34),
+        size: Vec3::new(0.13, 0.60, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.17, 0.30, 0.34),
+        size: Vec3::new(0.13, 0.60, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.17, 0.30, -0.34),
+        size: Vec3::new(0.13, 0.60, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.17, 0.30, -0.34),
+        size: Vec3::new(0.13, 0.60, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    // 8..=11 鞍具与轻甲骑手躯干/头/皮帽。
+    ModelPart {
+        offset: Vec3::new(0.0, 0.99, 0.0),
+        size: Vec3::new(0.58, 0.14, 0.52),
+        rot: ZERO_ROT,
+        color: PartColor::Leather,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.22, -0.02),
+        size: Vec3::new(0.38, 0.42, 0.28),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.53, -0.02),
+        size: Vec3::new(0.24, 0.24, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.67, -0.02),
+        size: Vec3::new(0.30, 0.12, 0.30),
+        rot: ZERO_ROT,
+        color: PartColor::Leather,
+    },
+    // 12..=15 双腿与双臂（骑乘/挥砍/拉弓动画驱动）。
+    ModelPart {
+        offset: Vec3::new(-0.28, 1.04, 0.04),
+        size: Vec3::new(0.12, 0.42, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.28, 1.04, 0.04),
+        size: Vec3::new(0.12, 0.42, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.24, 1.29, 0.0),
+        size: Vec3::new(0.11, 0.34, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.24, 1.29, 0.0),
+        size: Vec3::new(0.11, 0.34, 0.13),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    // 16 复合短弓（初始背负）、17 搭箭、18/19 短剑与护手、20 箭袋。
+    ModelPart {
+        offset: Vec3::new(0.0, 1.18, -0.30),
+        size: Vec3::new(0.06, 0.86, 0.06),
+        rot: Vec3::new(0.0, 0.0, 0.35),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.12, 1.30, -0.28),
+        size: Vec3::new(0.026, 0.50, 0.026),
+        rot: Vec3::new(0.0, 0.0, 0.35),
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.34, 0.96, -0.04),
+        size: Vec3::new(0.055, 0.74, 0.085),
+        rot: Vec3::new(0.0, 0.0, 0.22),
+        color: PartColor::Metal,
+    },
+    ModelPart {
+        offset: Vec3::new(0.36, 1.34, -0.04),
+        size: Vec3::new(0.14, 0.06, 0.15),
+        rot: Vec3::new(0.0, 0.0, 0.22),
+        color: PartColor::Gold,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.16, 1.28, -0.29),
+        size: Vec3::new(0.14, 0.40, 0.14),
+        rot: Vec3::new(0.15, 0.0, -0.20),
+        color: PartColor::Leather,
+    },
+];
+
+const HORSE_ARCHER_LOD1: [ModelPart; 3] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.65, 0.0),
+        size: Vec3::new(0.80, 0.90, 1.30),
+        rot: ZERO_ROT,
+        color: PartColor::Horse,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.25, 0.0),
+        size: Vec3::new(0.44, 0.55, 0.44),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.28, 1.20, 0.0),
+        size: Vec3::new(0.06, 0.85, 0.06),
+        rot: Vec3::new(0.0, 0.0, 0.30),
+        color: PartColor::Wood,
+    },
+];
+
 const CANNON_LOD1: [ModelPart; 2] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.40, 0.0),
@@ -1017,7 +1172,7 @@ pub(crate) struct UnitVisualDef {
 }
 
 /// 视觉目录：下标与 `UnitKind::index()` 一致，由完整性测试校验。
-static UNIT_VISUALS: [UnitVisualDef; 7] = [
+static UNIT_VISUALS: [UnitVisualDef; 8] = [
     UnitVisualDef {
         parts: &SWORDSMAN_PARTS,
         lod1_parts: &SWORDSMAN_LOD1,
@@ -1059,6 +1214,12 @@ static UNIT_VISUALS: [UnitVisualDef; 7] = [
         lod1_parts: &ROSE_KNIGHT_LOD1,
         lod2_size: Vec3::new(0.78, 1.95, 0.62),
         lod2_offset: Vec3::new(0.0, 0.98, 0.0),
+    },
+    UnitVisualDef {
+        parts: &HORSE_ARCHER_PARTS,
+        lod1_parts: &HORSE_ARCHER_LOD1,
+        lod2_size: Vec3::new(0.85, 1.55, 1.40),
+        lod2_offset: Vec3::new(0.0, 0.78, 0.0),
     },
 ];
 
@@ -1161,7 +1322,7 @@ fn build_part_templates(parts: &[ModelPart]) -> Vec<PartTemplate> {
 
 /// 按兵种返回 LOD0 完整模型的预计算模板。
 pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
-    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 7]> = OnceLock::new();
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 8]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
         std::array::from_fn(|slot| build_part_templates(unit_parts(UnitKind::ALL[slot])))
     });
@@ -1170,7 +1331,7 @@ pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
 
 /// 按兵种返回 LOD1 简化模型的预计算模板。
 pub(crate) fn unit_lod1_templates(kind: UnitKind) -> &'static [PartTemplate] {
-    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 7]> = OnceLock::new();
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 8]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
         std::array::from_fn(|slot| build_part_templates(unit_lod1_parts(UnitKind::ALL[slot])))
     });

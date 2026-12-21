@@ -185,6 +185,12 @@ impl SnapshotProjector {
                 charge: hints.charge,
                 aim_pitch: hints.aim_pitch,
                 spin_progress: hints.spin_progress,
+                weapon_mode: s.weapon_mode,
+                weapon_swap_progress: if s.weapon_swap_progress.is_finite() {
+                    s.weapon_swap_progress.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             });
         }
     }
@@ -192,12 +198,14 @@ impl SnapshotProjector {
 
 /// 从权威快照推导表现层提示（攻击计时、冲锋值、瞄准角）。
 fn project_hints(s: &SimSnapshot, aim_pitch: f32) -> RenderHints {
-    let interval = s.kind.default_stats().attack_interval;
+    // 双武器单位按当前武器档案取动作间隔/前摇（短剑 0.8s/0.16s，弓 1.5s/无前摇）。
+    let active = s.kind.active_weapon(s.weapon_mode);
+    let interval = active.interval;
     let attack_elapsed = match s.attack_phase {
         // 前摇进度直接来自模拟快照：进度 1.0 对应前摇结束（命中帧），
         // 而前摇时长等于动作周期一半，因此动画包络峰值恰好落在命中帧。
         AttackPhase::Windup => {
-            let windup = s.kind.windup_time();
+            let windup = active.windup;
             if windup > 0.0 && s.windup_progress.is_finite() {
                 (s.windup_progress.clamp(0.0, 1.0) * windup).clamp(0.0, windup)
             } else {
@@ -336,6 +344,8 @@ mod tests {
             windup_progress: 0.0,
             charge: 0.0,
             spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             lod_stride: stride,
             lod_phase: phase,
         }
@@ -613,6 +623,8 @@ mod tests {
             windup_progress: 0.0,
             charge: 0.6,
             spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             lod_stride: 1,
             lod_phase: 0,
         }];
@@ -646,6 +658,8 @@ mod tests {
             windup_progress: 1.0,
             charge: 0.0,
             spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             lod_stride: 1,
             lod_phase: 0,
         }];

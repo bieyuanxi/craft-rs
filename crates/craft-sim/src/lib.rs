@@ -32,9 +32,13 @@ pub use snapshot::{
     ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot, TeamStats,
 };
 pub use stage_profile::StageDurations;
-pub use unit::{AttackPhase, UnitKind, UnitStats, effective_damage, typical_launch_pitch};
+pub use unit::{
+    ActiveWeapon, AttackPhase, UnitKind, UnitStats, WeaponMode, effective_damage,
+    typical_launch_pitch,
+};
 pub use unit_def::{
-    AttackEnvelope, UNIT_DEFS, UnitActionDef, UnitArchetype, UnitDef,
+    AttackEnvelope, MeleeWeaponDef, SkirmisherDef, UNIT_DEFS, UnitActionDef, UnitArchetype,
+    UnitDef,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -106,6 +110,8 @@ const LOS_TARGET_EPS: f32 = 0.05;
 const MELEE_SIGHT_HEIGHT: f32 = 0.6;
 /// 连续被阻挡达到该 tick 数后触发重规划/放弃目标（32Hz 下约 1s）。
 const STUCK_LIMIT: u32 = 32;
+/// 骑射后撤连续受阻达到该 tick 数后停止后撤并原地迎战（32Hz 下 0.25s）。
+const SKIRMISH_STUCK_LIMIT: u32 = 8;
 /// 不可达目标的避免有效期（tick，32Hz 下约 10 秒，过期后可重试）。
 const UNREACHABLE_AVOID_TICKS: u64 = 320;
 /// LOS 受阻目标的避免有效期（tick，32Hz 下约 2 秒，过期后重新校验）。

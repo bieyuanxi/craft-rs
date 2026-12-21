@@ -25,6 +25,8 @@
                 charge: 0.0,
                 aim_pitch: 0.0,
                 spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             },
             UnitSnapshot {
                 id: UnitId(1),
@@ -39,6 +41,8 @@
                 charge: 0.0,
                 aim_pitch: 0.0,
                 spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             },
             UnitSnapshot {
                 id: UnitId(2),
@@ -53,6 +57,8 @@
                 charge: 0.0,
                 aim_pitch: 0.0,
                 spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             },
         ];
         let projectiles = [ProjectileSnapshot {
@@ -271,6 +277,8 @@
             charge: 0.0,
             aim_pitch: 0.0,
             spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
         }];
         let cur = [UnitSnapshot {
             pos: Vec3::new(4.0, 10.0, 0.0),
@@ -334,6 +342,8 @@
                 charge: 0.0,
                 aim_pitch: 0.0,
                 spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -472,6 +482,8 @@
                 charge: 0.0,
                 aim_pitch,
                 spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -526,6 +538,8 @@
                 charge: 0.0,
                 aim_pitch: 0.0,
                 spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], elapsed, &mut bytes);
@@ -581,6 +595,8 @@
                 charge,
                 aim_pitch: 0.0,
                 spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
             }];
             let mut bytes = Vec::new();
             pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -616,6 +632,8 @@
                     charge,
                     aim_pitch: 0.0,
                     spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
                 }];
                 let mut bytes = Vec::new();
                 pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
@@ -659,6 +677,8 @@
             charge: 0.0,
             aim_pitch: 0.0,
             spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
         };
         // 相机位于 z=-50 沿 +Z 观察，单位 z=0/10/20/30 对应前向深度 50/60/70/80。
         let camera = RenderCamera {
@@ -777,6 +797,8 @@
             },
             aim_pitch: 0.0,
             spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
         };
         // 单位实例总数需超过 PARALLEL_PACK_MIN_INSTANCES，确保 Some(4) 真正走并行路径。
         let units: Vec<UnitSnapshot> = (0..20_000).map(|i| make_unit(i, false)).collect();

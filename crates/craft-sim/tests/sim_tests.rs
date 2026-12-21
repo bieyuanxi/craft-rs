@@ -10,6 +10,7 @@
 //! - `commands`：指令回归台与单兵/整队指令隔离、骑兵冲锋稳定性
 //! - `melee_windup`：近战前摇/命中帧、取消与挥空、LOD 时序、玫瑰骑士技能
 //! - `high_arc`：高抛齐射 45°/最低初速、箭雨散布、越墙非直射视线
+//! - `horse_archer`：弓骑兵双武器切换、骑射风筝与移动散布、指令优先级与受阻
 
 #[path = "sim_tests/ai_momentum.rs"]
 mod ai_momentum;
@@ -27,6 +28,8 @@ mod determinism;
 mod melee_windup;
 #[path = "sim_tests/high_arc.rs"]
 mod high_arc;
+#[path = "sim_tests/horse_archer.rs"]
+mod horse_archer;
 #[path = "sim_tests/rose_knight.rs"]
 mod rose_knight;
 #[path = "sim_tests/snapshot_lod.rs"]
