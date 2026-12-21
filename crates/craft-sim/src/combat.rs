@@ -227,7 +227,7 @@ impl SimWorld {
                 self.units[idx].windup_impact_seq = 0;
                 self.units[idx].attack_cooldown = (interval - windup_total).max(0.0);
                 let in_range = dist <= stats.attack_range;
-                let line_clear = attack_line_clear(terrain, &stats, pos, target_pos);
+                let line_clear = attack_los_clear(terrain, &stats, pos, target_pos);
                 if in_range && line_clear {
                     self.resolve_melee_hit(idx, tid, dx, dz, kind, stats);
                 }
@@ -268,7 +268,7 @@ impl SimWorld {
             self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
             // 地形阻挡检查（近战用低视线高度，禁止隔 1m 实心墙对砍）；
             // 高抛弓手走抛物线越顶弹道，不做直线视线拦截。
-            if !stats.high_arc && !attack_line_clear(terrain, &stats, pos, target_pos) {
+            if !attack_los_clear(terrain, &stats, pos, target_pos) {
                 continue;
             }
             if cooldown > 0.0 {
@@ -314,13 +314,32 @@ impl SimWorld {
                 let aim = Vec3::new(target_pos.x, target_pos.y + EYE_HEIGHT, target_pos.z);
                 let gravity = self.config.gravity * stats.projectile_gravity;
                 let velocity = if stats.high_arc {
-                    solve_launch_velocity_arc(origin, aim, stats.projectile_speed, gravity, true)
+                    let Some(v) = solve_high_arc_velocity(
+                        origin,
+                        aim,
+                        stats.projectile_speed_min,
+                        stats.projectile_speed,
+                        gravity,
+                    ) else {
+                        // 超出抛射包络（过陡上坡/超最大射程）：本 tick 不开火，等待目标进入可解算范围。
+                        continue;
+                    };
+                    v
                 } else {
                     solve_launch_velocity(origin, aim, stats.projectile_speed, gravity)
                 };
                 let velocity = {
                     let u = &mut self.units[idx];
-                    apply_spread(velocity, stats.spread, &mut u.rng)
+                    if stats.high_arc {
+                        apply_spread_with_speed(
+                            velocity,
+                            stats.spread,
+                            stats.speed_spread,
+                            &mut u.rng,
+                        )
+                    } else {
+                        apply_spread(velocity, stats.spread, &mut u.rng)
+                    }
                 };
                 // 发射瞬间记录权威俯仰角（含下射负号），供表现层投影直接使用。
                 let shot_pitch = launch_pitch(velocity);

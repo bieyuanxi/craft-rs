@@ -66,6 +66,105 @@ pub(crate) fn solve_launch_velocity_arc(
     Vec3::new(hdir.x * vh, vv, hdir.z * vh)
 }
 
+/// 高抛弓兵分段弹道求解：中远距固定 45° 按目标距离解算初速，近距固定 `min_speed`
+/// 并退化为低弧；若 45° 所需初速超过 `max_speed` 或上坡导致 45° 无解，则退回
+/// 固定 `max_speed` 的高弧根；仍不可达时返回 `None`（本 tick 不开火）。
+///
+/// 设水平距离 `d`、高差 `dy`、齐射角 `θ0 = 45°`：
+/// - 45° 所需初速 `v45 = sqrt(g * d^2 / (d - dy))`，要求 `d > dy` 且 `v_min <= v45 <= v_max`；
+/// - `v45 < v_min`（近距/下坡）时固定 `v = v_min`，解 `A u^2 - d u + (dy + A) = 0`
+///   并取较小根 `u = tanθ <= 1`（低弧兜底）。
+///
+/// 两支路在 `v45 = v_min` 处角度、速度连续，`d → 0` 时仰角平滑趋近 0°。
+pub(crate) fn solve_high_arc_velocity(
+    origin: Vec3,
+    target: Vec3,
+    min_speed: f32,
+    max_speed: f32,
+    gravity: f32,
+) -> Option<Vec3> {
+    if !origin.is_finite() || !target.is_finite() {
+        return None;
+    }
+    if !min_speed.is_finite() || !max_speed.is_finite() {
+        return None;
+    }
+    let v_min = min_speed.max(0.0);
+    let v_max = max_speed.max(0.0);
+    if v_min <= 0.0 || v_max < v_min {
+        return None;
+    }
+    let dx = target.x - origin.x;
+    let dz = target.z - origin.z;
+    let d = (dx * dx + dz * dz).sqrt();
+    let dy = target.y - origin.y;
+    if !d.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    if d <= 1e-4 {
+        // 同轴目标：保持旧高抛语义，向上/向下发射（速度取上限以覆盖高差）。
+        let vy = if dy >= 0.0 { v_max } else { -v_max };
+        return Some(Vec3::new(0.0, vy, 0.0));
+    }
+    let hdir = Vec3::new(dx / d, 0.0, dz / d);
+    let g = if gravity.is_finite() && gravity > 0.0 {
+        gravity
+    } else {
+        0.0
+    };
+    if g <= 1e-6 {
+        return Some(launch_velocity_at(dy.atan2(d), v_min, hdir));
+    }
+    // 1) 中远距：固定 45°，按距离与高差解算初速。
+    if d > dy + 1e-4 {
+        let v45 = (g * d * d / (d - dy)).sqrt();
+        if v45.is_finite() && v45 >= v_min && v45 <= v_max {
+            return Some(launch_velocity_at(
+                std::f32::consts::FRAC_PI_4,
+                v45,
+                hdir,
+            ));
+        }
+    }
+    // 2) 近距或所需初速低于下限：固定 v_min，取低弧根（角 ≤ 45°）。
+    if let Some(vel) = low_arc_at_speed(v_min, d, dy, g, hdir) {
+        return Some(vel);
+    }
+    // 3) 45° 超上限或上坡无解：退回固定 v_max 的高弧根，仍不可达则不开火。
+    let a = g * d * d / (2.0 * v_max * v_max);
+    let c = dy + a;
+    let disc = d * d - 4.0 * a * c;
+    if disc >= 0.0 {
+        let t = (d + disc.sqrt()) / (2.0 * a);
+        return Some(launch_velocity_at(t.atan(), v_max, hdir));
+    }
+    None
+}
+
+fn launch_velocity_at(theta: f32, speed: f32, hdir: Vec3) -> Vec3 {
+    let vh = speed * theta.cos();
+    let vv = speed * theta.sin();
+    Vec3::new(hdir.x * vh, vv, hdir.z * vh)
+}
+
+/// 固定初速低弧根：解 `A u^2 - d u + (dy + A) = 0`，仅接受 `u <= tan 45°` 的低弧解。
+fn low_arc_at_speed(speed: f32, d: f32, dy: f32, gravity: f32, hdir: Vec3) -> Option<Vec3> {
+    if speed <= 0.0 || gravity <= 0.0 {
+        return None;
+    }
+    let a = gravity * d * d / (2.0 * speed * speed);
+    let c = dy + a;
+    let disc = d * d - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let u = (d - disc.sqrt()) / (2.0 * a);
+    if !u.is_finite() || u > 1.0 + 1e-4 {
+        return None;
+    }
+    Some(launch_velocity_at(u.atan(), speed, hdir))
+}
+
 /// 速度向量的发射俯仰角（弧度，向上为正；零向量/非有限值返回 0）。
 pub(crate) fn launch_pitch(velocity: Vec3) -> f32 {
     if !velocity.is_finite() {
@@ -78,19 +177,36 @@ pub(crate) fn launch_pitch(velocity: Vec3) -> f32 {
     velocity.y.atan2(horizontal)
 }
 
-/// 对初速度叠加散布扰动（半角 `spread`，仅对水平瞄准方向做一次均匀偏航采样）。
+/// 对初速度叠加水平偏航散布（半角 `spread`，不改变仰角与速度大小）。
 pub(crate) fn apply_spread(vel: Vec3, spread: f32, rng: &mut Rng) -> Vec3 {
+    apply_spread_with_speed(vel, spread, 0.0, rng)
+}
+
+/// 对初速度叠加箭雨散布：水平偏航（半角 `spread`）与速度相对散布（半幅 `speed_spread`）。
+/// 速度缩放保持仰角不变，45° 下射程 `d ∝ v²` 形成纵向落点覆盖；随机数消耗顺序固定为
+/// 先偏航后速度，保证每单位 `u.rng` 确定性可复现。
+pub(crate) fn apply_spread_with_speed(
+    vel: Vec3,
+    spread: f32,
+    speed_spread: f32,
+    rng: &mut Rng,
+) -> Vec3 {
     if !vel.is_finite() || vel.length_squared() <= 1e-12 {
         return vel;
     }
-    if !spread.is_finite() || spread <= 0.0 {
-        return vel;
+    let mut out = vel;
+    if spread.is_finite() && spread > 0.0 {
+        let yaw_offset = (rng.next_f32() * 2.0 - 1.0) * spread;
+        let (s, c) = yaw_offset.sin_cos();
+        let vx = out.x * c - out.z * s;
+        let vz = out.x * s + out.z * c;
+        out = Vec3::new(vx, out.y, vz);
     }
-    let yaw_offset = (rng.next_f32() * 2.0 - 1.0) * spread;
-    let (s, c) = yaw_offset.sin_cos();
-    let vx = vel.x * c - vel.z * s;
-    let vz = vel.x * s + vel.z * c;
-    Vec3::new(vx, vel.y, vz)
+    if speed_spread.is_finite() && speed_spread > 0.0 {
+        let factor = 1.0 + (rng.next_f32() * 2.0 - 1.0) * speed_spread.clamp(0.0, 1.0);
+        out *= factor;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -167,5 +283,116 @@ mod tests {
         let v = solve_launch_velocity(origin, target, 10.0, 0.0);
         assert!((v.x - 6.0).abs() < 1e-3);
         assert!((v.y - 8.0).abs() < 1e-3);
+    }
+
+    fn landing_error(origin: Vec3, target: Vec3, v: Vec3, g: f32) -> f32 {
+        let dx = target.x - origin.x;
+        let dz = target.z - origin.z;
+        let d = (dx * dx + dz * dz).sqrt();
+        let vh = (v.x * v.x + v.z * v.z).sqrt();
+        assert!(vh > 1e-4, "水平速度应非零: {v:?}");
+        let t = d / vh;
+        let y = origin.y + v.y * t - 0.5 * g * t * t;
+        (y - target.y).abs()
+    }
+
+    #[test]
+    fn high_arc_piecewise_45deg_min_speed_and_continuity() {
+        let g = 9.8;
+        let origin = Vec3::new(0.0, 1.2, 0.0);
+        let target_at = |d: f32| Vec3::new(0.0, 1.2, d);
+
+        // 中远距（≥ v_min²/g ≈ 33.06m）：固定 45° 齐射，初速随距离增大且不超过 v_max。
+        let far = target_at(55.0);
+        let v_far = solve_high_arc_velocity(origin, far, 18.0, 28.0, g).expect("55m 应可解");
+        let speed_far = v_far.length();
+        let pitch_far = v_far.y.atan2(v_far.z);
+        assert!((pitch_far - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+        assert!((speed_far - (g * 55.0_f32).sqrt()).abs() < 1e-3);
+        assert!(speed_far <= 28.0 + 1e-4);
+        assert!(landing_error(origin, far, v_far, g) < 0.05);
+
+        // 近距：固定 v_min=18，退化为低弧且角度 ≤ 45°。
+        let near = target_at(10.0);
+        let v_near = solve_high_arc_velocity(origin, near, 18.0, 28.0, g).expect("近距应可解");
+        assert!((v_near.length() - 18.0).abs() < 1e-4);
+        let pitch_near = v_near.y.atan2(v_near.z);
+        assert!(pitch_near > 0.0 && pitch_near < std::f32::consts::FRAC_PI_4);
+        assert!(landing_error(origin, near, v_near, g) < 0.05);
+
+        // 边界 d0 = v_min²/g 两侧角度与初速连续（最大射程边界附近角度随 √(d0-d) 收敛，
+        // 取极小邻域验证连续性）。
+        let d0 = 18.0 * 18.0 / g;
+        let below = solve_high_arc_velocity(origin, target_at(d0 - 0.001), 18.0, 28.0, g).unwrap();
+        let above = solve_high_arc_velocity(origin, target_at(d0 + 0.001), 18.0, 28.0, g).unwrap();
+        let pb = below.y.atan2(below.z);
+        let pa = above.y.atan2(above.z);
+        assert!(
+            (pb - pa).abs() < 0.01,
+            "分段边界角度应连续: below={pb}, above={pa}"
+        );
+        assert!(
+            (below.length() - above.length()).abs() < 0.05,
+            "分段边界速度应连续: {} vs {}",
+            below.length(),
+            above.length()
+        );
+    }
+
+    #[test]
+    fn high_arc_uphill_falls_back_to_vmax_and_rejects_unreachable() {
+        let g = 9.8;
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        // 30m 水平、+20m 上坡：45° 所需初速超过 v_max=28，退回固定 v_max 高弧。
+        let uphill = Vec3::new(0.0, 20.0, 30.0);
+        let v = solve_high_arc_velocity(origin, uphill, 18.0, 28.0, g)
+            .expect("上坡在 v_max 抛射包络内应可解");
+        assert!((v.length() - 28.0).abs() < 1e-3);
+        let pitch = v.y.atan2(v.z);
+        assert!(
+            pitch > std::f32::consts::FRAC_PI_4,
+            "回退高弧应高于 45°: {pitch}"
+        );
+        assert!(landing_error(origin, uphill, v, g) < 0.1);
+
+        // 超出 v_max 最大抛射高度（~40m）：返回 None，由战斗层跳过开火。
+        let unreachable = Vec3::new(0.0, 50.0, 10.0);
+        assert!(solve_high_arc_velocity(origin, unreachable, 18.0, 28.0, g).is_none());
+    }
+
+    #[test]
+    fn high_arc_speed_spread_varies_range_but_preserves_angle() {
+        let g = 9.8;
+        let origin = Vec3::new(0.0, 1.2, 0.0);
+        let target = Vec3::new(0.0, 1.2, 50.0);
+        let base = solve_high_arc_velocity(origin, target, 18.0, 28.0, g).unwrap();
+        let base_pitch = base.y.atan2(base.z);
+        let base_h = (base.x * base.x + base.z * base.z).sqrt();
+        let mut rng = Rng::from_seed(0x5EED);
+        let mut rng2 = Rng::from_seed(0x5EED);
+        let mut seen_low = false;
+        let mut seen_high = false;
+        for _ in 0..64 {
+            let v = apply_spread_with_speed(base, 0.055, 0.06, &mut rng);
+            // 同种子序列可复现。
+            let v2 = apply_spread_with_speed(base, 0.055, 0.06, &mut rng2);
+            assert_eq!(v, v2);
+            // 速度缩放不改变发射仰角；偏航散布改变水平方向但保持水平速率比例。
+            let pitch = v.y.atan2((v.x * v.x + v.z * v.z).sqrt());
+            assert!((pitch - base_pitch).abs() < 1e-4, "pitch={pitch}");
+            let h = (v.x * v.x + v.z * v.z).sqrt();
+            let ratio = h / base_h;
+            assert!(
+                (0.94 - 1e-3..=1.06 + 1e-3).contains(&ratio),
+                "速度散布比例超界: {ratio}"
+            );
+            if ratio < 0.98 {
+                seen_low = true;
+            }
+            if ratio > 1.02 {
+                seen_high = true;
+            }
+        }
+        assert!(seen_low && seen_high, "速度散布应同时产生近/远落点");
     }
 }

@@ -38,6 +38,21 @@ pub(crate) struct ImpactSpec {
     pub(crate) team: TeamId,
     pub(crate) damage: f32,
     pub(crate) splash_radius: f32,
+    /// 命中瞬间速度（m/s），供高抛长箭速度伤害系数使用；非 LongArrow 忽略。
+    pub(crate) impact_speed: f32,
+}
+
+/// 长箭命中速度系数：以发射初速上限 `v_max` 为基准的线性系数并夹在 [0.70, 1.25]，
+/// 仅用于 `ProjectileKind::LongArrow`；克制与远程护甲仍由 `effective_damage` 在其后结算。
+pub(crate) fn long_arrow_speed_factor(attacker: UnitKind, impact_speed: f32) -> f32 {
+    if !impact_speed.is_finite() || impact_speed <= 0.0 {
+        return LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN;
+    }
+    let v_ref = attacker.default_stats().projectile_speed;
+    if !v_ref.is_finite() || v_ref <= 0.0 {
+        return 1.0;
+    }
+    (impact_speed / v_ref).clamp(LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN, LONG_ARROW_SPEED_DAMAGE_FACTOR_MAX)
 }
 
 pub(crate) fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> ProjectileKind {
@@ -108,6 +123,7 @@ impl SimWorld {
                     resolved = true;
                     break;
                 }
+                let impact_speed = vel.length();
                 let delta = next - prev;
                 let len = delta.length();
                 // 地形扫掠：对每个子步线段做 raycast，防高速穿透。
@@ -125,6 +141,7 @@ impl SimWorld {
                             team: proj.team,
                             damage: proj.damage,
                             splash_radius: proj.splash_radius,
+                            impact_speed,
                         };
                         self.handle_impact(impact, None, scratch);
                         proj.alive = false;
@@ -143,6 +160,7 @@ impl SimWorld {
                         team: proj.team,
                         damage: proj.damage,
                         splash_radius: proj.splash_radius,
+                        impact_speed,
                     };
                     self.handle_impact(impact, Some(hit_uid), scratch);
                     proj.alive = false;
@@ -247,8 +265,14 @@ impl SimWorld {
         } else if let Some(uid) = hit_unit
             && let Some(target_kind) = self.units.get(uid as usize).map(|u| u.kind)
         {
+            let raw_damage = if impact.kind == ProjectileKind::LongArrow {
+                impact.damage
+                    * long_arrow_speed_factor(impact.attacker, impact.impact_speed)
+            } else {
+                impact.damage
+            };
             let final_damage =
-                effective_damage(impact.attacker, target_kind, impact.damage, true);
+                effective_damage(impact.attacker, target_kind, raw_damage, true);
             self.apply_damage_to_unit(uid, final_damage);
         }
     }
@@ -332,5 +356,59 @@ impl SimWorld {
         let max_x = origin.x + w as f32 * cell + margin;
         let max_z = origin.y + d as f32 * cell + margin;
         pos.x < origin.x - margin || pos.x > max_x || pos.z < origin.y - margin || pos.z > max_z
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_core::Vec2;
+    use craft_nav::NavGrid;
+
+    fn flat_nav() -> NavGrid {
+        NavGrid::from_surface_heights(16, 16, 1.0, Vec2::ZERO, 1.0, vec![Some(0.0); 16 * 16])
+    }
+
+    #[test]
+    fn long_arrow_speed_factor_is_clamped_and_monotonic() {
+        let factor = |v: f32| long_arrow_speed_factor(UnitKind::HighArcArcher, v);
+        assert_eq!(factor(0.0), LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN);
+        assert_eq!(factor(10.0), LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN);
+        assert!((factor(28.0) - 1.0).abs() < 1e-4);
+        assert_eq!(factor(100.0), LONG_ARROW_SPEED_DAMAGE_FACTOR_MAX);
+        assert!(factor(21.0) < factor(24.5));
+        assert!(factor(24.5) < factor(28.0));
+    }
+
+    #[test]
+    fn long_arrow_impact_applies_speed_before_counter_and_armor() {
+        let expected_loss = |impact_speed: f32| -> f32 {
+            let raw = 15.0 * long_arrow_speed_factor(UnitKind::HighArcArcher, impact_speed);
+            effective_damage(UnitKind::HighArcArcher, UnitKind::Spearman, raw, true)
+        };
+        for impact_speed in [18.0, 28.0, 36.0] {
+            let mut w = SimWorld::new(flat_nav(), SimConfig::default());
+            let tgt = w.spawn_unit(UnitKind::Spearman, TeamId(1), Vec2::new(5.0, 5.0));
+            let hp_before = w.units[tgt.0 as usize].hp;
+            let spec = ImpactSpec {
+                pos: w.units[tgt.0 as usize].pos,
+                kind: ProjectileKind::LongArrow,
+                attacker: UnitKind::HighArcArcher,
+                team: TeamId(0),
+                damage: 15.0,
+                splash_radius: 0.0,
+                impact_speed,
+            };
+            let mut scratch = Vec::new();
+            w.handle_impact(spec, Some(tgt.0), &mut scratch);
+            let lost = hp_before - w.units[tgt.0 as usize].hp;
+            let expected = expected_loss(impact_speed);
+            assert!(
+                (lost - expected).abs() < 1e-4,
+                "impact_speed={impact_speed}: lost={lost}, expected={expected}"
+            );
+        }
+        assert!(expected_loss(18.0) < expected_loss(28.0));
+        assert!(expected_loss(18.0) > 0.0);
     }
 }

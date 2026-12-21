@@ -9,6 +9,7 @@
 //! - `rose_knight`：传说单位玫瑰骑士的旋转大剑、玫瑰重斩与确定性
 //! - `commands`：指令回归台与单兵/整队指令隔离、骑兵冲锋稳定性
 //! - `melee_windup`：近战前摇/命中帧、取消与挥空、LOD 时序、玫瑰骑士技能
+//! - `high_arc`：高抛齐射 45°/最低初速、箭雨散布、越墙非直射视线
 
 #[path = "sim_tests/ai_momentum.rs"]
 mod ai_momentum;
@@ -24,6 +25,8 @@ mod core;
 mod determinism;
 #[path = "sim_tests/melee_windup.rs"]
 mod melee_windup;
+#[path = "sim_tests/high_arc.rs"]
+mod high_arc;
 #[path = "sim_tests/rose_knight.rs"]
 mod rose_knight;
 #[path = "sim_tests/snapshot_lod.rs"]

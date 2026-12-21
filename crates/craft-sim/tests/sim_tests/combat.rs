@@ -762,7 +762,11 @@ fn high_arc_archer_lobs_long_arrows_with_high_trajectory() {
         }
     }
     assert!(saw_long_arrow, "抛射弓手应发射 LongArrow");
-    assert!(max_y > 8.0, "高抛箭应形成明显抛物线高度: max_y={max_y}");
+    // 28m 已接近 v_min 低弧段：不再是旧 28m/s 高抛根导致的 ~39m 超高抛物线。
+    assert!(
+        max_y > 3.5 && max_y < 12.0,
+        "中距高抛箭应保持合理低弧抛物线高度: max_y={max_y}"
+    );
     assert!(
         w.team_stats(TeamId(1)).casualties > 0,
         "高抛箭应能命中静止目标方阵"
@@ -789,11 +793,11 @@ fn archer_projectile_snapshot_carries_owner_and_launch_arc() {
         panic!("{kind:?} 应在射程内开火");
     };
 
-    // 快照里的弹丸已受一 tick 重力影响，但水平分速度与初速大小守恒，可由其反推发射仰角。
+    // 快照里的弹丸已受一 tick 重力影响：由 v_y + g·dt 还原初速竖直分量后反推发射仰角。
     let launch_pitch_from_velocity = |kind: UnitKind, v: Vec3| -> f32 {
-        let speed = kind.default_stats().projectile_speed;
+        let g = 9.8 * kind.default_stats().projectile_gravity;
         let h = (v.x * v.x + v.z * v.z).sqrt();
-        let vy0 = (speed * speed - h * h).max(0.0).sqrt();
+        let vy0 = v.y + g / 32.0;
         vy0.atan2(h)
     };
     let (low_owner, low_attacker, low_v, low_launch_pitch) = measure(UnitKind::Archer);
@@ -817,10 +821,13 @@ fn archer_projectile_snapshot_carries_owner_and_launch_arc() {
         (high_launch_pitch - high_pitch).abs() < 1e-3,
         "投射物快照应携带权威发射仰角: got={high_launch_pitch}, derived={high_pitch}"
     );
-    assert!(high_pitch > 1.0, "高抛弓手应有明显大仰角: {high_pitch}");
     assert!(
-        high_pitch > low_pitch + 0.5,
-        "高抛/低伸弓手仰角应显著区分: high={high_pitch}, low={low_pitch}"
+        high_pitch > 0.15 && high_pitch <= std::f32::consts::FRAC_PI_4 + 0.02,
+        "近距高抛弓手应用 v_min 低弧兜底且不超过 45°: {high_pitch}"
+    );
+    assert!(
+        high_pitch > low_pitch + 0.1,
+        "高抛/低伸弓手仰角应区分: high={high_pitch}, low={low_pitch}"
     );
 }
 

@@ -46,7 +46,10 @@ pub use craft_core::{SquadId, TeamId, UnitId};
 use craft_nav::{FlowField, NavGrid};
 use craft_spatial::SpatialHash;
 
-use ballistic::{apply_spread, launch_pitch, solve_launch_velocity, solve_launch_velocity_arc};
+use ballistic::{
+    apply_spread, apply_spread_with_speed, launch_pitch, solve_high_arc_velocity,
+    solve_launch_velocity,
+};
 use formation::formation_offsets;
 use movement::{FlowCacheMap, NavReach};
 use projectile::Projectile;
@@ -129,6 +132,10 @@ const CAVALRY_CHARGE_DECAY_TIME: f32 = 0.7;
 const CAVALRY_CHARGE_SPEED_BONUS: f32 = 0.35;
 /// 骑兵冲锋：满冲锋时的近战伤害加成（+100%，即 2 倍伤害）。
 const CAVALRY_CHARGE_DAMAGE_BONUS: f32 = 1.0;
+/// 高抛长箭速度伤害系数下限（最低初速兜底，仍保留基础伤害的 70%）。
+const LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN: f32 = 0.70;
+/// 高抛长箭速度伤害系数上限（高处下射/速度散布上限封顶）。
+const LONG_ARROW_SPEED_DAMAGE_FACTOR_MAX: f32 = 1.25;
 /// 动量跟踪时间常数（秒）：动量随实际位移建立/衰减的平滑时间。
 const MOMENTUM_TRACK_TIME: f32 = 0.2;
 /// 动量碰撞：判定为撞击所需的最小法向接近速度（m/s），低于该值仅做几何分离。
