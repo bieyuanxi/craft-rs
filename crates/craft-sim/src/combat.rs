@@ -2,7 +2,83 @@ use super::*;
 use crate::projectile::projectile_kind_for;
 use crate::util::*;
 
+fn sanitized_interval(interval: f32) -> f32 {
+    if interval.is_finite() {
+        interval.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 impl SimWorld {
+    /// 清空普通攻击阶段与前摇状态（不修改攻击冷却）。
+    fn clear_attack_phase(&mut self, idx: usize) {
+        let u = &mut self.units[idx];
+        u.attack_phase = AttackPhase::Idle;
+        u.windup_timer = 0.0;
+        u.windup_total = 0.0;
+        u.windup_target = None;
+        u.windup_impact_seq = 0;
+    }
+
+    /// 近战命中帧结算：调用方已完成目标存活、射程与视线校验。
+    fn resolve_melee_hit(
+        &mut self,
+        idx: usize,
+        tid: UnitId,
+        dx: f32,
+        dz: f32,
+        kind: UnitKind,
+        stats: UnitStats,
+    ) {
+        // 从目标背后/侧后攻击附加士气打击。
+        let target_yaw = self.units[tid.0 as usize].yaw;
+        let to_attacker = Vec2::new(-dx, -dz);
+        let forward = Vec2::new(target_yaw.sin(), target_yaw.cos());
+        let len = to_attacker.length();
+        if len > 1e-6 && forward.dot(to_attacker / len) < -0.35 {
+            let initial = self.units[tid.0 as usize]
+                .squad
+                .and_then(|sid| self.squads.get(sid.0 as usize))
+                .map(|sq| sq.initial_members)
+                .unwrap_or(8);
+            let scale = 8.0 / initial.max(8) as f32;
+            self.apply_morale_damage_to_unit(tid.0, FLANK_MORALE_DAMAGE * scale);
+        }
+        let charge_mult = if kind == UnitKind::Cavalry {
+            1.0 + CAVALRY_CHARGE_DAMAGE_BONUS * self.units[idx].charge.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let target_kind = self.units[tid.0 as usize].kind;
+        // 玫瑰骑士「玫瑰重斩」：冷却就绪的普通攻击强化为重斩，附加失调与士气冲击。
+        let heavy = kind == UnitKind::RoseKnight && self.units[idx].heavy_cooldown <= 0.0;
+        let heavy_mult = if heavy {
+            ROSE_HEAVY_DAMAGE_MULT
+        } else {
+            1.0
+        };
+        let final_damage = effective_damage(
+            kind,
+            target_kind,
+            stats.attack_damage * charge_mult * heavy_mult,
+            false,
+        );
+        self.apply_damage_to_unit(tid.0, final_damage);
+        if heavy {
+            self.units[idx].heavy_cooldown = ROSE_HEAVY_COOLDOWN;
+            if self.units[tid.0 as usize].alive {
+                let target = &mut self.units[tid.0 as usize];
+                target.stagger = (target.stagger + ROSE_HEAVY_STAGGER).clamp(0.0, 1.0);
+            }
+            self.apply_morale_damage_to_unit(tid.0, 0.08);
+        }
+        if kind == UnitKind::Cavalry {
+            // 冲锋撞击结算后消耗积累的冲锋值，需要重新加速才能再次获得加成。
+            self.units[idx].charge = 0.0;
+        }
+    }
+
     pub(crate) fn update_combat(
         &mut self,
         terrain: &dyn TerrainQuery,
@@ -14,11 +90,14 @@ impl SimWorld {
             if !self.units[idx].alive {
                 continue;
             }
-            // 攻击冷却对全部存活单位按真实 tick dt 递减（不随 LOD 降频），保证攻击频率准确；
-            // 玫瑰骑士的技能计时同样每 tick 递减，避免 LOD 降频改变技能节奏。
+            // 攻击冷却/前摇/技能计时对全部存活单位按真实 tick dt 递减（不随 LOD 降频），
+            // 保证攻击频率与前摇节奏准确。
             {
                 let u = &mut self.units[idx];
                 u.attack_cooldown = (u.attack_cooldown - dt).max(0.0);
+                if u.attack_phase == AttackPhase::Recovery && u.attack_cooldown <= 0.0 {
+                    u.attack_phase = AttackPhase::Idle;
+                }
                 if u.kind == UnitKind::RoseKnight {
                     u.spin_timer = (u.spin_timer - dt).max(0.0);
                     u.spin_cooldown = (u.spin_cooldown - dt).max(0.0);
@@ -41,8 +120,13 @@ impl SimWorld {
                 impact_cooldown,
                 spin_timer,
                 spin_cooldown,
-                heavy_cooldown,
                 charge_arrived,
+                attack_phase,
+                windup_timer,
+                windup_total,
+                windup_target,
+                windup_impact_seq,
+                impact_seq,
             ) = {
                 let u = &self.units[idx];
                 let stance = u.effective_stance(&self.squads);
@@ -78,20 +162,75 @@ impl SimWorld {
                     u.impact_cooldown,
                     u.spin_timer,
                     u.spin_cooldown,
-                    u.heavy_cooldown,
                     u.charge_arrived,
+                    u.attack_phase,
+                    u.windup_timer,
+                    u.windup_total,
+                    u.windup_target,
+                    u.windup_impact_seq,
+                    u.impact_seq,
                 )
             };
             if stance == Stance::HoldFire || routing {
-                // 收火/溃逃时立即中断旋转大剑，避免技能状态残留。
+                // 收火/溃逃时立即中断旋转大剑与前摇，避免状态残留。
                 if spin_timer > 0.0 {
                     self.units[idx].spin_timer = 0.0;
                 }
+                self.clear_attack_phase(idx);
                 continue;
             }
             // 旋转大剑进行中：保持攻击姿态并跳过普通攻击，技能伤害在触发 tick 一次性结算。
             if spin_timer > 0.0 {
                 self.units[idx].state = UnitState::Attacking;
+                continue;
+            }
+            // 近战前摇阶段：逐 tick 校验目标/失稳并推进计时；归零当 tick 为命中帧（Release）。
+            if attack_phase == AttackPhase::Windup {
+                let Some(tid) = windup_target else {
+                    self.clear_attack_phase(idx);
+                    continue;
+                };
+                if self.units[idx].target != Some(tid)
+                    || !is_valid_enemy_target(&self.units, team, tid)
+                {
+                    self.clear_attack_phase(idx);
+                    continue;
+                }
+                // 前摇期间新发生的撞击失稳会打断起手（不产生伤害也不进入冷却）；
+                // 起手前已存在的失调只影响移速/压入，不阻止挥砍（避免冲锋接敌打击自己）。
+                if impact_seq != windup_impact_seq {
+                    self.clear_attack_phase(idx);
+                    continue;
+                }
+                let target_pos = self.units[tid.0 as usize].pos;
+                let dx = target_pos.x - pos.x;
+                let dz = target_pos.z - pos.z;
+                let dist = (dx * dx + dz * dz).sqrt();
+                if !dist.is_finite() {
+                    self.clear_attack_phase(idx);
+                    continue;
+                }
+                let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
+                self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
+                let remaining = windup_timer - dt;
+                self.units[idx].state = UnitState::Attacking;
+                if remaining > 0.0 {
+                    self.units[idx].windup_timer = remaining;
+                    continue;
+                }
+                // 命中帧：先转入收招并按剩余动作周期设置冷却；再以当前状态判定命中/挥空。
+                let interval = sanitized_interval(stats.attack_interval);
+                self.units[idx].attack_phase = AttackPhase::Recovery;
+                self.units[idx].windup_timer = 0.0;
+                self.units[idx].windup_total = 0.0;
+                self.units[idx].windup_target = None;
+                self.units[idx].windup_impact_seq = 0;
+                self.units[idx].attack_cooldown = (interval - windup_total).max(0.0);
+                let in_range = dist <= stats.attack_range;
+                let line_clear = attack_line_clear(terrain, &stats, pos, target_pos);
+                if in_range && line_clear {
+                    self.resolve_melee_hit(idx, tid, dx, dz, kind, stats);
+                }
                 continue;
             }
             let Some(tid) = target else {
@@ -117,6 +256,7 @@ impl SimWorld {
             {
                 let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
                 self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
+                self.clear_attack_phase(idx);
                 self.perform_rose_spin(idx, terrain, pos, dt, scratch);
                 continue;
             }
@@ -134,11 +274,7 @@ impl SimWorld {
             if cooldown > 0.0 {
                 continue;
             }
-            let interval = if stats.attack_interval.is_finite() {
-                stats.attack_interval.max(0.0)
-            } else {
-                0.0
-            };
+            let interval = sanitized_interval(stats.attack_interval);
             let is_ranged = stats.projectile_speed.is_finite() && stats.projectile_speed > 0.0;
             if !is_ranged {
                 // 冲锋压入阶段：高冲锋骑兵或冲锋指令下的近战单位尚未接触目标身体时保持冲势，
@@ -152,54 +288,27 @@ impl SimWorld {
                 {
                     continue;
                 }
-                // 近战：直接扣血；从目标背后/侧后攻击附加士气打击。
+                let windup = kind.windup_time();
+                if windup > 0.0 {
+                    // 近战前摇：先播放起手动作，命中帧（windup 结束当 tick）再校验并结算伤害。
+                    let u = &mut self.units[idx];
+                    u.attack_phase = AttackPhase::Windup;
+                    u.windup_timer = windup;
+                    u.windup_total = windup;
+                    u.windup_target = Some(tid);
+                    u.windup_impact_seq = impact_seq;
+                    u.state = UnitState::Attacking;
+                    continue;
+                }
+                // 兜底：未配置前摇的近战兵种保持旧的即时结算行为。
+                self.units[idx].attack_phase = AttackPhase::Recovery;
+                self.units[idx].windup_timer = 0.0;
+                self.units[idx].windup_total = 0.0;
+                self.units[idx].windup_target = None;
+                self.units[idx].windup_impact_seq = 0;
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
-                let target_yaw = self.units[tid.0 as usize].yaw;
-                let to_attacker = Vec2::new(-dx, -dz);
-                let forward = Vec2::new(target_yaw.sin(), target_yaw.cos());
-                let len = to_attacker.length();
-                if len > 1e-6 && forward.dot(to_attacker / len) < -0.35 {
-                    let initial = self.units[tid.0 as usize]
-                        .squad
-                        .and_then(|sid| self.squads.get(sid.0 as usize))
-                        .map(|sq| sq.initial_members)
-                        .unwrap_or(8);
-                    let scale = 8.0 / initial.max(8) as f32;
-                    self.apply_morale_damage_to_unit(tid.0, FLANK_MORALE_DAMAGE * scale);
-                }
-                let charge_mult = if kind == UnitKind::Cavalry {
-                    1.0 + CAVALRY_CHARGE_DAMAGE_BONUS * charge.clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let target_kind = self.units[tid.0 as usize].kind;
-                // 玫瑰骑士「玫瑰重斩」：冷却就绪的普通攻击强化为重斩，附加失调与士气冲击。
-                let heavy = kind == UnitKind::RoseKnight && heavy_cooldown <= 0.0;
-                let heavy_mult = if heavy {
-                    ROSE_HEAVY_DAMAGE_MULT
-                } else {
-                    1.0
-                };
-                let final_damage = effective_damage(
-                    kind,
-                    target_kind,
-                    stats.attack_damage * charge_mult * heavy_mult,
-                    false,
-                );
-                self.apply_damage_to_unit(tid.0, final_damage);
-                if heavy {
-                    self.units[idx].heavy_cooldown = ROSE_HEAVY_COOLDOWN;
-                    if self.units[tid.0 as usize].alive {
-                        let target = &mut self.units[tid.0 as usize];
-                        target.stagger = (target.stagger + ROSE_HEAVY_STAGGER).clamp(0.0, 1.0);
-                    }
-                    self.apply_morale_damage_to_unit(tid.0, 0.08);
-                }
-                if kind == UnitKind::Cavalry {
-                    // 冲锋撞击结算后消耗积累的冲锋值，需要重新加速才能再次获得加成。
-                    self.units[idx].charge = 0.0;
-                }
+                self.resolve_melee_hit(idx, tid, dx, dz, kind, stats);
             } else {
                 let origin = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
                 let aim = Vec3::new(target_pos.x, target_pos.y + EYE_HEIGHT, target_pos.z);
@@ -235,6 +344,12 @@ impl SimWorld {
                     owner,
                     launch_pitch: shot_pitch,
                 });
+                // 远程/火炮无前摇：开火即进入收招/冷却阶段，弹丸飞行时间提供命中延迟。
+                self.units[idx].attack_phase = AttackPhase::Recovery;
+                self.units[idx].windup_timer = 0.0;
+                self.units[idx].windup_total = 0.0;
+                self.units[idx].windup_target = None;
+                self.units[idx].windup_impact_seq = 0;
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
             }
@@ -510,6 +625,96 @@ mod tests {
         assert!(
             world.units[target.0 as usize].hp < hp_before,
             "被击退推入半径边缘的目标仍应被旋转大剑命中"
+        );
+    }
+
+    #[test]
+    fn windup_cancelled_by_new_impact_during_swing() {
+        let terrain = FlatTerrain;
+        let mut w = SimWorld::new(flat_nav(), SimConfig::default());
+        let atk = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(20.0, 20.0));
+        let tgt = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 21.6));
+        w.issue_order(
+            &[atk],
+            Order::AttackMove {
+                target: Vec2::new(20.0, 21.6),
+            },
+        );
+        w.issue_order(&[tgt], Order::SetStance(Stance::HoldFire));
+        w.issue_order(&[tgt], Order::Hold);
+        let mut started = false;
+        for _ in 0..10 {
+            w.tick(&terrain);
+            if w.units[atk.0 as usize].attack_phase == AttackPhase::Windup {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "应进入前摇");
+        let hp_before = w.units[tgt.0 as usize].hp;
+        // 模拟分离阶段在前摇期间新结算了一次撞击事件。
+        w.units[atk.0 as usize].impact_seq = w.units[atk.0 as usize].impact_seq.wrapping_add(1);
+        w.units[atk.0 as usize].stagger = 0.6;
+        w.tick(&terrain);
+        assert_eq!(
+            w.units[atk.0 as usize].attack_phase,
+            AttackPhase::Idle,
+            "前摇期间的新撞击事件应立即打断起手"
+        );
+        assert_eq!(
+            w.units[tgt.0 as usize].hp, hp_before,
+            "被打断的前摇不应产生伤害"
+        );
+        assert_eq!(
+            w.units[atk.0 as usize].attack_cooldown, 0.0,
+            "前摇被打断不应扣除攻击冷却"
+        );
+    }
+
+    #[test]
+    fn windup_hit_frame_whiffs_when_target_leaves_range() {
+        let terrain = FlatTerrain;
+        let mut w = SimWorld::new(flat_nav(), SimConfig::default());
+        let atk = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(20.0, 20.0));
+        let tgt = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 21.4));
+        w.issue_order(
+            &[atk],
+            Order::AttackMove {
+                target: Vec2::new(20.0, 21.4),
+            },
+        );
+        w.issue_order(&[tgt], Order::SetStance(Stance::HoldFire));
+        w.issue_order(&[tgt], Order::Hold);
+        let mut started = false;
+        for _ in 0..10 {
+            w.tick(&terrain);
+            if w.units[atk.0 as usize].attack_phase == AttackPhase::Windup {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "应进入前摇");
+        let hp_before = w.units[tgt.0 as usize].hp;
+        // 命中帧前把目标拉开到射程外（仍在自动索敌半径内，避免移动层直接清目标），
+        // 模拟目标走位脱离；命中帧重新校验射程失败应挥空。
+        w.units[tgt.0 as usize].pos = Vec3::new(20.0, 0.0, 25.4);
+        let mut whiffed = false;
+        for _ in 0..10 {
+            w.tick(&terrain);
+            let u = &w.units[atk.0 as usize];
+            if u.attack_phase == AttackPhase::Recovery {
+                whiffed = true;
+                break;
+            }
+        }
+        assert!(whiffed, "命中帧校验失败后应进入 Recovery（挥空）");
+        assert_eq!(
+            w.units[tgt.0 as usize].hp, hp_before,
+            "命中帧目标已脱离射程不应造成伤害"
+        );
+        assert!(
+            w.units[atk.0 as usize].attack_cooldown > 0.0,
+            "挥空仍应消耗攻击冷却"
         );
     }
 }

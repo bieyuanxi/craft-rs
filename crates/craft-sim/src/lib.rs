@@ -32,7 +32,7 @@ pub use snapshot::{
     ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot, TeamStats,
 };
 pub use stage_profile::StageDurations;
-pub use unit::{UnitKind, UnitStats, effective_damage, typical_launch_pitch};
+pub use unit::{AttackPhase, UnitKind, UnitStats, effective_damage, typical_launch_pitch};
 pub use unit_def::{
     AttackEnvelope, UNIT_DEFS, UnitActionDef, UnitArchetype, UnitDef,
 };

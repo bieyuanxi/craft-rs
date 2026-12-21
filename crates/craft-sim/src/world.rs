@@ -514,7 +514,9 @@ impl SimWorld {
                 || !u.impact_cooldown.is_finite()
                 || !u.spin_timer.is_finite()
                 || !u.spin_cooldown.is_finite()
-                || !u.heavy_cooldown.is_finite())
+                || !u.heavy_cooldown.is_finite()
+                || !u.windup_timer.is_finite()
+                || !u.windup_total.is_finite())
                 && errors.len() < MAX_ERRORS
             {
                 errors.push(format!(
@@ -663,6 +665,12 @@ impl SimWorld {
             stance: Stance::Aggressive,
             target: None,
             attack_cooldown: 0.0,
+            attack_phase: AttackPhase::Idle,
+            windup_timer: 0.0,
+            windup_total: 0.0,
+            windup_target: None,
+            windup_impact_seq: 0,
+            impact_seq: 0,
             charge: 0.0,
             lod_stride: 1,
             lod_phase: 0,

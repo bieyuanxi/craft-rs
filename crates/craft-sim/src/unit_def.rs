@@ -36,6 +36,8 @@ pub enum AttackEnvelope {
 pub struct UnitActionDef {
     /// 固定攻击动作周期（秒）；`None` 表示使用攻击间隔（弓手按完整拉弓循环播放）。
     pub fixed_attack_duration: Option<f32>,
+    /// 近战攻击前摇时长（秒，命中帧发生在前摇结束时）；`None` 表示无前摇（远程/火炮开火即发射）。
+    pub windup_time: Option<f32>,
     /// 攻击时躯干前冲系数（乘以动作包络）。
     pub body_lunge: f32,
     /// 攻击时躯干前倾系数（乘以动作包络）。
@@ -85,6 +87,12 @@ impl UnitKind {
     pub fn def(self) -> &'static UnitDef {
         &UNIT_DEFS[self.index()]
     }
+
+    /// 近战普通攻击前摇时长（秒）；0 表示无前摇（远程/火炮开火即发射）。
+    #[inline]
+    pub fn windup_time(self) -> f32 {
+        self.def().action.windup_time.unwrap_or(0.0).max(0.0)
+    }
 }
 
 /// 兵种目录（数组下标必须与 `UnitKind` 枚举判别值一致，由目录完整性测试校验）。
@@ -123,6 +131,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         group_role: GroupRole::Assault,
         action: UnitActionDef {
             fixed_attack_duration: Some(0.30),
+            windup_time: Some(0.15),
             body_lunge: 0.10,
             body_lean: 0.10,
             envelope: AttackEnvelope::Sine,
@@ -161,6 +170,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         group_role: GroupRole::RangedSupport,
         action: UnitActionDef {
             fixed_attack_duration: None,
+            windup_time: None,
             body_lunge: 0.03,
             body_lean: 0.04,
             envelope: AttackEnvelope::Sine,
@@ -199,6 +209,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         group_role: GroupRole::Flank,
         action: UnitActionDef {
             fixed_attack_duration: Some(0.32),
+            windup_time: Some(0.16),
             body_lunge: 0.16,
             body_lean: 0.06,
             envelope: AttackEnvelope::Sine,
@@ -236,6 +247,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         group_role: GroupRole::RangedSupport,
         action: UnitActionDef {
             fixed_attack_duration: Some(0.38),
+            windup_time: None,
             body_lunge: -0.05,
             body_lean: -0.03,
             envelope: AttackEnvelope::Decay,
@@ -273,6 +285,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         group_role: GroupRole::RangedSupport,
         action: UnitActionDef {
             fixed_attack_duration: None,
+            windup_time: None,
             body_lunge: 0.03,
             body_lean: 0.04,
             envelope: AttackEnvelope::Sine,
@@ -311,6 +324,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         group_role: GroupRole::Assault,
         action: UnitActionDef {
             fixed_attack_duration: Some(0.34),
+            windup_time: Some(0.17),
             body_lunge: 0.14,
             body_lean: 0.08,
             envelope: AttackEnvelope::Sine,
@@ -349,6 +363,7 @@ pub static UNIT_DEFS: [UnitDef; 7] = [
         group_role: GroupRole::Assault,
         action: UnitActionDef {
             fixed_attack_duration: Some(0.55),
+            windup_time: Some(0.275),
             body_lunge: 0.14,
             body_lean: 0.16,
             envelope: AttackEnvelope::Sine,
@@ -392,6 +407,31 @@ mod tests {
             if let Some(proj) = def.projectile_kind {
                 assert!(def.stats.projectile_speed > 0.0, "远程兵种必须有弹丸初速");
                 let _ = proj;
+            }
+            let is_ranged = def.stats.projectile_speed.is_finite() && def.stats.projectile_speed > 0.0;
+            if is_ranged {
+                assert!(
+                    def.action.windup_time.is_none(),
+                    "{:?} 为远程/火炮单位，不应配置近战前摇",
+                    kind
+                );
+            } else {
+                let windup = def
+                    .action
+                    .windup_time
+                    .unwrap_or_else(|| panic!("{kind:?} 近战兵种应配置前摇时长"));
+                let duration = def
+                    .action
+                    .fixed_attack_duration
+                    .unwrap_or_else(|| panic!("{kind:?} 前摇需要固定攻击动作周期"));
+                assert!(
+                    (windup - duration * 0.5).abs() < 1e-6,
+                    "{kind:?} 前摇应等于动作周期一半以对齐挥砍峰值: windup={windup}, duration={duration}"
+                );
+                assert!(
+                    duration <= def.stats.attack_interval + 1e-6,
+                    "{kind:?} 攻击动作周期不应超过攻击间隔"
+                );
             }
             for &(target, mult) in def.counters {
                 assert_ne!(target, kind, "兵种不应克制自身");

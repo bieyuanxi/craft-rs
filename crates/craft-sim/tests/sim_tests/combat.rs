@@ -932,11 +932,17 @@ fn cavalry_charge_builds_speed_and_boosts_melee_damage() {
         for _ in 0..400 {
             w.tick(&terrain);
             w.units_snapshot(&mut snap);
-            if let Some(e) = snap.iter().find(|s| s.id == enemy) {
-                let loss = (1.0 - e.hp_ratio) * 100.0;
-                if loss > 0.0 {
-                    return loss;
+            if let Some(e) = snap.iter().find(|s| s.id == enemy)
+                && e.hp_ratio < 1.0
+            {
+                // 接敌回合包含冲撞伤害与随后的近战命中帧（前摇结束才结算），
+                // 再推进若干 tick 取整回合累计伤害，避免只采到冲撞那一下。
+                for _ in 0..10 {
+                    w.tick(&terrain);
                 }
+                w.units_snapshot(&mut snap);
+                let after = snap.iter().find(|s| s.id == enemy).unwrap();
+                return (1.0 - after.hp_ratio) * 100.0;
             }
         }
         panic!("骑兵未能在限定时间内命中目标");

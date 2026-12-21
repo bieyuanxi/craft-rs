@@ -3,11 +3,11 @@
 //! 边界职责：
 //! - 模拟层只输出权威状态与必要的 LOD/投射物元数据，不保存渲染平滑状态；
 //! - 本投影层基于快照历史与 LOD stride/phase 做跨 tick 位置/朝向平滑；
-//! - 由权威攻击冷却计算攻击动画计时，由投射物快照/开火事件携带的权威发射俯仰角生成瞄准提示；
+//! - 由权威攻击阶段/前摇进度/冷却计算攻击动画计时，由投射物快照/开火事件携带的权威发射俯仰角生成瞄准提示；
 //! - 输出字段布局兼容现有渲染器与动作回归台的 `UnitSnapshot`。
 
 use craft_core::Vec3;
-use craft_sim::{ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld};
+use craft_sim::{AttackPhase, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld};
 
 use crate::presentation::UnitSnapshot;
 
@@ -193,10 +193,26 @@ impl SnapshotProjector {
 /// 从权威快照推导表现层提示（攻击计时、冲锋值、瞄准角）。
 fn project_hints(s: &SimSnapshot, aim_pitch: f32) -> RenderHints {
     let interval = s.kind.default_stats().attack_interval;
-    let attack_elapsed = if s.attack_cooldown > 0.0 && interval.is_finite() && interval > 0.0 {
-        (interval - s.attack_cooldown).clamp(0.0, interval)
-    } else {
-        f32::INFINITY
+    let attack_elapsed = match s.attack_phase {
+        // 前摇进度直接来自模拟快照：进度 1.0 对应前摇结束（命中帧），
+        // 而前摇时长等于动作周期一半，因此动画包络峰值恰好落在命中帧。
+        AttackPhase::Windup => {
+            let windup = s.kind.windup_time();
+            if windup > 0.0 && s.windup_progress.is_finite() {
+                (s.windup_progress.clamp(0.0, 1.0) * windup).clamp(0.0, windup)
+            } else {
+                f32::INFINITY
+            }
+        }
+        // 收招/冷却阶段按冷却剩余反推动作经过时间（远程开火当 tick 冷却=攻击间隔，从 0 开始播放）。
+        AttackPhase::Recovery => {
+            if s.attack_cooldown > 0.0 && interval.is_finite() && interval > 0.0 {
+                (interval - s.attack_cooldown).clamp(0.0, interval)
+            } else {
+                f32::INFINITY
+            }
+        }
+        AttackPhase::Idle => f32::INFINITY,
     };
     let charge = if s.kind.def().can_charge {
         s.charge.clamp(0.0, 1.0)
@@ -316,6 +332,8 @@ mod tests {
             morale: 1.0,
             state: UnitState::Moving,
             attack_cooldown: 0.0,
+            attack_phase: AttackPhase::Idle,
+            windup_progress: 0.0,
             charge: 0.0,
             spin_progress: 0.0,
             lod_stride: stride,
@@ -586,6 +604,8 @@ mod tests {
             morale: 1.0,
             state: UnitState::Attacking,
             attack_cooldown: 0.25,
+            attack_phase: AttackPhase::Recovery,
+            windup_progress: 0.0,
             charge: 0.6,
             spin_progress: 0.0,
             lod_stride: 1,
@@ -603,5 +623,60 @@ mod tests {
         swordsman.kind = UnitKind::Swordsman;
         projector.project(2, &[swordsman], &[], &[], &mut out);
         assert_eq!(out[0].charge, 0.0, "非骑兵/长矛兵不应输出冲锋提示");
+    }
+
+    #[test]
+    fn projector_maps_windup_progress_to_animation_peak_on_hit_frame() {
+        let sim = [SimSnapshot {
+            id: UnitId(0),
+            team: TeamId(0),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: UnitState::Attacking,
+            attack_cooldown: 0.0,
+            attack_phase: AttackPhase::Windup,
+            windup_progress: 1.0,
+            charge: 0.0,
+            spin_progress: 0.0,
+            lod_stride: 1,
+            lod_phase: 0,
+        }];
+        let mut projector = SnapshotProjector::new();
+        let mut out = Vec::new();
+        projector.project(1, &sim, &[], &[], &mut out);
+        let duration = UnitKind::Swordsman
+            .def()
+            .action
+            .fixed_attack_duration
+            .unwrap();
+        assert!(
+            (out[0].attack_elapsed - duration * 0.5).abs() < 1e-5,
+            "前摇满进度应映射到挥砍包络峰值: elapsed={} peak={}",
+            out[0].attack_elapsed,
+            duration * 0.5
+        );
+        // 命中帧后进入 Recovery：冷却=间隔-前摇，攻击经过时间恰好回到前摇时长（峰值帧）。
+        let mut recovery = sim[0];
+        recovery.attack_phase = AttackPhase::Recovery;
+        recovery.windup_progress = 0.0;
+        let interval = UnitKind::Swordsman.default_stats().attack_interval;
+        recovery.attack_cooldown = interval - duration * 0.5;
+        projector.project(2, &[recovery], &[], &[], &mut out);
+        assert!(
+            (out[0].attack_elapsed - duration * 0.5).abs() < 1e-5,
+            "命中帧当 tick 动画应保持在峰值: elapsed={}",
+            out[0].attack_elapsed
+        );
+        // Idle 阶段即使残留冷却也不播放普通攻击动作（起手被取消）。
+        let mut idle = recovery;
+        idle.attack_phase = AttackPhase::Idle;
+        projector.project(3, &[idle], &[], &[], &mut out);
+        assert!(
+            out[0].attack_elapsed.is_infinite(),
+            "Idle 阶段不应从冷却反推攻击动画"
+        );
     }
 }
