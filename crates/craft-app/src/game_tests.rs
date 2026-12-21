@@ -291,6 +291,8 @@
             charge: 0.0,
             aim_pitch: 0.0,
             spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
         };
         let units: Vec<UnitSnapshot> = (0..100_000u32).map(snapshot).collect();
         let mut selection: BTreeSet<UnitId> = (0..100_000u32).map(UnitId).collect();

@@ -19,11 +19,13 @@ pub enum UnitKind {
     Spearman,
     /// 玫瑰骑士（传说双手大剑单位：高生命重甲，拥有旋转大剑与玫瑰重斩技能）。
     RoseKnight,
+    /// 弓骑兵（轻游骑：骑射风筝 + 近身短剑自卫的双武器骑兵）。
+    HorseArcher,
 }
 
 impl UnitKind {
     /// 全部兵种（顺序与枚举判别值 / 场景与回放 tag 一致）。
-    pub const ALL: [UnitKind; 7] = [
+    pub const ALL: [UnitKind; 8] = [
         UnitKind::Swordsman,
         UnitKind::Archer,
         UnitKind::Cavalry,
@@ -31,6 +33,7 @@ impl UnitKind {
         UnitKind::HighArcArcher,
         UnitKind::Spearman,
         UnitKind::RoseKnight,
+        UnitKind::HorseArcher,
     ];
 
     /// 稳定索引 / tag（与枚举判别值一致）。
@@ -180,6 +183,39 @@ pub fn typical_launch_pitch(kind: UnitKind, target_distance: f32, gravity: f32) 
     launch_pitch(velocity)
 }
 
+/// 单位当前使用的武器模式（双武器单位：弓/短剑；单武器单位保持默认 `Bow`）。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WeaponMode {
+    /// 主武器（弓/火器/近战主武器）。
+    #[default]
+    Bow,
+    /// 副武器近战自卫（目前仅弓骑兵短剑）。
+    Sword,
+}
+
+impl WeaponMode {
+    #[inline]
+    pub fn tag(self) -> u8 {
+        match self {
+            WeaponMode::Bow => 0,
+            WeaponMode::Sword => 1,
+        }
+    }
+}
+
+/// 当前武器档案：把主武器 `UnitStats` 与可选副武器统一成战斗/移动/表现层可直接消费的参数。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveWeapon {
+    pub mode: WeaponMode,
+    /// 当前武器是否远程发射弹丸。
+    pub is_ranged: bool,
+    pub range: f32,
+    pub damage: f32,
+    pub interval: f32,
+    pub windup: f32,
+    pub action: crate::UnitActionDef,
+}
+
 /// 普通攻击阶段（模拟层权威状态）。
 ///
 /// `Release` 为命中帧瞬时事件：前摇计时归零的同一 tick 内完成校验与结算，
@@ -260,6 +296,33 @@ pub(crate) struct Unit {
     pub(crate) manual_tracked: bool,
     /// Charge 指令是否已抵达冲锋目标：持久化后不再在“追击敌人/返回目标点”之间逐 tick 切换。
     pub(crate) charge_arrived: bool,
+    /// 当前武器模式（弓/短剑）。
+    pub(crate) weapon_mode: WeaponMode,
+    /// 换武器剩余锁定秒数；> 0 时不能攻击。
+    pub(crate) weapon_swap_timer: f32,
+    /// 换武器锁定总时长（用于快照换武器进度）。
+    pub(crate) weapon_swap_total: f32,
+    /// 骑射威胁缓存（最近 9m 内威胁；脱战/目标死亡后清空）。
+    pub(crate) skirmish_threat: Option<UnitId>,
+    /// 下次刷新骑射威胁缓存的活跃 tick。
+    pub(crate) next_threat_refresh: u64,
+    /// 风筝后撤滞回状态（进入 9m 开启，退到 14m 或受阻解除）。
+    pub(crate) kite_retreating: bool,
+    /// 后撤受阻标记：贴墙/地形阻挡后停止后撤，待脱险或切短剑。
+    pub(crate) kite_blocked: bool,
+    /// 风筝锚点：未后撤时随当前位置更新，后撤距离不超过 leash_radius。
+    pub(crate) kite_anchor: Vec2,
+}
+
+impl Unit {
+    /// 清理骑射风筝状态（新指令/重置时调用）。
+    pub(crate) fn reset_skirmish_state(&mut self) {
+        self.skirmish_threat = None;
+        self.kite_retreating = false;
+        self.kite_blocked = false;
+        self.kite_anchor = Vec2::new(self.pos.x, self.pos.z);
+        self.next_threat_refresh = 0;
+    }
 }
 
 impl Unit {

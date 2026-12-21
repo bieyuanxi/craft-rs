@@ -444,6 +444,11 @@ impl GameSession {
             h.write_f32(u.hp_ratio);
             h.write_f32(u.morale);
             h.write_u8(state_tag(u.state));
+            // 仅在双武器兵种存在时写入新增字段，保持既有不含弓骑兵场景的哈希不变。
+            if u.kind == craft_sim::UnitKind::HorseArcher {
+                h.write_u8(u.weapon_mode.tag());
+                h.write_f32(u.weapon_swap_progress);
+            }
         }
         let mut projectiles = Vec::new();
         self.sim.projectiles_snapshot(&mut projectiles);

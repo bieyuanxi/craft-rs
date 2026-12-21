@@ -688,7 +688,7 @@ fn pack_visible_range<W: InstanceWriter>(
                     let mut local_rot = part.rot;
                     let mut local_size = part.size;
                     let spinning = pose.spin_progress > 0.0;
-                    if attack_env.is_some() || spinning {
+                    if attack_env.is_some() || spinning || s.weapon_swap_progress > 0.0 {
                         apply_part_attack(
                             s.kind,
                             index,
@@ -696,9 +696,14 @@ fn pack_visible_range<W: InstanceWriter>(
                             &mut local_rot,
                             &mut local_size,
                             AttackMotion {
-                                anim: attack_env,
+                                anim: attack_env.or(Some(crate::render::animation::AttackAnim {
+                                    progress: 0.0,
+                                    envelope: 0.0,
+                                })),
                                 aim_pitch: s.aim_pitch,
                                 spin_progress: pose.spin_progress,
+                                weapon_mode: s.weapon_mode,
+                                weapon_swap_progress: s.weapon_swap_progress,
                             },
                         );
                     } else {
@@ -718,7 +723,7 @@ fn pack_visible_range<W: InstanceWriter>(
                         &mut local_rot,
                         walk_swing,
                         charge,
-                        attack_env.is_some() || spinning,
+                        attack_env.is_some() || spinning || s.weapon_swap_progress > 0.0,
                     );
                     let p = base + body_q * local_offset;
                     let rot = body_q * local_rot;

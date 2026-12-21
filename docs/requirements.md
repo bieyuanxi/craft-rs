@@ -740,3 +740,18 @@ flowchart TB
 - **统一非直射视线**：`util.rs::attack_los_clear` 统一攻击视线判定——`high_arc` 单位为真（索敌、停步、开火均不要求直线地形 LOS），其余单位沿用原直线视线；高抛箭仍由弹丸真实抛物线逐 tick 与地形碰撞（墙体/地面）兜底，直射弓/火炮行为不变。
 - **速度伤害**：`ImpactSpec.impact_speed` 记录命中子步的弹丸速度；仅 `ProjectileKind::LongArrow` 应用 `clamp((v_impact / v_max)^1, 0.70, 1.25)` 线性系数（含速度散布后的实际命中速度），随后再经 `effective_damage` 结算克制与远程护甲；火炮溅射仍按原固定伤害，不叠加该系数。
 - **测试与基线**：`ballistic.rs` 单测覆盖 45°/v_min 分段连续性、落点验证、上坡回退与不可达、散布确定性与角度保持；`projectile.rs` 单测覆盖速度系数单调/夹紧及先速度后克制护甲结算顺序；`high_arc.rs` 集成测试覆盖 50m 45° 齐射与速度散布、越 1.2m 矮墙开火/直射弓受 LOS 阻挡；投影/动画相关测试已同步更新。该改动可能改变含高抛交战的 `alpha_*` 场景 `state_hash` 与性能基线（本机 `alpha_10k.ron` 200 tick 实测哈希尚未变化，需长时/平台复测刷新）。
+
+---
+
+## 17. 弓骑兵 HorseArcher 骑射风筝与双武器（#37，当前实现）
+
+- **定位与数值**：`UnitKind::HorseArcher`（tag 7、id `HorseArcher`，大小写不敏感 `horsearcher`，别名 `horse_archer` / `ranger` / `mountedarcher` / `horsebow`）定位为高机动中距骑射骚扰，与直射 `Archer`、高抛 `HighArcArcher`、冲阵 `Cavalry` 区分：
+  - 主武器复合短弓：射程 24m、视野 36m、单发 9、间隔 1.5s、弹速 30m/s、静止散布 0.04 rad、`ProjectileKind::Arrow`、`high_arc = false`（受直线 LOS 限制），`projectile_speed_min = 0`、`speed_spread = 0`，不参与高抛/`LongArrow` 速度伤害。
+  - 生存与机动：生命 100、移速 5.6、半径 0.55、质量 4.0、近战甲 0.15 / 远程甲 0.10、`can_charge = false`、`rng_salt = 7`、角色 `RangedSupport`。
+  - 副武器短剑：射程 2.0m、伤害 10、间隔 0.8s、动作周期 0.32s、前摇 0.16s（= 周期一半）、`AttackEnvelope::Sine`；命中帧复用 PR #35 的前摇/取消/挥空与撞击 `impact_seq` 打断流程。
+  - 克制：弓骑兵克 `Archer` / `HighArcArcher` ×1.2、`Cannon` ×1.5；被 `Spearman` ×1.5、`Cavalry` ×1.4 克制；其余 ×1.0。
+- **当前武器档案与切换**：`UnitKind::active_weapon(WeaponMode)` 统一给出射程/伤害/间隔/前摇/是否远程/动作参数；战斗、移动、索敌、视线与投影均不再直接以 `stats.projectile_speed > 0` 判定远程。切换滞回：Bow 遇目标 ≤2.2m 切 Sword；Sword 在目标 ≥3.0m 或目标死亡/丢失时切 Bow；换武器锁定 0.30s（真实 dt 递减），期间不能攻击且进入切换即取消前摇；切换不重置攻击冷却。快照输出 `weapon_mode` 与 `weapon_swap_progress`，仅弓骑兵写入状态哈希以保持既有场景哈希稳定。
+- **骑射规则**：允许移动射击；`effective_spread = spread + move_spread * clamp(|momentum|/(mass*speed), 0, 1)`（`move_spread = 0.04`，静止 0.04 / 全速 0.08 rad），箭矢不继承骑手速度也不做目标提前量。短剑使用 2.0m 射程与近战 0.6m 低位视线，`resolve_melee_hit` 使用当前武器伤害（不套用弓的 9 点伤害）；`Charge` 不触发骑兵冲锋加成/压入，仅执行基础全速压上。
+- **风筝 AI**：`SkirmisherDef` 参数 `kite_start = 9m`、`kite_stop = 14m`、`leash_radius = 18m`、威胁刷新步长 4 tick（按活跃 tick 错峰查询 `acquire_grid` 并缓存 `skirmish_threat`）。威胁进入 9m 沿远离方向 `steer_unit` 后撤，退到 14m/leash 上限或受阻（`stuck_ticks ≥ 8`）后停止后撤；被贴身（≤2.2m）切短剑原地反击，目标撤离 ≥3.0m 切回弓。指令优先级：`None/Aggressive`、`AttackMove`、`AttackTarget`、`Defensive` 允许在 leash 内后撤；`Move` / `Retreat` 严格沿路线但可按当前武器开火；`Hold` / `Stop` 原地射击不后撤；`Charge` 放弃风筝全速压上；`HoldFire` 不索敌不攻击。新指令/姿态/恢复 AI 时重置风筝锚点与缓存。
+- **表现层**：新增 `UnitArchetype::MountedArcher`、`HORSE_ARCHER_PARTS`（21 部件：马匹、轻甲骑手、背负复合短弓/箭袋、腰间短剑）与 LOD1/LOD2 代形；`UNIT_VISUALS`、`LAB_KINDS`、`alive_by_kind` 与 `Scene` 全兵种目录均扩为 8 项。动画按 `weapon_mode` 切换拉弓（复用 `archer_pose` 拉弓循环与 `launch_pitch`）与短剑挥砍（0.32s 周期、峰值对齐 0.16s 命中帧），`weapon_swap_progress` 以半周正弦驱动过渡；`anim_lab` 新增 `CRAFT_LAB_WEAPON=bow|sword`、`CRAFT_LAB_SWAP` 与 `X` 键切换武器预览。`snapshot_projection` 按当前武器间隔/前摇/动作反推动画进度。
+- **场景与测试**：新增 `scenes/horse_archer_demo.ron` 演示骑射风筝与 Hold 切剑；`tests/sim_tests/horse_archer.rs` 覆盖目录/克制、双武器切换与 0.30s 锁定、后撤移动射击、Hold 不后撤、Charge 无冲锋加速、边界受阻停止后撤切剑、L2 降频下仍可风筝；`combat.rs` 覆盖移动散布缩放/夹紧与短剑命中帧挥空；`render/animation.rs` 覆盖弓/短剑动作周期与部件驱动。既有 `alpha_10k` / `alpha_100k` 未部署弓骑兵时哈希保持不变；`alpha_100k_all_kinds.ron` 与内置演示会战已加入弓骑兵，需按平台复测刷新基线（`alive_by_kind` 为 8 槽）。

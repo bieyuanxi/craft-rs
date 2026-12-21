@@ -10,6 +10,20 @@ fn sanitized_interval(interval: f32) -> f32 {
     }
 }
 
+/// 有效射击散布半角：骑射按实际速度比例（0..=1）叠加移动散布，其余单位恒为基础散布。
+pub(crate) fn effective_shot_spread(
+    stats: &UnitStats,
+    skirmisher: Option<SkirmisherDef>,
+    speed_ratio: f32,
+) -> f32 {
+    let ratio = if speed_ratio.is_finite() {
+        speed_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    stats.spread + skirmisher.map_or(0.0, |sk| sk.move_spread * ratio)
+}
+
 impl SimWorld {
     /// 清空普通攻击阶段与前摇状态（不修改攻击冷却）。
     fn clear_attack_phase(&mut self, idx: usize) {
@@ -29,7 +43,7 @@ impl SimWorld {
         dx: f32,
         dz: f32,
         kind: UnitKind,
-        stats: UnitStats,
+        attack_damage: f32,
     ) {
         // 从目标背后/侧后攻击附加士气打击。
         let target_yaw = self.units[tid.0 as usize].yaw;
@@ -61,7 +75,7 @@ impl SimWorld {
         let final_damage = effective_damage(
             kind,
             target_kind,
-            stats.attack_damage * charge_mult * heavy_mult,
+            attack_damage * charge_mult * heavy_mult,
             false,
         );
         self.apply_damage_to_unit(tid.0, final_damage);
@@ -95,6 +109,12 @@ impl SimWorld {
             {
                 let u = &mut self.units[idx];
                 u.attack_cooldown = (u.attack_cooldown - dt).max(0.0);
+                if u.weapon_swap_timer > 0.0 {
+                    u.weapon_swap_timer = (u.weapon_swap_timer - dt).max(0.0);
+                    if u.weapon_swap_timer <= 0.0 {
+                        u.weapon_swap_total = 0.0;
+                    }
+                }
                 if u.attack_phase == AttackPhase::Recovery && u.attack_cooldown <= 0.0 {
                     u.attack_phase = AttackPhase::Idle;
                 }
@@ -127,6 +147,9 @@ impl SimWorld {
                 windup_target,
                 windup_impact_seq,
                 impact_seq,
+                weapon_mode,
+                weapon_swap_timer,
+                momentum,
             ) = {
                 let u = &self.units[idx];
                 let stance = u.effective_stance(&self.squads);
@@ -169,6 +192,9 @@ impl SimWorld {
                     u.windup_target,
                     u.windup_impact_seq,
                     u.impact_seq,
+                    u.weapon_mode,
+                    u.weapon_swap_timer,
+                    u.momentum,
                 )
             };
             if stance == Stance::HoldFire || routing {
@@ -184,6 +210,42 @@ impl SimWorld {
                 self.units[idx].state = UnitState::Attacking;
                 continue;
             }
+            let skirmisher = kind.def().skirmisher;
+            // 双武器切换滞回：目标贴身切短剑、拉开/失去目标切回弓；换武器期间不能攻击。
+            if let Some(sk) = skirmisher {
+                if weapon_swap_timer > 0.0 {
+                    continue;
+                }
+                let target_dist = target.and_then(|tid| {
+                    is_valid_enemy_target(&self.units, team, tid).then(|| {
+                        let tp = self.units[tid.0 as usize].pos;
+                        let dx = tp.x - pos.x;
+                        let dz = tp.z - pos.z;
+                        (dx * dx + dz * dz).sqrt()
+                    })
+                });
+                let switch_to = match weapon_mode {
+                    WeaponMode::Bow => target_dist
+                        .filter(|d| *d <= sk.melee_enter_distance)
+                        .map(|_| WeaponMode::Sword),
+                    WeaponMode::Sword => {
+                        if target_dist.is_none_or(|d| d >= sk.melee_exit_distance) {
+                            Some(WeaponMode::Bow)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(mode) = switch_to {
+                    let u = &mut self.units[idx];
+                    u.weapon_mode = mode;
+                    u.weapon_swap_timer = sk.swap_time;
+                    u.weapon_swap_total = sk.swap_time;
+                    self.clear_attack_phase(idx);
+                    continue;
+                }
+            }
+            let active = kind.active_weapon(self.units[idx].weapon_mode);
             // 近战前摇阶段：逐 tick 校验目标/失稳并推进计时；归零当 tick 为命中帧（Release）。
             if attack_phase == AttackPhase::Windup {
                 let Some(tid) = windup_target else {
@@ -219,17 +281,18 @@ impl SimWorld {
                     continue;
                 }
                 // 命中帧：先转入收招并按剩余动作周期设置冷却；再以当前状态判定命中/挥空。
-                let interval = sanitized_interval(stats.attack_interval);
+                let interval = sanitized_interval(active.interval);
                 self.units[idx].attack_phase = AttackPhase::Recovery;
                 self.units[idx].windup_timer = 0.0;
                 self.units[idx].windup_total = 0.0;
                 self.units[idx].windup_target = None;
                 self.units[idx].windup_impact_seq = 0;
                 self.units[idx].attack_cooldown = (interval - windup_total).max(0.0);
-                let in_range = dist <= stats.attack_range;
-                let line_clear = attack_los_clear(terrain, &stats, pos, target_pos);
+                let in_range = dist <= active.range;
+                let line_clear =
+                    attack_los_clear_with_ranged(terrain, &stats, active.is_ranged, pos, target_pos);
                 if in_range && line_clear {
-                    self.resolve_melee_hit(idx, tid, dx, dz, kind, stats);
+                    self.resolve_melee_hit(idx, tid, dx, dz, kind, active.damage);
                 }
                 continue;
             }
@@ -260,7 +323,7 @@ impl SimWorld {
                 self.perform_rose_spin(idx, terrain, pos, dt, scratch);
                 continue;
             }
-            if dist > stats.attack_range {
+            if dist > active.range {
                 continue;
             }
             // 面向目标（平滑转向）。
@@ -268,19 +331,21 @@ impl SimWorld {
             self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
             // 地形阻挡检查（近战用低视线高度，禁止隔 1m 实心墙对砍）；
             // 高抛弓手走抛物线越顶弹道，不做直线视线拦截。
-            if !attack_los_clear(terrain, &stats, pos, target_pos) {
+            if !attack_los_clear_with_ranged(terrain, &stats, active.is_ranged, pos, target_pos) {
                 continue;
             }
             if cooldown > 0.0 {
                 continue;
             }
-            let interval = sanitized_interval(stats.attack_interval);
-            let is_ranged = stats.projectile_speed.is_finite() && stats.projectile_speed > 0.0;
+            let interval = sanitized_interval(active.interval);
+            let is_ranged = active.is_ranged;
             if !is_ranged {
                 // 冲锋压入阶段：高冲锋骑兵或冲锋指令下的近战单位尚未接触目标身体时保持冲势，
                 // 先由分离阶段的动量碰撞结算冲撞伤害/击退/减速，再进入常规近战挥砍。
+                // 弓骑兵不参与骑兵冲锋压入（Charge 指令含义为放弃风筝全速压上）。
                 let pressing = stagger < PRESS_STAGGER_LIMIT
                     && impact_cooldown <= 0.0
+                    && skirmisher.is_none()
                     && ((kind == UnitKind::Cavalry && charge.clamp(0.0, 1.0) >= PRESS_CHARGE_MIN)
                         || (!charge_arrived && order_is_charge));
                 if pressing
@@ -288,7 +353,7 @@ impl SimWorld {
                 {
                     continue;
                 }
-                let windup = kind.windup_time();
+                let windup = active.windup;
                 if windup > 0.0 {
                     // 近战前摇：先播放起手动作，命中帧（windup 结束当 tick）再校验并结算伤害。
                     let u = &mut self.units[idx];
@@ -308,7 +373,7 @@ impl SimWorld {
                 self.units[idx].windup_impact_seq = 0;
                 self.units[idx].attack_cooldown = interval;
                 self.units[idx].state = UnitState::Attacking;
-                self.resolve_melee_hit(idx, tid, dx, dz, kind, stats);
+                self.resolve_melee_hit(idx, tid, dx, dz, kind, active.damage);
             } else {
                 let origin = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
                 let aim = Vec3::new(target_pos.x, target_pos.y + EYE_HEIGHT, target_pos.z);
@@ -338,7 +403,15 @@ impl SimWorld {
                             &mut u.rng,
                         )
                     } else {
-                        apply_spread(velocity, stats.spread, &mut u.rng)
+                        // 骑射移动射击惩罚：按实际速度/基础速度比例叠加移动散布。
+                        let actual_speed = momentum.length() / kind.mass().max(1e-3);
+                        let ratio = if stats.speed > 0.0 {
+                            actual_speed / stats.speed
+                        } else {
+                            0.0
+                        };
+                        let spread = effective_shot_spread(&stats, skirmisher, ratio);
+                        apply_spread(velocity, spread, &mut u.rng)
                     }
                 };
                 // 发射瞬间记录权威俯仰角（含下射负号），供表现层投影直接使用。
@@ -354,7 +427,7 @@ impl SimWorld {
                     velocity,
                     launch_pitch: shot_pitch,
                     gravity_multiplier: stats.projectile_gravity,
-                    damage: stats.attack_damage,
+                    damage: active.damage,
                     splash_radius: stats.splash_radius,
                     age: 0.0,
                     alive: true,
@@ -688,6 +761,63 @@ mod tests {
             w.units[atk.0 as usize].attack_cooldown, 0.0,
             "前摇被打断不应扣除攻击冷却"
         );
+    }
+
+    #[test]
+    fn surrogate_moving_shot_spread_scales_with_speed_and_clamps() {
+        let stats = UnitKind::HorseArcher.default_stats();
+        let sk = UnitKind::HorseArcher.def().skirmisher.unwrap();
+        let still = effective_shot_spread(&stats, Some(sk), 0.0);
+        let half = effective_shot_spread(&stats, Some(sk), 0.5);
+        let full = effective_shot_spread(&stats, Some(sk), 1.0);
+        let clamped = effective_shot_spread(&stats, Some(sk), 3.0);
+        assert!((still - stats.spread).abs() < 1e-6);
+        assert!((half - (stats.spread + sk.move_spread * 0.5)).abs() < 1e-6);
+        assert!((full - (stats.spread + sk.move_spread)).abs() < 1e-6);
+        assert!((clamped - full).abs() < 1e-6);
+        // 非法比例按 0 处理，保证确定性/边界安全。
+        let nan = effective_shot_spread(&stats, Some(sk), f32::NAN);
+        assert!((nan - stats.spread).abs() < 1e-6);
+        // 单武器单位恒为基础散布。
+        let archer_stats = UnitKind::Archer.default_stats();
+        assert!((effective_shot_spread(&archer_stats, None, 1.0) - archer_stats.spread).abs() < 1e-6);
+    }
+
+    #[test]
+    fn horse_archer_short_sword_whiffs_and_keeps_swap_hysteresis() {
+        let terrain = FlatTerrain;
+        let mut w = SimWorld::new(flat_nav(), SimConfig::default());
+        let ha = w.spawn_unit(UnitKind::HorseArcher, TeamId(0), Vec2::new(20.0, 20.0));
+        let tgt = w.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 21.9));
+        w.issue_order(&[ha], Order::Hold);
+        w.issue_order(&[tgt], Order::SetStance(Stance::HoldFire));
+        w.issue_order(&[tgt], Order::Hold);
+        let mut started = false;
+        for _ in 0..60 {
+            w.tick(&terrain);
+            let u = &w.units[ha.0 as usize];
+            if u.weapon_mode == WeaponMode::Sword && u.attack_phase == AttackPhase::Windup {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "贴身并完成换武器后应进入短剑前摇");
+        let hp_before = w.units[tgt.0 as usize].hp;
+        // 命中帧前把目标移到 2.5m：仍在 3.0m 切弓滞回内，但超出短剑 2.0m 射程。
+        w.units[tgt.0 as usize].pos = Vec3::new(20.0, 0.0, 22.5);
+        let mut whiffed = false;
+        for _ in 0..8 {
+            w.tick(&terrain);
+            let u = &w.units[ha.0 as usize];
+            if u.attack_phase == AttackPhase::Recovery {
+                whiffed = true;
+                assert_eq!(u.weapon_mode, WeaponMode::Sword);
+                break;
+            }
+        }
+        assert!(whiffed, "短剑命中帧超出 2.0m 应挥空并进入 Recovery");
+        assert_eq!(w.units[tgt.0 as usize].hp, hp_before, "挥空不应造成伤害");
+        assert!(w.units[ha.0 as usize].attack_cooldown > 0.0, "挥空应消耗冷却");
     }
 
     #[test]

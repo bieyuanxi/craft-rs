@@ -26,7 +26,7 @@ target\release\craft-app.exe --scene scenes\alpha_100k.ron
 target\release\craft-app.exe --headless --scene scenes\alpha_100k.ron --ticks 200 --report target\perf-bench\100k.json
 ```
 
-`--headless --report` 输出的 JSON 包含：`tick_ms`（avg/p50/p95/p99/max）、`stage_ms`（AI/索敌/移动/分离/战斗/弹道/快照各阶段的 avg/min/p50/p95/p99/max）、`wall_ms`、`build_ms`、`rss_kb`、`state_hash`、`alive_units`、`alive_by_kind`、`ai_max_ms` 等字段。`alive_by_kind` / `alive_kind_counts()` 自新增玫瑰骑士起为 7 槽固定顺序：`[剑士, 弓手, 骑兵, 炮兵, 高抛弓手, 长矛兵, 玫瑰骑士]`，外部脚本解析时请按 7 槽处理。其中 `stage_ms.snapshot` 为主线程每步提取权威单位/弹丸快照的耗时；实例打包 `pack_ms` 属于渲染路径，由 GUI `[perf]` 日志和 `summary.json.gui` 记录。
+`--headless --report` 输出的 JSON 包含：`tick_ms`（avg/p50/p95/p99/max）、`stage_ms`（AI/索敌/移动/分离/战斗/弹道/快照各阶段的 avg/min/p50/p95/p99/max）、`wall_ms`、`build_ms`、`rss_kb`、`state_hash`、`alive_units`、`alive_by_kind`、`ai_max_ms` 等字段。`alive_by_kind` / `alive_kind_counts()` 自 #37 弓骑兵起为 8 槽固定顺序：`[剑士, 弓手, 骑兵, 炮兵, 高抛弓手, 长矛兵, 玫瑰骑士, 弓骑兵]`，外部脚本解析时请按 8 槽处理。其中 `stage_ms.snapshot` 为主线程每步提取权威单位/弹丸快照的耗时；实例打包 `pack_ms` 属于渲染路径，由 GUI `[perf]` 日志和 `summary.json.gui` 记录。
 
 ---
 
@@ -170,6 +170,7 @@ GUI 采样（`scenes/alpha_100k.ron`，`CRAFT_PERF_LOG=1`，360 帧且至少 2.5
 > #29 侧翼目标与指令落点地图夹紧修复后，`alpha_10k.ron` / `alpha_100k.ron` 的 `state_hash` 因侧翼单位不再越界滞留而发生预期变化；上表时序基线仍可参考，哈希值需由 Windows 侧按 `scripts/perf_bench.ps1` 复测后刷新。
 > #33 近战攻击前摇/命中帧方案 A 落地后，近战伤害生效时刻与单位轨迹发生变化，`alpha_10k.ron` / `alpha_100k.ron` 的 `state_hash` 会再次发生预期变化；时序基线仍可参考，需在目标平台复测后刷新哈希与耗时记录。
 > #34 高抛弓兵改为 45° 分段齐射、55m 射程、速度/偏航双散布与速度伤害后，弹丸轨迹与命中时刻变化；本机 `alpha_10k.ron` 200 tick 实测 `state_hash` 仍为 `0x30e917f82dc33578`（前 6.25s 内高抛弹着尚未造成单位状态统计差异），长时基线与其他场景需在目标平台复测后刷新哈希与耗时记录。
+> #37 新增第 8 兵种弓骑兵（双武器/骑射风筝）：`alive_by_kind` 由 7 槽扩为 8 槽，内置演示会战与 `scenes/alpha_100k_all_kinds.ron` 已部署弓骑兵，其基线需刷新；`scenes/alpha_10k.ron` / `alpha_100k.ron` 未部署弓骑兵，状态哈希应保持不变（仅弓骑兵快照额外写入 `weapon_mode` 与换武器进度），新增 `scenes/horse_archer_demo.ron` 为轻量骑射演示场景。
 
 ### 4.1 实例打包优化与 #19 复测
 

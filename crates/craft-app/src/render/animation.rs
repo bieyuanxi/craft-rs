@@ -1,7 +1,7 @@
 //! 单位姿态与动作计算：GPU 实例化与 CPU 回退路径共用同一套公式。
 
 use bevy::prelude::*;
-use craft_sim::{AttackEnvelope, UnitArchetype, UnitKind, UnitState};
+use craft_sim::{AttackEnvelope, UnitActionDef, UnitArchetype, UnitKind, UnitState, WeaponMode};
 
 use crate::presentation::UnitSnapshot;
 
@@ -31,13 +31,18 @@ pub(crate) struct AttackAnim {
     pub(crate) envelope: f32,
 }
 
+/// 当前武器动作参数（双武器单位按 weapon_mode 选择短剑动作）。
+fn active_action(kind: UnitKind, weapon_mode: WeaponMode) -> UnitActionDef {
+    kind.active_weapon(weapon_mode).action
+}
+
 /// 各兵种攻击动作周期（秒）：弓手与真实攻击间隔对齐，放箭时刻正好在周期回绕处。
-fn attack_duration(kind: UnitKind) -> f32 {
-    let def = kind.def();
-    if let Some(duration) = def.action.fixed_attack_duration {
+fn attack_duration(kind: UnitKind, weapon_mode: WeaponMode) -> f32 {
+    let action = active_action(kind, weapon_mode);
+    if let Some(duration) = action.fixed_attack_duration {
         return duration;
     }
-    let interval = def.stats.attack_interval;
+    let interval = kind.active_weapon(weapon_mode).interval;
     if interval.is_finite() && interval > 0.0 {
         interval
     } else {
@@ -46,13 +51,17 @@ fn attack_duration(kind: UnitKind) -> f32 {
 }
 
 /// 攻击动作：不在攻击动作时间内返回 None。
-pub(crate) fn attack_anim(kind: UnitKind, attack_elapsed: f32) -> Option<AttackAnim> {
-    let duration = attack_duration(kind);
+pub(crate) fn attack_anim(
+    kind: UnitKind,
+    weapon_mode: WeaponMode,
+    attack_elapsed: f32,
+) -> Option<AttackAnim> {
+    let duration = attack_duration(kind, weapon_mode);
     if !attack_elapsed.is_finite() || attack_elapsed < 0.0 || attack_elapsed >= duration {
         return None;
     }
     let progress = (attack_elapsed / duration).clamp(0.0, 1.0);
-    let envelope = if kind.def().action.envelope == AttackEnvelope::Decay {
+    let envelope = if active_action(kind, weapon_mode).envelope == AttackEnvelope::Decay {
         (1.0 - progress).powi(2)
     } else {
         (std::f32::consts::PI * progress).sin()
@@ -94,12 +103,16 @@ fn archer_pose(p: f32) -> (f32, f32, f32) {
 }
 
 /// 由已求得的攻击动作包络计算躯干前冲/前倾，避免同一单位重复求值。
-pub(crate) fn attack_body_pose_from_anim(kind: UnitKind, anim: Option<AttackAnim>) -> (f32, f32) {
+pub(crate) fn attack_body_pose_from_anim(
+    kind: UnitKind,
+    weapon_mode: WeaponMode,
+    anim: Option<AttackAnim>,
+) -> (f32, f32) {
     let Some(anim) = anim else {
         return (0.0, 0.0);
     };
     let env = anim.envelope;
-    let action = kind.def().action;
+    let action = active_action(kind, weapon_mode);
     (action.body_lunge * env, action.body_lean * env)
 }
 
@@ -225,6 +238,8 @@ pub(crate) struct AttackMotion {
     pub(crate) anim: Option<AttackAnim>,
     pub(crate) aim_pitch: f32,
     pub(crate) spin_progress: f32,
+    pub(crate) weapon_mode: WeaponMode,
+    pub(crate) weapon_swap_progress: f32,
 }
 
 /// 按兵种对武器/弓弦/炮管等部件叠加攻击动作（弓手为拉弓放箭，骑兵为平端骑枪突刺，
@@ -448,6 +463,99 @@ pub(crate) fn apply_part_attack(
         UnitArchetype::InfantryGreatsword => {
             apply_greatsword_slash(index, offset, rot, size, anim);
         }
+        UnitArchetype::MountedArcher => {
+            apply_mounted_archer_attack(
+                index,
+                offset,
+                rot,
+                size,
+                motion,
+                anim,
+                pitch,
+            );
+        }
+    }
+}
+
+/// 弓骑兵双武器动作：弓模式拉弓搭箭（含发射仰角与换弓过渡），短剑模式右臂挥砍。
+#[allow(clippy::too_many_arguments)]
+fn apply_mounted_archer_attack(
+    index: usize,
+    offset: &mut Vec3,
+    rot: &mut Quat,
+    size: &mut Vec3,
+    motion: AttackMotion,
+    anim: AttackAnim,
+    pitch: f32,
+) {
+    let env = anim.envelope;
+    let p = anim.progress;
+    let swap = motion.weapon_swap_progress.clamp(0.0, 1.0);
+    match motion.weapon_mode {
+        WeaponMode::Sword => {
+            // 短剑（18/19）：绕右肩前挥下劈，双臂随握点前送；弓收起不动。
+            let pivot = Vec3::new(0.24, 1.42, 0.02);
+            let delta = Quat::from_rotation_x(env * 1.45 + swap * 0.35);
+            let shift = Vec3::new(0.0, 0.0, 0.18 * env);
+            let point = |pt: Vec3| pivot + shift + delta * (pt - pivot);
+            match index {
+                18 | 19 => {
+                    *offset = point(*offset);
+                    *rot = delta * *rot;
+                }
+                14 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    Vec3::new(-0.24, 1.46, 0.0),
+                    point(Vec3::new(0.30, 1.30, 0.20)),
+                ),
+                15 => place_segment_between(
+                    offset,
+                    rot,
+                    size,
+                    Vec3::new(0.24, 1.46, 0.0),
+                    point(Vec3::new(0.36, 1.36, 0.20)),
+                ),
+                _ => {}
+            }
+        }
+        WeaponMode::Bow => {
+            let (aim, draw, recoil) = archer_pose(p);
+            // 换武器过渡使用半周正弦，起止均为 0，避免过渡结束瞬间跳变。
+            let lift = (std::f32::consts::PI * swap).sin();
+            let shoulder_l = Vec3::new(-0.24, 1.46, 0.0);
+            let shoulder_r = Vec3::new(0.24, 1.46, 0.0);
+            let grip = Vec3::new(0.28, 1.40 + 0.06 * lift, 0.30 + 0.08 * aim - 0.05 * lift);
+            let nock = grip + Vec3::new(0.0, 0.0, -0.18 * draw);
+            let pitch_delta = Quat::from_rotation_x(-pitch * aim);
+            let pivot = Vec3::new(0.24, 1.42, 0.0);
+            let point = |pt: Vec3| pivot + pitch_delta * (pt - pivot);
+            match index {
+                16 => {
+                    // 弓始终抬在右手前方；放箭时后坐，换武器时轻微抬弓过渡。
+                    *offset = point(grip) - Vec3::new(0.0, 0.0, 0.04 * recoil);
+                    *rot = Quat::from_rotation_z(0.25 * lift)
+                        * Quat::from_rotation_x(-pitch * aim)
+                        * *rot;
+                    *size = Vec3::new(0.06, 0.86 + 0.16 * aim, 0.06);
+                }
+                17 => {
+                    // 搭箭：瞄准时放在弦上，放箭瞬间（p<0.10）隐藏离弦箭。
+                    if p < 0.10 {
+                        *size = Vec3::splat(0.001);
+                    } else {
+                        *offset = point(nock);
+                        *rot = *rot;
+                        *size = Vec3::new(0.026, 0.52, 0.026);
+                        *offset = Vec3::new(point(nock).x, point(nock).y, point(nock).z + 0.12);
+                    }
+                }
+                14 => place_segment_between(offset, rot, size, shoulder_l, point(grip)),
+                15 => place_segment_between(offset, rot, size, shoulder_r, point(nock)),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -504,6 +612,7 @@ pub(crate) fn apply_charge_pose(
                 _ => {}
             }
         }
+        UnitArchetype::MountedArcher => {}
         _ => {}
     }
 }
@@ -690,6 +799,48 @@ pub(crate) fn apply_walk_limbs(
             }
         }
         UnitArchetype::Artillery => {}
+        UnitArchetype::MountedArcher => {
+            let horse_amp = 0.72;
+            match index {
+                4 | 7 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(offset.x, 0.60, offset.z),
+                    Quat::from_rotation_x(swing * horse_amp),
+                ),
+                5 | 6 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(offset.x, 0.60, offset.z),
+                    Quat::from_rotation_x(-swing * horse_amp),
+                ),
+                12 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(-0.28, 1.25, 0.04),
+                    Quat::from_rotation_x(swing * 0.10),
+                ),
+                13 => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(0.28, 1.25, 0.04),
+                    Quat::from_rotation_x(-swing * 0.10),
+                ),
+                14 if !attacking => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(-0.24, 1.46, 0.0),
+                    Quat::from_rotation_x(-swing * 0.18),
+                ),
+                15 if !attacking => rotate_part_about(
+                    offset,
+                    rot,
+                    Vec3::new(0.24, 1.46, 0.0),
+                    Quat::from_rotation_x(swing * 0.18),
+                ),
+                _ => {}
+            }
+        }
         UnitArchetype::InfantryGreatsword => match index {
             // 仅双腿交替迈步；大剑与双臂保持双手持握姿态，不随步态摆动。
             GREATSWORD_LEFT_LEG => rotate_part_about(
@@ -763,9 +914,9 @@ pub(crate) fn compute_unit_pose(
     let attack = if spin_progress > 0.0 {
         None
     } else {
-        attack_anim(s.kind, s.attack_elapsed)
+        attack_anim(s.kind, s.weapon_mode, s.attack_elapsed)
     };
-    let (mut lunge, mut lean) = attack_body_pose_from_anim(s.kind, attack);
+    let (mut lunge, mut lean) = attack_body_pose_from_anim(s.kind, s.weapon_mode, attack);
     if spin_progress > 0.0 {
         lean += 0.06 * (spin_progress * std::f32::consts::TAU * 2.0).sin().abs();
     }
@@ -920,6 +1071,8 @@ mod tests {
             charge,
             aim_pitch: 0.0,
             spin_progress: 0.0,
+            weapon_mode: WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
         }
     }
 
@@ -971,7 +1124,7 @@ mod tests {
         let s = snapshot(UnitKind::Swordsman, 0.0, UnitState::Attacking, 0.0, 0.08);
         let pose = compute_unit_pose(&s, None, 0.0, 0.0);
         assert!(pose.attack.is_some(), "攻击计时应产生攻击动作包络");
-        let (lunge, lean) = attack_body_pose_from_anim(s.kind, pose.attack);
+        let (lunge, lean) = attack_body_pose_from_anim(s.kind, s.weapon_mode, pose.attack);
         assert!((pose.lunge - lunge).abs() < 1e-6);
         assert!((pose.lean - lean).abs() < 1e-6);
     }
@@ -995,6 +1148,8 @@ mod tests {
                 anim: None,
                 aim_pitch: 0.0,
                 spin_progress: 0.25,
+                weapon_mode: WeaponMode::Bow,
+                weapon_swap_progress: 0.0,
             },
         );
         assert!(
@@ -1022,6 +1177,8 @@ mod tests {
                     anim: None,
                     aim_pitch: 0.0,
                     spin_progress: 0.25,
+                    weapon_mode: WeaponMode::Bow,
+                    weapon_swap_progress: 0.0,
                 },
             );
             assert!(
@@ -1137,6 +1294,70 @@ mod tests {
     }
 
     #[test]
+    fn horse_archer_bow_and_sword_use_distinct_attack_actions_and_cycles() {
+        let kind = UnitKind::HorseArcher;
+        // 弓模式 1.5s 周期（拉弓循环），短剑 0.32s 固定动作（0.16s 前摇）。
+        assert!(attack_anim(kind, WeaponMode::Bow, 0.5).is_some());
+        assert!(attack_anim(kind, WeaponMode::Sword, 0.2).is_some());
+        assert!(
+            attack_anim(kind, WeaponMode::Sword, 0.5).is_none(),
+            "短剑动作应在 0.32s 结束，不应沿用弓的 1.5s 周期"
+        );
+        let bow = attack_anim(kind, WeaponMode::Bow, 0.5).unwrap();
+        let sword = attack_anim(kind, WeaponMode::Sword, 0.16).unwrap();
+        let (bow_lunge, _) = attack_body_pose_from_anim(kind, WeaponMode::Bow, Some(bow));
+        let (sword_lunge, _) = attack_body_pose_from_anim(kind, WeaponMode::Sword, Some(sword));
+        assert!(
+            sword.envelope > 0.95 && sword_lunge > bow_lunge,
+            "短剑命中帧前冲应大于拉弓动作: sword={sword_lunge}, bow={bow_lunge}"
+        );
+        // 弓/短剑部件应分别被动画驱动。
+        let mut bow_offset = Vec3::new(0.0, 1.18, -0.30);
+        let mut rot = Quat::IDENTITY;
+        let mut size = Vec3::new(0.06, 0.86, 0.06);
+        apply_part_attack(
+            kind,
+            16,
+            &mut bow_offset,
+            &mut rot,
+            &mut size,
+            AttackMotion {
+                anim: Some(bow),
+                aim_pitch: 0.2,
+                spin_progress: 0.0,
+                weapon_mode: WeaponMode::Bow,
+                weapon_swap_progress: 0.0,
+            },
+        );
+        assert!(
+            bow_offset.z > 0.0,
+            "弓模式应把弓从背负抬到身前: offset={bow_offset:?}"
+        );
+        let mut sword_offset = Vec3::new(0.34, 0.96, -0.04);
+        let mut rot = Quat::IDENTITY;
+        let mut size = Vec3::new(0.055, 0.74, 0.085);
+        apply_part_attack(
+            kind,
+            18,
+            &mut sword_offset,
+            &mut rot,
+            &mut size,
+            AttackMotion {
+                anim: Some(sword),
+                aim_pitch: 0.0,
+                spin_progress: 0.0,
+                weapon_mode: WeaponMode::Sword,
+                weapon_swap_progress: 0.0,
+            },
+        );
+        assert_ne!(
+            sword_offset,
+            Vec3::new(0.34, 0.96, -0.04),
+            "短剑模式应驱动剑身挥砍"
+        );
+    }
+
+    #[test]
     fn melee_attack_animation_peaks_at_windup_hit_frame() {
         for kind in [
             UnitKind::Swordsman,
@@ -1151,7 +1372,7 @@ mod tests {
                 .fixed_attack_duration
                 .expect("近战兵种应有固定攻击动作周期");
             assert!(windup > 0.0);
-            let at_hit = attack_anim(kind, windup).expect("命中帧应仍在动作周期内");
+            let at_hit = attack_anim(kind, WeaponMode::Bow, windup).expect("命中帧应仍在动作周期内");
             assert!(
                 (at_hit.envelope - 1.0).abs() < 1e-4,
                 "{kind:?} 命中帧应对应挥砍包络峰值: envelope={}",
@@ -1163,8 +1384,8 @@ mod tests {
                 at_hit.progress
             );
             // 前摇开始（elapsed=0）与动作收尾（elapsed=duration）包络应回到 0。
-            assert!(attack_anim(kind, 0.0).unwrap().envelope.abs() < 1e-4);
-            assert!(attack_anim(kind, duration).is_none());
+            assert!(attack_anim(kind, WeaponMode::Bow, 0.0).unwrap().envelope.abs() < 1e-4);
+            assert!(attack_anim(kind, WeaponMode::Bow, duration).is_none());
         }
     }
 }

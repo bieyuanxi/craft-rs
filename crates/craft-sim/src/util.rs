@@ -32,19 +32,34 @@ pub(crate) fn is_valid_enemy_target(units: &[Unit], team: TeamId, target: UnitId
 }
 
 /// 攻击判定所需视线：高抛单位（`high_arc`）无需直线地形视线，由抛物线弹丸与地形碰撞兜底；
-/// 其余单位沿用直线视线检查。
-pub(crate) fn attack_los_clear(
+/// 其余单位按当前武器是否远程决定高低眼位（弓骑兵切短剑后使用近战低位视线）。
+pub(crate) fn attack_los_clear_with_ranged(
+    terrain: &dyn TerrainQuery,
+    stats: &UnitStats,
+    is_ranged: bool,
+    from: Vec3,
+    to: Vec3,
+) -> bool {
+    stats.high_arc || attack_line_clear_with_ranged(terrain, is_ranged, from, to)
+}
+
+/// 攻击视线检查：远程用 1.2m 眼位，近战用 0.6m 低位（1m 矮墙可阻挡）。
+pub(crate) fn attack_line_clear(
     terrain: &dyn TerrainQuery,
     stats: &UnitStats,
     from: Vec3,
     to: Vec3,
 ) -> bool {
-    stats.high_arc || attack_line_clear(terrain, stats, from, to)
+    let is_ranged = stats.projectile_speed.is_finite() && stats.projectile_speed > 0.0;
+    attack_line_clear_with_ranged(terrain, is_ranged, from, to)
 }
 
-/// 攻击视线检查：远程用 1.2m 眼位，近战用 0.6m 低位（1m 矮墙可阻挡）。
-pub(crate) fn attack_line_clear(terrain: &dyn TerrainQuery, stats: &UnitStats, from: Vec3, to: Vec3) -> bool {
-    let is_ranged = stats.projectile_speed.is_finite() && stats.projectile_speed > 0.0;
+pub(crate) fn attack_line_clear_with_ranged(
+    terrain: &dyn TerrainQuery,
+    is_ranged: bool,
+    from: Vec3,
+    to: Vec3,
+) -> bool {
     let h = if is_ranged {
         EYE_HEIGHT
     } else {
