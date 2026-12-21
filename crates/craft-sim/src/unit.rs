@@ -21,11 +21,13 @@ pub enum UnitKind {
     RoseKnight,
     /// 弓骑兵（轻游骑：骑射风筝 + 近身短剑自卫的双武器骑兵）。
     HorseArcher,
+    /// 火油投手（中近程区域压制：抛投火油罐生成持续灼烧火场）。
+    FirePotThrower,
 }
 
 impl UnitKind {
     /// 全部兵种（顺序与枚举判别值 / 场景与回放 tag 一致）。
-    pub const ALL: [UnitKind; 8] = [
+    pub const ALL: [UnitKind; 9] = [
         UnitKind::Swordsman,
         UnitKind::Archer,
         UnitKind::Cavalry,
@@ -34,6 +36,7 @@ impl UnitKind {
         UnitKind::Spearman,
         UnitKind::RoseKnight,
         UnitKind::HorseArcher,
+        UnitKind::FirePotThrower,
     ];
 
     /// 稳定索引 / tag（与枚举判别值一致）。
@@ -312,6 +315,13 @@ pub(crate) struct Unit {
     pub(crate) kite_blocked: bool,
     /// 风筝锚点：未后撤时随当前位置更新，后撤距离不超过 leash_radius。
     pub(crate) kite_anchor: Vec2,
+    /// 灼烧剩余持续时间（整数 tick；0 表示未灼烧）。
+    pub(crate) burn_ticks_remaining: u32,
+    /// 距下一次灼烧跳伤的剩余 tick（0 表示本 tick 立即跳伤）。
+    pub(crate) burn_tick_timer: u32,
+    /// 灼烧来源阵营与发射者兵种（用于伤害结算与击杀归属）。
+    pub(crate) burn_source_team: TeamId,
+    pub(crate) burn_attacker: UnitKind,
 }
 
 impl Unit {

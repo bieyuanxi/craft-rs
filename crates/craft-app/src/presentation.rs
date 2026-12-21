@@ -29,4 +29,6 @@ pub struct UnitSnapshot {
     pub weapon_mode: WeaponMode,
     /// 换武器过渡进度（0..=1；未换武器为 0）。
     pub weapon_swap_progress: f32,
+    /// 灼烧剩余比例（0..=1；未灼烧为 0）。
+    pub burn_ratio: f32,
 }

@@ -134,6 +134,8 @@ fn edge_cases_are_safe_and_do_not_panic() {
         max_projectile_time: 0.0,
         l0_quota: u32::MAX,
         l1_quota: u32::MAX,
+        fire_friendly_fire: false,
+        max_fire_patches: 256,
     };
     let mut w2 = SimWorld::new(flat_grid(), weird);
     w2.spawn_squad(

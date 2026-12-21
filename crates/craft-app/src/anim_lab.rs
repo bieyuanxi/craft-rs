@@ -40,7 +40,7 @@ const SKILL_CYCLE: f32 = 2.20;
 const TURN_RATE: f32 = 1.5;
 
 /// 回归台可切换的兵种顺序（直接复用兵种目录）。
-pub const LAB_KINDS: [UnitKind; 8] = UnitKind::ALL;
+pub const LAB_KINDS: [UnitKind; 9] = UnitKind::ALL;
 
 /// 回归台可播放的独立动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +133,7 @@ impl Default for AnimLab {
 }
 
 /// 从环境变量构造初始回归台状态，便于脚本化截图回归：
-/// `CRAFT_LAB_KIND=1..8`（或 swordsman/archer/cavalry/cannon/higharc/spearman/roseknight/horsearcher），
+/// `CRAFT_LAB_KIND=1..9`（或 swordsman/archer/cavalry/cannon/higharc/spearman/roseknight/horsearcher/firepot），
 /// 双武器兵种可用 `CRAFT_LAB_WEAPON=bow|sword` 与 `CRAFT_LAB_SWAP=0..1` 预览换武器、
 /// `CRAFT_LAB_ACTION=1..6`（或 idle/move/turn/attack/charge/skill）、`CRAFT_LAB_TIME=<秒>`（暂停在该时刻）。
 /// 相机角度可用 `CRAFT_LAB_CAM_YAW` / `CRAFT_LAB_CAM_PITCH` / `CRAFT_LAB_CAM_DIST` 覆盖（等价于 A/D/W/S/滚轮）。
@@ -345,6 +345,7 @@ impl AnimLab {
             spin_progress: self.spin_progress,
             weapon_mode: self.weapon_mode,
             weapon_swap_progress: self.weapon_swap_progress,
+            burn_ratio: 0.0,
         }
     }
 
@@ -755,7 +756,7 @@ mod tests {
         let mut lab = AnimLab::default();
         assert_eq!(lab.kind, UnitKind::Swordsman);
         lab.cycle_kind(-1);
-        assert_eq!(lab.kind, UnitKind::HorseArcher);
+        assert_eq!(lab.kind, UnitKind::FirePotThrower);
         lab.cycle_kind(1);
         assert_eq!(lab.kind, UnitKind::Swordsman);
         for _ in 0..LAB_KINDS.len() {

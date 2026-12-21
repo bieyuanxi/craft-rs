@@ -474,6 +474,28 @@ pub(crate) fn apply_part_attack(
                 pitch,
             );
         }
+        UnitArchetype::FirePotThrower => {
+            // 右臂 7 与手中火油罐 8 绕右肩先后拉蓄力再前抛，末段收回；释放后隐藏手中罐。
+            let swing = if p < 0.30 {
+                -smooth01(p / 0.30)
+            } else if p < 0.55 {
+                -1.0 + 2.0 * smooth01((p - 0.30) / 0.25)
+            } else {
+                1.0 - smooth01((p - 0.55) / 0.45)
+            };
+            let delta = Quat::from_rotation_x(swing * 1.15);
+            let pivot = Vec3::new(0.25, 0.90, 0.0);
+            match index {
+                7 => rotate_part_about(offset, rot, pivot, delta),
+                8 => {
+                    rotate_part_about(offset, rot, pivot, delta);
+                    if p >= 0.50 {
+                        *size = Vec3::splat(0.001);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -546,7 +568,6 @@ fn apply_mounted_archer_attack(
                         *size = Vec3::splat(0.001);
                     } else {
                         *offset = point(nock);
-                        *rot = *rot;
                         *size = Vec3::new(0.026, 0.52, 0.026);
                         *offset = Vec3::new(point(nock).x, point(nock).y, point(nock).z + 0.12);
                     }
@@ -799,6 +820,33 @@ pub(crate) fn apply_walk_limbs(
             }
         }
         UnitArchetype::Artillery => {}
+        UnitArchetype::FirePotThrower => match index {
+            0 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.09, 0.44, 0.0),
+                Quat::from_rotation_x(swing * 0.50),
+            ),
+            5 => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.09, 0.44, 0.0),
+                Quat::from_rotation_x(-swing * 0.50),
+            ),
+            6 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(-0.25, 0.90, 0.0),
+                Quat::from_rotation_x(-swing * 0.38),
+            ),
+            7 | 8 if !attacking => rotate_part_about(
+                offset,
+                rot,
+                Vec3::new(0.25, 0.90, 0.0),
+                Quat::from_rotation_x(swing * 0.38),
+            ),
+            _ => {}
+        },
         UnitArchetype::MountedArcher => {
             let horse_amp = 0.72;
             match index {
@@ -1073,6 +1121,7 @@ mod tests {
             spin_progress: 0.0,
             weapon_mode: WeaponMode::Bow,
             weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
         }
     }
 

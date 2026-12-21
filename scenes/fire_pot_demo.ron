@@ -1,0 +1,71 @@
+// #43 火油投手演示场景（64×64）：蓝方 16 名火油投手在己方剑士阵线后方 Hold 抛投火油罐，
+// 红方剑士方阵与长矛方阵向前推进；落地 1.5m 爆燃 + 2.8m 火场（4s）持续灼烧 0.5s/跳，
+// 仅伤害敌方（友军不拦截飞行的火油罐，可越过己方前排封锁红方阵线）。
+SceneConfig(
+    name: "火油投手火场封锁演示",
+    seed: 37091,
+    tick_hz: 32,
+    map: MapConfig(
+        seed: 37092,
+        size_x: 64,
+        size_z: 64,
+        max_height: 24,
+        base_height: 6.0,
+        hill_amplitude: 0.4,
+    ),
+    teams: [
+        TeamConfig(id: 0, name: "蓝方", color: (0.20, 0.45, 0.95)),
+        TeamConfig(id: 1, name: "红方", color: (0.92, 0.25, 0.20)),
+    ],
+    lod: LodConfig(
+        l0_quota: 2000,
+        l1_quota: 20000,
+    ),
+    victory: MoraleCollapse,
+    deployments: [
+        DeploymentConfig(
+            team: 0,
+            kind: FirePotThrower,
+            formation: Loose,
+            count: 4,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (24.0, 22.0),
+            stride: (10.0, 10.0),
+            order: Hold,
+        ),
+        DeploymentConfig(
+            team: 0,
+            kind: Swordsman,
+            formation: Line,
+            count: 16,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (24.0, 28.0),
+            stride: (10.0, 10.0),
+            order: Hold,
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Swordsman,
+            formation: Square,
+            count: 20,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (18.0, 34.0),
+            stride: (10.0, 10.0),
+            order: AttackMove(24.0, 28.0),
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Spearman,
+            formation: Square,
+            count: 12,
+            squads_x: 1,
+            squads_z: 1,
+            origin: (42.0, 34.0),
+            stride: (5.0, 5.0),
+            order: AttackMove(38.0, 28.0),
+        ),
+    ],
+)

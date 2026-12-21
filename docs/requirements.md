@@ -768,3 +768,21 @@ flowchart TB
 - `scenes/rps_triangle_demo.ron`（三角综合）：48×48 紧凑场景，三路同时交战——左上路蓝骑冲红弓（马→弓）、右上路蓝矛阵反红骑（叉→马）、下方蓝弓+剑士克红矛（弓→叉）。1000 tick 后蓝方 17 / 红方 3 存活，三路克制关系均按预期收敛。
 
 以上场景仅使用现有场景配置与模拟规则，不新增模拟/渲染逻辑；`--headless` 运行确定性哈希固定（`cavalry_charge_demo` `0x6dfe806b40defc0b`、`spearman_hold_demo` `0x92269ae1d0753ba1`、`archer_volley_demo` `0x90a560b23a6ebe0c`、`rps_triangle_demo` `0x421c945cf32ac26c`，均 1000 tick），可用于快速验证兵种克制与平衡回归。
+
+---
+
+## 19. 火油投手 FirePotThrower（#43，当前实现）
+
+- **定位与数值**：新增第 9 兵种 `UnitKind::FirePotThrower`（tag 8、id `FirePotThrower`，别名 `firepot` / `thrower` / `incendiary` / `pyro`，显示名“火油投手”，`rng_salt = 8`、`can_charge = false`、`role = RangedSupport`），作为中近程区域压制兵种，与火炮的“爆发 + 开坑改地形”区分：
+  - 投掷：射程 18m、视野 24m、攻击间隔 3.2s、移速 3.0、生命 85、半径 0.35、质量 0.9、近战甲 0.15 / 远程甲 0.10；弹速 18m/s、散布 0.05 rad、`high_arc = false`、`splash_radius = 0.0`（走直线地形 LOS，不越墙）；`ProjectileKind::FirePot`。
+  - 动作：`fixed_attack_duration = 0.60s`、`AttackEnvelope::Sine`、`body_lunge = 0.08`、`body_lean = 0.10`；无克制/被克制修正。
+- **火油罐落点**：`handle_impact` 对 `FirePot` 走专用分支，不产生 `SimEvent::Explosion`、不调用地形开坑/导航重建：
+  - 初始爆燃：爆心 1.5m 水平半径、竖直容差 ±2.0m 内按 `effective_damage(attacker, target, 6.0, ranged=true)` 结算；默认仅敌方；若落点位于敌方单位则爆心取该单位脚底。
+  - 火场：半径 2.8m，寿命 4s（128 tick），每 0.125s（4 tick）刷新一次范围内灼烧计时；首次刷新同 tick 立即结算首跳。
+  - 火场上限：`SimConfig.max_fire_patches` 默认 256；超限时丢弃新火场但仍结算本次初始爆燃，不淘汰旧火场。
+  - 事件：发射 `SimEvent::FireIgnited { pos, radius }`；火场不改变 voxel/地形块和导航网格。
+- **灼烧 DoT**：站入火场刷新同一单位灼烧计时（不叠加多火场频率）；离开后余烬延续 1.5s（48 tick）；灼烧固定 0.5s（16 tick）一跳：4 点伤害（`effective_damage(..., ranged=true)`）+ 0.008 士气伤害。默认不友伤（`SimConfig.fire_friendly_fire = false`），火油罐飞行碰撞仅检测敌方单位，可越过己方前排；开启开关后火场/爆燃同时伤害友军与释放者自身。
+- **骑兵惧火**：`Cavalry` 与 `HorseArcher` 的灼烧士气伤害 ×1.5，不改灼烧伤害；其余兵种 ×1.0。
+- **确定性**：火场寿命、刷新、灼烧跳伤均用整数 tick 记录；灼烧按 `burning_units` 升序列表每真实 tick 推进，不受模拟 LOD L1/L2 降频影响；火场创建顺序、视觉种子递增且纳入状态哈希；既有场景无灼烧/火场时不追加哈希字段，`alpha_10k` 200 tick 哈希保持 `0x30e917f82dc33578`；`alpha_100k_all_kinds.ron` 与内置演示会战加入火油投手，哈希/基线需按平台复测刷新（`alive_by_kind` 扩为 9 槽）。
+- **表现层**：新增 `UnitArchetype::FirePotThrower` 与 13 部件模型 / LOD1 / LOD2、抛投动作（右臂与手中火油罐后拉前抛，释放后隐藏手中罐）与行走摆臂；`ProjectileKind::FirePot` 陶瓷罐渲染；GPU 实例管线将活跃火场展开为焦痕薄片 + 4 团跳动自发光火焰 + 烟柱（每火场 6 实例，随剩余寿命淡出），灼烧单位模型颜色向橙红余烬混合；`SimSnapshot`/表现层新增 `burn_ratio` 与 `fire_patches` 快照字段；`anim_lab` 支持 `firepot` 预览。
+- **测试与场景**：`fire.rs` 单测覆盖站满 11 跳灼烧与 LOD 无关、重叠刷新不叠加、友伤开关与骑兵惧火倍率、火场上限丢弃策略、离场余烬衰减与跨世界确定性；`tests/sim_tests/fire_pot.rs` 覆盖实际投掷/落点/灼烧/无爆炸事件、越过友军不拦截与默认不伤友军、1.2m 矮墙直射 LOS 阻挡；新增 `scenes/fire_pot_demo.ron`（火油投手在剑士阵线后抛投封锁红方推进方阵，供 GUI 演示与截图回归）。

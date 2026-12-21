@@ -18,10 +18,10 @@ use crate::game::GameState;
 pub struct VisualAssets {
     pub voxel_material: Handle<StandardMaterial>,
     /// CPU 回退路径的单位网格：`[阵营][兵种]`，顶点色已烘焙阵营配色。
-    pub unit_meshes: [[Handle<Mesh>; 8]; 2],
+    pub unit_meshes: [[Handle<Mesh>; 9]; 2],
     pub unit_material: Handle<StandardMaterial>,
-    pub projectile_meshes: [Handle<Mesh>; 5],
-    pub projectile_materials: [Handle<StandardMaterial>; 5],
+    pub projectile_meshes: [Handle<Mesh>; 6],
+    pub projectile_materials: [Handle<StandardMaterial>; 6],
 }
 
 #[derive(Resource, Default)]
@@ -83,6 +83,7 @@ pub fn setup_visuals(
         meshes.add(Cuboid::new(0.30, 0.30, 0.30)),
         meshes.add(Cuboid::new(0.42, 0.42, 0.42)),
         meshes.add(Cuboid::new(0.07, 0.07, 1.05)),
+        meshes.add(Cuboid::new(0.28, 0.34, 0.28)),
     ];
     // 投射物配色与 GPU 实例化共用 models 中的唯一色表。
     let projectile_materials = [
@@ -91,6 +92,7 @@ pub fn setup_visuals(
         ProjectileKind::Cannonball,
         ProjectileKind::Shell,
         ProjectileKind::LongArrow,
+        ProjectileKind::FirePot,
     ]
     .map(|kind| {
         let c = models::projectile_srgb(kind);

@@ -30,6 +30,7 @@ pub(crate) fn projectile_index(kind: ProjectileKind) -> usize {
         ProjectileKind::Cannonball => 2,
         ProjectileKind::Shell => 3,
         ProjectileKind::LongArrow => 4,
+        ProjectileKind::FirePot => 5,
     }
 }
 
@@ -41,6 +42,7 @@ pub(crate) fn projectile_srgb(kind: ProjectileKind) -> [f32; 3] {
         ProjectileKind::Cannonball => [0.12, 0.12, 0.14],
         ProjectileKind::Shell => [1.0, 0.42, 0.1],
         ProjectileKind::LongArrow => [0.72, 0.95, 0.42],
+        ProjectileKind::FirePot => [0.95, 0.46, 0.14],
     }
 }
 
@@ -975,6 +977,117 @@ const HORSE_ARCHER_LOD1: [ModelPart; 3] = [
     },
 ];
 
+const FIRE_POT_THROWER_PARTS: [ModelPart; 13] = [
+    // 0 左腿、1 躯干、2 头、3 兜帽
+    ModelPart {
+        offset: Vec3::new(-0.08, 0.21, 0.0),
+        size: Vec3::new(0.13, 0.42, 0.20),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.66, 0.0),
+        size: Vec3::new(0.38, 0.46, 0.28),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.00, 0.01),
+        size: Vec3::new(0.24, 0.24, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.14, -0.01),
+        size: Vec3::new(0.34, 0.12, 0.34),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    // 4 皮围裙、5 右腿、6 左臂、7 右臂（抛投手）
+    ModelPart {
+        offset: Vec3::new(0.0, 0.60, 0.16),
+        size: Vec3::new(0.36, 0.46, 0.08),
+        rot: ZERO_ROT,
+        color: PartColor::Leather,
+    },
+    ModelPart {
+        offset: Vec3::new(0.08, 0.21, 0.0),
+        size: Vec3::new(0.13, 0.42, 0.20),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.25, 0.84, 0.0),
+        size: Vec3::new(0.11, 0.36, 0.14),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    ModelPart {
+        offset: Vec3::new(0.25, 0.84, 0.0),
+        size: Vec3::new(0.11, 0.36, 0.14),
+        rot: ZERO_ROT,
+        color: PartColor::TeamDark,
+    },
+    // 8 手持火油罐（陶罐 + 火芯）；9 背后木架；10/11 备用火油罐；12 头巾。
+    ModelPart {
+        offset: Vec3::new(0.30, 0.80, 0.30),
+        size: Vec3::new(0.17, 0.19, 0.17),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.78, -0.21),
+        size: Vec3::new(0.36, 0.36, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(-0.15, 0.78, -0.32),
+        size: Vec3::new(0.15, 0.17, 0.15),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    ModelPart {
+        offset: Vec3::new(0.15, 0.66, -0.32),
+        size: Vec3::new(0.15, 0.17, 0.15),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.99, 0.10),
+        size: Vec3::new(0.26, 0.08, 0.10),
+        rot: ZERO_ROT,
+        color: PartColor::TeamLight,
+    },
+];
+
+const FIRE_POT_THROWER_LOD1: [ModelPart; 4] = [
+    ModelPart {
+        offset: Vec3::new(0.0, 0.62, 0.0),
+        size: Vec3::new(0.42, 1.08, 0.34),
+        rot: ZERO_ROT,
+        color: PartColor::Team,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 1.02, 0.0),
+        size: Vec3::new(0.24, 0.24, 0.24),
+        rot: ZERO_ROT,
+        color: PartColor::Skin,
+    },
+    ModelPart {
+        offset: Vec3::new(0.0, 0.78, -0.22),
+        size: Vec3::new(0.36, 0.36, 0.18),
+        rot: ZERO_ROT,
+        color: PartColor::Wood,
+    },
+    ModelPart {
+        offset: Vec3::new(0.30, 0.82, 0.24),
+        size: Vec3::new(0.20, 0.22, 0.20),
+        rot: ZERO_ROT,
+        color: PartColor::Gold,
+    },
+];
+
 const CANNON_LOD1: [ModelPart; 2] = [
     ModelPart {
         offset: Vec3::new(0.0, 0.40, 0.0),
@@ -1172,7 +1285,7 @@ pub(crate) struct UnitVisualDef {
 }
 
 /// 视觉目录：下标与 `UnitKind::index()` 一致，由完整性测试校验。
-static UNIT_VISUALS: [UnitVisualDef; 8] = [
+static UNIT_VISUALS: [UnitVisualDef; 9] = [
     UnitVisualDef {
         parts: &SWORDSMAN_PARTS,
         lod1_parts: &SWORDSMAN_LOD1,
@@ -1220,6 +1333,12 @@ static UNIT_VISUALS: [UnitVisualDef; 8] = [
         lod1_parts: &HORSE_ARCHER_LOD1,
         lod2_size: Vec3::new(0.85, 1.55, 1.40),
         lod2_offset: Vec3::new(0.0, 0.78, 0.0),
+    },
+    UnitVisualDef {
+        parts: &FIRE_POT_THROWER_PARTS,
+        lod1_parts: &FIRE_POT_THROWER_LOD1,
+        lod2_size: Vec3::new(0.55, 1.25, 0.48),
+        lod2_offset: Vec3::new(0.0, 0.62, 0.0),
     },
 ];
 
@@ -1322,7 +1441,7 @@ fn build_part_templates(parts: &[ModelPart]) -> Vec<PartTemplate> {
 
 /// 按兵种返回 LOD0 完整模型的预计算模板。
 pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
-    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 8]> = OnceLock::new();
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 9]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
         std::array::from_fn(|slot| build_part_templates(unit_parts(UnitKind::ALL[slot])))
     });
@@ -1331,7 +1450,7 @@ pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
 
 /// 按兵种返回 LOD1 简化模型的预计算模板。
 pub(crate) fn unit_lod1_templates(kind: UnitKind) -> &'static [PartTemplate] {
-    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 8]> = OnceLock::new();
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 9]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
         std::array::from_fn(|slot| build_part_templates(unit_lod1_parts(UnitKind::ALL[slot])))
     });

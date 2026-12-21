@@ -22,6 +22,8 @@ pub enum UnitArchetype {
     InfantryGreatsword,
     /// 弓骑兵：马匹步态 + 骑射拉弓 / 短剑自卫双武器动作。
     MountedArcher,
+    /// 火油投手：后拉蓄力抛投火油罐动作。
+    FirePotThrower,
 }
 
 /// 攻击动作包络形状。
@@ -164,7 +166,7 @@ impl UnitKind {
 }
 
 /// 兵种目录（数组下标必须与 `UnitKind` 枚举判别值一致，由目录完整性测试校验）。
-pub static UNIT_DEFS: [UnitDef; 8] = [
+pub static UNIT_DEFS: [UnitDef; 9] = [
     UnitDef {
         kind: UnitKind::Swordsman,
         id: "Swordsman",
@@ -534,6 +536,48 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             move_spread: 0.04,
             threat_refresh_ticks: 4,
         }),
+    },
+    UnitDef {
+        kind: UnitKind::FirePotThrower,
+        id: "FirePotThrower",
+        aliases: &["firepot", "thrower", "incendiary", "pyro"],
+        display_name: "火油投手",
+        role_label: "火油（区域封锁）",
+        counter_summary: "火场持续灼烧与士气压制；无额外克制",
+        archetype: UnitArchetype::FirePotThrower,
+        stats: UnitStats {
+            max_hp: 85.0,
+            speed: 3.0,
+            radius: 0.35,
+            attack_range: 18.0,
+            attack_damage: 6.0,
+            attack_interval: 3.2,
+            projectile_speed: 18.0,
+            projectile_speed_min: 0.0,
+            speed_spread: 0.0,
+            projectile_gravity: 1.0,
+            spread: 0.05,
+            splash_radius: 0.0,
+            vision_range: 24.0,
+            high_arc: false,
+            melee_armor: 0.15,
+            ranged_armor: 0.10,
+        },
+        mass: 0.9,
+        counters: &[],
+        rng_salt: 8,
+        can_charge: false,
+        projectile_kind: Some(ProjectileKind::FirePot),
+        group_role: GroupRole::RangedSupport,
+        action: UnitActionDef {
+            fixed_attack_duration: Some(0.60),
+            windup_time: None,
+            body_lunge: 0.08,
+            body_lean: 0.10,
+            envelope: AttackEnvelope::Sine,
+        },
+        secondary_weapon: None,
+        skirmisher: None,
     },
 ];
 
