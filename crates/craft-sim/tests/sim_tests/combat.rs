@@ -472,7 +472,8 @@ fn attack_move_cleans_up_far_enemy_after_arriving() {
     w.issue_squad_order(enemy, Order::SetStance(Stance::HoldFire));
     w.issue_squad_order(enemy, Order::Hold);
     let dest = Vec2::new(10.0, 20.0);
-    w.issue_squad_order(sq, Order::AttackMove { target: dest });
+    // 清剿集结属于 AI 接管行为，用非玩家接管指令验证。
+    w.issue_squad_group_order(&[sq], Order::AttackMove { target: dest }, false);
 
     run_ticks(&mut w, &terrain, 2500);
     assert_eq!(
@@ -572,8 +573,21 @@ fn opposing_attack_moves_resolve_after_reaching_goals() {
         6,
         Formation::Line,
     );
-    w.issue_squad_order(blue, Order::AttackMove { target: Vec2::new(10.0, 50.0) });
-    w.issue_squad_order(red, Order::AttackMove { target: Vec2::new(50.0, 10.0) });
+    // 双方均为 AI 接管小队，验证到达后的清剿集结仍能促成再接触。
+    w.issue_squad_group_order(
+        &[blue],
+        Order::AttackMove {
+            target: Vec2::new(10.0, 50.0),
+        },
+        false,
+    );
+    w.issue_squad_group_order(
+        &[red],
+        Order::AttackMove {
+            target: Vec2::new(50.0, 10.0),
+        },
+        false,
+    );
     run_ticks(&mut w, &terrain, 4000);
     assert!(
         w.team_stats(TeamId(0)).alive == 0 || w.team_stats(TeamId(1)).alive == 0,
