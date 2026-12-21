@@ -61,7 +61,7 @@ fn vs_main(
     let life = clamp(inst.params.y, 0.0, 1.0);
     let radius = max(inst.pos_radius.w, 0.05);
     let center = inst.pos_radius.xyz;
-    let t = view.time.x;
+    let t = floor(view.time.x * 12.0) / 12.0;
     let right = view.camera_right.xyz;
     let up = view.camera_up.xyz;
 
@@ -218,95 +218,119 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let kind = in.detail.x;
     let seed = in.detail.y;
     let life = in.detail.z;
-    let t = view.time.x;
-    let fade = smoothstep(0.0, 0.28, life);
+    // 与顶点一致的 12fps 阶梯动画，配合硬边色块形成像素风火焰。
+    let t = floor(view.time.x * 12.0) / 12.0;
+    let fade = smoothstep(0.0, 0.24, life);
 
     if (in.detail.w > 0.5) {
-        // 余烬火星：径向柔光点，随时间闪烁。
-        let r = length(in.uv);
-        if (r > 1.0) {
+        // ---- 余烬火星：2×2 亮色像素块，逐帧缺角闪烁 ----
+        let cell = floor((in.uv * 0.5 + 0.5) * 2.0);
+        let frame = floor(t * 4.0);
+        let drop = floor(hash11(seed * 1.7 + frame * 3.1) * 4.0);
+        let idx = cell.y * 2.0 + cell.x;
+        if (idx == drop) {
             discard;
         }
-        let twinkle = 0.65 + 0.35 * sin(t * 9.0 + seed * 4.7);
-        let alpha = clamp((1.0 - smoothstep(0.08, 1.0, r)) * twinkle * fade * 0.95, 0.0, 1.0);
-        if (alpha < 0.02) {
-            discard;
-        }
-        let col = mix(vec3<f32>(3.0, 1.15, 0.2), vec3<f32>(3.6, 2.2, 0.75), 1.0 - r);
-        return vec4<f32>(col * alpha, alpha);
+        let col = select(vec3<f32>(3.0, 0.85, 0.10), vec3<f32>(3.8, 2.35, 0.75), idx == 1.0 || idx == 2.0);
+        return vec4<f32>(col, 1.0);
     }
 
     if (kind < 0.5) {
-        // ---- 焦痕：不规则软边、深褐炭化地表 + 程序化余烬裂纹 ----
-        let r = length(in.uv);
+        // ---- 地面焦痕：13×13 像素格，硬边不规则圆形炭化地表 + 像素余烬 ----
+        let grid = 15.0;
+        let cell = floor((in.uv * 0.5 + 0.5) * grid);
+        if (cell.x < 0.0 || cell.y < 0.0 || cell.x >= grid || cell.y >= grid) {
+            discard;
+        }
+        let cq = (cell + 0.5) / grid * 2.0 - 1.0;
+        let r = length(cq);
         if (r > 1.02) {
             discard;
         }
-        let n = fbm(in.uv * 2.5 + vec2<f32>(seed * 0.31, seed * 0.17));
-        let edge = r + (n - 0.5) * 0.55;
-        let mask = 1.0 - smoothstep(0.55, 1.0, edge);
-        if (mask < 0.012) {
+        let n = hash21(cell + vec2<f32>(seed * 13.1, 7.0));
+        let cluster = fbm(cell * 0.38 + vec2<f32>(seed * 0.31, seed * 0.17));
+        let ragged = (cluster - 0.5) * 0.5 + (n - 0.5) * 0.12;
+        let edge = r + ragged;
+        if (edge > 0.74 || edge < 0.0) {
             discard;
         }
-        let char_col = mix(vec3<f32>(0.05, 0.034, 0.022), vec3<f32>(0.15, 0.09, 0.05), n);
-        let crack_noise = fbm(in.uv * 4.6 + vec2<f32>(seed * 0.73, seed * 0.41));
-        let crack = smoothstep(0.62, 0.82, crack_noise)
-            * (1.0 - smoothstep(0.35, 0.92, r))
-            * smoothstep(0.05, 0.2, life);
-        let ember = vec3<f32>(1.35, 0.34, 0.04) * crack * 1.25;
-        let inner_glow = vec3<f32>(0.65, 0.13, 0.012)
-            * (1.0 - smoothstep(0.0, 0.85, r))
-            * 0.35
-            * fade;
-        let col = char_col + ember + inner_glow;
-        let alpha = clamp(mask * fade * (0.68 + 0.22 * n) + crack * 0.35, 0.0, 0.88);
-        return vec4<f32>(col * alpha, alpha);
-    } else if (kind > 1.5 && kind < 2.5) {
-        // ---- 烟团：软边 fbm 噪声，低透明灰褐 ----
-        let r = length(in.uv);
-        if (r > 1.0) {
-            discard;
-        }
-        let n = fbm(in.uv * 2.1 + vec2<f32>(seed * 0.53, t * 0.22 + seed * 0.19));
-        let shape = 1.0 - smoothstep(0.22, 1.0, r + (n - 0.5) * 0.55);
-        let age = 1.0 - life;
-        let alpha = clamp(shape * (0.07 + 0.10 * n) * fade * (0.55 + 0.45 * age), 0.0, 0.20);
-        if (alpha < 0.006) {
-            discard;
-        }
-        let col = mix(vec3<f32>(0.16, 0.145, 0.13), vec3<f32>(0.36, 0.32, 0.28), n);
-        return vec4<f32>(col * alpha, alpha);
-    } else {
-        // ---- 火焰（kind=1 地面火舌 / kind=3 单位灼烧）：程序化舌形 + 噪声卷曲 ----
-        let u = in.uv.x;
-        let v = clamp(in.uv.y, 0.0, 1.0);
-        let flow = fbm(vec2<f32>(u * 2.3 + seed * 0.61, v * 3.4 - t * 2.8));
-        let flow2 = fbm(vec2<f32>(seed * 1.13 + 3.0, v * 4.2 - t * 2.1));
-        // 火舌尖端摆动大于根部，并叠加横向噪声卷曲，打破规则三角形轮廓。
-        let sway = sin(t * (2.3 + 0.4 * flow2) + v * 3.4 + seed * 1.7) * 0.11 * select(1.0, 0.75, kind > 2.5)
-            + (flow2 - 0.5) * 0.62;
-        let x = u - sway * (0.2 + 1.0 * v);
-        let taper = pow(v, 0.82);
-        let width_noise = fbm(vec2<f32>(seed * 0.83 + 5.0, v * 3.1 - t * 2.3));
-        let width = mix(1.02, 0.035, taper) * (0.56 + 0.72 * width_noise);
-        let ragged = fbm(vec2<f32>(u * 3.5 + seed * 2.1, v * 5.1 - t * 3.5));
-        let d = abs(x) + (ragged - 0.5) * (0.16 + 0.34 * v);
-        let body = 1.0 - smoothstep(width * 0.04, width, d);
-        let wisp = smoothstep(0.18, 0.62, fbm(vec2<f32>(u * 2.6 + seed * 1.9, v * 4.4 - t * 4.0)));
-        let core = body * (0.62 + 0.48 * wisp);
-        let n = 0.55 + 0.6 * flow;
-        let vertical = smoothstep(0.0, 0.06, v)
-            * (1.0 - smoothstep(0.52, 1.0, v + (1.0 - flow2) * 0.28));
-        let alpha = clamp(core * n * vertical * fade * 0.86, 0.0, 0.93);
-        if (alpha < 0.012) {
-            discard;
-        }
-        let hot = vec3<f32>(3.4, 2.0, 0.62);
-        let mid = vec3<f32>(2.45, 0.58, 0.04);
-        let tip = vec3<f32>(0.52, 0.022, 0.003);
-        var col = mix(mid, tip, smoothstep(0.26, 0.94, v + (1.0 - body) * 0.34));
-        col = mix(hot, col, smoothstep(0.02, 0.5, v + (1.0 - body) * 0.3));
-        col *= 0.82 + 0.35 * flow;
+        let ember_frame = floor(t * 4.0);
+        let ember = n > 0.86
+            && r < 0.52
+            && hash21(cell.yx + vec2<f32>(ember_frame, seed * 5.3)) > 0.35;
+        let char_col = select(
+            vec3<f32>(0.045, 0.034, 0.024),
+            vec3<f32>(0.115, 0.078, 0.048),
+            cluster > 0.56,
+        );
+        let col = select(char_col, vec3<f32>(2.3, 0.58, 0.075), ember);
+        let alpha = select(0.84, 1.0, ember);
         return vec4<f32>(col * alpha, alpha);
     }
+
+    if (kind > 1.5 && kind < 2.5) {
+        // ---- 烟团：6×6 像素格、硬边不规则像素云，逐帧轻微翻动 ----
+        let grid = 6.0;
+        let cell = floor((in.uv * 0.5 + 0.5) * grid);
+        if (cell.x < 0.0 || cell.y < 0.0 || cell.x >= grid || cell.y >= grid) {
+            discard;
+        }
+        let cq = (cell + 0.5) / grid * 2.0 - 1.0;
+        let r = length(cq);
+        let frame = floor(t * 2.0);
+        let n = hash21(cell + vec2<f32>(seed * 17.0, frame * 3.7));
+        let age = 1.0 - life;
+        if (r > 0.68 + 0.26 * n || r < 0.16) {
+            discard;
+        }
+        if n < 0.20 + age * 0.34 {
+            discard;
+        }
+        let col = select(
+            vec3<f32>(0.20, 0.19, 0.18),
+            vec3<f32>(0.43, 0.39, 0.35),
+            n > 0.62,
+        );
+        let alpha = 0.24 * fade;
+        return vec4<f32>(col * alpha, alpha);
+    }
+
+    // ---- 火焰（kind=1 地面火舌 / kind=3 单位灼烧）：像素网格 + 硬边色带 ----
+    let cols = select(8.0, 6.0, kind > 2.5);
+    let rows = select(11.0, 8.0, kind > 2.5);
+    let cell = floor(vec2<f32>((in.uv.x * 0.5 + 0.5) * cols, in.uv.y * rows));
+    let cx = (cell.x + 0.5) / cols * 2.0 - 1.0;
+    let cy = (cell.y + 0.5) / rows;
+    let frame = floor(t * 3.0);
+    let sway_noise = hash21(vec2<f32>(seed * 0.73, frame)) - 0.5;
+    let sway = (sin(t * 2.6 + seed * 1.7 + cy * 3.1) * 0.13 + sway_noise * 0.22)
+        * select(1.0, 0.7, kind > 2.5);
+    let x = cx - sway * (0.2 + 1.0 * cy);
+    let width_noise = 0.64 + 0.56 * hash21(vec2<f32>(seed * 0.83, frame + cy * 7.0));
+    let width = mix(0.96, 0.05, pow(cy, 0.85)) * width_noise;
+    let flow = hash21(cell * 0.71 + vec2<f32>(seed * 1.9, frame * 2.3));
+    if (abs(x) + (flow - 0.5) * (0.18 + 0.28 * cy) > width) {
+        discard;
+    }
+    // 顶端像素撕裂成火舌分叉。
+    if (cy > 0.5 && flow < (cy - 0.45) * 0.55) {
+        discard;
+    }
+    if (life < 0.06) {
+        discard;
+    }
+    let core = (1.0 - abs(x) / max(width, 0.001)) * (1.0 - cy * 0.62);
+    let heat = core + (flow - 0.5) * 0.34;
+    var col = vec3<f32>(0.62, 0.035, 0.005);
+    if (heat > 0.14) {
+        col = vec3<f32>(1.35, 0.22, 0.02);
+    }
+    if (heat > 0.30) {
+        col = vec3<f32>(2.35, 0.72, 0.06);
+    }
+    if (heat > 0.52) {
+        col = vec3<f32>(3.2, 1.9, 0.48);
+    }
+    let alpha = 0.96 * fade;
+    return vec4<f32>(col * alpha, alpha);
 }
