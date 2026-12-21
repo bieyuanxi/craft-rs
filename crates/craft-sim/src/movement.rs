@@ -1123,6 +1123,9 @@ impl SimWorld {
             };
             let order = self.squads[sid].order.clone();
             let order_offset = self.squads[sid].order_offset;
+            // 玩家接管的小队只执行常规攻击移动（视野内索敌），不套用 AI 的清剿/向地图中心集结，
+            // 否则到达点击区域后会自行离开目标点（不同兵种速度不同时表现为部分编队跑偏）。
+            let manual_control = self.squads[sid].manual_control;
             let attack_move_dest = match &order {
                 Some(Order::AttackMove { target }) => Some(*target),
                 _ => None,
@@ -1170,11 +1173,12 @@ impl SimWorld {
             let mut cleanup = None;
             // 一旦进入清剿集结状态就保留集结点，直到新指令/溃逃/姿态切换，
             // 避免击杀目标后因远离原 dest 又折返、到达后再往中心跑的往复。
-            let mut sweep = prior_sweep;
+            let mut sweep = if manual_control { None } else { prior_sweep };
             if attack_move_dest.is_none() || stance != Stance::Aggressive {
                 sweep = None;
             }
-            if target.is_none()
+            if !manual_control
+                && target.is_none()
                 && stance == Stance::Aggressive
                 && attack_move_dest.is_some()
             {
@@ -1273,6 +1277,7 @@ impl SimWorld {
         if !matches!(sq.order, Some(Order::AttackMove { .. }))
             || sq.stance != Stance::Aggressive
             || sq.routing
+            || sq.manual_control
         {
             return None;
         }
@@ -1290,6 +1295,7 @@ impl SimWorld {
         if !matches!(sq.order, Some(Order::AttackMove { .. }))
             || sq.stance != Stance::Aggressive
             || sq.routing
+            || sq.manual_control
         {
             return None;
         }
