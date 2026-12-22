@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use bevy::prelude::*;
 use bevy::shader::Shader;
 
-mod gpu;
+pub(crate) mod gpu;
 mod pack;
 
 pub use gpu::InstancedRenderPlugin;

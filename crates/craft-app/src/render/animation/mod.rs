@@ -2,19 +2,20 @@
 //!
 //! 按姿态/攻击动作/死亡动画拆分为子模块，公共入口在此统一重导出。
 
-mod attack;
-mod death;
-mod pose;
+pub(crate) mod attack;
+pub(crate) mod death;
+pub(crate) mod pose;
 
 pub(crate) use attack::{AttackMotion, apply_charge_pose, apply_part_attack, apply_walk_limbs};
-pub(crate) use death::{DeathPose, death_pose};
+pub(crate) use death::death_pose;
 pub(crate) use pose::{
-    AttackAnim, UnitPose, attack_anim, attack_body_pose_from_anim, compute_unit_pose, lerp_yaw,
+    AttackAnim, attack_anim, attack_body_pose_from_anim, compute_unit_pose, lerp_yaw,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::attack::{GREATSWORD_LEFT_ARM, GREATSWORD_RIGHT_ARM, GREATSWORD_REST_PIVOT};
     use bevy::prelude::*;
     use craft_sim::{UnitKind, UnitState, WeaponMode};
     use craft_core::{TeamId, UnitId};

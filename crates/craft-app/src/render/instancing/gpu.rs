@@ -66,7 +66,7 @@ struct PreparedView {
 }
 
 #[derive(Resource, Default)]
-struct InstancedGpu {
+pub(crate) struct InstancedGpu {
     buffer: Option<Buffer>,
     capacity: u32,
     buffer_generation: u64,
@@ -158,7 +158,7 @@ fn extract_instanced(
     shader_res.shader = assets.as_ref().map(|a| a.shader.clone());
 }
 
-fn view_uniform_bytes(clip_from_world: &Mat4) -> [u8; VIEW_UNIFORM_SIZE as usize] {
+pub(crate) fn view_uniform_bytes(clip_from_world: &Mat4) -> [u8; VIEW_UNIFORM_SIZE as usize] {
     // 与主场景 DirectionalLight 方向一致（指向太阳）+ 近似环境/太阳光强度。
     let sun_dir = Vec3::new(-56.0, 90.0, -76.0).normalize();
     let mut values = [0.0f32; 28];

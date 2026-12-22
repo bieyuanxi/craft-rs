@@ -61,11 +61,11 @@ const AIM_PITCH_MAX: f32 = 1.05;
 /// 玫瑰骑士（双手大剑）模型部件索引与握持枢轴，需与 `models.rs` 中部件布局保持一致。
 const GREATSWORD_SWORD_START: usize = 13;
 const GREATSWORD_SWORD_END: usize = 19;
-const GREATSWORD_LEFT_ARM: usize = 10;
-const GREATSWORD_RIGHT_ARM: usize = 11;
+pub(crate) const GREATSWORD_LEFT_ARM: usize = 10;
+pub(crate) const GREATSWORD_RIGHT_ARM: usize = 11;
 const GREATSWORD_LEFT_LEG: usize = 0;
 const GREATSWORD_RIGHT_LEG: usize = 12;
-const GREATSWORD_REST_PIVOT: Vec3 = Vec3::new(0.46, 1.06, 0.16);
+pub(crate) const GREATSWORD_REST_PIVOT: Vec3 = Vec3::new(0.46, 1.06, 0.16);
 const GREATSWORD_GRIP_HAND_L: Vec3 = Vec3::new(0.42, 0.90, 0.20);
 const GREATSWORD_GRIP_HAND_R: Vec3 = Vec3::new(0.46, 1.06, 0.20);
 const GREATSWORD_SHOULDER_L: Vec3 = Vec3::new(-0.30, 1.24, 0.0);
