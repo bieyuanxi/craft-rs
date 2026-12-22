@@ -100,7 +100,7 @@ pub fn build_scene(scene: &SceneConfig) -> Result<SceneSetup, SceneError> {
             }
         }
         // 同部署块共享同一指令目标点（共享流场缓存），各小队按初始站位偏移保持阵列。
-        sim.issue_squad_group_order(&squads, order.clone(), true);
+        sim.issue_squad_group_order(&squads, order, true);
         // 场景显式坚守/停止/撤退指令保持人工接管语义，不编入进攻性 AI 战斗群。
         let ai_managed = matches!(
             dep.order,

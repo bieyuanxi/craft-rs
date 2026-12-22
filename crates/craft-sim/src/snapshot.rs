@@ -425,23 +425,19 @@ impl SimWorld {
                     0.0
                 },
                 charge: u.charge.clamp(0.0, 1.0),
-                spin_progress: if u.spin_timer > 0.0 {
+                spin_progress: if u.spin_timer() > 0.0 {
                     let duration = u
                         .kind
                         .def()
                         .special
                         .and_then(|special| special.spin)
                         .map_or(ROSE_SPIN_DURATION, |spin| spin.duration);
-                    (1.0 - u.spin_timer / duration).clamp(0.0, 1.0)
+                    (1.0 - u.spin_timer() / duration).clamp(0.0, 1.0)
                 } else {
                     0.0
                 },
-                weapon_mode: u.weapon_mode,
-                weapon_swap_progress: if u.weapon_swap_timer > 0.0 && u.weapon_swap_total > 0.0 {
-                    (1.0 - u.weapon_swap_timer / u.weapon_swap_total).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                },
+                weapon_mode: u.weapon_mode(),
+                weapon_swap_progress: u.weapon_swap_progress(),
                 lod_stride: u.lod_stride.max(1),
                 lod_phase: u.lod_phase,
             });

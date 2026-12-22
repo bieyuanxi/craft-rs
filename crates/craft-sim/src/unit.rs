@@ -279,16 +279,8 @@ pub(crate) struct Unit {
     pub(crate) stagger: f32,
     /// 撞击冷却剩余秒数：冷却期内不再触发新的撞击结算。
     pub(crate) impact_cooldown: f32,
-    /// 玫瑰骑士旋转大剑剩余持续时间（秒；0 表示未在旋转）。
-    pub(crate) spin_timer: f32,
-    /// 玫瑰骑士旋转大剑冷却剩余秒数。
-    pub(crate) spin_cooldown: f32,
-    /// 玫瑰骑士玫瑰重斩冷却剩余秒数。
-    pub(crate) heavy_cooldown: f32,
     /// 本单位的独立随机流（用于武器散布）。
     pub(crate) rng: Rng,
-    /// 暂时避开的目标及过期 tick（不可达 / LOS 受阻）。
-    pub(crate) avoid_targets: Vec<(UnitId, u64)>,
     /// 连续移动受阻 tick 计数（卡死检测）。
     pub(crate) stuck_ticks: u32,
     /// 是否存在单兵独立指令覆盖：启用后忽略小队指令/阵型槽位/溃逃，按自身 `order` 行动，
@@ -300,6 +292,19 @@ pub(crate) struct Unit {
     pub(crate) manual_tracked: bool,
     /// Charge 指令是否已抵达冲锋目标：持久化后不再在“追击敌人/返回目标点”之间逐 tick 切换。
     pub(crate) charge_arrived: bool,
+    /// 兵种专属状态（玫瑰骑士技能计时、弓骑兵双武器/骑射风筝、避让目标列表）。
+    /// 稀疏装箱：仅需要这些能力的单位分配，避免所有兵种常驻 71B 冷字段。
+    pub(crate) special_state: Option<Box<SpecialState>>,
+}
+
+/// 兵种专属/稀疏状态集合。
+pub(crate) struct SpecialState {
+    /// 玫瑰骑士旋转大剑剩余持续时间（秒；0 表示未在旋转）。
+    pub(crate) spin_timer: f32,
+    /// 玫瑰骑士旋转大剑冷却剩余秒数。
+    pub(crate) spin_cooldown: f32,
+    /// 玫瑰骑士玫瑰重斩冷却剩余秒数。
+    pub(crate) heavy_cooldown: f32,
     /// 当前武器模式（弓/短剑）。
     pub(crate) weapon_mode: WeaponMode,
     /// 换武器剩余锁定秒数；> 0 时不能攻击。
@@ -316,16 +321,112 @@ pub(crate) struct Unit {
     pub(crate) kite_blocked: bool,
     /// 风筝锚点：未后撤时随当前位置更新，后撤距离不超过 leash_radius。
     pub(crate) kite_anchor: Vec2,
+    /// 暂时避开的目标及过期 tick（不可达 / LOS 受阻）。
+    pub(crate) avoid_targets: Vec<(UnitId, u64)>,
+}
+
+impl SpecialState {
+    pub(crate) fn new(kind: UnitKind, id: UnitId, pos: Vec2) -> Self {
+        Self {
+            spin_timer: 0.0,
+            spin_cooldown: 0.0,
+            heavy_cooldown: 0.0,
+            weapon_mode: WeaponMode::Bow,
+            weapon_swap_timer: 0.0,
+            weapon_swap_total: 0.0,
+            skirmish_threat: None,
+            next_threat_refresh: (id.0 as u64).wrapping_add(kind.index() as u64) % 4,
+            kite_retreating: false,
+            kite_blocked: false,
+            kite_anchor: pos,
+            avoid_targets: Vec::new(),
+        }
+    }
+
+    fn new_at_pos(pos: Vec2) -> Self {
+        Self {
+            spin_timer: 0.0,
+            spin_cooldown: 0.0,
+            heavy_cooldown: 0.0,
+            weapon_mode: WeaponMode::Bow,
+            weapon_swap_timer: 0.0,
+            weapon_swap_total: 0.0,
+            skirmish_threat: None,
+            next_threat_refresh: 0,
+            kite_retreating: false,
+            kite_blocked: false,
+            kite_anchor: pos,
+            avoid_targets: Vec::new(),
+        }
+    }
 }
 
 impl Unit {
+    /// 该兵种是否需要保留专属状态（特殊能力或骑射双武器能力）。
+    pub(crate) fn needs_special_state(kind: UnitKind) -> bool {
+        kind.def().special.is_some() || kind.def().skirmisher.is_some()
+    }
+
+    pub(crate) fn special(&self) -> Option<&SpecialState> {
+        self.special_state.as_deref()
+    }
+
+    pub(crate) fn special_mut(&mut self) -> Option<&mut SpecialState> {
+        self.special_state.as_deref_mut()
+    }
+
+    /// 取得专属状态；若此前未分配（如首次需要避让目标）则按当前坐标惰性创建。
+    pub(crate) fn ensure_special(&mut self) -> &mut SpecialState {
+        if self.special_state.is_none() {
+            let pos = Vec2::new(self.pos.x, self.pos.z);
+            self.special_state = Some(Box::new(SpecialState::new_at_pos(pos)));
+        }
+        self.special_state.as_deref_mut().expect("special_state 已创建")
+    }
+
+    #[inline]
+    pub(crate) fn weapon_mode(&self) -> WeaponMode {
+        self.special().map_or(WeaponMode::Bow, |s| s.weapon_mode)
+    }
+
+    #[inline]
+    pub(crate) fn spin_timer(&self) -> f32 {
+        self.special().map_or(0.0, |s| s.spin_timer)
+    }
+
+    #[inline]
+    pub(crate) fn weapon_swap_progress(&self) -> f32 {
+        self.special().map_or(0.0, |s| {
+            if s.weapon_swap_timer > 0.0 && s.weapon_swap_total > 0.0 {
+                (1.0 - s.weapon_swap_timer / s.weapon_swap_total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    #[inline]
+    pub(crate) fn avoid_targets(&self) -> &[(UnitId, u64)] {
+        self.special()
+            .map_or(&[], |s| s.avoid_targets.as_slice())
+    }
+
+    pub(crate) fn clear_avoid_targets(&mut self) {
+        if let Some(special) = self.special_mut() {
+            special.avoid_targets.clear();
+        }
+    }
+
     /// 清理骑射风筝状态（新指令/重置时调用）。
     pub(crate) fn reset_skirmish_state(&mut self) {
-        self.skirmish_threat = None;
-        self.kite_retreating = false;
-        self.kite_blocked = false;
-        self.kite_anchor = Vec2::new(self.pos.x, self.pos.z);
-        self.next_threat_refresh = 0;
+        let pos = Vec2::new(self.pos.x, self.pos.z);
+        if let Some(special) = self.special_mut() {
+            special.skirmish_threat = None;
+            special.kite_retreating = false;
+            special.kite_blocked = false;
+            special.kite_anchor = pos;
+            special.next_threat_refresh = 0;
+        }
     }
 }
 

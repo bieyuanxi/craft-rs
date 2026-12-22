@@ -40,7 +40,7 @@ impl UnitState {
 }
 
 /// 小队级指令。传给 `issue_order` 时按所选单位所属小队生效。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Order {
     /// 保持阵型移动到目标点（默认忽略途中敌人，但被攻击时按姿态反应）。
     Move {
