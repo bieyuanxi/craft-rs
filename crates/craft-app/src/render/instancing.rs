@@ -114,9 +114,9 @@ pub struct InstancedAssets {
 impl FromWorld for InstancedAssets {
     fn from_world(world: &mut World) -> Self {
         let asset_server = world.resource::<AssetServer>();
-        let shader = asset_server.add(Shader::from_wgsl(
-            include_str!("instanced_units.wgsl"),
-            "instanced_units.wgsl",
+        let shader = asset_server.add(Shader::from_wesl(
+            include_str!("instanced_units.wesl"),
+            "instanced_units.wesl",
         ));
         Self { shader }
     }
