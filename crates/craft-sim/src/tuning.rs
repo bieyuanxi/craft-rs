@@ -87,6 +87,10 @@ pub(crate) mod movement {
     pub(crate) const PURSUIT_FLOW_BLOCK_CELLS: i32 = 8;
     /// 仅在距离超过该值时才使用量化流场目标（近距离直接转向/滑步足够）。
     pub(crate) const PURSUIT_FLOW_QUANTIZE_DISTANCE: f32 = 12.0;
+    /// 移动阶段逻辑并行分片数（固定值，仅依赖块长度与分片编号，与物理 worker 数无关）。
+    pub(crate) const MOVEMENT_DETERMINISTIC_SHARDS: usize = 64;
+    /// 连续同阵营单位块达到该规模才启用并行移动路径（小块回退原串行实现）。
+    pub(crate) const MOVEMENT_PARALLEL_MIN_UNITS: usize = 8192;
 }
 
 pub(crate) mod flow {

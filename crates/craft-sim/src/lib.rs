@@ -60,7 +60,7 @@ use ballistic::{
 };
 use capability::{BurningState, HorseArcherState, RoseKnightState};
 use formation::formation_offsets;
-use movement::{FlowCacheMap, NavReach};
+use movement::{FlowCacheMap, MoveShardOut, NavReach};
 use parallel::StagePool;
 use fire::FirePatch;
 use projectile::Projectile;
@@ -114,6 +114,13 @@ pub struct SimWorld {
     sep_buffers: Vec<Vec<SepUnitAccum>>,
     /// 阶段并行固定工作池（局部线程池 + 确定性分片原语，首次并行时惰性初始化）。
     stage_pool: StagePool,
+    /// 复用缓冲：移动阶段各逻辑分片的输出与工作状态（与物理 worker 数无关）。
+    move_shards: Vec<MoveShardOut>,
+    /// 复用缓冲：移动阶段并行预提交的流场单元（异常回退时撤销）。
+    move_inserted_cells: Vec<(i32, i32)>,
+    /// 按 UnitId 连续的阵营分段（用于移动阶段按阵营块调度；数量变化时重建）。
+    movement_team_blocks: Vec<(usize, usize)>,
+    movement_team_blocks_len: usize,
     /// 复用缓冲：分离稠密网格。
     sep_grid: SepGrid,
     /// 复用缓冲：分离阶段紧凑单位快照（按存活单位升序）。
