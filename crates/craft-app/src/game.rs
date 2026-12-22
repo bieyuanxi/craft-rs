@@ -211,8 +211,10 @@ pub struct GameState {
     pub death_fx: VecDeque<DeathFx>,
     /// 下一条阵亡动画的稳定序号。
     next_death_fx_key: u64,
-    /// 当前地图边长（格，支持不同尺寸场景）。
-    pub map_size: usize,
+    /// 当前地图 X 边长（格，支持不同尺寸/非正方形场景）。
+    pub map_size_x: usize,
+    /// 当前地图 Z 边长（格）。
+    pub map_size_z: usize,
     /// 当前地图最大高度（格）。
     pub world_height: usize,
     /// 场景显示名（HUD 展示）。
@@ -233,6 +235,7 @@ impl GameState {
         Self::from_setup(
             build_demo_scene(),
             MAP_SIZE,
+            MAP_SIZE,
             DEMO_SCENE_NAME.to_string(),
             VictoryConfig::Annihilation,
             None,
@@ -249,7 +252,8 @@ impl GameState {
         let setup = build_scene(scene).map_err(|e| e.to_string())?;
         Ok(Self::from_setup(
             setup,
-            scene.map.size_x.max(scene.map.size_z),
+            scene.map.size_x,
+            scene.map.size_z,
             scene.name.clone(),
             scene.victory.clone(),
             Some(scene.clone()),
@@ -259,7 +263,8 @@ impl GameState {
     /// 由场景构建产物创建窗口对局（内置演示与 RON 场景共用）。
     fn from_setup(
         setup: SceneSetup,
-        map_size: usize,
+        map_size_x: usize,
+        map_size_z: usize,
         scene_name: String,
         victory: VictoryConfig,
         scene_cfg: Option<SceneConfig>,
@@ -320,7 +325,8 @@ impl GameState {
             explosion_fx: VecDeque::new(),
             death_fx: VecDeque::new(),
             next_death_fx_key: 0,
-            map_size,
+            map_size_x,
+            map_size_z,
             world_height,
             scene_name,
             scene_cfg,
