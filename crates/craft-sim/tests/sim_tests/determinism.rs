@@ -303,3 +303,73 @@ fn stage_profiling_records_finite_samples_without_changing_simulation() {
     profiled.set_stage_profiling(false);
     assert!(profiled.stage_samples().is_empty());
 }
+
+#[test]
+fn parallel_movement_is_deterministic_across_worker_counts() {
+    use craft_nav::NavGrid;
+    use std::collections::BTreeSet;
+
+    fn build(workers: usize) -> SimWorld {
+        let grid = 256usize;
+        let nav = NavGrid::from_surface_heights(
+            grid,
+            grid,
+            1.0,
+            Vec2::ZERO,
+            1.0,
+            vec![Some(0.0); grid * grid],
+        );
+        let cfg = SimConfig {
+            parallel_workers: Some(workers),
+            ..SimConfig::default()
+        };
+        let mut world = SimWorld::with_seed(nav, cfg, 0x0068_5EED);
+        let mut team0 = Vec::with_capacity(8_300);
+        let mut team1 = Vec::with_capacity(8_300);
+        for i in 0..8_300usize {
+            let x = 4.0 + (i % 91) as f32 * 1.2;
+            let z = 4.0 + (i / 91) as f32 * 1.2;
+            team0.push(world.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(x, z)));
+            team1.push(world.spawn_unit(
+                UnitKind::Archer,
+                TeamId(1),
+                Vec2::new(x + 130.0, z + 130.0),
+            ));
+        }
+        let team0_set: BTreeSet<UnitId> = team0.into_iter().collect();
+        let team1_set: BTreeSet<UnitId> = team1.into_iter().collect();
+        let team0_ids: Vec<UnitId> = team0_set.into_iter().collect();
+        let team1_ids: Vec<UnitId> = team1_set.into_iter().collect();
+        world.issue_order(
+            &team0_ids,
+            Order::AttackMove {
+                target: Vec2::new(190.0, 190.0),
+            },
+        );
+        world.issue_order(
+            &team1_ids,
+            Order::AttackMove {
+                target: Vec2::new(60.0, 60.0),
+            },
+        );
+        world
+    }
+
+    let run = |workers: usize| {
+        let mut world = build(workers);
+        assert_eq!(world.parallel_workers(), workers);
+        let terrain = MockTerrain::flat();
+        for _ in 0..3 {
+            world.tick(&terrain);
+        }
+        let mut snap = Vec::new();
+        world.units_snapshot(&mut snap);
+        snap
+    };
+    let baseline = run(1);
+    assert_eq!(baseline.len(), 16_600);
+    for workers in [2usize, 4, 8] {
+        assert_eq!(run(workers), baseline, "workers={workers} 结果必须一致");
+    }
+    assert_eq!(run(4), baseline, "同 worker 数重复运行必须一致");
+}

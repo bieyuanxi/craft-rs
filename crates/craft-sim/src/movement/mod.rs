@@ -1,5 +1,6 @@
 mod acquire;
 mod flow;
+mod parallel;
 mod skirmish;
 mod squad;
 mod steer;
@@ -11,6 +12,7 @@ use acquire::AcquireCtx;
 pub(crate) use flow::{
     FlowCacheMap, NAV_EDGE_NEIGHBORS, NavEdgeCheck, NavReach, flow_points_along_edge,
 };
+pub(crate) use parallel::MoveShardOut;
 use skirmish::KiteCommand;
 use steer::{MomentumStep, SteerOutcome};
 
@@ -46,12 +48,66 @@ impl SimWorld {
         scratch: &mut Vec<u32>,
     ) {
         let unit_total = self.units.len();
+        if unit_total < MOVEMENT_PARALLEL_MIN_UNITS {
+            self.update_ai_and_movement_serial(0..unit_total, terrain, dt, tick_index, scratch);
+            return;
+        }
+        self.ensure_movement_team_blocks();
+        // 所有连续阵营块都小于并行阈值时，直接走单次完整串行循环，避免小块场景拆分调用开销。
+        let has_parallel_block = self
+            .movement_team_blocks
+            .iter()
+            .any(|&(start, end)| end - start >= MOVEMENT_PARALLEL_MIN_UNITS);
+        if !has_parallel_block {
+            self.update_ai_and_movement_serial(0..unit_total, terrain, dt, tick_index, scratch);
+            return;
+        }
+        // 串行移动语义只对更小 UnitId 的敌方单位有位置读取依赖；
+        // 连续同阵营单位块内互不读取位置，可并行，块间按 id 顺序串行可见。
+        for i in 0..self.movement_team_blocks.len() {
+            let (start, end) = self.movement_team_blocks[i];
+            if end - start < MOVEMENT_PARALLEL_MIN_UNITS {
+                self.update_ai_and_movement_serial(start..end, terrain, dt, tick_index, scratch);
+            } else {
+                self.update_ai_and_movement_parallel(start..end, terrain, dt, tick_index, scratch);
+            }
+        }
+    }
+
+    /// 缓存按 UnitId 连续的阵营分段（兵种/阵营创建后不再变化，单位数量变化时重建）。
+    fn ensure_movement_team_blocks(&mut self) {
+        let unit_total = self.units.len();
+        if self.movement_team_blocks_len == unit_total {
+            return;
+        }
+        self.movement_team_blocks.clear();
+        let mut start = 0usize;
+        while start < unit_total {
+            let team = self.units[start].team;
+            let mut end = start + 1;
+            while end < unit_total && self.units[end].team == team {
+                end += 1;
+            }
+            self.movement_team_blocks.push((start, end));
+            start = end;
+        }
+        self.movement_team_blocks_len = unit_total;
+    }
+
+    fn update_ai_and_movement_serial(
+        &mut self,
+        range: std::ops::Range<usize>,
+        terrain: &dyn TerrainQuery,
+        dt: f32,
+        tick_index: u64,
+        scratch: &mut Vec<u32>,
+    ) {
         let momentum_steps = [
             MomentumStep::for_dt(dt),
             MomentumStep::for_dt(dt * 2.0),
             MomentumStep::for_dt(dt * 4.0),
         ];
-        for idx in 0..unit_total {
+        for idx in range {
             if !self.units[idx].alive {
                 continue;
             }
@@ -246,9 +302,8 @@ impl SimWorld {
                 };
                 if let KiteCommand::Retreat(away) = kite_command {
                     let retreat_speed = stats.speed;
-                    let dest = self.clamp_to_map(
-                        pos2 + away * (skirmisher.map_or(8.0, |s| s.kite_stop) + 2.0),
-                    );
+                    let dest = self
+                        .clamp_to_map(pos2 + away * (skirmisher.map_or(8.0, |s| s.kite_stop) + 2.0));
                     let outcome = self.steer_unit(idx, dest, None, 0.0, retreat_speed, dt);
                     match outcome {
                         SteerOutcome::Moved => moved = true,
@@ -404,18 +459,10 @@ impl SimWorld {
                                     let outcome = if from_cleanup {
                                         self.steer_unit(idx, epos, None, 0.0, stats.speed, dt)
                                     } else {
-                                        self.steer_pursuit(
-                                            idx,
-                                            epos,
-                                            Some(epos),
-                                            0.0,
-                                            stats.speed,
-                                            dt,
-                                        )
+                                        self.steer_pursuit(idx, epos, Some(epos), 0.0, stats.speed, dt)
                                     };
-                                    let res = self.resolve_target_steer(
-                                        idx, outcome, epos, enemy, tick_index,
-                                    );
+                                    let res = self
+                                        .resolve_target_steer(idx, outcome, epos, enemy, tick_index);
                                     moved |= res.moved;
                                     if res.abandoned {
                                         new_target = None;
@@ -452,8 +499,7 @@ impl SimWorld {
                             } else if let Some(point) = self.cleanup_sweep_for(idx) {
                                 // 附近无可达敌人：向集结点（地图中心）靠拢，促成残兵再接触。
                                 // 直线+滑步移动，不建流场（集结点固定且开阔，避免流场缓存抖动）。
-                                let outcome =
-                                    self.steer_unit(idx, point, None, 0.0, stats.speed, dt);
+                                let outcome = self.steer_unit(idx, point, None, 0.0, stats.speed, dt);
                                 moved |= self.resolve_order_steer(idx, outcome, point);
                             } else {
                                 let outcome = self.steer_formation(
@@ -522,9 +568,7 @@ impl SimWorld {
                         // 抵达标记必须持久化：若每 tick 用瞬时距离重建 `at_dest`，单位在抵达点附近
                         // 追击敌人离开 0.5m 后又会返回阵位，随后再追击，形成高频左右抽搐。
                         let mut arrived = charge_arrived;
-                        if !arrived
-                            && ((pos2 - slot_total) - *dest).length() <= CHARGE_ARRIVE_RADIUS
-                        {
+                        if !arrived && ((pos2 - slot_total) - *dest).length() <= CHARGE_ARRIVE_RADIUS {
                             arrived = true;
                             self.units[idx].charge_arrived = true;
                         }
@@ -580,9 +624,8 @@ impl SimWorld {
                                         charge_speed,
                                         dt,
                                     );
-                                    let res = self.resolve_target_steer(
-                                        idx, outcome, epos, enemy, tick_index,
-                                    );
+                                    let res = self
+                                        .resolve_target_steer(idx, outcome, epos, enemy, tick_index);
                                     moved |= res.moved;
                                     new_target = if res.abandoned { None } else { Some(enemy) };
                                 } else {
@@ -671,17 +714,10 @@ impl SimWorld {
                                 // 当前武器射程判定（Sword 模式为 2.0m）：2.0–3.0m 滞回区间内仍继续贴近，
                                 // 避免停在原地打不到；拉开到 3.0m 后战斗阶段会切回弓并按骑射规则行动。
                                 if !can_hit {
-                                    let outcome = self.steer_pursuit(
-                                        idx,
-                                        epos,
-                                        Some(epos),
-                                        0.0,
-                                        stats.speed,
-                                        dt,
-                                    );
-                                    let res = self.resolve_target_steer(
-                                        idx, outcome, epos, enemy, tick_index,
-                                    );
+                                    let outcome =
+                                        self.steer_pursuit(idx, epos, Some(epos), 0.0, stats.speed, dt);
+                                    let res = self
+                                        .resolve_target_steer(idx, outcome, epos, enemy, tick_index);
                                     moved |= res.moved;
                                     if res.abandoned {
                                         new_target = None;
