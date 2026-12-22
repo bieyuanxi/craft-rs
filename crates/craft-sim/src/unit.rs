@@ -1,4 +1,5 @@
 use super::*;
+use crate::tuning::*;
 use serde::{Deserialize, Serialize};
 
 /// 单位原型（同时作为兵种目录索引；`#[repr(u8)]` 顺序即场景/回放稳定 tag）。

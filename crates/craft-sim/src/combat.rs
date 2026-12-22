@@ -1,4 +1,5 @@
 use super::*;
+use crate::tuning::*;
 use crate::projectile::projectile_kind_for;
 use crate::util::*;
 
@@ -22,6 +23,35 @@ pub(crate) fn effective_shot_spread(
         0.0
     };
     stats.spread + skirmisher.map_or(0.0, |sk| sk.move_spread * ratio)
+}
+
+/// 单位战斗决策所需字段的借用后快照，避免按位置维护巨型元组。
+struct CombatUnitCtx {
+    stance: Stance,
+    routing: bool,
+    order_is_charge: bool,
+    team: TeamId,
+    kind: UnitKind,
+    stats: UnitStats,
+    pos: Vec3,
+    yaw: f32,
+    target: Option<UnitId>,
+    cooldown: f32,
+    charge: f32,
+    stagger: f32,
+    impact_cooldown: f32,
+    spin_timer: f32,
+    spin_cooldown: f32,
+    charge_arrived: bool,
+    attack_phase: AttackPhase,
+    windup_timer: f32,
+    windup_total: f32,
+    windup_target: Option<UnitId>,
+    windup_impact_seq: u32,
+    impact_seq: u32,
+    weapon_mode: WeaponMode,
+    weapon_swap_timer: f32,
+    momentum: Vec2,
 }
 
 impl SimWorld {
@@ -130,7 +160,7 @@ impl SimWorld {
                     special.heavy_cooldown = (special.heavy_cooldown - dt).max(0.0);
                 }
             }
-            let (
+            let CombatUnitCtx {
                 stance,
                 routing,
                 order_is_charge,
@@ -156,7 +186,7 @@ impl SimWorld {
                 weapon_mode,
                 weapon_swap_timer,
                 momentum,
-            ) = {
+            } = {
                 let u = &self.units[idx];
                 let stance = u.effective_stance(&self.squads);
                 let (routing, order_is_charge) = if u.uses_solo_order() {
@@ -180,33 +210,33 @@ impl SimWorld {
                 let spin_cooldown = special.map_or(0.0, |s| s.spin_cooldown);
                 let weapon_mode = special.map_or(WeaponMode::Bow, |s| s.weapon_mode);
                 let weapon_swap_timer = special.map_or(0.0, |s| s.weapon_swap_timer);
-                (
+                CombatUnitCtx {
                     stance,
                     routing,
                     order_is_charge,
-                    u.team,
-                    u.kind,
-                    u.stats,
-                    u.pos,
-                    u.yaw,
-                    u.target,
-                    u.attack_cooldown,
-                    u.charge,
-                    u.stagger,
-                    u.impact_cooldown,
+                    team: u.team,
+                    kind: u.kind,
+                    stats: u.stats,
+                    pos: u.pos,
+                    yaw: u.yaw,
+                    target: u.target,
+                    cooldown: u.attack_cooldown,
+                    charge: u.charge,
+                    stagger: u.stagger,
+                    impact_cooldown: u.impact_cooldown,
                     spin_timer,
                     spin_cooldown,
-                    u.charge_arrived,
-                    u.attack_phase,
-                    u.windup_timer,
-                    u.windup_total,
-                    u.windup_target,
-                    u.windup_impact_seq,
-                    u.impact_seq,
+                    charge_arrived: u.charge_arrived,
+                    attack_phase: u.attack_phase,
+                    windup_timer: u.windup_timer,
+                    windup_total: u.windup_total,
+                    windup_target: u.windup_target,
+                    windup_impact_seq: u.windup_impact_seq,
+                    impact_seq: u.impact_seq,
                     weapon_mode,
                     weapon_swap_timer,
-                    u.momentum,
-                )
+                    momentum: u.momentum,
+                }
             };
             if stance == Stance::HoldFire || routing {
                 // 收火/溃逃时立即中断旋转大剑与前摇，避免状态残留。

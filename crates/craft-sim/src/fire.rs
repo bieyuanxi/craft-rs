@@ -4,12 +4,8 @@ use craft_core::{Vec2, Vec3};
 
 use crate::SimWorld;
 use crate::projectile::ImpactSpec;
-use crate::{
-    FIRE_BURN_DAMAGE, FIRE_BURN_LINGER_SECONDS, FIRE_BURN_MORALE, FIRE_BURN_TICK_SECONDS,
-    FIRE_IMPACT_DAMAGE, FIRE_IMPACT_RADIUS, FIRE_PATCH_RADIUS, FIRE_PATCH_REFRESH_SECONDS,
-    FIRE_PATCH_SECONDS, FIRE_VERTICAL_TOLERANCE, MOUNTED_FIRE_MORALE_MULT, SimEvent, TeamId,
-    UnitKind, effective_damage,
-};
+use crate::tuning::*;
+use crate::{SimEvent, TeamId, UnitKind, effective_damage};
 
 #[derive(Debug)]
 pub(crate) struct FirePatch {
