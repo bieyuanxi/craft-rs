@@ -9,21 +9,23 @@
 ## 1. 发布/性能验证构建命令
 
 ```bash
-# 只构建 release 可执行文件（推荐用于性能测试）
+# 只构建无头工具（不依赖 Bevy，推荐用于性能/回归测试）
+cargo build --release --offline -p craft-tools
+# 构建 GUI（含 Bevy/渲染依赖）
 cargo build --release --offline -p craft-app
 
-# 直接以 release 运行 10 万规模场景
+# 直接以 release 运行 10 万规模 GUI 场景
 cargo run --release --offline -p craft-app -- --scene scenes/alpha_100k.ron
 
 # 无头模拟（不启动窗口/渲染，用于测模拟单步耗时）
-target/release/craft-app --headless --scene scenes/alpha_100k.ron --ticks 200 --report target/perf-bench/100k.json
+target/release/craft-tools --headless --scene scenes/alpha_100k.ron --ticks 200 --report target/perf-bench/100k.json
 ```
 
-Windows 下可执行文件路径为 `target\release\craft-app.exe`，命令参数相同：
+Windows 下 GUI 可执行文件为 `target\release\craft-app.exe`，无头工具为 `target\release\craft-tools.exe`：
 
 ```powershell
 target\release\craft-app.exe --scene scenes\alpha_100k.ron
-target\release\craft-app.exe --headless --scene scenes\alpha_100k.ron --ticks 200 --report target\perf-bench\100k.json
+target\release\craft-tools.exe --headless --scene scenes\alpha_100k.ron --ticks 200 --report target\perf-bench\100k.json
 ```
 
 `--headless --report` 输出的 JSON 包含：`tick_ms`（avg/p50/p95/p99/max）、`stage_ms`（AI/索敌/移动/分离/战斗/弹道/快照各阶段的 avg/min/p50/p95/p99/max）、`wall_ms`、`build_ms`、`rss_kb`、`state_hash`、`alive_units`、`alive_by_kind`、`ai_max_ms` 等字段。`alive_by_kind` / `alive_kind_counts()` 自 #43 火油投手起为 9 槽固定顺序：`[剑士, 弓手, 骑兵, 炮兵, 高抛弓手, 长矛兵, 玫瑰骑士, 弓骑兵, 火油投手]`，外部脚本解析时请按 9 槽处理。其中 `stage_ms.snapshot` 为主线程每步提取权威单位/弹丸快照的耗时；实例打包 `pack_ms` 属于渲染路径，由 GUI `[perf]` 日志和 `summary.json.gui` 记录。
@@ -243,13 +245,13 @@ scripts/perf_bench.sh
 powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200
 
 # 2) 固定种子确定性 + 状态哈希校验（hash 取上一次 --headless 报告）
-target/release/craft-app --headless --scene scenes/alpha_10k.ron --ticks 200 --expect-hash <hash>
+target/release/craft-tools --headless --scene scenes/alpha_10k.ron --ticks 200 --expect-hash <hash>
 
 # 3) soak 浸泡：检查内存增长、实体泄漏与不变量
-target/release/craft-app --headless --scene scenes/alpha_100k.ron --ticks 2000 --soak --sample-interval 100 --report target/perf-bench/soak.json
+target/release/craft-tools --headless --scene scenes/alpha_100k.ron --ticks 2000 --soak --sample-interval 100 --report target/perf-bench/soak.json
 ```
 
-Windows 下将 `target/release/craft-app` 替换为 `target\release\craft-app.exe`。基准结果保存在 `target/perf-bench/summary.json`，与 `docs/perf_baseline.json` 对比时需使用同一硬件、release profile、场景与 tick 数；关注 `tick_ms`、`stage_ms`、`rss_kb`、`state_hash` 与 GUI `pack_ms`/`fps`/`lod`/`instances` 的变化趋势。
+Windows 下将 `target/release/craft-tools` 替换为 `target\release\craft-tools.exe`。基准结果保存在 `target/perf-bench/summary.json`，与 `docs/perf_baseline.json` 对比时需使用同一硬件、release profile、场景与 tick 数；关注 `tick_ms`、`stage_ms`、`rss_kb`、`state_hash` 与 GUI `pack_ms`/`fps`/`lod`/`instances` 的变化趋势。
 
 ### #43 火油投手（FirePotThrower）
 

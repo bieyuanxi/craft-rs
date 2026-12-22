@@ -598,7 +598,7 @@ pub fn lab_controls(
     lab.advance(dt);
 }
 
-pub fn update_lab_camera(
+pub(crate) fn update_lab_camera(
     cam: Res<LabCamera>,
     mut cameras: Query<&mut Transform, With<LabCameraTag>>,
 ) {
@@ -660,7 +660,7 @@ pub fn pack_lab_instances(
     data.pack_ms = start.elapsed().as_secs_f32() * 1000.0;
 }
 
-pub fn update_lab_hud(
+pub(crate) fn update_lab_hud(
     lab: Res<AnimLab>,
     render: Res<InstancedRenderData>,
     time: Res<Time>,

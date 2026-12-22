@@ -69,13 +69,13 @@ fn headless_cli_emits_json_report_and_is_deterministic() {
     let report_path = dir.join("report.json");
 
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_craft-app"))
+        Command::new(env!("CARGO_BIN_EXE_craft-tools"))
             .arg("--headless")
             .arg("--scene")
             .arg(&scene_path)
             .args(extra)
             .output()
-            .expect("run craft-app headless")
+            .expect("run craft-tools headless")
     };
 
     let out = run(&["--ticks", "10", "--report", report_path.to_str().unwrap()]);
@@ -146,13 +146,13 @@ fn headless_cli_replay_and_hash_verification() {
     let scene_path = dir.join("tiny.ron");
     std::fs::write(&scene_path, TINY_SCENE).unwrap();
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_craft-app"))
+        Command::new(env!("CARGO_BIN_EXE_craft-tools"))
             .arg("--headless")
             .arg("--scene")
             .arg(&scene_path)
             .args(extra)
             .output()
-            .expect("run craft-app headless")
+            .expect("run craft-tools headless")
     };
 
     // 基准运行并记录状态哈希。
@@ -286,13 +286,13 @@ SceneConfig(
 "#;
     std::fs::write(&scene_path, SELECTION_SCENE).unwrap();
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_craft-app"))
+        Command::new(env!("CARGO_BIN_EXE_craft-tools"))
             .arg("--headless")
             .arg("--scene")
             .arg(&scene_path)
             .args(extra)
             .output()
-            .expect("run craft-app headless")
+            .expect("run craft-tools headless")
     };
     let scene_cfg = craft_game::load_scene(&scene_path).expect("load scene");
 
@@ -347,13 +347,13 @@ fn headless_cli_soak_mode_samples_memory_and_invariants() {
     let dir = temp_dir("soak");
     let scene_path = dir.join("tiny.ron");
     std::fs::write(&scene_path, TINY_SCENE).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_craft-app"))
+    let out = Command::new(env!("CARGO_BIN_EXE_craft-tools"))
         .arg("--headless")
         .arg("--scene")
         .arg(&scene_path)
         .args(["--ticks", "40", "--soak", "--sample-interval", "10"])
         .output()
-        .expect("run craft-app soak");
+        .expect("run craft-tools soak");
     assert!(
         out.status.success(),
         "stderr={}",
@@ -400,12 +400,12 @@ fn headless_cli_reports_readable_config_error() {
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_craft-app"))
+    let out = Command::new(env!("CARGO_BIN_EXE_craft-tools"))
         .args(["--headless", "--scene"])
         .arg(&scene_path)
         .args(["--ticks", "1"])
         .output()
-        .expect("run craft-app");
+        .expect("run craft-tools");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("bad.ron"), "stderr={stderr}");

@@ -34,21 +34,32 @@ if (-not [System.IO.Path]::IsPathRooted($OutDir)) {
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$exe = Join-Path $root "target/release/craft-app.exe"
+$toolsExe = Join-Path $root "target/release/craft-tools.exe"
+$guiExe = Join-Path $root "target/release/craft-app.exe"
 if (-not $SkipBuild) {
-    Write-Host "[perf] cargo build --release --offline --bin craft-app"
     Push-Location $root
     try {
-        & cargo build --release --offline --bin craft-app
+        Write-Host "[perf] cargo build --release --offline --bin craft-tools"
+        & cargo build --release --offline --bin craft-tools
         if ($LASTEXITCODE -ne 0) {
-            throw "release 构建失败"
+            throw "release 构建失败（craft-tools）"
+        }
+        if (-not $SkipGui) {
+            Write-Host "[perf] cargo build --release --offline --bin craft-app"
+            & cargo build --release --offline --bin craft-app
+            if ($LASTEXITCODE -ne 0) {
+                throw "release 构建失败（craft-app）"
+            }
         }
     } finally {
         Pop-Location
     }
 }
-if (-not (Test-Path $exe)) {
-    throw "未找到 release 可执行文件：$exe（请先运行 cargo build --release --offline --bin craft-app）"
+if (-not (Test-Path $toolsExe)) {
+    throw "未找到 release 无头工具可执行文件：$toolsExe（请先运行 cargo build --release --offline --bin craft-tools）"
+}
+if (-not $SkipGui -and -not (Test-Path $guiExe)) {
+    throw "未找到 release GUI 可执行文件：$guiExe（请先运行 cargo build --release --offline --bin craft-app）"
 }
 
 function Invoke-HeadlessBench {
@@ -56,7 +67,7 @@ function Invoke-HeadlessBench {
     $scene = Join-Path $root $SceneRel
     $reportPath = Join-Path $OutDir "$Label.json"
     Write-Host "[perf] headless $Label ticks=$Ticks"
-    & $exe --headless --scene $scene --ticks $Ticks --report $reportPath | Out-Null
+    & $toolsExe --headless --scene $scene --ticks $Ticks --report $reportPath | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "headless 基准失败：$Label"
     }
@@ -107,7 +118,7 @@ function Invoke-GuiPerf {
             Set-Item -Path "Env:$k" -Value ([string]$CameraEnv[$k])
         }
         Write-Host "[perf] GUI 采样 $Label alpha_100k frames=$GuiFrames min_seconds=2.5（CRAFT_PERF_LOG=1）"
-        $p = Start-Process -FilePath $exe -ArgumentList @("--scene", $scene) `
+        $p = Start-Process -FilePath $guiExe -ArgumentList @("--scene", $scene) `
             -RedirectStandardError $log -PassThru -NoNewWindow
         if (-not $p.WaitForExit(120000)) {
             try { $p.Kill() } catch {}
@@ -208,7 +219,8 @@ $summary = [ordered]@{
     machine = $env:COMPUTERNAME
     profile = "release"
     ticks = $Ticks
-    binary = $exe
+    binary = $toolsExe
+    gui_binary = $guiExe
     scenes = [ordered]@{
         "10k" = $report10k
         "100k" = $report100k

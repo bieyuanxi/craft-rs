@@ -525,9 +525,10 @@ flowchart TB
 | `craft-render` | 体素渲染、实例化单位/投射物/特效、渲染 LOD、GPU 计算与间接绘制 | core, voxel, sim(只读快照) |
 | `craft-game` | 场景配置、指令与选择、规则胜负、回放、存档 | core, sim, render 适配边界 |
 | `craft-ui` | 菜单、HUD、小地图、性能面板、调试面板 | core, game |
-| `craft-app` | Bevy App 组装、插件注册、CLI/无头入口 | 全部 |
+| `craft-app` | Bevy App 组装、插件注册、GUI 与动作回归台入口（`lib.rs` 暴露应用模块） | core, voxel, spatial, nav, sim, game |
+| `craft-tools` | 无头模拟 CLI、回放/浸泡基准与指令回归台（不依赖 Bevy/渲染） | core, nav, sim, game |
 
-依赖不得成环；`craft-sim` 不得依赖渲染与 UI；渲染不得写模拟数据；Avian 仅被 `craft-physics` 适配层与 `craft-app` 的 feature 装配引用。
+依赖不得成环；`craft-sim` 不得依赖渲染与 UI，且默认公共 API 不包含测试回归工具；`craft-tools` 不得依赖 Bevy/渲染层；渲染不得写模拟数据；Avian 仅被 `craft-physics` 适配层与 `craft-app` 的 feature 装配引用。
 
 ### 6.9 可测试性与可替换性
 
@@ -700,7 +701,7 @@ flowchart TB
   - 冲锋抵达判定使用持久 `charge_arrived`，抵达后不再逐 tick 在“追击附近敌人”和“返回冲锋目标点”之间切换；
   - 移动与战斗共用同一压入判定（`!charge_arrived && Order::Charge` 或高冲锋值骑兵），抵达后恢复常规攻击；
   - 冲锋抵达后的近战交战中，若攻击冷却未结束且目标仅因击退/漂移短暂超出攻击距离（`ATTACK_HOLD_MARGIN = 0.75m`），单位原地保持目标等待冷却，避免逐 tick 进退抽搐。
-- **指令回归台（无头）**：`craft-app --command-lab [--report lab.json]` 运行确定性微场景，逐 tick 采集位置/朝向并统计方向反转、滑动窗口反转、原地高频抖动窗口、选中/未选中位移隔离、AI 决策下指令保持与骑兵冲锋交战结果；核心场景包括部分选中单兵控制、单兵指令抗 AI 覆盖、单骑兵冲锋、骑兵小队冲锋。实现位于 `craft-sim/src/command_lab.rs`，对应测试位于 `craft-sim/tests/sim_tests/commands.rs`，输出指标可写入 JSON 报告用于趋势对比。
+- **指令回归台（无头）**：`craft-tools --command-lab [--report lab.json]` 运行确定性微场景，逐 tick 采集位置/朝向并统计方向反转、滑动窗口反转、原地高频抖动窗口、选中/未选中位移隔离、AI 决策下指令保持与骑兵冲锋交战结果；核心场景包括部分选中单兵控制、单兵指令抗 AI 覆盖、单骑兵冲锋、骑兵小队冲锋。实现位于 `crates/craft-tools/src/command_lab.rs`，对应测试位于 `crates/craft-tools/tests/command_lab.rs`，输出指标可写入 JSON 报告用于趋势对比；该工具不依赖 Bevy / 渲染层。
 
 ---
 
