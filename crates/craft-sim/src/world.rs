@@ -54,6 +54,7 @@ impl SimWorld {
             tick_index: 0,
             sep_accum: Vec::new(),
             sep_buffers: Vec::new(),
+            sep_accum_dirty: Vec::new(),
             stage_pool,
             move_shards: Vec::new(),
             move_inserted_cells: Vec::new(),
