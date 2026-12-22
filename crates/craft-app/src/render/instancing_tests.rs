@@ -1,6 +1,7 @@
-//! 实例打包与 LOD 单元测试（由 instancing.rs 的 mod tests 引入）。
+//! 实例打包与 LOD 单元测试（由 instancing/pack.rs 的 mod tests 引入）。
 
     use super::*;
+    use super::super::VIEW_UNIFORM_SIZE;
     use craft_core::{TeamId, UnitId, Vec3};
     use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitKind, UnitState};
 
