@@ -2,11 +2,9 @@
 //! 随机流盐值、战斗群角色与表现层动作参数。新增兵种优先只改本文件。
 
 use super::{
-    ActiveWeapon, GroupRole, ProjectileKind, ROSE_HEAVY_COOLDOWN, ROSE_HEAVY_DAMAGE_MULT,
-    ROSE_HEAVY_MORALE_SHOCK, ROSE_HEAVY_STAGGER, ROSE_SPIN_COOLDOWN, ROSE_SPIN_DAMAGE_MULT,
-    ROSE_SPIN_DURATION, ROSE_SPIN_KNOCKBACK, ROSE_SPIN_MORALE_SHOCK, ROSE_SPIN_RADIUS,
-    ROSE_SPIN_STAGGER, UnitKind, UnitStats, WeaponMode,
+    ActiveWeapon, GroupRole, ProjectileKind, ROSE_SPIN_DURATION, UnitKind, UnitStats, WeaponMode,
 };
+use crate::tuning::*;
 
 /// 表现层动作类型：决定部件动画策略（模型部件索引相关行为仍由表现层按类型实现）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

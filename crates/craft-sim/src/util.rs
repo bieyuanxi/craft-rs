@@ -1,4 +1,5 @@
 use super::*;
+use crate::tuning::*;
 
 /// 目标是否仍处于避让有效期内。
 pub(crate) fn avoid_active(avoid: &[(UnitId, u64)], target: UnitId, tick_index: u64) -> bool {
