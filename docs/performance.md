@@ -435,6 +435,76 @@ TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 HIGH_SCALES=1 VERIFY_HASH=1 scripts/perf_bench
 
 > 300k 均值 19.213 ms 处于 32Hz 单步预算 31.25 ms 内（60.6% 预算），但 p95 43.483 ms 仍受 movement 长尾影响；500k 作为压力基线主要开销仍是 separation 14.342 ms 与 movement 9.603 ms。
 
+#### Windows 平台复测（补充，2026-12-23）
+
+环境：Windows 10 Home 10.0.19045（Build 19045），AMD Ryzen 7 6800H（8 核 16 线程），15.2 GiB RAM，NVIDIA GeForce RTX 3060 Laptop GPU（驱动 617.42，Vulkan），rustc/cargo 1.100.1（`20ddd0171` / `3acc79c0c`），release `lto="thin"` + `codegen-units=1`，PR commit `0fb8be2`，基线 `main@afbdea8`，200 tick；基线/PR 两个 release `craft-tools` 交替各运行 3 次取中位数。
+
+基础检查：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline --workspace` **274 passed / 0 failed / 1 ignored doc-test**（新增 `parallel_movement_is_deterministic_across_worker_counts` 通过）；`cargo clippy --offline -p craft-sim -p craft-app -p craft-game --all-targets` 完成，新增移动并行代码无告警（既有告警未改动）；基线/PR release `craft-tools` 构建通过。
+
+采集命令（默认 4 worker；worker 曲线通过 `CRAFT_SIM_WORKERS=1/2/4/8`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200 -HighScales -VerifyHash
+```
+
+`summary.json`：`passed=true`、`failures=[]`，四档 `--expect-hash` 均通过。
+
+Windows Headless 四档（#68 后，3 次交替运行中位数）：
+
+| 场景 | tick avg | p50 | p95 | p99 | max | RSS (KB) | build_ms | wall_ms | alive_units | LOD [L0,L1,L2] | state_hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 10k (`alpha_10k.ron`) | 2.588 | 2.330 | 3.620 | 6.682 | 8.097 | 32,692 | 74.4 | 539.7 | 9,904 | `[5000, 4904, 0]` | `0xda20d345ebd98766` |
+| 100k (`alpha_100k.ron`) | 18.077 | 15.686 | 33.354 | 35.976 | 37.412 | 190,868 | 419.8 | 3946.5 | 99,905 | `[5000, 49971, 44934]` | `0x2e45cc977bdcfc98` |
+| 300k (`alpha_300k.ron`) | 57.735 | 51.495 | 102.385 | 108.770 | 118.224 | 541,920 | 1340.7 | 12513.1 | 299,411 | `[14988, 149759, 134664]` | `0x0c46b16abd0d11eb` |
+| 500k (`alpha_500k.ron`) | 96.000 | 86.998 | 171.187 | 184.024 | 201.269 | 872,644 | 2466.9 | 20833.0 | 499,317 | `[24997, 249846, 224474]` | `0xdbd22f3293bfd4f6` |
+
+> Windows 四档 `state_hash`、`alive_units`、`alive_by_kind` 与基线 `main@afbdea8` 逐位一致（Windows 平台 hash 本身与 macOS 不同，见 §4.3 说明）；四档 `--expect-hash` 重复校验通过。
+
+与 Windows 基线 `main@afbdea8` 对比（同机交替 3 次运行中位数）：
+
+| 场景 | movement avg 基线 → #68 后 | 比例 | movement p95 基线 → #68 后 | tick avg 基线 → #68 后 | tick p95 基线 → #68 后 |
+| --- | --- | ---: | --- | --- | --- |
+| 10k | 1.535 → 1.652 ms | 107.6% | 2.172 → 2.219 ms | 2.439 → 2.588 ms（+6.1%） | 3.377 → 3.620 ms（+7.2%） |
+| 100k | 9.480 → 5.134 ms | **54.2%**（≤60%，1.85x） | 22.663 → 20.802 ms | 22.230 → 18.077 ms（-18.7%） | 35.771 → 33.354 ms（-6.8%） |
+| 300k | 28.673 → 15.648 ms | **54.6%**（1.83x） | 73.274 → 63.863 ms | 71.042 → 57.735 ms（-18.7%） | 113.697 → 102.385 ms（-9.9%） |
+| 500k | 46.309 → 24.772 ms | **53.5%**（1.87x） | 119.719 → 105.468 ms | 116.357 → 96.000 ms（-17.5%） | 188.432 → 171.187 ms（-9.2%） |
+
+> 100k 4-worker movement avg 为基线的 54.2%，满足 ≤60% 验收；300k/500k movement avg 分别降至 54.6%/53.5%，整体 tick avg 下降 17%～19%。
+>
+> **10k 需关注**：标准 200 tick 口径下 tick avg 回退 +6.1%（2.439 → 2.588 ms），略超 #68「10k 整体 tick 不回退超过 5%」验收线；追加 17 组交替复测中位数 2.411 → 2.548 ms（+5.7%），回退稳定复现，集中在串行回退路径的 movement 阶段（1.535 → 1.652 ms，+7.6%）。1000 tick 长跑则为 3.162 → 3.282 ms（+3.8%，未超 5%）。建议合入前定位该小场景回退。
+
+Windows 1/2/4/8 worker 扩展曲线（`CRAFT_SIM_WORKERS`，200 tick 单次参考；8 组 `--expect-hash` 重复校验全部通过，hash 均与基线一致）：
+
+| workers | 100k movement avg | 100k movement p95 | 300k movement avg | 300k movement p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 11.262 | 30.560 | 45.665 | 88.857 |
+| 2 | 7.526 | 24.610 | 22.202 | 73.076 |
+| 4 | 5.165 | 20.887 | 15.491 | 65.516 |
+| 8 | 3.996 | 18.914 | 12.586 | 62.100 |
+
+额外确定性校验（基线/PR 一致）：`alpha_100k_all_kinds.ron` 200 tick → `0x61262ac3c06d3581`；`alpha_100k.ron` 1000 tick → `0x6514761da1cf8c84`（tick avg 22.905 → 18.251 ms，movement avg 8.580 → 3.811 ms）；`alpha_10k.ron` 1000 tick → `0x097f9dc25518d2f2`。
+
+Windows 300k / 500k 分阶段耗时（#68 后 3 次交替运行中位数，单位 ms，`snapshot` 不计入 `tick_ms`）：
+
+| 场景 | 阶段 | avg | p50 | p95 | p99 | max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 300k | AI | 0.322 | 0.052 | 1.346 | 2.218 | 2.716 |
+| 300k | 索敌 acquire | 5.150 | 4.943 | 7.130 | 8.573 | 8.797 |
+| 300k | 移动 movement | 15.648 | 9.846 | 63.863 | 66.314 | 68.610 |
+| 300k | 分离 separation | 26.398 | 25.791 | 31.514 | 33.799 | 37.976 |
+| 300k | 战斗 combat | 4.950 | 4.821 | 6.264 | 7.547 | 8.106 |
+| 300k | 弹道 projectile | 4.625 | 4.747 | 5.938 | 6.671 | 7.422 |
+| 300k | 快照 snapshot | 4.829 | 4.650 | 6.410 | 7.646 | 7.725 |
+| 500k | AI | 0.512 | 0.082 | 2.208 | 3.043 | 3.665 |
+| 500k | 索敌 acquire | 8.864 | 8.631 | 12.541 | 13.614 | 14.635 |
+| 500k | 移动 movement | 24.772 | 16.592 | 105.468 | 112.023 | 118.209 |
+| 500k | 分离 separation | 44.184 | 43.069 | 54.705 | 57.483 | 67.700 |
+| 500k | 战斗 combat | 8.291 | 8.162 | 10.381 | 12.028 | 12.836 |
+| 500k | 弹道 projectile | 7.983 | 8.100 | 9.900 | 10.669 | 11.667 |
+| 500k | 快照 snapshot | 8.230 | 8.038 | 10.941 | 11.991 | 12.748 |
+
+> Windows 本机整体耗时约为 macOS M4 的 3 倍左右（硬件/平台差异），但移动阶段并行收益比例与 macOS 一致（约 1.8x）；500k 主要开销为 separation（44.184 ms）与 movement（24.772 ms）。
+
 ---
 
 ## 5. Windows 性能排查步骤
