@@ -7,7 +7,7 @@
 //!   写入相机矩阵与光照参数 → 在 Core3d 主通道后以 `draw(0..36, 0..count)` 一次绘制。
 //! - 环境变量 `CRAFT_RENDER=cpu`（或 `CRAFT_CPU_RENDER=1`）可切换回逐实体 CPU 回退路径。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
@@ -835,7 +835,7 @@ pub fn pack_scene_into(
     alpha: f32,
     projectiles: &[ProjectileSnapshot],
     proj_advance: f32,
-    explosions: &[ExplosionFx],
+    explosions: &VecDeque<ExplosionFx>,
     elapsed: f32,
     bytes: &mut Vec<u8>,
 ) -> u32 {
@@ -867,7 +867,7 @@ pub fn pack_scene_into_lod(
     alpha: f32,
     projectiles: &[ProjectileSnapshot],
     proj_advance: f32,
-    explosions: &[ExplosionFx],
+    explosions: &VecDeque<ExplosionFx>,
     elapsed: f32,
     camera: Option<RenderCamera>,
     lod_counts: &mut [usize; 3],
@@ -884,7 +884,7 @@ pub fn pack_scene_into_lod(
         camera,
         lod_counts,
         bytes,
-        &[],
+        &VecDeque::new(),
         None,
     )
 }
@@ -897,9 +897,9 @@ pub fn pack_scene_into_lod_with_deaths(
     alpha: f32,
     projectiles: &[ProjectileSnapshot],
     proj_advance: f32,
-    explosions: &[ExplosionFx],
+    explosions: &VecDeque<ExplosionFx>,
     elapsed: f32,
-    deaths: &[DeathFx],
+    deaths: &VecDeque<DeathFx>,
     camera: Option<RenderCamera>,
     lod_counts: &mut [usize; 3],
     bytes: &mut Vec<u8>,
@@ -943,7 +943,7 @@ fn death_visible_lod(fx: &DeathFx, camera: Option<RenderCamera>) -> Option<u8> {
     }
 }
 
-fn death_instance_count(deaths: &[DeathFx], camera: Option<RenderCamera>) -> usize {
+fn death_instance_count(deaths: &VecDeque<DeathFx>, camera: Option<RenderCamera>) -> usize {
     let mut total = 0usize;
     for fx in deaths {
         if let Some(lod) = death_visible_lod(fx, camera) {
@@ -956,7 +956,7 @@ fn death_instance_count(deaths: &[DeathFx], camera: Option<RenderCamera>) -> usi
 /// 把阵亡尸体动画展开为与存活单位同源的模型实例（受击后仰/倒地/回弹/沉入）。
 fn pack_death_fx_instances(
     bytes: &mut Vec<u8>,
-    deaths: &[DeathFx],
+    deaths: &VecDeque<DeathFx>,
     camera: Option<RenderCamera>,
 ) -> u32 {
     let palette = color_palette();
@@ -1023,12 +1023,12 @@ fn pack_scene_into_lod_inner(
     alpha: f32,
     projectiles: &[ProjectileSnapshot],
     proj_advance: f32,
-    explosions: &[ExplosionFx],
+    explosions: &VecDeque<ExplosionFx>,
     elapsed: f32,
     camera: Option<RenderCamera>,
     lod_counts: &mut [usize; 3],
     bytes: &mut Vec<u8>,
-    deaths: &[DeathFx],
+    deaths: &VecDeque<DeathFx>,
     threads_override: Option<usize>,
 ) -> u32 {
     let alpha = alpha.clamp(0.0, 1.0);
@@ -1161,7 +1161,7 @@ fn pack_scene_into_lod_inner(
 pub fn pack_instances_into(
     units: &[UnitSnapshot],
     projectiles: &[ProjectileSnapshot],
-    explosions: &[ExplosionFx],
+    explosions: &VecDeque<ExplosionFx>,
     elapsed: f32,
     bytes: &mut Vec<u8>,
 ) -> u32 {

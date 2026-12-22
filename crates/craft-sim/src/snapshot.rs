@@ -403,12 +403,17 @@ impl SimWorld {
         self.teams.get(&team).copied().unwrap_or_default()
     }
 
+    /// 覆盖写入已知所有阵营的统计（`out` 先 clear，按 TeamId 升序），复用调用方缓冲。
+    pub fn all_team_stats_into(&self, out: &mut Vec<(TeamId, TeamStats)>) {
+        out.clear();
+        out.extend(self.teams.iter().map(|(team, stats)| (*team, *stats)));
+    }
+
     /// 已知所有阵营的统计（按 TeamId 升序）。
     pub fn all_team_stats(&self) -> Vec<(TeamId, TeamStats)> {
-        self.teams
-            .iter()
-            .map(|(team, stats)| (*team, *stats))
-            .collect()
+        let mut out = Vec::with_capacity(self.teams.len());
+        self.all_team_stats_into(&mut out);
+        out
     }
 
     /// 覆盖写入所有存活单位的权威模拟快照（`out` 先 clear，按 UnitId 升序）。

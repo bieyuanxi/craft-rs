@@ -1,6 +1,7 @@
 //! 兵种动作回归台（`craft-app --anim-lab`）：
 //! 独立于战斗模拟，切换兵种并单独播放待机/移动/转向/攻击动作，用于动作调试与视觉回归。
 
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
@@ -646,7 +647,7 @@ pub fn pack_lab_instances(
             1.0,
             &[],
             0.0,
-            &[],
+            &VecDeque::new(),
             // 使用回归台动作时钟，暂停时可冻结步态/肢体摆动。
             lab.time,
             Some(render_camera),

@@ -1,6 +1,6 @@
 //! 对局状态、场景初始化与模拟推进。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use bevy::prelude::*;
 
@@ -205,10 +205,10 @@ pub struct GameState {
     pub explosion_count: u32,
     pub death_count: u32,
     pub generation: u32,
-    /// 活跃爆炸特效（仅渲染使用，按真实时间衰减）。
-    pub explosion_fx: Vec<ExplosionFx>,
-    /// 活跃阵亡动画（仅渲染使用，按真实时间推进，最多 `MAX_DEATH_FX` 个）。
-    pub death_fx: Vec<DeathFx>,
+    /// 活跃爆炸特效（仅渲染使用，按真实时间衰减；VecDeque 保持时间顺序并 O(1) 淘汰最旧项）。
+    pub explosion_fx: VecDeque<ExplosionFx>,
+    /// 活跃阵亡动画（仅渲染使用，按真实时间推进，最多 `MAX_DEATH_FX` 个；VecDeque 避免批量平移）。
+    pub death_fx: VecDeque<DeathFx>,
     /// 下一条阵亡动画的稳定序号。
     next_death_fx_key: u64,
     /// 当前地图边长（格，支持不同尺寸场景）。
@@ -317,8 +317,8 @@ impl GameState {
             explosion_count: 0,
             death_count: 0,
             generation: 0,
-            explosion_fx: Vec::new(),
-            death_fx: Vec::new(),
+            explosion_fx: VecDeque::new(),
+            death_fx: VecDeque::new(),
             next_death_fx_key: 0,
             map_size,
             world_height,
@@ -334,7 +334,7 @@ impl GameState {
     /// 生成一次爆炸特效；超上限时丢弃最旧效果。
     fn spawn_explosion_fx(&mut self, pos: Vec3, radius: f32) {
         if self.explosion_fx.len() >= MAX_EXPLOSION_FX {
-            self.explosion_fx.swap_remove(0);
+            self.explosion_fx.pop_front();
         }
         let seed = self
             .explosion_count
@@ -342,7 +342,7 @@ impl GameState {
             ^ pos.x.to_bits().rotate_left(7)
             ^ pos.z.to_bits().rotate_left(13)
             ^ pos.y.to_bits().rotate_left(19);
-        self.explosion_fx.push(ExplosionFx {
+        self.explosion_fx.push_back(ExplosionFx {
             pos,
             radius,
             age: 0.0,
@@ -363,7 +363,7 @@ impl GameState {
             .filter(|yaw| yaw.is_finite())
             .unwrap_or(0.0);
         self.next_death_fx_key = self.next_death_fx_key.wrapping_add(1);
-        self.death_fx.push(DeathFx {
+        self.death_fx.push_back(DeathFx {
             key: self.next_death_fx_key,
             team,
             kind,
@@ -604,7 +604,7 @@ impl GameState {
         self.tick_count = tick_count;
         self.cached_ai_stats = ai_stats;
         self.cached_battle_groups = battle_groups;
-        self.cached_team_stats = team_stats;
+        let recycled_team_stats = std::mem::replace(&mut self.cached_team_stats, team_stats);
         let mut counts = SessionEventCounts::default();
         for ev in &events {
             classify_event(ev, &mut counts);
@@ -626,10 +626,9 @@ impl GameState {
         }
         self.explosion_count += counts.explosions;
         self.death_count += counts.deaths;
-        // 极端伤亡时一次只裁剪一次，保留最新触发的尸体动画，避免逐条 remove(0) 退化。
-        if self.death_fx.len() > MAX_DEATH_FX {
-            let excess = self.death_fx.len() - MAX_DEATH_FX;
-            self.death_fx.drain(..excess);
+        // 极端伤亡时丢弃最旧动画，保留最新触发的尸体动画；VecDeque 头部淘汰 O(1) 避免平移。
+        while self.death_fx.len() > MAX_DEATH_FX {
+            self.death_fx.pop_front();
         }
         // 地形唯一权威在 worker：主线程只按补丁移除方块并校验版本/内容一致。
         if let Some(patch) = terrain_patch {
@@ -686,8 +685,12 @@ impl GameState {
             0.0
         };
         retain_alive_selection(&mut self.selection, &self.units);
-        self.worker
-            .recycle(recycled_units, recycled_projectiles, events);
+        self.worker.recycle(
+            recycled_units,
+            recycled_projectiles,
+            events,
+            recycled_team_stats,
+        );
     }
 
     /// 回收所有已完成的模拟步结果（非阻塞）。
