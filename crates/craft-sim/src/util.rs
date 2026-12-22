@@ -31,30 +31,24 @@ pub(crate) fn is_valid_enemy_target(units: &[Unit], team: TeamId, target: UnitId
         .unwrap_or(false)
 }
 
-/// 攻击判定所需视线：高抛单位（`high_arc`）无需直线地形视线，由抛物线弹丸与地形碰撞兜底；
-/// 其余单位按当前武器是否远程决定高低眼位（弓骑兵切短剑后使用近战低位视线）。
-pub(crate) fn attack_los_clear_with_ranged(
+/// 攻击判定所需视线：仅当前武器为远程且 `high_arc` 时跳过直线地形视线（由抛物线弹丸与地形碰撞兜底）；
+/// 其余单位按当前武器档案决定高低眼位（弓骑兵切短剑后使用近战低位视线）。
+pub(crate) fn attack_los_clear(
     terrain: &dyn TerrainQuery,
     stats: &UnitStats,
-    is_ranged: bool,
+    weapon: ActiveWeapon,
     from: Vec3,
     to: Vec3,
 ) -> bool {
-    stats.high_arc || attack_line_clear_with_ranged(terrain, is_ranged, from, to)
+    if weapon.is_ranged && stats.high_arc {
+        return true;
+    }
+    attack_line_clear(terrain, weapon.is_ranged, from, to)
 }
 
 /// 攻击视线检查：远程用 1.2m 眼位，近战用 0.6m 低位（1m 矮墙可阻挡）。
+/// 调用方必须显式传入当前武器是否远程，禁止从 `UnitStats` 隐式推断。
 pub(crate) fn attack_line_clear(
-    terrain: &dyn TerrainQuery,
-    stats: &UnitStats,
-    from: Vec3,
-    to: Vec3,
-) -> bool {
-    let is_ranged = stats.projectile_speed.is_finite() && stats.projectile_speed > 0.0;
-    attack_line_clear_with_ranged(terrain, is_ranged, from, to)
-}
-
-pub(crate) fn attack_line_clear_with_ranged(
     terrain: &dyn TerrainQuery,
     is_ranged: bool,
     from: Vec3,
@@ -111,5 +105,100 @@ pub(crate) fn squad_lod_phase(sid: SquadId, stride: u64) -> u64 {
         0
     } else {
         ((sid.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % stride
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_core::RayHit;
+
+    /// 在 `z` 处放置一堵高度为 `height` 的无限宽竖直墙，用于校验不同眼位的视线高度。
+    struct LowWallTerrain {
+        z: f32,
+        height: f32,
+    }
+
+    impl TerrainQuery for LowWallTerrain {
+        fn is_solid(&self, _x: i32, y: i32, _z: i32) -> bool {
+            y < 0
+        }
+
+        fn surface_height(&self, _x: i32, _z: i32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn raycast(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<RayHit> {
+            if !origin.is_finite() || !dir.is_finite() || max_distance <= 0.0 {
+                return None;
+            }
+            let len = dir.length();
+            if len <= 1e-6 {
+                return None;
+            }
+            let d = dir / len;
+            if d.z.abs() <= 1e-6 {
+                return None;
+            }
+            let t = (self.z - origin.z) / d.z;
+            if !(0.0..=max_distance).contains(&t) {
+                return None;
+            }
+            let p = origin + d * t;
+            if p.y >= 0.0 && p.y <= self.height {
+                Some(RayHit {
+                    distance: t,
+                    point: p,
+                    normal: Vec3::new(0.0, 0.0, -1.0),
+                    block: 1,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn attack_los_uses_active_weapon_sight_height() {
+        // 1m 墙：近战 0.6m 低位视线被挡；远程 1.2m 眼位可越过。
+        let terrain = LowWallTerrain { z: 1.5, height: 1.0 };
+        let from = Vec3::new(0.0, 0.0, 0.0);
+        let to = Vec3::new(0.0, 0.0, 3.0);
+        let stats = UnitKind::HorseArcher.default_stats();
+        let bow = UnitKind::HorseArcher.active_weapon(WeaponMode::Bow);
+        let sword = UnitKind::HorseArcher.active_weapon(WeaponMode::Sword);
+
+        assert!(
+            attack_los_clear(&terrain, &stats, bow, from, to),
+            "弓模式 1.2m 眼位应越过 1m 矮墙"
+        );
+        assert!(
+            !attack_los_clear(&terrain, &stats, sword, from, to),
+            "短剑模式 0.6m 低位视线应被 1m 矮墙阻挡"
+        );
+        assert!(!attack_line_clear(&terrain, false, from, to));
+    }
+
+    #[test]
+    fn high_arc_skips_straight_los_only_for_ranged_weapon() {
+        let terrain = LowWallTerrain { z: 1.5, height: 10.0 };
+        let from = Vec3::new(0.0, 0.0, 0.0);
+        let to = Vec3::new(0.0, 0.0, 3.0);
+        let stats = UnitKind::HighArcArcher.default_stats();
+        let bow = UnitKind::HighArcArcher.active_weapon(WeaponMode::Bow);
+        assert!(
+            attack_los_clear(&terrain, &stats, bow, from, to),
+            "高抛远程武器应跳过直线地形视线"
+        );
+
+        // 若高抛兵种理论上切到近战武器，不应继续跳过直线视线。
+        let melee = ActiveWeapon {
+            is_ranged: false,
+            ..bow
+        };
+        assert!(
+            !attack_los_clear(&terrain, &stats, melee, from, to),
+            "近战武器应使用低位直线视线，即使 stats.high_arc 为 true"
+        );
     }
 }

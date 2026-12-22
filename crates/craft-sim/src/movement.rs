@@ -1744,13 +1744,7 @@ impl SimWorld {
                             let dist = (epos - pos2).length();
                             can_hit = !pressing
                                 && dist <= weapon_range
-                                && attack_los_clear_with_ranged(
-                                    terrain,
-                                    &stats,
-                                    weapon_is_ranged,
-                                    cur_pos,
-                                    epos3,
-                                );
+                                && attack_los_clear(terrain, &stats, active, cur_pos, epos3);
                             new_target = Some(enemy);
                         }
                         if !can_hit {
@@ -1802,13 +1796,7 @@ impl SimWorld {
                             let dist = (epos - pos2).length();
                             let can_hit = !(pressing && stance == Stance::Aggressive)
                                 && dist <= weapon_range
-                                && attack_los_clear_with_ranged(
-                                    terrain,
-                                    &stats,
-                                    weapon_is_ranged,
-                                    cur_pos,
-                                    epos3,
-                                );
+                                && attack_los_clear(terrain, &stats, active, cur_pos, epos3);
                             if can_hit {
                                 new_target = Some(enemy);
                             } else if stance == Stance::Aggressive {
@@ -1889,13 +1877,7 @@ impl SimWorld {
                         let dist = (tpos - pos2).length();
                         let can_hit = !pressing
                             && dist <= weapon_range
-                            && attack_los_clear_with_ranged(
-                                terrain,
-                                &stats,
-                                weapon_is_ranged,
-                                cur_pos,
-                                tpos3,
-                            );
+                            && attack_los_clear(terrain, &stats, active, cur_pos, tpos3);
                         if !can_hit {
                             let outcome =
                                 self.steer_pursuit(idx, tpos, Some(tpos), 0.0, stats.speed, dt);
@@ -1974,13 +1956,8 @@ impl SimWorld {
                             let epos3 = self.units[enemy.0 as usize].pos;
                             let epos = Vec2::new(epos3.x, epos3.z);
                             let dist = (epos - pos2).length();
-                            let line_clear = attack_los_clear_with_ranged(
-                                terrain,
-                                &stats,
-                                weapon_is_ranged,
-                                cur_pos,
-                                epos3,
-                            );
+                            let line_clear =
+                                attack_los_clear(terrain, &stats, active, cur_pos, epos3);
                             let can_hit =
                                 !pressing && dist <= weapon_range && line_clear;
                             let hold_attack = !pressing
@@ -2088,13 +2065,7 @@ impl SimWorld {
                             let dist = (epos - pos2).length();
                             let can_hit = !pressing
                                 && dist <= weapon_range
-                                && attack_los_clear_with_ranged(
-                                    terrain,
-                                    &stats,
-                                    weapon_is_ranged,
-                                    cur_pos,
-                                    epos3,
-                                );
+                                && attack_los_clear(terrain, &stats, active, cur_pos, epos3);
                             // 当前武器射程判定（Sword 模式为 2.0m）：2.0–3.0m 滞回区间内仍继续贴近，
                             // 避免停在原地打不到；拉开到 3.0m 后战斗阶段会切回弓并按骑射规则行动。
                             if !can_hit {
@@ -2294,10 +2265,9 @@ impl SimWorld {
             let u = self.units.get(origin_idx)?;
             (u.team, u.pos, u.stats, u.alive, u.weapon_mode)
         };
-        let is_ranged = self.units[origin_idx]
+        let active = self.units[origin_idx]
             .kind
-            .active_weapon(weapon_mode)
-            .is_ranged;
+            .active_weapon(weapon_mode);
         if !alive || !cur_pos.is_finite() {
             return None;
         }
@@ -2311,7 +2281,7 @@ impl SimWorld {
             && self.quick_target_usable(origin_idx, t, radius, tick_index)
         {
             let tp = self.units[t.0 as usize].pos;
-            if attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp) {
+            if attack_los_clear(terrain, &stats, active, cur_pos, tp) {
                 return Some(t);
             }
             self.mark_target_avoid(origin_idx, t, tick_index, LOS_AVOID_TICKS);
@@ -2359,7 +2329,7 @@ impl SimWorld {
         };
         if let Some(uid) = nearest {
             let tp = self.units[uid as usize].pos;
-            if attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp) {
+            if attack_los_clear(terrain, &stats, active, cur_pos, tp) {
                 return Some(UnitId(uid));
             }
         }
@@ -2401,7 +2371,7 @@ impl SimWorld {
             if avoid_active(&self.units[origin_idx].avoid_targets, tid, tick_index) {
                 continue;
             }
-            if !attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, u.pos) {
+            if !attack_los_clear(terrain, &stats, active, cur_pos, u.pos) {
                 if blocked_len < blocked.len() {
                     blocked[blocked_len] = tid;
                     blocked_len += 1;
@@ -2440,7 +2410,7 @@ impl SimWorld {
                 u.weapon_mode,
             )
         };
-        let is_ranged = self.units[idx].kind.active_weapon(weapon_mode).is_ranged;
+        let active = self.units[idx].kind.active_weapon(weapon_mode);
         if !cur_pos.is_finite() {
             return None;
         }
@@ -2458,7 +2428,7 @@ impl SimWorld {
                         .is_multiple_of(MEMBER_LOS_CHECK_STRIDE);
                     let tp = self.units[t.0 as usize].pos;
                     if !(los_due
-                        && !attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp))
+                        && !attack_los_clear(terrain, &stats, active, cur_pos, tp))
                     {
                         return Some(t);
                     }
@@ -2472,7 +2442,7 @@ impl SimWorld {
                         return Some(t);
                     }
                     let tp = self.units[t.0 as usize].pos;
-                    if attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp) {
+                    if attack_los_clear(terrain, &stats, active, cur_pos, tp) {
                         return Some(t);
                     }
                     self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);
@@ -2495,7 +2465,7 @@ impl SimWorld {
                 return Some(t);
             }
             let tp = self.units[t.0 as usize].pos;
-            if attack_los_clear_with_ranged(terrain, &stats, is_ranged, cur_pos, tp) {
+            if attack_los_clear(terrain, &stats, active, cur_pos, tp) {
                 return Some(t);
             }
             self.mark_target_avoid(idx, t, tick_index, LOS_AVOID_TICKS);

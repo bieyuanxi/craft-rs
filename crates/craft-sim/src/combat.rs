@@ -289,8 +289,7 @@ impl SimWorld {
                 self.units[idx].windup_impact_seq = 0;
                 self.units[idx].attack_cooldown = (interval - windup_total).max(0.0);
                 let in_range = dist <= active.range;
-                let line_clear =
-                    attack_los_clear_with_ranged(terrain, &stats, active.is_ranged, pos, target_pos);
+                let line_clear = attack_los_clear(terrain, &stats, active, pos, target_pos);
                 if in_range && line_clear {
                     self.resolve_melee_hit(idx, tid, dx, dz, kind, active.damage);
                 }
@@ -312,10 +311,11 @@ impl SimWorld {
             // 玫瑰骑士「旋转大剑」：敌人进入技能半径且冷却就绪时优先触发（先于普攻距离判定）。
             // 设计说明：以当前有效目标进入半径作为触发条件（与普攻共用小队集火目标），
             // 避免无目标/隔墙时凭空触发；半径内其他敌人由空间查询统一收集结算，不要求逐个成为目标。
+            // 旋转大剑为近战范围攻击，固定使用近战低位视线。
             if kind == UnitKind::RoseKnight
                 && spin_cooldown <= 0.0
                 && dist <= ROSE_SPIN_RADIUS
-                && attack_line_clear(terrain, &stats, pos, target_pos)
+                && attack_line_clear(terrain, false, pos, target_pos)
             {
                 let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
                 self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
@@ -331,7 +331,7 @@ impl SimWorld {
             self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
             // 地形阻挡检查（近战用低视线高度，禁止隔 1m 实心墙对砍）；
             // 高抛弓手走抛物线越顶弹道，不做直线视线拦截。
-            if !attack_los_clear_with_ranged(terrain, &stats, active.is_ranged, pos, target_pos) {
+            if !attack_los_clear(terrain, &stats, active, pos, target_pos) {
                 continue;
             }
             if cooldown > 0.0 {
@@ -499,7 +499,7 @@ impl SimWorld {
             if (v.pos.y - pos.y).abs() > SPLASH_VERTICAL_TOLERANCE {
                 continue;
             }
-            if !attack_line_clear(terrain, &stats, pos, v.pos) {
+            if !attack_line_clear(terrain, false, pos, v.pos) {
                 continue;
             }
             scratch[write] = vidx;
@@ -656,6 +656,101 @@ mod tests {
             1.0,
             vec![Some(0.0); 64 * 64],
         )
+    }
+
+    /// 在 `z` 处放置一堵高度为 `height` 的无限宽竖直墙。
+    struct LowWallTerrain {
+        z: f32,
+        height: f32,
+    }
+
+    impl TerrainQuery for LowWallTerrain {
+        fn is_solid(&self, _x: i32, y: i32, _z: i32) -> bool {
+            y < 0
+        }
+
+        fn surface_height(&self, _x: i32, _z: i32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn raycast(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<RayHit> {
+            if !origin.is_finite() || !dir.is_finite() || max_distance <= 0.0 {
+                return None;
+            }
+            let len = dir.length();
+            if len <= 1e-6 {
+                return None;
+            }
+            let d = dir / len;
+            if d.z.abs() <= 1e-6 {
+                return None;
+            }
+            let t = (self.z - origin.z) / d.z;
+            if !(0.0..=max_distance).contains(&t) {
+                return None;
+            }
+            let p = origin + d * t;
+            if p.y >= 0.0 && p.y <= self.height {
+                Some(RayHit {
+                    distance: t,
+                    point: p,
+                    normal: Vec3::new(0.0, 0.0, -1.0),
+                    block: 1,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn horse_archer_active_weapon_controls_attack_los_height() {
+        let dt = 1.0 / 32.0;
+        let terrain = LowWallTerrain {
+            z: 20.5,
+            height: 1.0,
+        };
+        let mut world = SimWorld::new(flat_nav(), SimConfig::default());
+        let ha = world.spawn_unit(UnitKind::HorseArcher, TeamId(0), Vec2::new(20.0, 20.0));
+        let enemy = world.spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(20.0, 21.0));
+        let hp_before = world.units[enemy.0 as usize].hp;
+        let mut scratch = Vec::new();
+
+        // 短剑模式：攻击距离 2.0m，但 1m 矮墙应挡住 0.6m 近战视线。
+        {
+            let u = &mut world.units[ha.0 as usize];
+            u.weapon_mode = WeaponMode::Sword;
+            u.weapon_swap_timer = 0.0;
+            u.target = Some(enemy);
+            u.attack_cooldown = 0.0;
+        }
+        world.update_combat(&terrain, dt, &mut scratch);
+        assert_eq!(
+            world.units[enemy.0 as usize].hp, hp_before,
+            "短剑模式隔 1m 墙不应造成伤害"
+        );
+        assert_eq!(
+            world.units[ha.0 as usize].attack_phase,
+            AttackPhase::Idle,
+            "短剑模式隔墙不应进入前摇"
+        );
+
+        // 弓模式：目标移出 2.2m 切武器区间；1.2m 眼位可越过 1m 矮墙正常开火。
+        world.units[enemy.0 as usize].pos = Vec3::new(20.0, 0.0, 25.0);
+        {
+            let u = &mut world.units[ha.0 as usize];
+            u.weapon_mode = WeaponMode::Bow;
+            u.weapon_swap_timer = 0.0;
+            u.target = Some(enemy);
+            u.attack_cooldown = 0.0;
+        }
+        world.update_combat(&terrain, dt, &mut scratch);
+        assert_eq!(
+            world.units[ha.0 as usize].attack_phase,
+            AttackPhase::Recovery,
+            "弓模式应越过 1m 矮墙正常开火"
+        );
+        assert_eq!(world.projectile_count(), 1, "弓模式应生成一支箭");
     }
 
     #[test]
