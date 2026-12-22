@@ -546,6 +546,13 @@ impl SimWorld {
         } else {
             // 固定线程数并行：按 touched 单元列表的固定连续区间划分任务，每线程独立累积到
             // 复用本地缓冲，最后按固定 worker 顺序归约，结果与机器核数/线程调度无关。
+            let pool = self.sep_pool.get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(SEP_PARALLEL_WORKERS)
+                    .thread_name(|i| format!("craft-sep-{i}"))
+                    .build()
+                    .expect("failed to build separation thread pool")
+            });
             let sep_buffers = &mut self.sep_buffers;
             sep_buffers.resize_with(worker_count, Vec::new);
             for buf in sep_buffers.iter_mut().take(worker_count) {
@@ -558,14 +565,13 @@ impl SimWorld {
             }
             let sep_grid_ref: &SepGrid = &self.sep_grid;
             let touched = &sep_grid_ref.touched;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(worker_count);
+            let sep_units_ref: &[SepUnit] = &sep_units;
+            pool.scope(|scope| {
                 for (w, local) in sep_buffers.iter_mut().take(worker_count).enumerate() {
                     let start = cells_len * w / worker_count;
                     let end = cells_len * (w + 1) / worker_count;
                     let cells = &touched[start..end];
-                    let sep_units_ref = &sep_units;
-                    handles.push(scope.spawn(move || {
+                    scope.spawn(move |_| {
                         accumulate_separation_chunk(
                             sep_units_ref,
                             sep_grid_ref,
@@ -573,10 +579,7 @@ impl SimWorld {
                             strength,
                             local,
                         );
-                    }));
-                }
-                for handle in handles {
-                    handle.join().expect("separation worker panicked");
+                    });
                 }
             });
             for (idx, slot) in self.sep_accum.iter_mut().enumerate().take(dense) {

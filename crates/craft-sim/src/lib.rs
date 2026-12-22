@@ -46,6 +46,7 @@ pub use unit_def::{
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 
 use acquire::AcquireGrid;
 use craft_core::{Rng, TerrainQuery, Vec2, Vec3};
@@ -101,6 +102,8 @@ pub struct SimWorld {
     sep_accum: Vec<SepUnitAccum>,
     /// 复用缓冲：并行分离各 worker 的本地累积结果。
     sep_buffers: Vec<Vec<SepUnitAccum>>,
+    /// 分离阶段固定 worker 常驻线程池（仅大规模场景首次触发并行时初始化）。
+    sep_pool: OnceLock<rayon::ThreadPool>,
     /// 复用缓冲：分离稠密网格。
     sep_grid: SepGrid,
     /// 复用缓冲：分离阶段紧凑单位快照（按存活单位升序）。

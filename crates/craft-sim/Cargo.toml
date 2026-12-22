@@ -7,4 +7,5 @@ edition.workspace = true
 craft-core.workspace = true
 craft-spatial.workspace = true
 craft-nav.workspace = true
+rayon.workspace = true
 serde.workspace = true

@@ -214,6 +214,29 @@ fn edge_cases_are_safe_and_do_not_panic() {
 }
 
 #[test]
+fn parallel_separation_pool_path_is_deterministic() {
+    let run = || {
+        let mut world = flat_world();
+        let terrain = MockTerrain::flat();
+        for idx in 0..8_200usize {
+            let x = 2.0 + (idx % 128) as f32 * 0.45;
+            let z = 2.0 + (idx / 128) as f32 * 0.45;
+            world.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(x, z));
+        }
+        for _ in 0..2 {
+            world.tick(&terrain);
+        }
+        let mut snap = Vec::new();
+        world.units_snapshot(&mut snap);
+        snap
+    };
+    let a = run();
+    let b = run();
+    assert_eq!(a.len(), 8_200);
+    assert_eq!(a, b);
+}
+
+#[test]
 fn stage_profiling_records_finite_samples_without_changing_simulation() {
     let terrain = MockTerrain::flat();
     let mut plain = flat_world();
