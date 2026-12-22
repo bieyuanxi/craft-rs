@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Craft-rs macOS/Linux 性能基准脚本（release 构建 + headless 10k/100k + 可选 GUI 打包/帧率采样）。
+# Craft-rs macOS/Linux 性能基准脚本（release 构建 + headless 10k/100k + 可选 300k/500k + GUI 采样）。
 #
 # 用法：
 #   scripts/perf_bench.sh
 #   TICKS=400 SKIP_BUILD=1 scripts/perf_bench.sh
 #   SKIP_GUI=1 scripts/perf_bench.sh
+#   SKIP_BUILD=1 SKIP_GUI=1 HIGH_SCALES=1 scripts/perf_bench.sh
+#   SKIP_BUILD=1 SKIP_GUI=1 VERIFY_HASH=1 scripts/perf_bench.sh
 #
 # 输出：
 #   target/perf-bench/10k.json / 100k.json       headless 原始报告（含 tick_ms/stage_ms/state_hash/rss_kb）
+#   target/perf-bench/300k.json / 500k.json      高量级基准报告（HIGH_SCALES=1 时生成）
 #   target/perf-bench/gui_default_perf.log       默认远景 GUI 采样日志（可选）
 #   target/perf-bench/gui_closeup_perf.log       固定近景 GUI 采样日志（可选）
 #   target/perf-bench/summary.json               汇总报告（含阈值校验结果）
@@ -20,6 +23,8 @@ TICKS="${TICKS:-200}"
 OUT_DIR="${OUT_DIR:-$ROOT/target/perf-bench}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_GUI="${SKIP_GUI:-0}"
+HIGH_SCALES="${HIGH_SCALES:-0}"
+VERIFY_HASH="${VERIFY_HASH:-0}"
 GUI_FRAMES="${GUI_FRAMES:-360}"
 MAX_10K_AVG_MS="${MAX_10K_AVG_MS:-8.0}"
 MAX_100K_AVG_MS="${MAX_100K_AVG_MS:-40.0}"
@@ -61,10 +66,20 @@ run_headless() {
   local report="$OUT_DIR/${label}.json"
   echo "[perf] headless ${label} ticks=${TICKS}"
   "$TOOLS_BIN" --headless --scene "$scene" --ticks "$TICKS" --report "$report" >/dev/null
+  if [[ "$VERIFY_HASH" == "1" ]]; then
+    local hash
+    hash="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["state_hash"])' "$report")"
+    echo "[perf] verify ${label} expect-hash ${hash}"
+    "$TOOLS_BIN" --headless --scene "$scene" --ticks "$TICKS" --expect-hash "$hash" >/dev/null
+  fi
 }
 
 run_headless 10k "$ROOT/scenes/alpha_10k.ron"
 run_headless 100k "$ROOT/scenes/alpha_100k.ron"
+if [[ "$HIGH_SCALES" == "1" ]]; then
+  run_headless 300k "$ROOT/scenes/alpha_300k.ron"
+  run_headless 500k "$ROOT/scenes/alpha_500k.ron"
+fi
 
 GUI_DEFAULT_LOG="$OUT_DIR/gui_default_perf.log"
 GUI_CLOSEUP_LOG="$OUT_DIR/gui_closeup_perf.log"
@@ -108,7 +123,8 @@ run_gui closeup "$ROOT/scenes/alpha_100k.ron" \
 
 python3 - "$OUT_DIR" "$GUI_DEFAULT_LOG" "$GUI_CLOSEUP_LOG" "$TICKS" "$GUI_FRAMES" \
   "$MAX_10K_AVG_MS" "$MAX_100K_AVG_MS" "$MAX_100K_P95_MS" \
-  "$MAX_GUI_PACK_MS" "$MAX_GUI_CLOSEUP_PACK_MS" "$MIN_GUI_FPS" "$SKIP_GUI" <<'PY'
+  "$MAX_GUI_PACK_MS" "$MAX_GUI_CLOSEUP_PACK_MS" "$MIN_GUI_FPS" "$SKIP_GUI" \
+  "$HIGH_SCALES" <<'PY'
 import json
 import os
 import re
@@ -116,7 +132,7 @@ import platform
 import sys
 from datetime import datetime
 
-out_dir, gui_log, gui_closeup_log, ticks, gui_frames, max_10k, max_100k, max_100k_p95, max_pack, max_closeup_pack, min_fps, skip_gui = sys.argv[1:13]
+out_dir, gui_log, gui_closeup_log, ticks, gui_frames, max_10k, max_100k, max_100k_p95, max_pack, max_closeup_pack, min_fps, skip_gui, high_scales = sys.argv[1:14]
 ticks = int(ticks)
 gui_frames = int(gui_frames)
 max_10k = float(max_10k)
@@ -126,6 +142,7 @@ max_pack = float(max_pack)
 max_closeup_pack = float(max_closeup_pack)
 min_fps = float(min_fps)
 skip_gui = skip_gui == "1"
+high_scales = high_scales == "1"
 
 def load_scene(label):
     raw = json.load(open(os.path.join(out_dir, f"{label}.json")))
@@ -188,6 +205,10 @@ gui_closeup = load_gui("closeup", gui_closeup_log)
 
 s10 = load_scene("10k")
 s100 = load_scene("100k")
+scenes = {"10k": s10, "100k": s100}
+if high_scales:
+    scenes["300k"] = load_scene("300k")
+    scenes["500k"] = load_scene("500k")
 failures = []
 if s10["tick_avg_ms"] > max_10k:
     failures.append(f"10k tick_avg_ms={s10['tick_avg_ms']:.2f} 超过阈值 {max_10k:.2f}")
@@ -215,7 +236,7 @@ summary = {
     "ticks": ticks,
     "binary": os.path.join("target", "release", "craft-tools"),
     "gui_binary": os.path.join("target", "release", "craft-app"),
-    "scenes": {"10k": s10, "100k": s100},
+    "scenes": scenes,
     "gui": gui,
     "gui_closeup": gui_closeup,
     "thresholds": {
@@ -234,6 +255,10 @@ with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
 
 print(f"[perf] 10k  avg={s10['tick_avg_ms']:.2f}ms p95={s10['tick_p95_ms']:.2f}ms max={s10['tick_max_ms']:.2f}ms rss={s10['rss_kb']}KB hash={s10['state_hash']}")
 print(f"[perf] 100k avg={s100['tick_avg_ms']:.2f}ms p95={s100['tick_p95_ms']:.2f}ms max={s100['tick_max_ms']:.2f}ms rss={s100['rss_kb']}KB hash={s100['state_hash']}")
+if high_scales:
+    for label in ("300k", "500k"):
+        s = scenes[label]
+        print(f"[perf] {label} avg={s['tick_avg_ms']:.2f}ms p95={s['tick_p95_ms']:.2f}ms max={s['tick_max_ms']:.2f}ms rss={s['rss_kb']}KB hash={s['state_hash']}")
 for label, view in (("default", gui), ("closeup", gui_closeup)):
     if view:
         print(f"[perf] GUI {label} fps={view['fps']:.1f} sim_ms={view['sim_ms']:.2f} pack_ms={view['pack_ms']:.2f} inst={view['instances']} samples={len(view['samples'])}")

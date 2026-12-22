@@ -19,6 +19,10 @@ cargo run --release --offline -p craft-app -- --scene scenes/alpha_100k.ron
 
 # 无头模拟（不启动窗口/渲染，用于测模拟单步耗时）
 target/release/craft-tools --headless --scene scenes/alpha_100k.ron --ticks 200 --report target/perf-bench/100k.json
+
+# 高量级基准（300k / 500k 档位，同样使用 --headless --report）
+target/release/craft-tools --headless --scene scenes/alpha_300k.ron --ticks 200 --report target/perf-bench/300k.json
+target/release/craft-tools --headless --scene scenes/alpha_500k.ron --ticks 200 --report target/perf-bench/500k.json
 ```
 
 Windows 下 GUI 可执行文件为 `target\release\craft-app.exe`，无头工具为 `target\release\craft-tools.exe`：
@@ -26,6 +30,8 @@ Windows 下 GUI 可执行文件为 `target\release\craft-app.exe`，无头工具
 ```powershell
 target\release\craft-app.exe --scene scenes\alpha_100k.ron
 target\release\craft-tools.exe --headless --scene scenes\alpha_100k.ron --ticks 200 --report target\perf-bench\100k.json
+target\release\craft-tools.exe --headless --scene scenes\alpha_300k.ron --ticks 200 --report target\perf-bench\300k.json
+target\release\craft-tools.exe --headless --scene scenes\alpha_500k.ron --ticks 200 --report target\perf-bench\500k.json
 ```
 
 `--headless --report` 输出的 JSON 包含：`tick_ms`（avg/p50/p95/p99/max）、`stage_ms`（AI/索敌/移动/分离/战斗/弹道/快照各阶段的 avg/min/p50/p95/p99/max）、`wall_ms`、`build_ms`、`rss_kb`、`state_hash`、`alive_units`、`alive_by_kind`、`ai_max_ms` 等字段。`alive_by_kind` / `alive_kind_counts()` 自 #43 火油投手起为 9 槽固定顺序：`[剑士, 弓手, 骑兵, 炮兵, 高抛弓手, 长矛兵, 玫瑰骑士, 弓骑兵, 火油投手]`，外部脚本解析时请按 9 槽处理。其中 `stage_ms.snapshot` 为主线程每步提取权威单位/弹丸快照的耗时；实例打包 `pack_ms` 属于渲染路径，由 GUI `[perf]` 日志和 `summary.json.gui` 记录。
@@ -47,12 +53,19 @@ powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1
 
 # 跳过构建 / 跳过 GUI 采样 / 自定义 tick
 powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 400
+
+# 高量级基线（额外运行 300k/500k）与重复运行 state_hash 校验
+powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200 -HighScales
+powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200 -VerifyHash
 ```
 
 ```bash
 # macOS / Linux
 scripts/perf_bench.sh
 TICKS=400 SKIP_BUILD=1 SKIP_GUI=1 scripts/perf_bench.sh
+# 高量级基线（额外运行 300k/500k）与重复运行 state_hash 校验
+TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 HIGH_SCALES=1 scripts/perf_bench.sh
+TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 VERIFY_HASH=1 scripts/perf_bench.sh
 ```
 
 脚本会生成：
@@ -61,6 +74,8 @@ TICKS=400 SKIP_BUILD=1 SKIP_GUI=1 scripts/perf_bench.sh
 | --- | --- |
 | `target/perf-bench/10k.json` | `scenes/alpha_10k.ron` 的 headless 原始报告 |
 | `target/perf-bench/100k.json` | `scenes/alpha_100k.ron` 的 headless 原始报告 |
+| `target/perf-bench/300k.json` | `scenes/alpha_300k.ron` 的高量级原始报告（`HIGH_SCALES=1` / `-HighScales` 时生成） |
+| `target/perf-bench/500k.json` | `scenes/alpha_500k.ron` 的高量级原始报告（同上） |
 | `target/perf-bench/gui_default_perf.log` | 默认远景 GUI `CRAFT_PERF_LOG=1` 采样日志（可选） |
 | `target/perf-bench/gui_closeup_perf.log` | 固定近景 GUI `CRAFT_PERF_LOG=1` 采样日志（可选） |
 | `target/perf-bench/summary.json` | 汇总指标、阈值与通过/失败结果 |
@@ -68,6 +83,8 @@ TICKS=400 SKIP_BUILD=1 SKIP_GUI=1 scripts/perf_bench.sh
 `summary.json` 汇总字段：
 
 - `scenes.10k` / `scenes.100k`：`tick_avg_ms`、`tick_p50_ms`、`tick_p95_ms`、`tick_p99_ms`、`tick_max_ms`、`stage_ms`（分阶段耗时统计）、`rss_kb`、`state_hash`、`alive_units`、`build_ms`、`wall_ms`、`ai_max_ms`；
+- 启用高量级时额外包含 `scenes.300k` / `scenes.500k`，字段结构与 10k/100k 相同；默认不启用时不改变既有字段与默认运行时长；
+- `VERIFY_HASH=1` / `-VerifyHash` 会使用 `craft-tools --expect-hash` 对每个场景重复运行并校验 `state_hash` 一致，不一致时脚本失败；
 - `gui`（默认远景）与 `gui_closeup`（固定近景）：`fps`、`sim_ms`、`pack_ms`、`instances`、`lod`、全部原始采样 `samples`；
 - `thresholds` / `passed` / `failures`：性能烟测阈值校验结果。
 
@@ -188,6 +205,49 @@ GUI 采样（`scenes/alpha_100k.ron`，`CRAFT_PERF_LOG=1`，360 帧且至少 2.5
 - #19 后默认远景中位数较 #18 下降约 6%，较原单次基线 4.29 ms 高约 0.34 ms（约 8%），处于同机采样波动与新增可见列表/双缓冲固定开销范围内，可稳定接受。
 - 固定近景仍明显优于优化前基线（约 13.71 → 5.4 ms，下降约 60%）。
 - `alpha_100k` 800 tick（2026-12-20 #12 后复测）：avg 17.61 ms、p95 21.90 ms、max 37.77 ms，同种子 `state_hash` 一致 `0x6d810e36c11ce127`。
+
+### 4.2 高量级基准场景（300k / 500k）
+
+为支撑后续模拟性能优化与 Bevy v2 PoC 对比，新增两档高量级 headless 基准场景（GUI 渲染不作为默认目标）：
+
+| 场景文件 | 总兵力 | 每方兵力 | 地图 | LOD 配额（L0/L1） | 小队数 |
+| --- | ---: | ---: | --- | --- | ---: |
+| `scenes/alpha_300k.ron` | 300,000 | 150,000 | 1536×512 | 15,000 / 150,000 | 5,472 |
+| `scenes/alpha_500k.ron` | 500,000 | 250,000 | 2560×512 | 25,000 / 250,000 | 9,120 |
+
+设计口径（由 `alpha_100k.ron` 沿 X 轴分别扩展 3× / 5×）：
+
+- 保持与 100k 基准相同的地图密度、部署纵深（z 坐标不变）、初始两军间隔、兵种比例（剑士/弓手/骑兵/炮兵）和 LOD 配额比例，便于与 10k/100k 的阶段占比直接比较；
+- 每方兵力精确为 150,000 / 250,000（剑士 2,064/3,440 小队 ×64、弓手 480/800 小队 ×32、骑兵 120/200 小队 ×20、火炮 72/120 小队 ×2）；
+- 场景 seed 为 `20261220`（300k）/ `20261221`（500k），`tick_hz = 32`，`MoraleCollapse` 胜利条件，地图 seed 保持 `777001`；
+- 既有 `scenes/alpha_10k.ron` / `scenes/alpha_100k.ron` 内容与 `state_hash` 保持不变。
+
+采集命令：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200 -HighScales -VerifyHash
+```
+
+```bash
+TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 HIGH_SCALES=1 VERIFY_HASH=1 scripts/perf_bench.sh
+```
+
+首轮四档基线记录（验证机实测后回填；32Hz 单步预算 31.25 ms）：
+
+| 场景 | tick avg | p50 | p95 | p99 | max | RSS | state_hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 10k | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 |
+| 100k | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 |
+| 300k | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 |
+| 500k | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 |
+
+> 近期性能目标：300k 平均 tick ≤ 31.25 ms（32Hz 预算）；500k 作为压力/stretch 基线记录稳定运行与阶段耗时，不设硬性通过阈值。测量环境需记录 OS、CPU、内存、rustc 版本、commit、release profile 与 `ticks`。
+
+阶段基线记录（验证机实测后回填，单位 ms；`snapshot` 不计入 `tick_ms`）：
+
+| 场景 | 阶段 | avg | p50 | p95 | p99 | max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 300k/500k | AI / 索敌 / 移动 / 分离 / 战斗 / 弹道 / 快照 | 待采集 | 待采集 | 待采集 | 待采集 | 待采集 |
 
 ---
 

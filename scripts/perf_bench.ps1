@@ -1,12 +1,15 @@
-﻿# Craft-rs Windows 性能基准脚本（release 构建 + headless 10k/100k + GUI 打包/帧率采样）。
+﻿# Craft-rs Windows 性能基准脚本（release 构建 + headless 10k/100k + 可选 300k/500k + GUI 采样）。
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -Ticks 400 -SkipBuild
 #   powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipGui
+#   powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -HighScales
+#   powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -VerifyHash
 #
 # 输出：
 #   target/perf-bench/10k.json / 100k.json      headless 原始报告（含 tick_ms/stage_ms/state_hash/rss_kb）
+#   target/perf-bench/300k.json / 500k.json     高量级基准报告（-HighScales 时生成）
 #   target/perf-bench/gui_default_perf.log      默认远景 GUI 采样日志（可选）
 #   target/perf-bench/gui_closeup_perf.log      固定近景 GUI 采样日志（可选）
 #   target/perf-bench/summary.json              汇总报告（含阈值校验结果）
@@ -15,6 +18,8 @@ param(
     [string]$OutDir = "",
     [switch]$SkipBuild,
     [switch]$SkipGui,
+    [switch]$HighScales,
+    [switch]$VerifyHash,
     [int]$GuiFrames = 360,
     [double]$Max10kAvgMs = 8.0,
     [double]$Max100kAvgMs = 40.0,
@@ -72,6 +77,14 @@ function Invoke-HeadlessBench {
         throw "headless 基准失败：$Label"
     }
     $j = Get-Content $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($VerifyHash) {
+        $hash = $j.state_hash
+        Write-Host "[perf] verify $Label expect-hash $hash"
+        & $toolsExe --headless --scene $scene --ticks $Ticks --expect-hash $hash | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "重复运行 state_hash 不一致：$Label"
+        }
+    }
     return [ordered]@{
         scene = $j.scene
         ticks = $j.ticks_run
@@ -166,6 +179,12 @@ function Invoke-GuiPerf {
 
 $report10k = Invoke-HeadlessBench -Label "10k" -SceneRel "scenes/alpha_10k.ron"
 $report100k = Invoke-HeadlessBench -Label "100k" -SceneRel "scenes/alpha_100k.ron"
+$report300k = $null
+$report500k = $null
+if ($HighScales) {
+    $report300k = Invoke-HeadlessBench -Label "300k" -SceneRel "scenes/alpha_300k.ron"
+    $report500k = Invoke-HeadlessBench -Label "500k" -SceneRel "scenes/alpha_500k.ron"
+}
 $gui = $null
 $guiCloseup = $null
 if (-not $SkipGui) {
@@ -213,6 +232,14 @@ if ($null -ne $guiCloseup) {
     $failures += "GUI closeup 未采集到 [perf] 日志（请检查显示环境，或显式使用 -SkipGui）"
 }
 
+$scenes = [ordered]@{
+    "10k" = $report10k
+    "100k" = $report100k
+}
+if ($HighScales) {
+    $scenes["300k"] = $report300k
+    $scenes["500k"] = $report500k
+}
 $summary = [ordered]@{
     timestamp = (Get-Date).ToString("o")
     platform = [System.Environment]::OSVersion.VersionString
@@ -221,10 +248,7 @@ $summary = [ordered]@{
     ticks = $Ticks
     binary = $toolsExe
     gui_binary = $guiExe
-    scenes = [ordered]@{
-        "10k" = $report10k
-        "100k" = $report100k
-    }
+    scenes = $scenes
     gui = $gui
     gui_closeup = $guiCloseup
     thresholds = [ordered]@{
@@ -245,6 +269,12 @@ Write-Host ("[perf] 10k  avg={0:N2}ms p95={1:N2}ms max={2:N2}ms rss={3}KB hash={
     $report10k.tick_avg_ms, $report10k.tick_p95_ms, $report10k.tick_max_ms, $report10k.rss_kb, $report10k.state_hash)
 Write-Host ("[perf] 100k avg={0:N2}ms p95={1:N2}ms max={2:N2}ms rss={3}KB hash={4}" -f `
     $report100k.tick_avg_ms, $report100k.tick_p95_ms, $report100k.tick_max_ms, $report100k.rss_kb, $report100k.state_hash)
+if ($HighScales) {
+    Write-Host ("[perf] 300k avg={0:N2}ms p95={1:N2}ms max={2:N2}ms rss={3}KB hash={4}" -f `
+        $report300k.tick_avg_ms, $report300k.tick_p95_ms, $report300k.tick_max_ms, $report300k.rss_kb, $report300k.state_hash)
+    Write-Host ("[perf] 500k avg={0:N2}ms p95={1:N2}ms max={2:N2}ms rss={3}KB hash={4}" -f `
+        $report500k.tick_avg_ms, $report500k.tick_p95_ms, $report500k.tick_max_ms, $report500k.rss_kb, $report500k.state_hash)
+}
 if ($null -ne $gui) {
     Write-Host ("[perf] GUI default fps={0:N1} sim_ms={1:N2} pack_ms={2:N2} inst={3} samples={4}" -f `
         $gui.fps, $gui.sim_ms, $gui.pack_ms, $gui.instances, $gui.samples.Count)
