@@ -634,7 +634,7 @@
         assert_eq!(game.death_fx.len(), MAX_DEATH_FX);
         assert_eq!(game.death_fx[0].key, (extra + 1) as u64);
         assert_eq!(
-            game.death_fx.last().map(|fx| fx.key),
+            game.death_fx.back().map(|fx| fx.key),
             Some((MAX_DEATH_FX + extra) as u64)
         );
     }

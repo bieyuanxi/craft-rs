@@ -7,6 +7,9 @@ use super::{
 use crate::tuning::*;
 
 /// 表现层动作类型：决定部件动画策略（模型部件索引相关行为仍由表现层按类型实现）。
+///
+/// 与 [`UnitActionDef`] 一样有意保留在兵种目录中，使新增兵种只需改单一事实源；
+/// 若未来 `craft-sim` 需复用于无渲染工具，再评估将表现参数迁到 `craft-app` 侧表。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UnitArchetype {
     /// 剑盾步兵：挥剑下劈。
@@ -39,6 +42,9 @@ pub enum AttackEnvelope {
 }
 
 /// 表现层动作参数（由兵种目录提供，表现层不再按兵种手写常量）。
+///
+/// 目前有意与 [`UnitArchetype`] 一起留在 `craft-sim` 兵种目录中，避免新增兵种时
+/// 在 sim/app 两处同步维护；这是“新增兵种只改一处”的边界取舍，而非耦合遗漏。
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct UnitActionDef {
     /// 固定攻击动作周期（秒）；`None` 表示使用攻击间隔（弓手按完整拉弓循环播放）。
