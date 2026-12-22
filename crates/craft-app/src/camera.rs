@@ -72,20 +72,31 @@ impl RtsCamera {
     /// 按当前对局地图重置初始焦点、视距与固定水平面：
     /// 焦点 y 取地图中心地表高度 + 1.5，平移期间保持不变，避免镜头随体素地形起伏上下颠簸。
     pub fn fit_to_game(&mut self, game: &GameState) {
-        let map = game.map_size;
-        let gx = (map / 2) as i32;
-        let gz = (map / 2) as i32;
+        let map_x = game.map_size_x;
+        let map_z = game.map_size_z;
+        let gx = (map_x / 2) as i32;
+        let gz = (map_z / 2) as i32;
         let ground = game
             .world
             .surface_top(gx, gz, game.world_height as i32)
             .unwrap_or(10.0);
-        self.focus = Vec3::new(map as f32 * 0.5, ground + 1.5, map as f32 * 0.5);
-        self.distance = if map > MAP_SIZE + 32 {
-            (map as f32 * 0.62).min(Self::MAX_DISTANCE)
+        self.focus = Vec3::new(map_x as f32 * 0.5, ground + 1.5, map_z as f32 * 0.5);
+        let extent = map_x.max(map_z);
+        self.distance = if extent > MAP_SIZE + 32 {
+            (extent as f32 * 0.62).min(Self::MAX_DISTANCE)
         } else {
             108.0
         };
         self.target_distance = self.distance;
+    }
+
+    /// 将相机焦点水平夹到当前地图内部（X/Z 按实际边长分别夹紧）。
+    #[inline]
+    pub fn clamp_focus_to_map(&mut self, map_size_x: usize, map_size_z: usize) {
+        let max_x = (map_size_x as f32 - 2.0).max(2.0);
+        let max_z = (map_size_z as f32 - 2.0).max(2.0);
+        self.focus.x = self.focus.x.clamp(2.0, max_x);
+        self.focus.z = self.focus.z.clamp(2.0, max_z);
     }
 
     /// 用环境变量覆盖初始相机机位，便于性能基准固定近景/远景视角：
@@ -113,8 +124,10 @@ impl RtsCamera {
         if let Some(y) = fy {
             self.focus.y = y;
         } else if fx.is_some() || fz.is_some() {
-            let gx = self.focus.x.floor() as i32;
-            let gz = self.focus.z.floor() as i32;
+            let gx = (self.focus.x.floor() as i32)
+                .clamp(0, game.map_size_x.saturating_sub(1) as i32);
+            let gz = (self.focus.z.floor() as i32)
+                .clamp(0, game.map_size_z.saturating_sub(1) as i32);
             let ground = game
                 .world
                 .surface_top(gx, gz, game.world_height as i32)
@@ -215,9 +228,7 @@ pub fn camera_controls(
     let zoom_target = cam.target_distance;
     smooth_zoom_distance(&mut cam.distance, zoom_target, dt);
 
-    let map = game.map_size as f32;
-    cam.focus.x = cam.focus.x.clamp(2.0, map - 2.0);
-    cam.focus.z = cam.focus.z.clamp(2.0, map - 2.0);
+    cam.clamp_focus_to_map(game.map_size_x, game.map_size_z);
     // 注意：平移时不能按焦点所在地形实时改写 focus.y。体素地形高度是整数台阶，
     // 且相机 eye() 以 focus 为基准等量平移，会导致整个画面随地形上下跳动。
 
@@ -305,5 +316,71 @@ mod tests {
             (distance - target).abs() < 0.01,
             "持续若干帧后应收敛到目标视距: {distance}"
         );
+    }
+
+    fn non_square_scene() -> craft_game::SceneConfig {
+        craft_game::parse_scene(
+            r#"SceneConfig(
+                name: "非正方形相机测试",
+                seed: 11,
+                tick_hz: 32,
+                map: MapConfig(seed: 7, size_x: 128, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 2.0),
+                teams: [
+                    TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                    TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+                ],
+                deployments: [
+                    DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 1, squads_x: 1, squads_z: 1, origin: (20.0, 12.0), stride: (1.0, 1.0), order: Hold),
+                    DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 1, squads_x: 1, squads_z: 1, origin: (100.0, 48.0), stride: (1.0, 1.0), order: Hold),
+                ],
+            )"#,
+        )
+        .expect("非正方形相机测试场景应可解析")
+    }
+
+    #[test]
+    fn fit_to_game_centers_non_square_map_and_faces_into_battlefield() {
+        let game = GameState::from_scene(&non_square_scene()).expect("测试对局应可构建");
+        assert_eq!(game.map_size_x, 128);
+        assert_eq!(game.map_size_z, 64);
+        let mut cam = RtsCamera::default();
+        cam.fit_to_game(&game);
+        assert!((cam.focus.x - 64.0).abs() < 1e-4, "焦点应在 X 中心");
+        assert!((cam.focus.z - 32.0).abs() < 1e-4, "焦点应在 Z 中心而非 64");
+        let ground = game
+            .world
+            .surface_top(64, 32, game.world_height as i32)
+            .expect("地图中心应有地表");
+        assert!((cam.focus.y - (ground + 1.5)).abs() < 1e-5);
+        // 默认 yaw=π：相机位于焦点南侧（z 更小）并朝 +Z 看向战场中心。
+        let eye = cam.eye();
+        assert!(
+            (eye.x - cam.focus.x).abs() < 1e-3 && eye.z < cam.focus.z,
+            "eye={eye:?} focus={:?}",
+            cam.focus
+        );
+        let forward = cam.transform().rotation * Vec3::new(0.0, 0.0, -1.0);
+        assert!(
+            forward.z > 0.5 && forward.x.abs() < 1e-3,
+            "相机应朝 +Z: {forward:?}"
+        );
+    }
+
+    #[test]
+    fn clamp_focus_to_map_uses_independent_x_and_z_extents() {
+        let mut cam = RtsCamera {
+            focus: Vec3::new(-50.0, 10.0, 999.0),
+            ..Default::default()
+        };
+        cam.clamp_focus_to_map(1536, 512);
+        assert_eq!(cam.focus.x, 2.0);
+        assert_eq!(cam.focus.z, 510.0);
+        let mut cam = RtsCamera {
+            focus: Vec3::new(9999.0, 10.0, -50.0),
+            ..Default::default()
+        };
+        cam.clamp_focus_to_map(1536, 512);
+        assert_eq!(cam.focus.x, 1534.0);
+        assert_eq!(cam.focus.z, 2.0);
     }
 }

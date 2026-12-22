@@ -62,7 +62,8 @@
         )"#;
         let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
         let mut game = GameState::from_scene(&scene).expect("测试场景应可构建");
-        assert_eq!(game.map_size, 64);
+        assert_eq!(game.map_size_x, 64);
+        assert_eq!(game.map_size_z, 64);
         assert_eq!(game.world_height, 24);
         assert_eq!(game.scene_name, "小场景测试");
         assert_eq!(game.units.len(), 8);
@@ -70,11 +71,42 @@
         assert_eq!(game.tick_count, 1);
         assert_eq!(game.units.len(), 8);
         restart_battle(&mut game);
-        assert_eq!(game.map_size, 64);
+        assert_eq!(game.map_size_x, 64);
+        assert_eq!(game.map_size_z, 64);
         assert_eq!(game.tick_count, 0);
         assert_eq!(game.units.len(), 8);
         assert_eq!(game.generation, 1);
         assert!(GameState::from_scene_path(std::path::Path::new("/nonexistent.ron")).is_err());
+    }
+
+    #[test]
+    fn loads_non_square_scene_with_separate_map_extents_and_restarts() {
+        let ron = r#"SceneConfig(
+            name: "非正方形地图测试",
+            seed: 11,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 128, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 1.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            lod: LodConfig(l0_quota: 100, l1_quota: 100),
+            victory: Annihilation,
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 4, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (4.0, 4.0), order: AttackMove(100.0, 40.0)),
+                DeploymentConfig(team: 1, kind: Archer, formation: Loose, count: 4, squads_x: 1, squads_z: 1, origin: (100.0, 44.0), stride: (4.0, 4.0), order: AttackMove(30.0, 20.0)),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("非正方形场景应可解析");
+        let mut game = GameState::from_scene(&scene).expect("非正方形场景应可构建");
+        assert_eq!(game.map_size_x, 128);
+        assert_eq!(game.map_size_z, 64);
+        game.step_tick();
+        assert_eq!(game.tick_count, 1);
+        restart_battle(&mut game);
+        assert_eq!(game.map_size_x, 128);
+        assert_eq!(game.map_size_z, 64);
+        assert_eq!(game.tick_count, 0);
     }
 
     #[test]
@@ -458,7 +490,8 @@
         let game = GameState::build();
         let session = craft_game::GameSession::from_demo();
         assert_eq!(game.scene_name, craft_game::DEMO_SCENE_NAME);
-        assert_eq!(game.map_size, craft_game::DEMO_MAP_SIZE);
+        assert_eq!(game.map_size_x, craft_game::DEMO_MAP_SIZE);
+        assert_eq!(game.map_size_z, craft_game::DEMO_MAP_SIZE);
         assert_eq!(game.world_height, craft_game::DEMO_WORLD_HEIGHT);
         assert_eq!(game.tick_hz(), session.tick_hz());
         let game_teams: Vec<_> = game.cached_team_stats.iter().map(|(t, _)| *t).collect();
