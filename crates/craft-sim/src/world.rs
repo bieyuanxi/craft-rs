@@ -50,6 +50,7 @@ impl SimWorld {
             tick_index: 0,
             sep_accum: Vec::new(),
             sep_buffers: Vec::new(),
+            sep_pool: std::sync::OnceLock::new(),
             sep_grid: SepGrid::new(),
             sep_units: Vec::new(),
             sep_max_radius: 0.0,
