@@ -104,6 +104,7 @@ impl NavReach {
         }
     }
 
+    #[inline]
     pub(crate) fn label_of(&self, cell: (i32, i32)) -> u32 {
         if cell.0 < 0
             || cell.1 < 0
@@ -115,6 +116,7 @@ impl NavReach {
         self.labels[cell.1 as usize * self.width + cell.0 as usize]
     }
 
+    #[inline]
     pub(crate) fn same_component(&self, a: (i32, i32), b: (i32, i32)) -> bool {
         let la = self.label_of(a);
         let lb = self.label_of(b);

@@ -155,6 +155,7 @@ impl SimWorld {
     }
 
     /// 从粗粒度索敌网格查询最近可见敌人；仅对必要候选做 LOS 检测。
+    #[inline]
     pub(crate) fn acquire_for_origin(
         &mut self,
         origin_idx: usize,
@@ -293,6 +294,7 @@ impl SimWorld {
         selected
     }
 
+    #[inline]
     pub(crate) fn acquire_auto(
         &mut self,
         ctx: AcquireCtx<'_>,
