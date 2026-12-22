@@ -766,6 +766,62 @@ SceneConfig(
     }
 
     #[test]
+    fn alpha_high_scale_scenes_load_with_expected_rosters() {
+        let cases = [
+            (
+                "alpha_300k.ron",
+                150_000u64,
+                300_000u64,
+                5_472u64,
+                1_536usize,
+                15_000,
+                150_000,
+            ),
+            (
+                "alpha_500k.ron",
+                250_000,
+                500_000,
+                9_120,
+                2_560,
+                25_000,
+                250_000,
+            ),
+        ];
+        for (file, per_team, total, expected_squads, width, l0, l1) in cases {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scenes")
+                .join(file);
+            let scene =
+                load_scene(&path).unwrap_or_else(|e| panic!("{file} 应通过解析与校验: {e}"));
+            assert_eq!(scene.map.size_x, width);
+            assert_eq!(scene.map.size_z, 512);
+            assert_eq!(scene.lod.l0_quota, l0);
+            assert_eq!(scene.lod.l1_quota, l1);
+            let mut per_team_counts = std::collections::BTreeMap::new();
+            let mut squads = 0u64;
+            for dep in &scene.deployments {
+                let s = u64::from(dep.squads_x) * u64::from(dep.squads_z);
+                squads += s;
+                *per_team_counts.entry(dep.team).or_insert(0u64) += s * u64::from(dep.count);
+            }
+            assert_eq!(per_team_counts.get(&0), Some(&per_team), "{file}");
+            assert_eq!(per_team_counts.get(&1), Some(&per_team), "{file}");
+            assert_eq!(
+                per_team_counts.values().sum::<u64>(),
+                total,
+                "{file} 总兵力"
+            );
+            assert_eq!(squads, expected_squads, "{file} 总小队数");
+            let kinds: std::collections::BTreeSet<_> = scene
+                .deployments
+                .iter()
+                .map(|d| format!("{:?}", d.kind))
+                .collect();
+            assert_eq!(kinds.len(), 4, "{file} 应包含四类基准兵种");
+        }
+    }
+
+    #[test]
     fn load_scene_reports_file_and_read_error() {
         let dir = std::env::temp_dir().join("craft_rs_scene_test");
         let _ = std::fs::create_dir_all(&dir);
