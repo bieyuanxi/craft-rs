@@ -505,6 +505,35 @@ Windows 300k / 500k 分阶段耗时（#68 后 3 次交替运行中位数，单�
 
 > Windows 本机整体耗时约为 macOS M4 的 3 倍左右（硬件/平台差异），但移动阶段并行收益比例与 macOS 一致（约 1.8x）；500k 主要开销为 separation（44.184 ms）与 movement（24.772 ms）。
 
+#### Windows 10k 串行路径回退修复复测（commit `1e9f0ce`，2026-12-23）
+
+`1e9f0ce` 恢复小块场景串行移动内联循环后，Windows 同机复测（基线仍为 `main@afbdea8`，release `lto="thin"` + `codegen-units=1`，200 tick）：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline --workspace` **274 passed / 0 failed / 1 ignored doc-test**；移动并行代码无新增 clippy 告警；release `craft-tools` 构建成功。
+
+10k 200 tick 交替 10 次（基线 vs `1e9f0ce`）：
+
+| 指标 | 基线 `main@afbdea8` | `1e9f0ce` | 变化 |
+| --- | --- | --- | ---: |
+| tick avg（中位数 / mean / range） | 2.433 / 2.474 / 2.393–2.669 ms | 2.421 / 2.429 / 2.392–2.488 ms | **-0.52%**（mean -1.84%） |
+| tick p95（中位数） | 3.206 ms | 3.216 ms | +0.32% |
+| movement avg（中位数 / mean） | 1.525 / 1.535 ms | 1.530 / 1.530 ms | +0.35%（mean -0.33%） |
+| movement p95（中位数） | 2.068 ms | 2.130 ms | +3.0% |
+| state_hash | `0xda20d345ebd98766` | `0xda20d345ebd98766` | 一致 |
+
+> 10k 200 tick `tick avg` 回退由修复前的 +6.1%（追加复测 +5.7%）降至 **-0.52%**，已回到 #68 的 ≤5% 验收线内。`alpha_10k` 1000 tick 交替 3 次：tick avg 中位数 3.201 → 3.215 ms（+0.44%，mean 3.189 → 3.206 ms，+0.54%），movement avg 中位数 1.483 → 1.499 ms（+1.08%），hash `0x097f9dc25518d2f2` 一致。
+
+`1e9f0ce` 四档回归（`perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200 -HighScales -VerifyHash`，`passed=true`、`failures=[]`，四档 `--expect-hash` 重复运行通过）：
+
+| 场景 | tick avg | p50 | p95 | p99 | max | RSS (KB) | build_ms | wall_ms | alive_units | LOD [L0,L1,L2] | movement avg / p95 | state_hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| 10k | 2.450 | 2.206 | 3.267 | 6.864 | 8.907 | 33,136 | 73.6 | 511.9 | 9,904 | `[5000, 4904, 0]` | 1.534 / 2.087 | `0xda20d345ebd98766` |
+| 100k | 18.189 | 16.512 | 33.444 | 36.579 | 38.590 | 190,820 | 425.9 | 3965.9 | 99,905 | `[5000, 49971, 44934]` | 5.153 / 20.852 | `0x2e45cc977bdcfc98` |
+| 300k | 57.981 | 51.883 | 104.715 | 113.043 | 135.013 | 541,668 | 1389.0 | 12568.4 | 299,411 | `[14988, 149759, 134664]` | 15.624 / 65.050 | `0x0c46b16abd0d11eb` |
+| 500k | 95.852 | 86.178 | 178.935 | 198.279 | 210.654 | 872,512 | 2450.5 | 20810.9 | 499,317 | `[24997, 249846, 224474]` | 24.938 / 108.324 | `0xdbd22f3293bfd4f6` |
+
+> 对比本机 Windows 基线 movement avg：100k `5.153 / 9.480 = 54.4%`、300k `15.624 / 28.673 = 54.5%`、500k `24.938 / 46.309 = 53.8%`，仍满足 ≤60% 验收且与修复前并行收益一致；四档 hash 与 Windows 基线逐位一致。
+>
+> 1/2/4/8 worker 复核（100k / 300k movement avg）：100k `11.678 / 7.426 / 5.076 / 4.043 ms`，300k `34.756 / 22.260 / 15.267 / 12.318 ms`；8 组 `--expect-hash` 重复校验全部通过，hash 一致。
+
 ---
 
 ## 5. Windows 性能排查步骤
