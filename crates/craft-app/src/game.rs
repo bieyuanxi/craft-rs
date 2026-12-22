@@ -162,6 +162,8 @@ pub struct GameState {
     /// 上一模拟 tick 的单位快照，用于相邻 tick 间渲染插值（消除固定步进卡顿）。
     pub prev_units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
+    /// 当前活跃地面火场（来自权威快照，仅渲染表现使用）。
+    pub fire_patches: Vec<craft_sim::FirePatchSnapshot>,
     pub selection: BTreeSet<UnitId>,
     /// 固定步长派发累加器（只负责决定何时派发下一模拟步）。
     pub accumulator: f32,
@@ -289,6 +291,7 @@ impl GameState {
             units,
             prev_units,
             projectiles: Vec::new(),
+            fire_patches: Vec::new(),
             selection: BTreeSet::new(),
             accumulator: 0.0,
             interp_time: 0.0,
@@ -586,6 +589,7 @@ impl GameState {
             tick_count,
             units: new_units,
             projectiles: new_projectiles,
+            fire_patches: new_fire_patches,
             events,
             terrain_patch,
             terrain_version,
@@ -664,6 +668,7 @@ impl GameState {
         }
         // 旧快照转为 prev_units，供渲染插值使用；最旧的一份 prev_units 与旧投射物/事件
         // 缓冲归还后台线程复用，避免每 tick 重新分配整块 Vec。
+        self.fire_patches = new_fire_patches;
         let old_units = std::mem::replace(&mut self.units, new_units);
         let recycled_units = std::mem::replace(&mut self.prev_units, old_units);
         let recycled_projectiles = std::mem::replace(&mut self.projectiles, new_projectiles);

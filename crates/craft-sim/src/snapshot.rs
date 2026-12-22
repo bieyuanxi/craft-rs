@@ -32,6 +32,8 @@ pub struct SimSnapshot {
     pub weapon_mode: WeaponMode,
     /// 换武器过渡进度（0..=1；未换武器为 0）。
     pub weapon_swap_progress: f32,
+    /// 灼烧剩余时间比例（0..=1；未灼烧为 0）。
+    pub burn_ratio: f32,
     /// 模拟 LOD 更新步长（1/2/4）与错峰相位，供表现层投影平滑。
     pub lod_stride: u8,
     pub lod_phase: u8,
@@ -52,6 +54,18 @@ pub struct ProjectileSnapshot {
     pub launch_pitch: f32,
 }
 
+/// 渲染快照：地面火场。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirePatchSnapshot {
+    pub pos: Vec3,
+    pub radius: f32,
+    /// 剩余燃烧时间（秒）。
+    pub remaining: f32,
+    pub owner_team: TeamId,
+    /// 确定性视觉种子（不参与伤害结算）。
+    pub seed: u32,
+}
+
 /// 模拟向玩法/表现层发出的事件。
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimEvent {
@@ -66,6 +80,11 @@ pub enum SimEvent {
         kind: ProjectileKind,
     },
     Explosion {
+        pos: Vec3,
+        radius: f32,
+    },
+    /// 火油罐落地生成火场事件（不伴随地形爆炸）。
+    FireIgnited {
         pos: Vec3,
         radius: f32,
     },
@@ -105,6 +124,10 @@ pub struct SimConfig {
     pub l0_quota: u32,
     /// 模拟 LOD L1 简化更新单位配额（在 L0 之外，按小队粒度分配）。
     pub l1_quota: u32,
+    /// 火场是否伤害友军与释放者自身（默认 false，仅伤害敌方）。
+    pub fire_friendly_fire: bool,
+    /// 同时存在的火场上限（超限丢弃新火场，仍结算初始爆燃）。
+    pub max_fire_patches: usize,
 }
 
 impl Default for SimConfig {
@@ -116,6 +139,8 @@ impl Default for SimConfig {
             max_projectile_time: 12.0,
             l0_quota: u32::MAX,
             l1_quota: u32::MAX,
+            fire_friendly_fire: false,
+            max_fire_patches: 256,
         }
     }
 }
@@ -235,7 +260,7 @@ impl SimWorld {
             .count()
     }
 
-    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵, 玫瑰骑士, 弓骑兵]`。
+    /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵, 玫瑰骑士, 弓骑兵, 火油投手]`。
     pub fn alive_kind_counts(&self) -> [usize; UnitKind::COUNT] {
         let mut counts = [0usize; UnitKind::COUNT];
         for u in &self.units {
@@ -438,6 +463,12 @@ impl SimWorld {
                 },
                 weapon_mode: u.weapon_mode(),
                 weapon_swap_progress: u.weapon_swap_progress(),
+                burn_ratio: if u.burn_ticks_remaining() > 0 {
+                    let linger = self.fire_burn_linger_ticks().max(1) as f32;
+                    (u.burn_ticks_remaining() as f32 / linger).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
                 lod_stride: u.lod_stride.max(1),
                 lod_phase: u.lod_phase,
             });
@@ -461,6 +492,24 @@ impl SimWorld {
                 launch_pitch: p.launch_pitch,
             });
         }
+    }
+
+    /// 覆盖写入所有活跃地面火场快照（按创建顺序）。
+    pub fn fire_patches_snapshot(&self, out: &mut Vec<FirePatchSnapshot>) {
+        out.clear();
+        let hz = self.config.tick_hz.max(1) as f32;
+        out.extend(self.fire_patches.iter().map(|p| FirePatchSnapshot {
+            pos: p.pos,
+            radius: p.radius,
+            remaining: p.remaining_ticks as f32 / hz,
+            owner_team: p.owner_team,
+            seed: p.seed,
+        }));
+    }
+
+    /// 当前活跃火场数量。
+    pub fn fire_patch_count(&self) -> usize {
+        self.fire_patches.len()
     }
 
     /// 取出自上次调用以来的事件并清空（`out` 先 clear）。

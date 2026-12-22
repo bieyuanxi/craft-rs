@@ -13,7 +13,8 @@ use craft_game::step::step_world;
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch};
 use craft_game::VictoryConfig;
 use craft_sim::{
-    AiStats, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, TeamStats,
+    AiStats, FirePatchSnapshot, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld,
+    TeamStats,
 };
 use craft_voxel::VoxelWorld;
 
@@ -72,6 +73,7 @@ pub struct StepOutput {
     pub tick_count: u64,
     pub units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
+    pub fire_patches: Vec<FirePatchSnapshot>,
     pub events: Vec<SimEvent>,
     /// 本步权威地形变更补丁；主线程只按补丁更新渲染副本。
     pub terrain_patch: Option<TerrainPatch>,
@@ -235,11 +237,14 @@ fn worker_main(
                 );
                 sim.units_snapshot(&mut sim_snapshots);
                 sim.projectiles_snapshot(&mut projectiles);
+                let mut fire_patches = Vec::new();
+                sim.fire_patches_snapshot(&mut fire_patches);
                 projector.project(tick_count, &sim_snapshots, &projectiles, &events, &mut units);
                 let out = StepOutput {
                     tick_count,
                     units,
                     projectiles,
+                    fire_patches,
                     events,
                     terrain_patch: outcome.terrain.patch,
                     terrain_version,
@@ -291,6 +296,7 @@ mod tests {
             spin_progress: 0.0,
             weapon_mode: craft_sim::WeaponMode::Bow,
             weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
         });
         first.projectiles.reserve(64);
         first.events.reserve(32);

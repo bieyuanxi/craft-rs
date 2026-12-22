@@ -11,6 +11,7 @@
 //! - `melee_windup`：近战前摇/命中帧、取消与挥空、LOD 时序、玫瑰骑士技能
 //! - `high_arc`：高抛齐射 45°/最低初速、箭雨散布、越墙非直射视线
 //! - `horse_archer`：弓骑兵双武器切换、骑射风筝与移动散布、指令优先级与受阻
+//! - `fire_pot`：火油投手弹丸/火场灼烧、友军穿越与直线 LOS
 
 #[path = "sim_tests/ai_momentum.rs"]
 mod ai_momentum;
@@ -30,6 +31,8 @@ mod melee_windup;
 mod high_arc;
 #[path = "sim_tests/horse_archer.rs"]
 mod horse_archer;
+#[path = "sim_tests/fire_pot.rs"]
+mod fire_pot;
 #[path = "sim_tests/rose_knight.rs"]
 mod rose_knight;
 #[path = "sim_tests/snapshot_lod.rs"]

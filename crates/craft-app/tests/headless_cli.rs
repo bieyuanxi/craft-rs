@@ -94,9 +94,9 @@ fn headless_cli_emits_json_report_and_is_deterministic() {
     assert_eq!(report["teams"].as_array().unwrap().len(), 2);
     assert_eq!(report["teams"][0]["initial"], 4);
     assert_eq!(report["teams"][1]["initial"], 2);
-    // alive_by_kind 保持纯 JSON 数组结构（8 个兵种槽位），兼容既有外部解析脚本。
+    // alive_by_kind 保持纯 JSON 数组结构（9 个兵种槽位），兼容既有外部解析脚本。
     let alive_by_kind = report["alive_by_kind"].as_array().expect("alive_by_kind 应为数组");
-    assert_eq!(alive_by_kind.len(), 8);
+    assert_eq!(alive_by_kind.len(), 9);
     assert!(alive_by_kind.iter().all(|count| count.as_u64().is_some()));
     assert!(report["tick_ms"]["avg"].as_f64().unwrap() >= 0.0);
     for stage in [

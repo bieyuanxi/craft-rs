@@ -8,6 +8,8 @@ pub enum ProjectileKind {
     Shell,
     /// 高抛长箭（抛射弓手）。
     LongArrow,
+    /// 火油罐（火油投手）：落地生成火场，不走爆炸/开坑分支。
+    FirePot,
 }
 
 impl ProjectileKind {
@@ -20,6 +22,7 @@ impl ProjectileKind {
             ProjectileKind::Cannonball => 2,
             ProjectileKind::Shell => 3,
             ProjectileKind::LongArrow => 4,
+            ProjectileKind::FirePot => 5,
         }
     }
 }
@@ -270,6 +273,10 @@ impl SimWorld {
             pos: impact.pos,
             kind: impact.kind,
         });
+        if impact.kind == ProjectileKind::FirePot {
+            self.handle_fire_pot_impact(impact, hit_unit, scratch);
+            return;
+        }
         if impact.splash_radius.is_finite() && impact.splash_radius > 0.0 {
             self.events.push(SimEvent::Explosion {
                 pos: impact.pos,
