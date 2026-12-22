@@ -25,7 +25,7 @@ pub fn classify_event(ev: &SimEvent, counts: &mut SessionEventCounts) {
     match ev {
         SimEvent::Explosion { .. } => counts.explosions += 1,
         SimEvent::UnitDied { .. } => counts.deaths += 1,
-        SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
+        SimEvent::Impact { .. } | SimEvent::Shot { .. } | SimEvent::FireIgnited { .. } => {}
     }
 }
 

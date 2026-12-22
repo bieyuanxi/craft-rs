@@ -501,6 +501,7 @@ mod tests {
             spin_progress: 0.0,
             weapon_mode: craft_sim::WeaponMode::Bow,
             weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
         };
         let prev = [
             snapshot(0, UnitState::Moving),

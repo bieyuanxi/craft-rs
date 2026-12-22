@@ -12,6 +12,7 @@ mod ai;
 mod ballistic;
 pub mod command_lab;
 mod combat;
+mod fire;
 mod formation;
 mod movement;
 mod order;
@@ -29,7 +30,8 @@ pub use ai::{AiStats, BattleGroupId, CampaignOrders, GroupRole, default_group_ro
 pub use order::{Formation, Order, Stance, UnitState};
 pub use projectile::ProjectileKind;
 pub use snapshot::{
-    ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot, TeamStats,
+    FirePatchSnapshot, ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot,
+    TeamStats,
 };
 pub use stage_profile::StageDurations;
 pub use unit::{
@@ -56,6 +58,7 @@ use ballistic::{
 };
 use formation::formation_offsets;
 use movement::{FlowCacheMap, NavReach};
+use fire::FirePatch;
 use projectile::Projectile;
 use separation::{SepGrid, SepUnit, SepUnitAccum};
 use unit::{Squad, Unit};
@@ -72,6 +75,19 @@ const UNIT_HIT_HEIGHT: f32 = 2.0;
 const TURN_RATE: f32 = 10.0;
 /// 默认确定性种子（未显式提供 seed 的 `SimWorld::new` 与内置演示场景共用）。
 pub const DEFAULT_SIM_SEED: u64 = 0x00C0_FFEE_5EED_1234;
+/// 火场与灼烧参数（秒口径，内部按 tick_hz 换算为整数 tick 保证确定性）。
+const FIRE_PATCH_SECONDS: f32 = 4.0;
+const FIRE_PATCH_REFRESH_SECONDS: f32 = 0.125;
+const FIRE_BURN_LINGER_SECONDS: f32 = 1.5;
+const FIRE_BURN_TICK_SECONDS: f32 = 0.5;
+const FIRE_PATCH_RADIUS: f32 = 2.8;
+const FIRE_IMPACT_RADIUS: f32 = 1.5;
+const FIRE_IMPACT_DAMAGE: f32 = 6.0;
+const FIRE_BURN_DAMAGE: f32 = 4.0;
+const FIRE_BURN_MORALE: f32 = 0.008;
+const FIRE_VERTICAL_TOLERANCE: f32 = 2.0;
+/// 骑兵/弓骑兵灼烧士气伤害倍率（仅士气，不改伤害）。
+const MOUNTED_FIRE_MORALE_MULT: f32 = 1.5;
 /// 空间哈希单元格尺寸。
 const HASH_CELL_SIZE: f32 = 4.0;
 /// 流场缓存上限（超出时整体清空，保持确定性）。
@@ -227,6 +243,12 @@ pub struct SimWorld {
     squads: Vec<Squad>,
     teams: BTreeMap<TeamId, TeamStats>,
     projectiles: Vec<Projectile>,
+    /// 活跃地面火场（按创建顺序，最多 `config.max_fire_patches` 个）。
+    fire_patches: Vec<FirePatch>,
+    /// 火场视觉种子计数。
+    fire_patch_seq: u32,
+    /// 当前处于灼烧状态的单位下标（升序，仅遍历灼烧单位而不影响既有场景热路径）。
+    burning_units: Vec<u32>,
     events: Vec<SimEvent>,
     /// 按目标单元缓存流场；set_nav_grid 时清空。
     flow_cache: FlowCacheMap,

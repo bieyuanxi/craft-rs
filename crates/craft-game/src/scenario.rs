@@ -246,6 +246,27 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) -> Vec<Vec2> {
         });
     }
 
+    // 火油投手：每方 2 队 × 20 人，部署在弓手/抛射弓手之间，投掷火油罐封锁前沿步兵阵线。
+    // 追加在既有部署之后，保持原兵种单位 id 与随机流稳定。
+    for x in [56.0, 136.0] {
+        specs.push(SquadSpec {
+            kind: UnitKind::FirePotThrower,
+            team: DEMO_PLAYER_TEAM,
+            center: Vec2::new(x, 36.0),
+            count: 20,
+            formation: Formation::Loose,
+            goal: Vec2::new(x, 96.0),
+        });
+        specs.push(SquadSpec {
+            kind: UnitKind::FirePotThrower,
+            team: DEMO_ENEMY_TEAM,
+            center: Vec2::new(x, mirror_z(36.0)),
+            count: 20,
+            formation: Formation::Loose,
+            goal: Vec2::new(x, mirror_z(96.0)),
+        });
+    }
+
     // 按兵种/列与后排划分战斗群，保留各列推进车道并演示预备队：
     // 剑士第 0 排（最后方）为预备队，其余按列为主攻群；弓手/抛射弓手/炮兵按列编为火力支援群；
     // 骑兵按翼编为包抄群。
@@ -341,7 +362,7 @@ mod tests {
         let counts = setup.sim.alive_kind_counts();
         assert!(
             counts.iter().all(|&c| c > 0),
-            "默认演示应覆盖全部 8 个兵种: {counts:?}"
+            "默认演示应覆盖全部 9 个兵种: {counts:?}"
         );
     }
 
@@ -386,7 +407,7 @@ mod tests {
             red_min_x - blue_max_x > 28.0,
             "双方玫瑰骑士车道间距应大于 28m 视野，避免互相索敌对打: blue_max_x={blue_max_x}, red_min_x={red_min_x}"
         );
-        // 默认演示对局应覆盖全部 8 个兵种，避免新兵种只存在于目录却不可见。
+        // 默认演示对局应覆盖全部 9 个兵种，避免新兵种只存在于目录却不可见。
         let counts = sim.alive_kind_counts();
         assert!(
             counts.iter().all(|&c| c > 0),

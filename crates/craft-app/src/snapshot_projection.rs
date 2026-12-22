@@ -191,6 +191,11 @@ impl SnapshotProjector {
                 } else {
                     0.0
                 },
+                burn_ratio: if s.burn_ratio.is_finite() {
+                    s.burn_ratio.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             });
         }
     }
@@ -346,6 +351,7 @@ mod tests {
             spin_progress: 0.0,
             weapon_mode: craft_sim::WeaponMode::Bow,
             weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
             lod_stride: stride,
             lod_phase: phase,
         }
@@ -625,6 +631,7 @@ mod tests {
             spin_progress: 0.0,
             weapon_mode: craft_sim::WeaponMode::Bow,
             weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
             lod_stride: 1,
             lod_phase: 0,
         }];
@@ -660,6 +667,7 @@ mod tests {
             spin_progress: 0.0,
             weapon_mode: craft_sim::WeaponMode::Bow,
             weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
             lod_stride: 1,
             lod_phase: 0,
         }];
@@ -698,4 +706,36 @@ mod tests {
             "Idle 阶段不应从冷却反推攻击动画"
         );
     }
+    #[test]
+    fn projector_maps_and_clamps_burn_ratio() {
+        let base = SimSnapshot {
+            id: UnitId(0),
+            team: TeamId(0),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: UnitState::Moving,
+            attack_cooldown: 0.0,
+            attack_phase: AttackPhase::Idle,
+            windup_progress: 0.0,
+            charge: 0.0,
+            spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
+            burn_ratio: 1.4,
+            lod_stride: 1,
+            lod_phase: 0,
+        };
+        let mut projector = SnapshotProjector::new();
+        let mut out = Vec::new();
+        projector.project(1, &[base], &[], &[], &mut out);
+        assert!((out[0].burn_ratio - 1.0).abs() < 1e-6);
+        let mut cold = base;
+        cold.burn_ratio = -0.2;
+        projector.project(2, &[cold], &[], &[], &mut out);
+        assert_eq!(out[0].burn_ratio, 0.0);
+    }
+
 }

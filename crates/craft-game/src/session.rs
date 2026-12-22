@@ -486,6 +486,11 @@ impl GameSession {
                 h.write_u8(u.weapon_mode.tag());
                 h.write_f32(u.weapon_swap_progress);
             }
+            // 仅在存在灼烧时写入新增字段，保持不含火油投手场景的哈希不变。
+            if u.burn_ratio > 0.0 {
+                h.write_u8(0xF1);
+                h.write_f32(u.burn_ratio);
+            }
         }
         let mut projectiles = Vec::new();
         self.sim.projectiles_snapshot(&mut projectiles);
@@ -499,6 +504,22 @@ impl GameSession {
             h.write_f32(p.velocity.x);
             h.write_f32(p.velocity.y);
             h.write_f32(p.velocity.z);
+        }
+        // 仅在存在火场时写入火场状态，保持既有场景哈希不变。
+        let mut patches = Vec::new();
+        self.sim.fire_patches_snapshot(&mut patches);
+        if !patches.is_empty() {
+            h.write_u8(0xF2);
+            h.write_u64(patches.len() as u64);
+            for p in &patches {
+                h.write_f32(p.pos.x);
+                h.write_f32(p.pos.y);
+                h.write_f32(p.pos.z);
+                h.write_f32(p.radius);
+                h.write_f32(p.remaining);
+                h.write_u8(p.owner_team.0);
+                h.write_u32(p.seed);
+            }
         }
         h.finish()
     }
@@ -518,6 +539,7 @@ pub fn build_nav(world: &VoxelWorld, size_x: usize, size_z: usize, max_height: u
     // 避免残兵掉入小坑后与主战场永久割裂（既有单测地图使用各自 max_step，不受影响）。
     NavGrid::from_surface_heights(size_x, size_z, 1.0, Vec2::ZERO, 3.0, heights)
 }
+
 
 /// FNV-1a 64 位增量哈希器（无堆分配，逐字段写入）。
 struct StateHasher(u64);

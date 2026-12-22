@@ -37,6 +37,9 @@ impl SimWorld {
             squads: Vec::new(),
             teams: BTreeMap::new(),
             projectiles: Vec::new(),
+            fire_patches: Vec::new(),
+            fire_patch_seq: 0,
+            burning_units: Vec::new(),
             events: Vec::new(),
             flow_cache: FlowCacheMap::default(),
             spatial: SpatialHash::new(HASH_CELL_SIZE),
@@ -257,6 +260,8 @@ impl SimWorld {
             }
             self.update_projectiles(terrain, dt, &mut scratch);
         }
+        // 7. 火场生命周期与灼烧跳伤（独立于地形/导航，按真实 tick 推进）。
+        self.update_fire(&mut scratch);
         mark_stage(&mut clock, &mut stages.projectile_ms);
         if profiling {
             self.stage_samples.push(stages);

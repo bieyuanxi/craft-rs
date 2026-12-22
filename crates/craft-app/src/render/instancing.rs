@@ -1183,6 +1183,7 @@ fn projectile_shape(idx: usize) -> Vec3 {
         1 => Vec3::new(0.05, 0.05, 0.55),
         2 => Vec3::new(0.30, 0.30, 0.30),
         3 => Vec3::new(0.42, 0.42, 0.42),
+        5 => Vec3::new(0.28, 0.34, 0.28),
         _ => Vec3::new(0.07, 0.07, 1.05),
     }
 }
@@ -1195,9 +1196,11 @@ pub fn pack_instances(
     windows: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
     mut data: ResMut<InstancedRenderData>,
+    mut fire: ResMut<super::fire_fx::FireFxRenderData>,
 ) {
     if *backend != RenderBackend::GpuInstanced {
         data.count = 0;
+        fire.count = 0;
         return;
     }
     let start = std::time::Instant::now();
@@ -1243,6 +1246,18 @@ pub fn pack_instances(
     data.count = count;
     data.lod_counts = counts;
     data.pack_ms = start.elapsed().as_secs_f32() * 1000.0;
+    // 火场/灼烧只打包轻量元数据，卡片展开、噪声与摆动全部交给 GPU。
+    let rotation = transform.rotation;
+    let camera_right = rotation * Vec3::X;
+    let camera_up = rotation * Vec3::Y;
+    super::fire_fx::pack_fire_fx(
+        &game.fire_patches,
+        &game.units,
+        elapsed,
+        camera_right,
+        camera_up,
+        &mut fire,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,7 +1295,7 @@ struct PreparedView {
 }
 
 #[derive(Resource, Default)]
-struct InstancedGpu {
+pub(super) struct InstancedGpu {
     buffer: Option<Buffer>,
     capacity: u32,
     buffer_generation: u64,
@@ -1508,7 +1523,7 @@ fn prepare_instanced(
     gpu.views.retain(|entity, _| seen.contains(entity));
 }
 
-fn draw_instanced_units(
+pub(super) fn draw_instanced_units(
     view: ViewQuery<(
         &ExtractedCamera,
         &ExtractedView,
@@ -1580,6 +1595,7 @@ impl Plugin for InstancedRenderPlugin {
                         .before(main_transparent_pass_3d),
                 );
         }
+        super::fire_fx::register_fire_fx(app);
     }
 }
 

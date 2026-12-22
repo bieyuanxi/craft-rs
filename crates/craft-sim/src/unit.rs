@@ -21,11 +21,13 @@ pub enum UnitKind {
     RoseKnight,
     /// 弓骑兵（轻游骑：骑射风筝 + 近身短剑自卫的双武器骑兵）。
     HorseArcher,
+    /// 火油投手（中近程区域压制：抛投火油罐生成持续灼烧火场）。
+    FirePotThrower,
 }
 
 impl UnitKind {
     /// 兵种数量（定长数组与统计槽位的唯一长度来源）。
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
 
     /// 全部兵种（顺序与枚举判别值 / 场景与回放 tag 一致）。
     pub const ALL: [UnitKind; Self::COUNT] = [
@@ -37,6 +39,7 @@ impl UnitKind {
         UnitKind::Spearman,
         UnitKind::RoseKnight,
         UnitKind::HorseArcher,
+        UnitKind::FirePotThrower,
     ];
 
     /// 稳定索引 / tag（与枚举判别值一致）。
@@ -323,6 +326,12 @@ pub(crate) struct SpecialState {
     pub(crate) kite_anchor: Vec2,
     /// 暂时避开的目标及过期 tick（不可达 / LOS 受阻）。
     pub(crate) avoid_targets: Vec<(UnitId, u64)>,
+    /// 灼烧剩余持续时间（整数 tick；0 表示未灼烧）。
+    pub(crate) burn_ticks_remaining: u32,
+    /// 距下一次灼烧跳伤的剩余 tick（0 表示本 tick 立即跳伤）。
+    pub(crate) burn_tick_timer: u32,
+    /// 灼烧来源发射者兵种（用于伤害结算与克制口径）。
+    pub(crate) burn_attacker: UnitKind,
 }
 
 impl SpecialState {
@@ -340,6 +349,9 @@ impl SpecialState {
             kite_blocked: false,
             kite_anchor: pos,
             avoid_targets: Vec::new(),
+            burn_ticks_remaining: 0,
+            burn_tick_timer: 0,
+            burn_attacker: UnitKind::FirePotThrower,
         }
     }
 
@@ -357,6 +369,9 @@ impl SpecialState {
             kite_blocked: false,
             kite_anchor: pos,
             avoid_targets: Vec::new(),
+            burn_ticks_remaining: 0,
+            burn_tick_timer: 0,
+            burn_attacker: UnitKind::FirePotThrower,
         }
     }
 }
@@ -409,6 +424,20 @@ impl Unit {
     pub(crate) fn avoid_targets(&self) -> &[(UnitId, u64)] {
         self.special()
             .map_or(&[], |s| s.avoid_targets.as_slice())
+    }
+
+    /// 灼烧剩余 tick（0 表示未灼烧）。
+    #[inline]
+    pub(crate) fn burn_ticks_remaining(&self) -> u32 {
+        self.special().map_or(0, |s| s.burn_ticks_remaining)
+    }
+
+    /// 重置灼烧状态（灼烧结束/阵亡时调用，避免残留计时）。
+    pub(crate) fn clear_burn_state(&mut self) {
+        if let Some(special) = self.special_mut() {
+            special.burn_ticks_remaining = 0;
+            special.burn_tick_timer = 0;
+        }
     }
 
     pub(crate) fn clear_avoid_targets(&mut self) {

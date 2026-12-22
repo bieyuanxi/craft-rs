@@ -218,6 +218,18 @@ SceneConfig(
             stride: (8.0, 8.0),
             order: AttackMove(232.0, 340.0),
         ),
+        // 火油投手：后排投掷火油罐，落地生成持续灼烧火场封锁前沿步兵阵线。
+        DeploymentConfig(
+            team: 0,
+            kind: FirePotThrower,
+            formation: Loose,
+            count: 20,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (256.0, 70.0),
+            stride: (10.0, 10.0),
+            order: AttackMove(256.0, 290.0),
+        ),
         // ---------------- 红方（北侧，z 大，向 -Z 推进） ----------------
         // 剑士主力：4 个方阵 × 10×15 小队 × 64 人 = 38,400。
         DeploymentConfig(
@@ -391,6 +403,18 @@ SceneConfig(
             origin: (280.0, 268.0),
             stride: (8.0, 8.0),
             order: AttackMove(280.0, 172.0),
+        ),
+        // 火油投手：与蓝方中心对称。
+        DeploymentConfig(
+            team: 1,
+            kind: FirePotThrower,
+            formation: Loose,
+            count: 20,
+            squads_x: 2,
+            squads_z: 1,
+            origin: (256.0, 442.0),
+            stride: (10.0, 10.0),
+            order: AttackMove(256.0, 222.0),
         ),
     ],
 )
