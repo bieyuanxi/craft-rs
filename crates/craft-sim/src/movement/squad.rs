@@ -70,12 +70,21 @@ impl SimWorld {
             sq.members.clone()
         };
         for uid in members {
-            if let Some(u) = self.units.get_mut(uid.0 as usize)
-                && u.alive
-            {
-                u.target = None;
-                u.clear_avoid_targets();
-                u.stuck_ticks = 0;
+            let idx = uid.0 as usize;
+            let cleared = {
+                let Some(u) = self.units.get_mut(idx) else {
+                    continue;
+                };
+                if u.alive {
+                    u.target = None;
+                    u.stuck_ticks = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                self.clear_avoid_targets(idx);
             }
         }
     }
@@ -141,7 +150,7 @@ impl SimWorld {
             };
             let (team, leader_pos, stats) = {
                 let u = &self.units[leader_idx];
-                (u.team, u.pos, u.stats)
+                (u.team, u.pos, u.stats())
             };
             let leader_pos2 = Vec2::new(leader_pos.x, leader_pos.z);
             let (routing, due, initial, morale) = {
@@ -295,7 +304,7 @@ impl SimWorld {
                 continue;
             };
             let leader_idx = leader_id.0 as usize;
-            let stats = self.units[leader_idx].stats;
+            let stats = self.units[leader_idx].stats();
             let (leader_team, leader_pos2) = {
                 let u = &self.units[leader_idx];
                 (u.team, Vec2::new(u.pos.x, u.pos.z))
@@ -364,7 +373,11 @@ impl SimWorld {
                 let prev_cleanup = self.squads[sid].cleanup_target;
                 let existing = prev_cleanup.filter(|&t| {
                     is_valid_enemy_target(&self.units, leader_team, t)
-                        && !avoid_unreachable(self.units[leader_idx].avoid_targets(), t, tick_index)
+                        && !avoid_unreachable(
+                            self.avoid_targets_for(leader_idx),
+                            t,
+                            tick_index,
+                        )
                         && {
                             let u = &self.units[t.0 as usize];
                             let cpos = Vec2::new(u.pos.x, u.pos.z);
@@ -377,7 +390,7 @@ impl SimWorld {
                     // 用小队目标中心判定到达（成员槽位可能因伤亡/位移偏离自身槽位）。
                     let was_sweeping = prior_sweep.is_some();
                     if near_dest || was_sweeping {
-                        let avoid = self.units[leader_idx].avoid_targets();
+                        let avoid = self.avoid_targets_for(leader_idx);
                         let exclude_until = tick_index.saturating_add(LOS_AVOID_TICKS);
                         if let Some(leader_cell) = self.nav_grid.world_to_cell(leader_pos2) {
                             let nav = &self.nav_grid;
@@ -482,7 +495,7 @@ impl SimWorld {
             return None;
         }
         // 清剿目标允许忽略普通 LOS 避让继续靠近，但真正不可达时放弃该成员。
-        if avoid_unreachable(u.avoid_targets(), target, tick_index) {
+        if avoid_unreachable(self.avoid_targets_for(idx), target, tick_index) {
             return None;
         }
         Some(target)

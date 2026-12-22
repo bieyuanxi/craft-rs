@@ -16,31 +16,6 @@ pub(crate) struct AcquireCtx<'a> {
 
 impl SimWorld {
     #[inline]
-    pub(crate) fn mark_target_avoid(
-        &mut self,
-        idx: usize,
-        target: UnitId,
-        tick_index: u64,
-        ttl: u64,
-    ) {
-        let u = &mut self.units[idx];
-        let expires = tick_index.saturating_add(ttl);
-        let special = u.ensure_special();
-        if let Some(entry) = special
-            .avoid_targets
-            .iter_mut()
-            .find(|(id, _)| *id == target)
-        {
-            entry.1 = expires;
-        } else {
-            if special.avoid_targets.len() >= MAX_AVOID_TARGETS {
-                special.avoid_targets.remove(0);
-            }
-            special.avoid_targets.push((target, expires));
-        }
-    }
-
-    #[inline]
     pub(crate) fn resolve_target_steer(
         &mut self,
         idx: usize,
@@ -129,7 +104,10 @@ impl SimWorld {
         if !t.alive || t.team == origin.team || !t.pos.is_finite() {
             return false;
         }
-        !avoid_active(origin.avoid_targets(), target, tick_index)
+        if !origin.has_avoid_targets {
+            return true;
+        }
+        !avoid_active(self.avoid_targets_for(origin_idx), target, tick_index)
     }
 
     #[inline]
@@ -170,18 +148,20 @@ impl SimWorld {
         }
         let (team, cur_pos, stats, alive, weapon_mode) = {
             let u = self.units.get(origin_idx)?;
-            (u.team, u.pos, u.stats, u.alive, u.weapon_mode())
+            (
+                u.team,
+                u.pos,
+                u.stats(),
+                u.alive,
+                self.weapon_mode(origin_idx),
+            )
         };
         let active = self.units[origin_idx].kind.active_weapon(weapon_mode);
         if !alive || !cur_pos.is_finite() {
             return None;
         }
         let pos2 = Vec2::new(cur_pos.x, cur_pos.z);
-        if let Some(special) = self.units[origin_idx].special_mut() {
-            special
-                .avoid_targets
-                .retain(|&(_, expires)| expires > tick_index);
-        }
+        self.retain_avoid_targets(origin_idx, tick_index);
 
         // 1. 已有目标仍有效时只做一次 LOS 校验。
         if let Some(t) = cur_target
@@ -205,7 +185,7 @@ impl SimWorld {
         // 常见路径：不排序，直接单遍找最近候选，LOS 通过即返回。
         let nearest = {
             let units = &self.units;
-            let avoid = units[origin_idx].avoid_targets();
+            let avoid = self.avoid_targets_for(origin_idx);
             let avoid_empty = avoid.is_empty();
             let mut best: Option<(f32, u32)> = None;
             for &uid in scratch.iter() {
@@ -275,7 +255,7 @@ impl SimWorld {
                 continue;
             }
             let tid = UnitId(uid);
-            if avoid_active(self.units[origin_idx].avoid_targets(), tid, tick_index) {
+            if avoid_active(self.avoid_targets_for(origin_idx), tid, tick_index) {
                 continue;
             }
             if !attack_los_clear(terrain, &stats, active, cur_pos, u.pos) {
@@ -316,10 +296,10 @@ impl SimWorld {
             let u = &self.units[idx];
             (
                 u.pos,
-                u.stats,
+                u.stats(),
                 u.squad,
                 u.manual_order || u.manual_stance.is_some(),
-                u.weapon_mode(),
+                self.weapon_mode(idx),
             )
         };
         let active = self.units[idx].kind.active_weapon(weapon_mode);

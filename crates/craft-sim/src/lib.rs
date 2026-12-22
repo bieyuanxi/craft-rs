@@ -10,6 +10,7 @@
 mod acquire;
 mod ai;
 mod ballistic;
+mod capability;
 mod combat;
 mod fire;
 mod formation;
@@ -57,6 +58,7 @@ use ballistic::{
     apply_spread, apply_spread_with_speed, launch_pitch, solve_high_arc_velocity,
     solve_launch_velocity,
 };
+use capability::{BurningState, HorseArcherState, RoseKnightState};
 use formation::formation_offsets;
 use movement::{FlowCacheMap, NavReach};
 use fire::FirePatch;
@@ -88,6 +90,14 @@ pub struct SimWorld {
     fire_patch_seq: u32,
     /// 当前处于灼烧状态的单位下标（升序，仅遍历灼烧单位而不影响既有场景热路径）。
     burning_units: Vec<u32>,
+    /// 灼烧状态稀疏表（仅灼烧单位有表项；遍历顺序由 burning_units 升序决定）。
+    burning_states: HashMap<u32, BurningState>,
+    /// 玫瑰骑士专属技能计时稀疏表（普通单位不占任何空间）。
+    rose_states: HashMap<u32, RoseKnightState>,
+    /// 弓骑兵双武器/骑射状态稀疏表（普通单位不占任何空间）。
+    horse_archer_states: HashMap<u32, HorseArcherState>,
+    /// 避让目标稀疏表（仅存在避让记录的单位有表项，普通单位热路径仅做布尔早退）。
+    avoid_targets: HashMap<u32, Vec<(UnitId, u64)>>,
     events: Vec<SimEvent>,
     /// 按目标单元缓存流场；set_nav_grid 时清空。
     flow_cache: FlowCacheMap,
