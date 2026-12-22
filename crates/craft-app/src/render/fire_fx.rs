@@ -214,9 +214,9 @@ pub(crate) struct FireFxAssets {
 impl FromWorld for FireFxAssets {
     fn from_world(world: &mut World) -> Self {
         let asset_server = world.resource::<AssetServer>();
-        let shader = asset_server.add(Shader::from_wgsl(
-            include_str!("fire_fx.wgsl"),
-            "fire_fx.wgsl",
+        let shader = asset_server.add(Shader::from_wesl(
+            include_str!("fire_fx.wesl"),
+            "fire_fx.wesl",
         ));
         Self {
             shader: Some(shader),
