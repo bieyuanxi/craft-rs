@@ -158,9 +158,10 @@ pub(crate) mod separation {
     pub(crate) const IMPACT_KNOCKBACK_FRICTION: f32 = 6.0;
     /// 动量碰撞：同一单位的再次撞击冷却（秒），避免持续接触时每 tick 重复结算。
     pub(crate) const IMPACT_COOLDOWN: f32 = 0.45;
-    /// 并行分离固定线程数（与机器核数无关，保证不同环境结果一致）。
-    pub(crate) const SEP_PARALLEL_WORKERS: usize = 4;
-    /// 并行分离触发的最小存活单位数（低于该值顺序计算更省）。
+    /// 分离阶段固定逻辑分片数（与历史 4 worker 分片/归约顺序一致；物理 worker 数由 StagePool 配置，
+    /// 只影响调度不影响分片划分与归约结果）。
+    pub(crate) const SEP_DETERMINISTIC_SHARDS: usize = 4;
+    /// 分片并行分离触发的最小存活单位数（低于该值顺序计算更省）。
     pub(crate) const SEP_PARALLEL_MIN_ALIVE: usize = 8192;
 }
 

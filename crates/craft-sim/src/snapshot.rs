@@ -129,6 +129,9 @@ pub struct SimConfig {
     pub fire_friendly_fire: bool,
     /// 同时存在的火场上限（超限丢弃新火场，仍结算初始爆燃）。
     pub max_fire_patches: usize,
+    /// 阶段并行物理 worker 数（`Some(1/2/4/8)` 显式配置；`None` 时读取环境变量
+    /// `CRAFT_SIM_WORKERS`，未设置则默认 4）。仅影响物理线程调度，不影响模拟结果与 state_hash。
+    pub parallel_workers: Option<usize>,
 }
 
 impl Default for SimConfig {
@@ -142,6 +145,7 @@ impl Default for SimConfig {
             l1_quota: u32::MAX,
             fire_friendly_fire: false,
             max_fire_patches: 256,
+            parallel_workers: None,
         }
     }
 }

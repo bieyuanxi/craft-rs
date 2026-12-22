@@ -29,6 +29,7 @@ impl SimWorld {
     pub fn with_seed(nav_grid: NavGrid, config: SimConfig, seed: u64) -> Self {
         let acquire_grid = AcquireGrid::from_nav_grid(&nav_grid);
         let reach = NavReach::new(&nav_grid);
+        let stage_pool = StagePool::new(config.parallel_workers);
         Self {
             nav_grid,
             reach,
@@ -53,7 +54,7 @@ impl SimWorld {
             tick_index: 0,
             sep_accum: Vec::new(),
             sep_buffers: Vec::new(),
-            sep_pool: std::sync::OnceLock::new(),
+            stage_pool,
             sep_grid: SepGrid::new(),
             sep_units: Vec::new(),
             sep_max_radius: 0.0,
@@ -85,6 +86,11 @@ impl SimWorld {
 
     pub fn config(&self) -> &SimConfig {
         &self.config
+    }
+
+    /// 本世界解析后的阶段并行物理 worker 数（仅影响调度，不影响模拟结果与 state_hash）。
+    pub fn parallel_workers(&self) -> usize {
+        self.stage_pool.workers()
     }
 
     pub fn nav_grid(&self) -> &NavGrid {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::parallel::shard_range;
 use crate::tuning::*;
 
 /// 分离/碰撞阶段的紧凑单位快照：只保留配对结算所需字段，
@@ -531,12 +532,7 @@ impl SimWorld {
         self.sep_grid.build(&self.nav_grid, max_radius, &sep_units);
         self.sep_grid_valid = true;
         let cells_len = self.sep_grid.touched.len();
-        let worker_count = if dense >= SEP_PARALLEL_MIN_ALIVE && cells_len >= 2 {
-            SEP_PARALLEL_WORKERS.min(cells_len)
-        } else {
-            1
-        };
-        if worker_count <= 1 {
+        if dense < SEP_PARALLEL_MIN_ALIVE || cells_len < 2 {
             accumulate_separation_chunk(
                 &sep_units,
                 &self.sep_grid,
@@ -545,18 +541,17 @@ impl SimWorld {
                 &mut self.sep_accum,
             );
         } else {
-            // 固定线程数并行：按 touched 单元列表的固定连续区间划分任务，每线程独立累积到
-            // 复用本地缓冲，最后按固定 worker 顺序归约，结果与机器核数/线程调度无关。
-            let pool = self.sep_pool.get_or_init(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(SEP_PARALLEL_WORKERS)
-                    .thread_name(|i| format!("craft-sep-{i}"))
-                    .build()
-                    .expect("failed to build separation thread pool")
-            });
+            // 固定逻辑分片（`min(4, touched 单元数)`，与历史 4 worker 分块/归约顺序完全一致）：
+            // 物理 worker 数只决定哪个线程执行哪个分片；每分片写入独立复用缓冲，
+            // 最后按固定分片顺序归约，保证 1/2/4/8 worker 与重复运行结果逐位一致。
+            let shards = SEP_DETERMINISTIC_SHARDS.min(cells_len);
+            let stage_pool = &self.stage_pool;
+            let sep_grid_ref: &SepGrid = &self.sep_grid;
+            let touched = &sep_grid_ref.touched;
+            let sep_units_ref: &[SepUnit] = &sep_units;
             let sep_buffers = &mut self.sep_buffers;
-            sep_buffers.resize_with(worker_count, Vec::new);
-            for buf in sep_buffers.iter_mut().take(worker_count) {
+            sep_buffers.resize_with(shards, Vec::new);
+            for buf in sep_buffers.iter_mut() {
                 if buf.len() != dense {
                     buf.clear();
                     buf.resize(dense, SepUnitAccum::default());
@@ -564,28 +559,19 @@ impl SimWorld {
                     buf.fill(SepUnitAccum::default());
                 }
             }
-            let sep_grid_ref: &SepGrid = &self.sep_grid;
-            let touched = &sep_grid_ref.touched;
-            let sep_units_ref: &[SepUnit] = &sep_units;
-            pool.scope(|scope| {
-                for (w, local) in sep_buffers.iter_mut().take(worker_count).enumerate() {
-                    let start = cells_len * w / worker_count;
-                    let end = cells_len * (w + 1) / worker_count;
-                    let cells = &touched[start..end];
-                    scope.spawn(move |_| {
-                        accumulate_separation_chunk(
-                            sep_units_ref,
-                            sep_grid_ref,
-                            cells,
-                            strength,
-                            local,
-                        );
-                    });
-                }
+            stage_pool.run_shards(sep_buffers, |shard, local| {
+                let cells = &touched[shard_range(cells_len, shards, shard)];
+                accumulate_separation_chunk(
+                    sep_units_ref,
+                    sep_grid_ref,
+                    cells,
+                    strength,
+                    local,
+                );
             });
             for (idx, slot) in self.sep_accum.iter_mut().enumerate().take(dense) {
                 let mut sum = SepUnitAccum::default();
-                for buf in sep_buffers.iter().take(worker_count) {
+                for buf in sep_buffers.iter() {
                     let a = buf[idx];
                     sum.disp += a.disp;
                     sum.impulse += a.impulse;
@@ -716,4 +702,123 @@ impl SimWorld {
     // -----------------------------------------------------------------------
     // 战斗结算
     // -----------------------------------------------------------------------
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_nav::NavGrid;
+
+    fn flat_nav() -> NavGrid {
+        NavGrid::from_surface_heights(
+            128,
+            128,
+            1.0,
+            Vec2::ZERO,
+            1.0,
+            vec![Some(0.0); 128 * 128],
+        )
+    }
+
+    fn mix(hash: &mut u64, value: u64) {
+        *hash ^= value;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+
+    fn separation_world_digest(world: &SimWorld) -> u64 {
+        let mut hash = 0xCBF2_9CE4_8422_2325u64;
+        for (idx, u) in world.units.iter().enumerate() {
+            mix(&mut hash, idx as u64);
+            mix(&mut hash, u.alive as u64);
+            for value in [
+                u.pos.x,
+                u.pos.y,
+                u.pos.z,
+                u.yaw,
+                u.hp,
+                u.momentum.x,
+                u.momentum.y,
+                u.knockback.x,
+                u.knockback.y,
+                u.stagger,
+                u.charge,
+                u.impact_cooldown,
+            ] {
+                mix(&mut hash, value.to_bits() as u64);
+            }
+            mix(&mut hash, u.impact_seq as u64);
+            mix(&mut hash, u.stuck_ticks as u64);
+        }
+        for acc in &world.sep_accum {
+            for value in [
+                acc.disp.x,
+                acc.disp.y,
+                acc.impulse.x,
+                acc.impulse.y,
+                acc.impact,
+                acc.damage,
+            ] {
+                mix(&mut hash, value.to_bits() as u64);
+            }
+        }
+        for su in &world.sep_units {
+            mix(&mut hash, su.pos.x.to_bits() as u64);
+            mix(&mut hash, su.pos.y.to_bits() as u64);
+        }
+        hash
+    }
+
+    fn run_dense_separation(workers: usize) -> (u64, usize, usize) {
+        let config = SimConfig {
+            separation_strength: 1.0,
+            parallel_workers: Some(workers),
+            ..SimConfig::default()
+        };
+        let mut world = SimWorld::with_seed(flat_nav(), config, 0x6767_5EED_C0DE);
+        // 9000 个高度重叠的双阵营单位，确保触发分片并行阈值并产生几何分离与动量碰撞。
+        for idx in 0..9000usize {
+            let col = idx % 100;
+            let row = idx / 100;
+            let pos = Vec2::new(6.0 + col as f32 * 0.5, 6.0 + row as f32 * 0.5);
+            world.spawn_unit(
+                UnitKind::Swordsman,
+                TeamId((col % 2) as u8),
+                pos,
+            );
+        }
+        for (idx, u) in world.units.iter_mut().enumerate() {
+            let dir = if idx % 3 == 0 { -1.0 } else { 1.0 };
+            u.momentum = Vec2::new(dir * (0.6 + (idx % 5) as f32 * 0.2), 0.35);
+        }
+        for _ in 0..2 {
+            let _ = world.apply_separation(1.0 / 32.0);
+        }
+        (
+            separation_world_digest(&world),
+            world.sep_units.len(),
+            world.parallel_workers(),
+        )
+    }
+
+    #[test]
+    fn separation_result_is_identical_across_worker_counts() {
+        let baseline = run_dense_separation(4);
+        assert!(
+            baseline.1 >= SEP_PARALLEL_MIN_ALIVE,
+            "测试场景必须触发分片并行路径，实际 dense={}",
+            baseline.1
+        );
+        assert_eq!(baseline.2, 4);
+        for workers in [1usize, 2, 4, 8] {
+            let result = run_dense_separation(workers);
+            assert_eq!(result.2, workers, "应使用配置的物理 worker 数");
+            assert_eq!(
+                result.0, baseline.0,
+                "separation 结果必须与物理 worker 数无关（workers={workers}）"
+            );
+            assert_eq!(result.1, baseline.1);
+        }
+        // 同 worker 数重复运行也必须逐位一致。
+        assert_eq!(run_dense_separation(4).0, baseline.0);
+    }
 }
