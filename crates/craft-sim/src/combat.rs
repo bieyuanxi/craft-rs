@@ -32,7 +32,6 @@ struct CombatUnitCtx {
     order_is_charge: bool,
     team: TeamId,
     kind: UnitKind,
-    stats: UnitStats,
     pos: Vec3,
     yaw: f32,
     target: Option<UnitId>,
@@ -152,12 +151,12 @@ impl SimWorld {
             // 能力计时只访问对应稀疏表；普通兵种不查表。
             match kind {
                 UnitKind::HorseArcher => {
-                    if let Some(state) = self.horse_archer_states.get_mut(&(idx as u32)) {
-                        if state.weapon_swap_timer > 0.0 {
-                            state.weapon_swap_timer = (state.weapon_swap_timer - dt).max(0.0);
-                            if state.weapon_swap_timer <= 0.0 {
-                                state.weapon_swap_total = 0.0;
-                            }
+                    if let Some(state) = self.horse_archer_states.get_mut(&(idx as u32))
+                        && state.weapon_swap_timer > 0.0
+                    {
+                        state.weapon_swap_timer = (state.weapon_swap_timer - dt).max(0.0);
+                        if state.weapon_swap_timer <= 0.0 {
+                            state.weapon_swap_total = 0.0;
                         }
                     }
                 }
@@ -176,7 +175,6 @@ impl SimWorld {
                 order_is_charge,
                 team,
                 kind,
-                stats,
                 pos,
                 yaw,
                 target,
@@ -198,38 +196,43 @@ impl SimWorld {
                 momentum,
             } = {
                 let u = &self.units[idx];
-                let stance = u.effective_stance(&self.squads);
+                let squad = u.squad.and_then(|sid| self.squads.get(sid.0 as usize));
+                let stance = u.manual_stance.unwrap_or_else(|| {
+                    squad.map_or(u.stance, |sq| sq.stance)
+                });
                 let (routing, order_is_charge) = if u.uses_solo_order() {
                     // 独立单位/单兵独立指令：按自身指令判断冲锋，且不受小队溃逃状态压制。
                     (false, matches!(u.order, Some(Order::Charge { .. })))
-                } else if let Some(sid) = u.squad {
-                    self.squads
-                        .get(sid.0 as usize)
-                        .map(|sq| {
-                            (
-                                sq.routing,
-                                matches!(sq.order, Some(Order::Charge { .. })),
-                            )
-                        })
-                        .unwrap_or((false, matches!(u.order, Some(Order::Charge { .. }))))
+                } else if let Some(sq) = squad {
+                    (
+                        sq.routing,
+                        matches!(sq.order, Some(Order::Charge { .. })),
+                    )
                 } else {
                     (false, matches!(u.order, Some(Order::Charge { .. })))
                 };
-                let (spin_timer, spin_cooldown) = self
-                    .rose_knight_state(idx)
-                    .map_or((0.0, 0.0), |s| (s.spin_timer, s.spin_cooldown));
-                let (weapon_mode, weapon_swap_timer) = self
-                    .horse_archer_state(idx)
-                    .map_or((WeaponMode::Bow, 0.0), |s| {
-                        (s.weapon_mode, s.weapon_swap_timer)
-                    });
+                let (spin_timer, spin_cooldown) = if kind == UnitKind::RoseKnight {
+                    self.rose_states
+                        .get(&(idx as u32))
+                        .map_or((0.0, 0.0), |s| (s.spin_timer, s.spin_cooldown))
+                } else {
+                    (0.0, 0.0)
+                };
+                let (weapon_mode, weapon_swap_timer) = if kind == UnitKind::HorseArcher {
+                    self.horse_archer_states
+                        .get(&(idx as u32))
+                        .map_or((WeaponMode::Bow, 0.0), |s| {
+                            (s.weapon_mode, s.weapon_swap_timer)
+                        })
+                } else {
+                    (WeaponMode::Bow, 0.0)
+                };
                 CombatUnitCtx {
                     stance,
                     routing,
                     order_is_charge,
                     team: u.team,
                     kind: u.kind,
-                    stats: u.stats(),
                     pos: u.pos,
                     yaw: u.yaw,
                     target: u.target,
@@ -346,6 +349,7 @@ impl SimWorld {
                 self.units[idx].windup_impact_seq = 0;
                 self.units[idx].attack_cooldown = (interval - windup_total).max(0.0);
                 let in_range = dist <= active.range;
+                let stats = kind.default_stats();
                 let line_clear = attack_los_clear(terrain, &stats, active, pos, target_pos);
                 if in_range && line_clear {
                     self.resolve_melee_hit(idx, tid, dx, dz, kind, active.damage);
@@ -383,6 +387,7 @@ impl SimWorld {
             if dist > active.range {
                 continue;
             }
+            let stats = kind.default_stats();
             // 面向目标（平滑转向）。
             let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
             self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
