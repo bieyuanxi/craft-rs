@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -211,6 +212,18 @@ impl FlowField {
 /// - 常规地图最大路径代价可装入 u32，使用 `u32` 距离数组减半内存访问；
 /// - 高度表转为紧凑 `f32`（不可通行用 NaN），避免 `Option<f32>` 判别与填充；
 /// - 内部格直接使用预计算线性偏移/方向常量，跳过逐邻格边界判断与坐标乘法。
+#[derive(Default)]
+struct DialScratch {
+    heights: Vec<f32>,
+    dist_int: Vec<u32>,
+    dir_codes: Vec<u8>,
+    buckets: Vec<Vec<u32>>,
+}
+
+std::thread_local! {
+    static DIAL_SCRATCH: RefCell<DialScratch> = RefCell::new(DialScratch::default());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_dial_fast(
     grid: &NavGrid,
@@ -222,30 +235,89 @@ fn compute_dial_fast(
     dirs: &mut [Vec2],
     dists: &mut [f32],
 ) {
-    let total = width.saturating_mul(depth);
+    DIAL_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            compute_dial_fast_with(
+                grid,
+                width,
+                depth,
+                tidx,
+                step_orth,
+                step_diag,
+                dirs,
+                dists,
+                &mut scratch,
+            );
+        } else {
+            let mut scratch = DialScratch::default();
+            compute_dial_fast_with(
+                grid,
+                width,
+                depth,
+                tidx,
+                step_orth,
+                step_diag,
+                dirs,
+                dists,
+                &mut scratch,
+            );
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_dial_fast_with(
+    grid: &NavGrid,
+    width: usize,
+    depth: usize,
+    tidx: usize,
+    step_orth: u32,
+    step_diag: u32,
+    dirs: &mut [Vec2],
+    dists: &mut [f32],
+    scratch: &mut DialScratch,
+) {
+    let p_width = width + 2;
+    let p_depth = depth + 2;
+    let ptotal = p_width * p_depth;
     let raw_heights = grid.heights_raw();
-    let mut heights = Vec::with_capacity(total);
-    heights.extend(raw_heights.iter().map(|h| h.unwrap_or(f32::NAN)));
-    let w_i = width as i32;
-    let d_i = depth as i32;
-    let w = width as isize;
+    let DialScratch {
+        heights,
+        dist_int,
+        dir_codes,
+        buckets,
+    } = scratch;
+    // 1 格不可通行边界（NaN）包裹地图：所有格邻域均可用固定线性偏移访问，
+    // 不再需要逐格取模/除法与逐邻格边界判断；越界方向由边界 NaN 自然拒绝。
+    heights.clear();
+    heights.resize(ptotal, f32::NAN);
+    for z in 0..depth {
+        let src = &raw_heights[z * width..(z + 1) * width];
+        let dst_start = (z + 1) * p_width + 1;
+        for (x, h) in src.iter().enumerate() {
+            if let Some(v) = h {
+                heights[dst_start + x] = *v;
+            }
+        }
+    }
     let max_step = grid.max_step() + 1e-5;
     let diag_dir = std::f32::consts::FRAC_1_SQRT_2;
     let steps = [
         step_diag, step_orth, step_diag, step_orth, step_orth, step_diag, step_orth, step_diag,
     ];
+    let ps = p_width as isize;
     let neighbor_offsets: [isize; 8] = [
-        -w - 1,
-        -w,
-        -w + 1,
+        -ps - 1,
+        -ps,
+        -ps + 1,
         -1,
         1,
-        w - 1,
-        w,
-        w + 1,
+        ps - 1,
+        ps,
+        ps + 1,
     ];
     let dxs: [isize; 8] = [-1, 0, 1, -1, 1, -1, 0, 1];
-    let dz_offsets: [isize; 8] = [-w, -w, -w, 0, 0, w, w, w];
+    let dz_offsets: [isize; 8] = [-ps, -ps, -ps, 0, 0, ps, ps, ps];
     let diagonals: [bool; 8] = [true, false, true, false, false, true, false, true];
     let dir_values: [Vec2; 8] = [
         Vec2::new(diag_dir, diag_dir),
@@ -258,10 +330,25 @@ fn compute_dial_fast(
         Vec2::new(-diag_dir, -diag_dir),
     ];
     let ring_size = step_diag as usize + 1;
-    let mut buckets: Vec<Vec<u32>> = (0..ring_size).map(|_| Vec::new()).collect();
-    let mut dist_int = vec![u32::MAX; total];
-    dist_int[tidx] = 0;
-    buckets[0].push(tidx as u32);
+    if buckets.len() < ring_size {
+        buckets.resize_with(ring_size, Vec::new);
+    }
+    for bucket in buckets.iter_mut().take(ring_size) {
+        bucket.clear();
+    }
+    dist_int.clear();
+    dist_int.resize(ptotal, u32::MAX);
+    // dir_codes 仅在 dist_int != MAX 时读取；每次运行会被更新的槽位覆盖，
+    // 目标格显式置 0，因此复用缓冲无需整块清零。
+    if dir_codes.len() < ptotal {
+        dir_codes.resize(ptotal, 0);
+    }
+    let tz = tidx / width;
+    let tx = tidx % width;
+    let p_tidx = (tz + 1) * p_width + tx + 1;
+    dist_int[p_tidx] = 0;
+    dir_codes[p_tidx] = 0;
+    buckets[0].push(p_tidx as u32);
     let mut pending = 1usize;
     let mut cur: u32 = 0;
     while pending > 0 {
@@ -275,76 +362,52 @@ fn compute_dial_fast(
         };
         pending -= 1;
         let idx = raw_idx as usize;
-        if idx >= total || dist_int[idx] != cur {
+        if idx >= ptotal || dist_int[idx] != cur {
             continue;
         }
-        let cx = (idx % width) as i32;
-        let cz = (idx / width) as i32;
         let from_h = heights[idx];
         if from_h.is_nan() {
             continue;
         }
-        if cx > 0 && cx + 1 < w_i && cz > 0 && cz + 1 < d_i {
-            let idx_i = idx as isize;
-            for k in 0..8 {
-                let nidx = (idx_i + neighbor_offsets[k]) as usize;
-                let to_h = heights[nidx];
-                if to_h.is_nan() || (to_h - from_h).abs() > max_step {
+        let idx_i = idx as isize;
+        for k in 0..8 {
+            let nidx = (idx_i + neighbor_offsets[k]) as usize;
+            let to_h = heights[nidx];
+            if to_h.is_nan() || (to_h - from_h).abs() > max_step {
+                continue;
+            }
+            if diagonals[k] {
+                let h_x = heights[(idx_i + dxs[k]) as usize];
+                if h_x.is_nan() || (h_x - from_h).abs() > max_step {
                     continue;
                 }
-                if diagonals[k] {
-                    let h_x = heights[(idx_i + dxs[k]) as usize];
-                    if h_x.is_nan() || (h_x - from_h).abs() > max_step {
-                        continue;
-                    }
-                    let h_z = heights[(idx_i + dz_offsets[k]) as usize];
-                    if h_z.is_nan() || (h_z - from_h).abs() > max_step {
-                        continue;
-                    }
-                }
-                let nd = cur + steps[k];
-                if nd < dist_int[nidx] {
-                    dist_int[nidx] = nd;
-                    dirs[nidx] = dir_values[k];
-                    buckets[(nd as usize) % ring_size].push(nidx as u32);
-                    pending += 1;
+                let h_z = heights[(idx_i + dz_offsets[k]) as usize];
+                if h_z.is_nan() || (h_z - from_h).abs() > max_step {
+                    continue;
                 }
             }
-        } else {
-            for k in 0..8 {
-                let nx = cx + dxs[k] as i32;
-                let nz = cz + (dz_offsets[k] / w) as i32;
-                if nx < 0 || nz < 0 || nx >= w_i || nz >= d_i {
-                    continue;
-                }
-                let nidx = nz as usize * width + nx as usize;
-                let to_h = heights[nidx];
-                if to_h.is_nan() || (to_h - from_h).abs() > max_step {
-                    continue;
-                }
-                if diagonals[k] {
-                    let h_x = heights[cz as usize * width + nx as usize];
-                    if h_x.is_nan() || (h_x - from_h).abs() > max_step {
-                        continue;
-                    }
-                    let h_z = heights[nz as usize * width + cx as usize];
-                    if h_z.is_nan() || (h_z - from_h).abs() > max_step {
-                        continue;
-                    }
-                }
-                let nd = cur + steps[k];
-                if nd < dist_int[nidx] {
-                    dist_int[nidx] = nd;
-                    dirs[nidx] = dir_values[k];
-                    buckets[(nd as usize) % ring_size].push(nidx as u32);
-                    pending += 1;
-                }
+            let nd = cur + steps[k];
+            if nd < dist_int[nidx] {
+                dist_int[nidx] = nd;
+                dir_codes[nidx] = (k as u8) + 1;
+                buckets[(nd as usize) % ring_size].push(nidx as u32);
+                pending += 1;
             }
         }
     }
-    for (out, &cost) in dists.iter_mut().zip(dist_int.iter()) {
-        if cost != u32::MAX {
-            *out = cost as f32 / FLOW_COST_SCALE;
+    for z in 0..depth {
+        let p_row = (z + 1) * p_width + 1;
+        let out_row = z * width;
+        for x in 0..width {
+            let pid = p_row + x;
+            let cost = dist_int[pid];
+            if cost != u32::MAX {
+                dists[out_row + x] = cost as f32 / FLOW_COST_SCALE;
+                let code = dir_codes[pid];
+                if code != 0 {
+                    dirs[out_row + x] = dir_values[(code - 1) as usize];
+                }
+            }
         }
     }
 }
