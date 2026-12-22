@@ -70,8 +70,8 @@ const EYE_HEIGHT: f32 = 1.2;
 const UNIT_HIT_HEIGHT: f32 = 2.0;
 /// 朝向平滑转速（rad/s）。
 const TURN_RATE: f32 = 10.0;
-/// 默认确定性种子。
-const DEFAULT_SEED: u64 = 0x00C0_FFEE_5EED_1234;
+/// 默认确定性种子（未显式提供 seed 的 `SimWorld::new` 与内置演示场景共用）。
+pub const DEFAULT_SIM_SEED: u64 = 0x00C0_FFEE_5EED_1234;
 /// 空间哈希单元格尺寸。
 const HASH_CELL_SIZE: f32 = 4.0;
 /// 流场缓存上限（超出时整体清空，保持确定性）。

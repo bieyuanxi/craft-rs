@@ -1,11 +1,17 @@
 //! 内置演示会战的默认地图与布阵规则（从 craft-app 下沉到玩法层）。
 
-use craft_core::{TeamId, Vec2};
+use craft_core::{DEFAULT_TICK_HZ, TeamId, Vec2};
 use craft_sim::{
-    CampaignOrders, Formation, GroupRole, Order, SimWorld, SquadId, UnitKind, default_group_role,
+    CampaignOrders, DEFAULT_SIM_SEED, Formation, GroupRole, Order, SimWorld, SquadId, UnitKind,
+    default_group_role,
 };
 use craft_voxel::WorldGenConfig;
 
+use crate::scene::{LodConfig, MapConfig};
+use crate::session::{SceneSetup, build_scene_layers, finalize_scene_sim};
+
+/// 内置演示会战场景显示名。
+pub const DEMO_SCENE_NAME: &str = "内置演示会战";
 /// 内置演示会战地图边长（格）。
 pub const DEMO_MAP_SIZE: usize = 192;
 /// 内置演示会战地图最大高度（格）。
@@ -27,8 +33,40 @@ pub fn demo_world_config() -> WorldGenConfig {
     }
 }
 
+/// 内置演示会战的地图配置（与 `demo_world_config` 同源，供统一场景构建路径使用）。
+fn demo_map_config() -> MapConfig {
+    let cfg = demo_world_config();
+    MapConfig {
+        seed: cfg.seed,
+        size_x: cfg.size_x,
+        size_z: cfg.size_z,
+        max_height: cfg.max_height,
+        base_height: cfg.base_height,
+        hill_amplitude: cfg.hill_amplitude,
+    }
+}
+
+/// 通过统一场景构建路径构建内置演示会战（体素世界 + 导航 + 模拟 + 部署 + LOD/流场预热）。
+///
+/// 窗口默认启动与无头 `GameSession::from_demo` 共用本函数，保证两侧初始化语义一致。
+pub fn build_demo_scene() -> SceneSetup {
+    let map = demo_map_config();
+    let (world, mut sim) =
+        build_scene_layers(&map, DEFAULT_SIM_SEED, DEFAULT_TICK_HZ, &LodConfig::default());
+    let flow_targets = spawn_demo_armies(&mut sim);
+    finalize_scene_sim(&mut sim, flow_targets);
+    SceneSetup {
+        world,
+        sim,
+        world_height: map.max_height,
+        teams: vec![DEMO_PLAYER_TEAM, DEMO_ENEMY_TEAM],
+    }
+}
+
 /// 在战场两侧生成蓝方（玩家）与红方（AI）军队，并下达分路进攻指令使演示对局自动进行。
-pub fn spawn_demo_armies(sim: &mut SimWorld) {
+///
+/// 返回各小队初始指令目标点（用于统一预热共享流场）。
+pub fn spawn_demo_armies(sim: &mut SimWorld) -> Vec<Vec2> {
     struct SquadSpec {
         kind: UnitKind,
         team: TeamId,
@@ -220,8 +258,10 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
         goal: Vec2,
     }
     let mut spawned = Vec::with_capacity(specs.len());
+    let mut flow_targets = Vec::with_capacity(specs.len());
     for spec in specs {
         let squad = sim.spawn_squad(spec.kind, spec.team, spec.center, spec.count, spec.formation);
+        flow_targets.push(spec.goal);
         // 保留既有初始目标；随后编组时由战斗群接管。
         sim.issue_squad_order(
             squad,
@@ -275,6 +315,7 @@ pub fn spawn_demo_armies(sim: &mut SimWorld) {
     for (_, (team, role, squads)) in groups {
         sim.create_battle_group(team, role, squads);
     }
+    flow_targets
 }
 
 #[cfg(test)]
@@ -285,12 +326,32 @@ mod tests {
     use craft_voxel::{BlockRegistry, VoxelWorld};
 
     #[test]
+    fn build_demo_scene_assigns_lod_and_preheats_flow() {
+        let setup = build_demo_scene();
+        assert_eq!(setup.world_height, DEMO_WORLD_HEIGHT);
+        assert_eq!(setup.teams, vec![DEMO_PLAYER_TEAM, DEMO_ENEMY_TEAM]);
+        let slots = setup.sim.slot_counts();
+        assert!(
+            slots.flow_cache_entries > 0,
+            "内置演示初始指令目标的共享流场应已预热"
+        );
+        let [l0, l1, l2] = setup.sim.sim_lod_counts();
+        assert_eq!(l0 + l1 + l2, setup.sim.unit_count());
+        assert!(l0 > 0 && l1 > 0 && l2 == 0, "LOD 分布应符合默认配额: {l0}/{l1}/{l2}");
+        let counts = setup.sim.alive_kind_counts();
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "默认演示应覆盖全部 8 个兵种: {counts:?}"
+        );
+    }
+
+    #[test]
     fn demo_armies_include_rose_knights_for_both_teams() {
         let cfg = demo_world_config();
         let world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
         let nav = build_nav(&world, cfg.size_x, cfg.size_z, cfg.max_height);
         let mut sim = SimWorld::new(nav, SimConfig::default());
-        spawn_demo_armies(&mut sim);
+        let _ = spawn_demo_armies(&mut sim);
         let mut units = Vec::new();
         sim.units_snapshot(&mut units);
         let rose_knights: Vec<_> = units

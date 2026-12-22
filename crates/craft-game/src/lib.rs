@@ -10,13 +10,14 @@ pub mod rules;
 pub mod scenario;
 pub mod scene;
 pub mod session;
+pub mod step;
 pub mod terrain;
 
 pub use replay::{ReplayEntry, ReplayLog};
 pub use rules::{order_target, order_to_config, resolve_winner};
 pub use scenario::{
-    DEMO_ENEMY_TEAM, DEMO_MAP_SIZE, DEMO_PLAYER_TEAM, DEMO_WORLD_HEIGHT, demo_world_config,
-    spawn_demo_armies,
+    DEMO_ENEMY_TEAM, DEMO_MAP_SIZE, DEMO_PLAYER_TEAM, DEMO_SCENE_NAME, DEMO_WORLD_HEIGHT,
+    build_demo_scene, demo_world_config, spawn_demo_armies,
 };
 pub use scene::{
     DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig, SceneError,
@@ -24,3 +25,4 @@ pub use scene::{
     validate_scene,
 };
 pub use session::{GameSession, SceneSetup, build_scene};
+pub use step::{SessionEventCounts, SessionStep, classify_event, classify_events, step_world};

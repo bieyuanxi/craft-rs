@@ -21,7 +21,7 @@ pub(crate) fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {
 
 impl SimWorld {
     pub fn new(nav_grid: NavGrid, config: SimConfig) -> Self {
-        Self::with_seed(nav_grid, config, DEFAULT_SEED)
+        Self::with_seed(nav_grid, config, DEFAULT_SIM_SEED)
     }
 
     /// 以指定随机种子构造世界（内部仅用于弹丸散布等模拟随机）。

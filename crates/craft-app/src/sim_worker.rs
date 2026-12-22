@@ -9,7 +9,9 @@ use std::time::Instant;
 use crate::presentation::UnitSnapshot;
 use crate::snapshot_projection::SnapshotProjector;
 use craft_core::{TeamId, UnitId};
-use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch, apply_explosion_events};
+use craft_game::step::step_world;
+use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch};
+use craft_game::VictoryConfig;
 use craft_sim::{
     AiStats, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld, TeamStats,
 };
@@ -78,6 +80,8 @@ pub struct StepOutput {
     pub team_stats: Vec<(TeamId, TeamStats)>,
     pub ai_stats: AiStats,
     pub battle_groups: usize,
+    /// 按当前胜负规则计算的胜者（与无头会话共用 `step_world` 判定）。
+    pub winner: Option<TeamId>,
     pub elapsed_ms: f32,
 }
 
@@ -94,7 +98,13 @@ pub struct SimWorker {
 }
 
 impl SimWorker {
-    pub fn spawn(sim: SimWorld, world: VoxelWorld, world_height: usize) -> Self {
+    pub fn spawn(
+        sim: SimWorld,
+        world: VoxelWorld,
+        world_height: usize,
+        victory: VictoryConfig,
+        teams: Vec<TeamId>,
+    ) -> Self {
         let (tx, cmd_rx) = channel::<WorkerCommand>();
         let (res_tx, rx) = channel::<StepOutput>();
         let (recycle_tx, recycle_rx) = channel::<RecycledBuffers>();
@@ -105,6 +115,8 @@ impl SimWorker {
                     sim,
                     world,
                     world_height,
+                    victory,
+                    teams,
                     cmd_rx,
                     res_tx,
                     recycle_rx,
@@ -170,6 +182,8 @@ fn worker_main(
     mut sim: SimWorld,
     mut world: VoxelWorld,
     world_height: usize,
+    victory: VictoryConfig,
+    teams: Vec<TeamId>,
     cmd_rx: Receiver<WorkerCommand>,
     res_tx: Sender<StepOutput>,
     recycle_rx: Receiver<RecycledBuffers>,
@@ -202,23 +216,22 @@ fn worker_main(
                         sim.issue_order(&ids, o.order);
                     }
                 }
-                sim.tick(&world);
-                tick_count += 1;
                 let RecycledBuffers {
                     mut units,
                     mut projectiles,
                     mut events,
                 } = pool.take(&recycle_rx);
-                sim.drain_events(&mut events);
-                // 爆炸开坑与导航同步统一走 craft-game 共享实现；
-                // 主线程不再自行计算开坑规则，只按本步补丁更新渲染副本。
-                let terrain = apply_explosion_events(
+                // 模拟步进、事件分类计数、爆炸地形/导航同步与胜负判定统一走 craft-game 内核；
+                // 主线程只按本步地形补丁更新渲染副本。
+                let outcome = step_world(
                     &mut sim,
                     &mut world,
-                    &events,
+                    &mut events,
                     world_height,
-                    tick_count,
+                    &mut tick_count,
                     &mut terrain_version,
+                    &victory,
+                    &teams,
                 );
                 sim.units_snapshot(&mut sim_snapshots);
                 sim.projectiles_snapshot(&mut projectiles);
@@ -228,11 +241,12 @@ fn worker_main(
                     units,
                     projectiles,
                     events,
-                    terrain_patch: terrain.patch,
+                    terrain_patch: outcome.terrain.patch,
                     terrain_version,
                     team_stats: sim.all_team_stats(),
                     ai_stats: sim.ai_stats(),
                     battle_groups: sim.battle_groups().len(),
+                    winner: outcome.winner,
                     elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
                 };
                 if let Err(err) = res_tx.send(out) {
