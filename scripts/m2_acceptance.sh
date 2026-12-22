@@ -6,7 +6,7 @@
 #
 # 用法：scripts/m2_acceptance.sh
 # 环境变量：
-#   CRAFT_BIN          指定可执行文件（默认 target/debug/craft-app）
+#   CRAFT_BIN          指定可执行文件（默认 target/debug/craft-tools）
 #   CRAFT_OUT_DIR      报告输出目录（默认 target/m2-acceptance）
 #   CRAFT_SCENE        基准场景（默认 scenes/alpha_100k.ron）
 #   CRAFT_AS02_TICKS   AS-02 最大步数（默认 9600，即 32 Hz 下 5 分钟）
@@ -21,7 +21,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-BIN="${CRAFT_BIN:-target/debug/craft-app}"
+BIN="${CRAFT_BIN:-target/debug/craft-tools}"
 OUT_DIR="${CRAFT_OUT_DIR:-target/m2-acceptance}"
 SCENE="${CRAFT_SCENE:-scenes/alpha_100k.ron}"
 AS02_TICKS="${CRAFT_AS02_TICKS:-9600}"
@@ -33,8 +33,8 @@ fi
 mkdir -p "$OUT_DIR"
 
 if [[ ! -x "$BIN" ]]; then
-  echo "[build] cargo build --offline --bin craft-app"
-  cargo build --offline --bin craft-app
+  echo "[build] cargo build --offline --bin craft-tools"
+  cargo build --offline --bin craft-tools
 fi
 
 echo "== AS-02：10 万单位阵线对抗（最多 ${AS02_TICKS} tick） =="

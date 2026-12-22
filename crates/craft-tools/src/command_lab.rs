@@ -3,14 +3,14 @@
 //! 与动作回归台（`--anim-lab`）不同，单位指令问题（不听指挥、误控整队、原地左右抽搐）
 //! 往往体现在连续多 tick 的时间序列里，静态截图无法观察。本模块用内置微场景逐 tick
 //! 采集单位位置/朝向，统计方向反转、朝向抖动、位移隔离等指标，输出 PASS/FAIL 报告，
-//! 供 `craft-app --command-lab` 与自动化测试共用。
+//! 供 `craft-tools --command-lab` 与自动化测试共用。
 
 use serde::Serialize;
 
 use craft_core::{RayHit, TerrainQuery, Vec2, Vec3};
 use craft_nav::NavGrid;
 
-use crate::{
+use craft_sim::{
     CampaignOrders, Formation, GroupRole, Order, SimConfig, SimSnapshot, SimWorld, Stance, TeamId,
     UnitId, UnitKind,
 };

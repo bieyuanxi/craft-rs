@@ -1,0 +1,15 @@
+[package]
+name = "craft-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+craft-core.workspace = true
+craft-nav.workspace = true
+craft-game.workspace = true
+craft-sim.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

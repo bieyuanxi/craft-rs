@@ -28,18 +28,30 @@ MAX_GUI_PACK_MS="${MAX_GUI_PACK_MS:-50.0}"
 MAX_GUI_CLOSEUP_PACK_MS="${MAX_GUI_CLOSEUP_PACK_MS:-30.0}"
 MIN_GUI_FPS="${MIN_GUI_FPS:-20.0}"
 
-BIN="${CRAFT_BIN:-$ROOT/target/release/craft-app}"
-if [[ -f "${BIN}.exe" ]]; then
-  BIN="${BIN}.exe"
+TOOLS_BIN="${CRAFT_TOOLS_BIN:-${CRAFT_BIN:-$ROOT/target/release/craft-tools}}"
+GUI_BIN="${CRAFT_GUI_BIN:-${CRAFT_BIN:-$ROOT/target/release/craft-app}}"
+if [[ -f "${TOOLS_BIN}.exe" ]]; then
+  TOOLS_BIN="${TOOLS_BIN}.exe"
+fi
+if [[ -f "${GUI_BIN}.exe" ]]; then
+  GUI_BIN="${GUI_BIN}.exe"
 fi
 mkdir -p "$OUT_DIR"
 
 if [[ "$SKIP_BUILD" != "1" ]]; then
-  echo "[perf] cargo build --release --offline --bin craft-app"
-  cargo build --release --offline --bin craft-app
+  echo "[perf] cargo build --release --offline --bin craft-tools"
+  cargo build --release --offline --bin craft-tools
+  if [[ "$SKIP_GUI" != "1" ]]; then
+    echo "[perf] cargo build --release --offline --bin craft-app"
+    cargo build --release --offline --bin craft-app
+  fi
 fi
-if [[ ! -x "$BIN" && ! -f "$BIN" ]]; then
-  echo "未找到 release 可执行文件：$BIN" >&2
+if [[ ! -x "$TOOLS_BIN" && ! -f "$TOOLS_BIN" ]]; then
+  echo "未找到 release 无头工具可执行文件：$TOOLS_BIN" >&2
+  exit 1
+fi
+if [[ "$SKIP_GUI" != "1" && ! -x "$GUI_BIN" && ! -f "$GUI_BIN" ]]; then
+  echo "未找到 release GUI 可执行文件：$GUI_BIN" >&2
   exit 1
 fi
 
@@ -48,7 +60,7 @@ run_headless() {
   local scene="$2"
   local report="$OUT_DIR/${label}.json"
   echo "[perf] headless ${label} ticks=${TICKS}"
-  "$BIN" --headless --scene "$scene" --ticks "$TICKS" --report "$report" >/dev/null
+  "$TOOLS_BIN" --headless --scene "$scene" --ticks "$TICKS" --report "$report" >/dev/null
 }
 
 run_headless 10k "$ROOT/scenes/alpha_10k.ron"
@@ -73,7 +85,7 @@ run_gui() {
     CRAFT_SCREENSHOT_FRAME="$GUI_FRAMES" \
     CRAFT_SCREENSHOT_MIN_SECONDS=2.5 \
     "$@" \
-    "$BIN" --scene "$scene" >/dev/null 2>"$log" &
+    "$GUI_BIN" --scene "$scene" >/dev/null 2>"$log" &
   local gui_pid=$!
   (
     sleep 120
@@ -201,7 +213,8 @@ summary = {
     "machine": platform.node(),
     "profile": "release",
     "ticks": ticks,
-    "binary": os.path.join("target", "release", "craft-app"),
+    "binary": os.path.join("target", "release", "craft-tools"),
+    "gui_binary": os.path.join("target", "release", "craft-app"),
     "scenes": {"10k": s10, "100k": s100},
     "gui": gui,
     "gui_closeup": gui_closeup,

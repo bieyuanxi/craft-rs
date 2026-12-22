@@ -10,7 +10,6 @@
 mod acquire;
 mod ai;
 mod ballistic;
-pub mod command_lab;
 mod combat;
 mod fire;
 mod formation;

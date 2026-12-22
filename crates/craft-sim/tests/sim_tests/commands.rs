@@ -1,22 +1,7 @@
 use craft_core::{Vec2, Vec3};
-use craft_sim::command_lab::{MotionOscillationTracker, run_command_lab};
 use craft_sim::{Formation, Order, Stance, TeamId, UnitKind};
 
 use super::common::{MockTerrain, flat_world, run_ticks};
-
-#[test]
-fn command_lab_builtin_scenarios_all_pass() {
-    let results = run_command_lab();
-    assert!(results.len() >= 4, "应包含至少 4 个指令回归场景");
-    for result in &results {
-        assert!(
-            result.passed,
-            "指令回归场景 `{}` 失败: {:?}, metrics={:?}",
-            result.scenario, result.failures, result.metrics
-        );
-        assert!(result.metrics.ticks > 0, "场景 `{}` 未采集样本", result.scenario);
-    }
-}
 
 #[test]
 fn manual_stance_override_does_not_detach_squad_movement_or_change_others() {
@@ -86,30 +71,6 @@ fn full_squad_order_clears_individual_order_override() {
         );
         assert!(matches!(w.unit_order(id), Some(Order::Stop)));
     }
-}
-
-#[test]
-fn motion_tracker_detects_alternating_jitter() {
-    let mut tracker = MotionOscillationTracker::default();
-    for i in 0..20 {
-        let x = if i % 2 == 0 { 0.0 } else { 0.2 };
-        let yaw = if i % 2 == 0 { 0.0 } else { 0.3 };
-        tracker.observe(Vec3::new(x, 0.0, 1.0), yaw);
-    }
-    assert!(
-        tracker.direction_flips >= 10,
-        "往复位移应被识别为方向反转: {}",
-        tracker.direction_flips
-    );
-    assert!(
-        tracker.yaw_flips >= 10,
-        "朝向反复摆动应被识别为抖动: {}",
-        tracker.yaw_flips
-    );
-    assert!(
-        tracker.rapid_oscillation_windows > 0,
-        "往复位移应触发原地高频抖动窗口"
-    );
 }
 
 fn xz_dist(a: Vec3, b: Vec3) -> f32 {

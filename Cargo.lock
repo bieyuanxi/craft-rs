@@ -2366,9 +2366,6 @@ dependencies = [
  "craft-nav",
  "craft-sim",
  "craft-voxel",
- "libc",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2413,6 +2410,19 @@ name = "craft-spatial"
 version = "0.1.0"
 dependencies = [
  "craft-core",
+]
+
+[[package]]
+name = "craft-tools"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
+ "craft-game",
+ "craft-nav",
+ "craft-sim",
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
