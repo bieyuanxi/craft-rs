@@ -39,10 +39,12 @@ impl MomentumStep {
 impl SimWorld {
     /// 地形合法移动：目标位置必须在可通行单元，且与当前单元可 `can_step`；
     /// 否则尝试仅 X / 仅 Z 滑动，仍不行则原地不动。
+    #[inline]
     pub(crate) fn try_move_xz(&self, cur: Vec2, desired: Vec2) -> Vec2 {
         self.try_move_xz_cached(cur, None, desired)
     }
 
+    #[inline]
     pub(crate) fn try_move_xz_cached(
         &self,
         cur: Vec2,
@@ -92,6 +94,7 @@ impl SimWorld {
         pos
     }
 
+    #[inline]
     pub(crate) fn try_move_xz_segment(
         &self,
         cur: Vec2,
@@ -122,6 +125,7 @@ impl SimWorld {
         cur
     }
 
+    #[inline]
     pub(crate) fn bump_stuck(&mut self, idx: usize) -> u32 {
         let u = &mut self.units[idx];
         u.stuck_ticks = u.stuck_ticks.saturating_add(1);
@@ -129,6 +133,7 @@ impl SimWorld {
     }
 
     /// 位于不可行走/界外单元时，朝最近可行走单元中心脱离；返回是否移动。
+    #[inline]
     pub(crate) fn escape_unwalkable(&mut self, idx: usize, dt: f32) -> bool {
         let (alive, cur, yaw, speed, old_y) = {
             let u = &self.units[idx];
@@ -191,6 +196,7 @@ impl SimWorld {
 
     /// 朝 `dest` 移动一个 tick；`flow_target` 存在时远端沿缓存流场前进，
     /// 近端直接收敛到阵型槽位/目标；路径不可达时不回退直线（返回 Unreachable）。
+    #[inline]
     pub(crate) fn steer_unit(
         &mut self,
         idx: usize,
@@ -215,6 +221,7 @@ impl SimWorld {
     /// 阵型槽位移动：流场采样/可达性判定使用“小队阵型锚点 = 自身位置 - 槽位偏移”，
     /// 使全队沿同一流场方向平移，而不是各自朝目标格收敛导致行军途中阵型被压扁。
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn steer_formation(
         &mut self,
         idx: usize,
@@ -238,6 +245,7 @@ impl SimWorld {
     }
 
     /// 追逐移动目标时优先直线推进，仅在受阻时按需计算流场（避免目标跨格频繁重算）。
+    #[inline]
     pub(crate) fn steer_pursuit(
         &mut self,
         idx: usize,
@@ -260,6 +268,7 @@ impl SimWorld {
     }
 
     /// 应用一次合法位移并更新贴地高度、朝向与卡死计数。
+    #[inline]
     pub(crate) fn apply_steer_move(
         &mut self,
         idx: usize,
@@ -283,6 +292,7 @@ impl SimWorld {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn steer_unit_internal(
         &mut self,
         idx: usize,

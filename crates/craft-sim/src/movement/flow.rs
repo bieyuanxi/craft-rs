@@ -138,6 +138,7 @@ pub(crate) const NAV_EDGE_NEIGHBORS: [(i32, i32); 8] = [
 ];
 
 /// 从已算出的流场读取当前单元步进方向；`(可通行, 方向)`。
+#[inline]
 pub(crate) fn flow_step_from_field(field: &FlowField, cur_cell: (i32, i32)) -> (bool, Vec2) {
     if !field.is_reachable() {
         return (false, Vec2::ZERO);
@@ -188,6 +189,7 @@ impl SimWorld {
     }
 
     /// 将任意点映射到网格内单元（界外夹到边界单元）。
+    #[inline]
     pub(crate) fn clamped_cell(&self, point: Vec2) -> Option<(i32, i32)> {
         if !point.is_finite() {
             return None;
@@ -214,6 +216,7 @@ impl SimWorld {
     }
 
     /// 从 `origin_cell` 出发按确定性环形扫描找最近的可行走单元。
+    #[inline]
     pub(crate) fn nearest_walkable_cell(
         &self,
         origin_cell: (i32, i32),
@@ -248,11 +251,13 @@ impl SimWorld {
         None
     }
 
+    #[inline]
     pub(crate) fn resolve_walkable_cell(&self, point: Vec2, max_ring: i32) -> Option<(i32, i32)> {
         let cell = self.clamped_cell(point)?;
         self.nearest_walkable_cell(cell, max_ring)
     }
 
+    #[inline]
     pub(crate) fn is_walkable_at(&self, p: Vec2) -> bool {
         match self.nav_grid.world_to_cell(p) {
             Some(cell) => self.nav_grid.is_walkable(cell.0, cell.1),
@@ -282,6 +287,7 @@ impl SimWorld {
     /// 返回 (目标是否从当前位置可达, 流场方向单位向量)。
     /// 取得（必要时受预算约束计算）目标单元共享流场，并查询所在单元方向。
     /// 返回 `None` 表示本步预算耗尽、暂无法用流场（调用方退回直线/滑动）。
+    #[inline]
     pub(crate) fn flow_step_at(
         &mut self,
         cell: (i32, i32),
@@ -309,6 +315,7 @@ impl SimWorld {
         Some(result)
     }
 
+    #[inline]
     pub(crate) fn replan_flow_target(&mut self, point: Vec2) {
         if let Some(cell) = self.resolve_walkable_cell(point, 8) {
             self.flow_cache.remove(&cell);
@@ -316,6 +323,7 @@ impl SimWorld {
     }
 
     /// 将目标点量化到 `block` 格方块中心的规范坐标（用于共享流场目标单元）。
+    #[inline]
     pub(crate) fn quantized_flow_point(&self, p: Vec2, block: i32) -> Vec2 {
         let block = block.max(1);
         let Some((cx, cz)) = self.nav_grid.world_to_cell(p) else {
@@ -337,6 +345,7 @@ impl SimWorld {
     }
 
     /// 解析流场目标点所在可通行单元；相同目标点（同队/同部署连续单位）走单条目缓存。
+    #[inline]
     pub(crate) fn resolve_flow_target_cell(&mut self, point: Vec2) -> Option<(i32, i32)> {
         let key = ((point.x.to_bits() as u64) << 32) | point.y.to_bits() as u64;
         if let Some((cached_key, cell)) = self.goal_cell_cache

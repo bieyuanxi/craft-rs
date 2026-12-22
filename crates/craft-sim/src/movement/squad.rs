@@ -81,11 +81,13 @@ impl SimWorld {
     }
 
     /// 将坐标夹到导航地图内部（留 2m 边距），用于溃逃目标。
+    #[inline]
     pub(crate) fn clamp_to_map(&self, p: Vec2) -> Vec2 {
         self.clamp_to_map_with_margin(p, 2.0)
     }
 
     /// 将点夹到地图内，按 `margin` 内缩（用于指令目标 2m 安全边距 / 阵型槽位按单位半径夹紧）。
+    #[inline]
     pub(crate) fn clamp_to_map_with_margin(&self, p: Vec2, margin: f32) -> Vec2 {
         if !p.is_finite() {
             return p;
@@ -422,6 +424,7 @@ impl SimWorld {
     }
 
     /// 导航地图中心点（清剿集结点）。
+    #[inline]
     pub(crate) fn map_center(&self) -> Vec2 {
         let cell = self.nav_grid.cell_size();
         let w = self.nav_grid.width() as f32 * cell;
@@ -440,6 +443,7 @@ impl SimWorld {
     }
 
     /// 小队当前的清剿集结点（无则返回 None）。
+    #[inline]
     pub(crate) fn cleanup_sweep_for(&self, idx: usize) -> Option<Vec2> {
         let u = self.units.get(idx)?;
         if !u.alive || u.manual_order {
@@ -458,6 +462,7 @@ impl SimWorld {
     }
 
     /// 成员是否可执行小队登记的清剿目标（已到达目标后由小队统一登记，成员直接执行）。
+    #[inline]
     pub(crate) fn cleanup_target_for(&self, idx: usize, tick_index: u64) -> Option<UnitId> {
         let u = self.units.get(idx)?;
         if !u.alive || u.manual_order {

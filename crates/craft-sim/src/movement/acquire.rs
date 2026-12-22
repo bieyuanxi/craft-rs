@@ -15,6 +15,7 @@ pub(crate) struct AcquireCtx<'a> {
 }
 
 impl SimWorld {
+    #[inline]
     pub(crate) fn mark_target_avoid(
         &mut self,
         idx: usize,
@@ -39,6 +40,7 @@ impl SimWorld {
         }
     }
 
+    #[inline]
     pub(crate) fn resolve_target_steer(
         &mut self,
         idx: usize,
@@ -83,6 +85,7 @@ impl SimWorld {
         }
     }
 
+    #[inline]
     pub(crate) fn resolve_order_steer(
         &mut self,
         idx: usize,
@@ -107,6 +110,7 @@ impl SimWorld {
     }
 
     /// 单位是否可在当前 tick 直接复用目标（存活敌方、未被避开、自身有效）。
+    #[inline]
     pub(crate) fn shared_target_usable(
         &self,
         origin_idx: usize,
@@ -128,6 +132,7 @@ impl SimWorld {
         !avoid_active(origin.avoid_targets(), target, tick_index)
     }
 
+    #[inline]
     pub(crate) fn quick_target_usable(
         &self,
         origin_idx: usize,
