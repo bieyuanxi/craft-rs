@@ -96,7 +96,7 @@ pub fn handle_battle_input(
                 marker_pos,
             );
         } else if let Some(ground) = cursor_ground(&game, camera, cam_gt, c) {
-            let target = clamp_to_map(ground, game.map_size);
+            let target = clamp_to_map(ground, game.map_size_x, game.map_size_z);
             let (order, kind) = if shift {
                 (Order::Move { target }, MarkerKind::Move)
             } else {
@@ -135,7 +135,7 @@ pub fn handle_battle_input(
     if keys.just_pressed(KeyCode::KeyC) || keys.just_pressed(KeyCode::KeyV) {
         if let Some(c) = cursor {
             if let Some(ground) = cursor_ground(&game, camera, cam_gt, c) {
-                let target = clamp_to_map(ground, game.map_size);
+                let target = clamp_to_map(ground, game.map_size_x, game.map_size_z);
                 if keys.just_pressed(KeyCode::KeyC) {
                     game.issue_to_selected(
                         Order::Charge { target },
@@ -178,9 +178,10 @@ fn next_stance(cur: Stance) -> Stance {
     }
 }
 
-fn clamp_to_map(p: Vec3, map_size: usize) -> Vec2 {
-    let m = map_size as f32 - 1.0;
-    Vec2::new(p.x.clamp(1.0, m), p.z.clamp(1.0, m))
+fn clamp_to_map(p: Vec3, map_size_x: usize, map_size_z: usize) -> Vec2 {
+    let mx = (map_size_x as f32 - 1.0).max(1.0);
+    let mz = (map_size_z as f32 - 1.0).max(1.0);
+    Vec2::new(p.x.clamp(1.0, mx), p.z.clamp(1.0, mz))
 }
 
 fn cursor_ground(
@@ -422,6 +423,14 @@ mod tests {
             top,
             radius,
         }
+    }
+
+    #[test]
+    fn clamp_to_map_uses_axis_specific_extents() {
+        let high = clamp_to_map(Vec3::new(200.0, 0.0, 300.0), 128, 64);
+        assert_eq!(high, Vec2::new(127.0, 63.0));
+        let low = clamp_to_map(Vec3::new(-5.0, 0.0, -5.0), 128, 64);
+        assert_eq!(low, Vec2::new(1.0, 1.0));
     }
 
     #[test]
