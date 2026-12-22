@@ -64,7 +64,7 @@ use movement::{FlowCacheMap, MoveShardOut, NavReach};
 use parallel::StagePool;
 use fire::FirePatch;
 use projectile::Projectile;
-use separation::{SepGrid, SepUnit, SepUnitAccum};
+use separation::{SepGrid, SepSparseAccum, SepUnit, SepUnitAccum};
 use unit::{Squad, Unit};
 
 // ---------------------------------------------------------------------------
@@ -110,8 +110,10 @@ pub struct SimWorld {
     tick_index: u64,
     /// 复用缓冲：分离/碰撞累积结果。
     sep_accum: Vec<SepUnitAccum>,
-    /// 复用缓冲：分离阶段各逻辑分片的本地累积结果（与物理 worker 数无关）。
-    sep_buffers: Vec<Vec<SepUnitAccum>>,
+    /// 复用缓冲：分离阶段各逻辑分片的稀疏累积结果（与物理 worker 数无关）。
+    sep_buffers: Vec<SepSparseAccum>,
+    /// 复用缓冲：上一 tick 写入过 sep_accum 的稠密下标（下一 tick 仅重置这些槽位）。
+    sep_accum_dirty: Vec<u32>,
     /// 阶段并行固定工作池（局部线程池 + 确定性分片原语，首次并行时惰性初始化）。
     stage_pool: StagePool,
     /// 复用缓冲：移动阶段各逻辑分片的输出与工作状态（与物理 worker 数无关）。
@@ -129,6 +131,8 @@ pub struct SimWorld {
     sep_max_radius: f32,
     /// 本步分离网格是否与当前单位位置一致（供弹丸命中复用，避免重建空间哈希）。
     sep_grid_valid: bool,
+    /// 弹丸/火场查询时分离网格的残余位移余量（0 表示网格与当前位置一致）。
+    sep_query_slack: f32,
     /// 独立单位（不属于任何小队）下标列表，用于避免常规单位校验的全量扫描。
     solo_units: Vec<u32>,
     /// 复用缓冲：空间查询结果。

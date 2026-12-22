@@ -54,6 +54,7 @@ impl SimWorld {
             tick_index: 0,
             sep_accum: Vec::new(),
             sep_buffers: Vec::new(),
+            sep_accum_dirty: Vec::new(),
             stage_pool,
             move_shards: Vec::new(),
             move_inserted_cells: Vec::new(),
@@ -63,6 +64,7 @@ impl SimWorld {
             sep_units: Vec::new(),
             sep_max_radius: 0.0,
             sep_grid_valid: false,
+            sep_query_slack: 0.0,
             solo_units: Vec::new(),
             scratch_ids: Vec::new(),
             flow_budget: FLOW_COMPUTE_BUDGET_PER_TICK,
@@ -262,18 +264,21 @@ impl SimWorld {
         if self.separation_active() {
             sep_moved = self.apply_separation(dt);
         }
+        let post_sep_slack = if sep_moved {
+            (SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt + 1e-3
+        } else {
+            0.0
+        };
         mark_stage(&mut clock, &mut stages.separation_ms);
         // 5. 结算近战/远程攻击（生成弹丸）。
         self.update_combat(terrain, dt, &mut scratch);
         mark_stage(&mut clock, &mut stages.combat_ms);
-        // 6. 弹丸积分、碰撞与伤害结算：仅存在弹丸时按最新单位位置重建扁平查询网格
-        //（分离阶段已构建时直接复用其紧凑快照；未启用分离时退回空间哈希）。
+        // 6. 弹丸积分、碰撞与伤害结算：复用分离阶段网格，通过位移余量扩展单元查询范围，
+        // 避免在弹丸存在时每 tick 按新位置整块重建扁平查询网格；未启用分离时退回空间哈希。
+        self.sep_query_slack = 0.0;
         if !self.projectiles.is_empty() {
             if self.sep_grid_valid && !self.sep_units.is_empty() {
-                if sep_moved {
-                    self.sep_grid
-                        .build(&self.nav_grid, self.sep_max_radius, &self.sep_units);
-                }
+                self.sep_query_slack = post_sep_slack;
             } else {
                 self.rebuild_spatial();
             }
@@ -281,6 +286,7 @@ impl SimWorld {
         }
         // 7. 火场生命周期与灼烧跳伤（独立于地形/导航，按真实 tick 推进）。
         self.update_fire(&mut scratch);
+        self.sep_query_slack = 0.0;
         mark_stage(&mut clock, &mut stages.projectile_ms);
         if profiling {
             self.stage_samples.push(stages);
