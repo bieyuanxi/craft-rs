@@ -25,6 +25,20 @@ pub enum UnitState {
     Dead,
 }
 
+impl UnitState {
+    /// 稳定状态哈希 tag。
+    #[inline]
+    pub fn tag(self) -> u8 {
+        match self {
+            UnitState::Idle => 0,
+            UnitState::Moving => 1,
+            UnitState::Attacking => 2,
+            UnitState::Routing => 3,
+            UnitState::Dead => 4,
+        }
+    }
+}
+
 /// 小队级指令。传给 `issue_order` 时按所选单位所属小队生效。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {

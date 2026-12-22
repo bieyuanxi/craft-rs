@@ -1172,7 +1172,7 @@ pub(crate) struct UnitVisualDef {
 }
 
 /// 视觉目录：下标与 `UnitKind::index()` 一致，由完整性测试校验。
-static UNIT_VISUALS: [UnitVisualDef; 8] = [
+static UNIT_VISUALS: [UnitVisualDef; UnitKind::COUNT] = [
     UnitVisualDef {
         parts: &SWORDSMAN_PARTS,
         lod1_parts: &SWORDSMAN_LOD1,
@@ -1322,7 +1322,7 @@ fn build_part_templates(parts: &[ModelPart]) -> Vec<PartTemplate> {
 
 /// 按兵种返回 LOD0 完整模型的预计算模板。
 pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
-    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 8]> = OnceLock::new();
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; UnitKind::COUNT]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
         std::array::from_fn(|slot| build_part_templates(unit_parts(UnitKind::ALL[slot])))
     });
@@ -1331,7 +1331,7 @@ pub(crate) fn unit_part_templates(kind: UnitKind) -> &'static [PartTemplate] {
 
 /// 按兵种返回 LOD1 简化模型的预计算模板。
 pub(crate) fn unit_lod1_templates(kind: UnitKind) -> &'static [PartTemplate] {
-    static TEMPLATES: OnceLock<[Vec<PartTemplate>; 8]> = OnceLock::new();
+    static TEMPLATES: OnceLock<[Vec<PartTemplate>; UnitKind::COUNT]> = OnceLock::new();
     let all = TEMPLATES.get_or_init(|| {
         std::array::from_fn(|slot| build_part_templates(unit_lod1_parts(UnitKind::ALL[slot])))
     });
@@ -1356,7 +1356,9 @@ mod tests {
 
     #[test]
     fn visual_catalog_covers_all_unit_kinds() {
-        assert_eq!(UNIT_VISUALS.len(), UnitKind::ALL.len());
+        assert_eq!(UNIT_VISUALS.len(), UnitKind::COUNT);
+        assert_eq!(UnitKind::ALL.len(), UnitKind::COUNT);
+        assert_eq!(crate::anim_lab::LAB_KINDS, UnitKind::ALL);
         for (index, kind) in UnitKind::ALL.into_iter().enumerate() {
             let def = unit_visual_def(kind);
             assert_eq!(kind.index(), index);

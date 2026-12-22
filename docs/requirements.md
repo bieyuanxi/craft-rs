@@ -661,14 +661,14 @@ flowchart TB
 
 兵种定义已收敛为数据目录，新增兵种优先按以下步骤进行：
 
-1. **模拟目录（单一事实源）**：在 `crates/craft-sim/src/unit_def.rs` 的 `UNIT_DEFS` 中追加 `UnitDef`（`id`/别名、显示名、定位、克制说明与 `counters`、`UnitStats`、`mass`、`rng_salt`、`can_charge`、`projectile_kind`、`group_role`、`action` 动作参数），并在 `UnitKind` 枚举中按顺序追加变体（`#[repr(u8)]` 判别值即场景/回放 tag；`UnitKind::ALL` 需同步）。
+1. **模拟目录（单一事实源）**：在 `crates/craft-sim/src/unit_def.rs` 的 `UNIT_DEFS` 中追加 `UnitDef`（`id`/别名、显示名、定位、克制说明、`traits` 特性位集与 `counter_rules` 特性谓词克制规则、`special` 特殊能力配置、`UnitStats`、`mass`、`rng_salt`、`can_charge`、`projectile_kind`、`group_role`、`action` 动作参数），并在 `UnitKind` 枚举中按顺序追加变体（`#[repr(u8)]` 判别值即场景/回放 tag；`UnitKind::COUNT` 与 `UnitKind::ALL` 需同步，所有定长数组使用 `UnitKind::COUNT`）。
 2. **表现层模型目录**：在 `crates/craft-app/src/render/models.rs` 的 `UNIT_VISUALS` 中登记模型部件、LOD1 简化部件与 LOD2 代形尺寸；模型部件与配色由 GPU 实例化与 CPU 回退共用。
 3. **动作类型**：优先复用 `UnitArchetype`（剑/矛/骑/炮/弓/高抛弓）与 `UnitActionDef`；仅当确有新动作策略时在 `render/animation.rs` 增加对应分支。
 4. **场景/回放/回归台**：场景 RON 的 `kind` 直接使用目录 `id`（serde 变体名）；CLI/动作回归台通过 `UnitKind::ALL` 与 `UnitKind::from_id` 自动获得序号、别名与显示名，无需再改多处映射。
 5. **完整性校验**：`craft-sim` 的 `catalog_covers_all_kinds_and_is_consistent`、`craft-game` 的 `scene_kind_ids_cover_full_catalog`、`craft-app` 的 `visual_catalog_covers_all_unit_kinds` / `pose_and_attack_cover_all_catalog_kinds` 会自动覆盖新兵种；运行 `cargo test --offline --workspace` 确认全部通过。
 6. **带技能单位（示例：玫瑰骑士）**：
    - `UnitKind::RoseKnight`（tag 6，`id = "RoseKnight"`）为传说双手大剑单位，`UnitArchetype::InfantryGreatsword` 负责大剑斜劈与旋转技能动作；`models.rs` 中 `ROSE_KNIGHT_PARTS`（28 部件）使用新增固定材质色 `PartColor::Rose`（玫瑰红）与 `PartColor::Hair`（银蓝发色），并保留阵营色躯干/披风以区分敌我。
-   - 技能状态由 `Unit` 上的 `spin_timer` / `spin_cooldown` / `heavy_cooldown` 驱动，常量见 `craft-sim/src/lib.rs` 的 `ROSE_*`：
+   - 技能状态由 `Unit` 上的 `spin_timer` / `spin_cooldown` / `heavy_cooldown` 驱动，数值由 `unit_def.rs` 中玫瑰骑士的 `SpecialAbilityDef`（默认引用 `craft-sim/src/lib.rs` 的 `ROSE_*` 常量）驱动，战斗热路径不再按 `UnitKind::RoseKnight` 特判：
      - 「旋转大剑」：目标进入 `ROSE_SPIN_RADIUS`（3.6m）且冷却就绪时触发，对半径内敌人造成 1.5x 范围伤害、径向击退、失调与士气冲击，并在 `ROSE_SPIN_DURATION`（0.65s）内原地旋转，冷却 6s；
      - 「玫瑰重斩」：冷却就绪的普通攻击强化为 2.0x 单体伤害，附加失调与士气冲击，冷却 4.5s。
    - 表现层通过 `SimSnapshot::spin_progress`（0..=1）→ `UnitSnapshot::spin_progress` → `UnitPose::spin_progress` 传递技能进度：`animation.rs` 的 `apply_greatsword_spin` 把大剑转为水平外展并双手握持，`compute_unit_pose` 将旋转进度叠加到角色 `yaw` 上，使整个角色绕竖轴旋转两周；`craft-app` 动作回归台可用 `CRAFT_LAB_KIND=RoseKnight`、`CRAFT_LAB_ACTION=skill`（或数字键 6）直接预览技能动作。
@@ -750,7 +750,7 @@ flowchart TB
   - 生存与机动：生命 100、移速 5.6、半径 0.55、质量 4.0、近战甲 0.15 / 远程甲 0.10、`can_charge = false`、`rng_salt = 7`、角色 `RangedSupport`。
   - 副武器短剑：射程 2.0m、伤害 10、间隔 0.8s、动作周期 0.32s、前摇 0.16s（= 周期一半）、`AttackEnvelope::Sine`；命中帧复用 PR #35 的前摇/取消/挥空与撞击 `impact_seq` 打断流程。
   - 克制：弓骑兵克 `Archer` / `HighArcArcher` ×1.2、`Cannon` ×1.5；被 `Spearman` ×1.5、`Cavalry` ×1.4 克制；其余 ×1.0。
-- **当前武器档案与切换**：`UnitKind::active_weapon(WeaponMode)` 统一给出射程/伤害/间隔/前摇/是否远程/动作参数；战斗、移动、索敌、视线与投影均不再直接以 `stats.projectile_speed > 0` 判定远程。切换滞回：Bow 遇目标 ≤2.2m 切 Sword；Sword 在目标 ≥3.0m 或目标死亡/丢失时切 Bow；换武器锁定 0.30s（真实 dt 递减），期间不能攻击且进入切换即取消前摇；切换不重置攻击冷却。快照输出 `weapon_mode` 与 `weapon_swap_progress`，仅弓骑兵写入状态哈希以保持既有场景哈希稳定。
+- **当前武器档案与切换**：`UnitKind::active_weapon(WeaponMode)` 统一给出射程/伤害/间隔/前摇/是否远程/动作参数；战斗、移动、索敌、视线与投影均不再直接以 `stats.projectile_speed > 0` 判定远程。切换滞回：Bow 遇目标 ≤2.2m 切 Sword；Sword 在目标 ≥3.0m 或目标死亡/丢失时切 Bow；换武器锁定 0.30s（真实 dt 递减），期间不能攻击且进入切换即取消前摇；切换不重置攻击冷却。快照输出 `weapon_mode` 与 `weapon_swap_progress`，仅配置 `skirmisher` 的双武器兵种写入状态哈希以保持既有场景哈希稳定。
 - **骑射规则**：允许移动射击；`effective_spread = spread + move_spread * clamp(|momentum|/(mass*speed), 0, 1)`（`move_spread = 0.04`，静止 0.04 / 全速 0.08 rad），箭矢不继承骑手速度也不做目标提前量。短剑使用 2.0m 射程与近战 0.6m 低位视线，`resolve_melee_hit` 使用当前武器伤害（不套用弓的 9 点伤害）；`Charge` 不触发骑兵冲锋加成/压入，仅执行基础全速压上。
 - **风筝 AI**：`SkirmisherDef` 参数 `kite_start = 9m`、`kite_stop = 14m`、`leash_radius = 18m`、威胁刷新步长 4 tick（按活跃 tick 错峰查询 `acquire_grid` 并缓存 `skirmish_threat`）。威胁进入 9m 沿远离方向 `steer_unit` 后撤，退到 14m/leash 上限或受阻（`stuck_ticks ≥ 8`）后停止后撤；被贴身（≤2.2m）切短剑原地反击，目标撤离 ≥3.0m 切回弓。指令优先级：`None/Aggressive`、`AttackMove`、`AttackTarget`、`Defensive` 允许在 leash 内后撤；`Move` / `Retreat` 严格沿路线但可按当前武器开火；`Hold` / `Stop` 原地射击不后撤；`Charge` 放弃风筝全速压上；`HoldFire` 不索敌不攻击。新指令/姿态/恢复 AI 时重置风筝锚点与缓存。
 - **表现层**：新增 `UnitArchetype::MountedArcher`、`HORSE_ARCHER_PARTS`（21 部件：马匹、轻甲骑手、背负复合短弓/箭袋、腰间短剑）与 LOD1/LOD2 代形；`UNIT_VISUALS`、`LAB_KINDS`、`alive_by_kind` 与 `Scene` 全兵种目录均扩为 8 项。动画按 `weapon_mode` 切换拉弓（复用 `archer_pose` 拉弓循环与 `launch_pitch`）与短剑挥砍（0.32s 周期、峰值对齐 0.16s 命中帧），`weapon_swap_progress` 以半周正弦驱动过渡；`anim_lab` 新增 `CRAFT_LAB_WEAPON=bow|sword`、`CRAFT_LAB_SWAP` 与 `X` 键切换武器预览。`snapshot_projection` 按当前武器间隔/前摇/动作反推动画进度。

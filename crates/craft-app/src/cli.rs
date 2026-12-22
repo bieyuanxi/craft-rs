@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use craft_game::{GameSession, ReplayLog};
+use craft_sim::UnitKind;
 use serde::Serialize;
 
 pub const USAGE: &str = "\
@@ -367,8 +368,8 @@ pub struct HeadlessReport {
     pub active_projectiles: usize,
     pub routing_squads: usize,
     pub routing_units: usize,
-    /// 存活兵种统计 `[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵, 玫瑰骑士]`。
-    pub alive_by_kind: [usize; 8],
+    /// 存活兵种统计 `[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵, 玫瑰骑士, 弓骑兵]`。
+    pub alive_by_kind: [usize; UnitKind::COUNT],
     /// 存活单位状态统计 `[Idle, Moving, Attacking, Routing, Dead]`（仅统计存活单位，Dead 槽恒 0）。
     pub alive_by_state: [usize; 5],
     /// 存活单位模拟 LOD 分布 `[L0 精细, L1 简化, L2 低频简化]`。

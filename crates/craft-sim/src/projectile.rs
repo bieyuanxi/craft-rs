@@ -10,6 +10,20 @@ pub enum ProjectileKind {
     LongArrow,
 }
 
+impl ProjectileKind {
+    /// 稳定状态哈希/快照 tag。
+    #[inline]
+    pub fn tag(self) -> u8 {
+        match self {
+            ProjectileKind::Arrow => 0,
+            ProjectileKind::Bullet => 1,
+            ProjectileKind::Cannonball => 2,
+            ProjectileKind::Shell => 3,
+            ProjectileKind::LongArrow => 4,
+        }
+    }
+}
+
 pub(crate) struct Projectile {
     pub(crate) kind: ProjectileKind,
     /// 发射者单位 id（供表现层投影关联瞄准角提示）。

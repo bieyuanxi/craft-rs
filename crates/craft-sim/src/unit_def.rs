@@ -1,7 +1,12 @@
 //! 兵种目录（单一事实源）：统一描述属性、克制、名称/定位、场景 id、回放 tag、
 //! 随机流盐值、战斗群角色与表现层动作参数。新增兵种优先只改本文件。
 
-use super::{ActiveWeapon, GroupRole, ProjectileKind, UnitKind, UnitStats, WeaponMode};
+use super::{
+    ActiveWeapon, GroupRole, ProjectileKind, ROSE_HEAVY_COOLDOWN, ROSE_HEAVY_DAMAGE_MULT,
+    ROSE_HEAVY_MORALE_SHOCK, ROSE_HEAVY_STAGGER, ROSE_SPIN_COOLDOWN, ROSE_SPIN_DAMAGE_MULT,
+    ROSE_SPIN_DURATION, ROSE_SPIN_KNOCKBACK, ROSE_SPIN_MORALE_SHOCK, ROSE_SPIN_RADIUS,
+    ROSE_SPIN_STAGGER, UnitKind, UnitStats, WeaponMode,
+};
 
 /// 表现层动作类型：决定部件动画策略（模型部件索引相关行为仍由表现层按类型实现）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +83,72 @@ pub struct SkirmisherDef {
     pub threat_refresh_ticks: u64,
 }
 
+/// 兵种特性位集：驱动克制规则与通用行为判定，避免在热路径按 `UnitKind` 特判。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct UnitTraits(u16);
+
+impl UnitTraits {
+    pub const NONE: Self = Self(0);
+    /// 骑乘单位（被反骑规则匹配；不区分重骑与骑射）。
+    pub const MOUNTED: Self = Self(1 << 0);
+    /// 重骑兵冲阵特性：冲锋加速、冲锋伤害加成、压入接触、撞击消耗冲势。
+    pub const SHOCK_CAVALRY: Self = Self(1 << 1);
+    /// 步行弓手类别（克制规则区分于骑射）。
+    pub const FOOT_ARCHER: Self = Self(1 << 2);
+    /// 骑射类别。
+    pub const MOUNTED_ARCHER: Self = Self(1 << 3);
+    /// 长矛步兵类别（被步弓克制）。
+    pub const SPEAR_INFANTRY: Self = Self(1 << 4);
+    /// 火炮类别。
+    pub const ARTILLERY: Self = Self(1 << 5);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// 单条克制规则：目标兵种具备 `target_traits` 全部特性时生效。
+/// 同一攻击者的规则按声明顺序首条命中生效，不叠乘。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CounterRule {
+    pub target_traits: UnitTraits,
+    pub multiplier: f32,
+}
+
+/// 旋转大剑技能配置。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SpinAttackDef {
+    pub radius: f32,
+    pub damage_mult: f32,
+    pub duration: f32,
+    pub cooldown: f32,
+    pub knockback: f32,
+    pub stagger: f32,
+    pub morale_shock: f32,
+}
+
+/// 重斩技能配置（强化下一次普通近战攻击）。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct HeavyStrikeDef {
+    pub damage_mult: f32,
+    pub cooldown: f32,
+    pub stagger: f32,
+    pub morale_shock: f32,
+}
+
+/// 兵种特殊能力配置：目前包含玫瑰骑士的旋转大剑与重斩。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SpecialAbilityDef {
+    pub spin: Option<SpinAttackDef>,
+    pub heavy: Option<HeavyStrikeDef>,
+}
+
 /// 兵种完整定义（静态目录条目）。
 #[derive(Copy, Clone, Debug)]
 pub struct UnitDef {
@@ -92,8 +163,10 @@ pub struct UnitDef {
     pub archetype: UnitArchetype,
     pub stats: UnitStats,
     pub mass: f32,
-    /// 克制表：`(目标兵种, 伤害倍率)`；未列出默认 1.0。
-    pub counters: &'static [(UnitKind, f32)],
+    /// 行为特性位集（克制规则与通用能力判定）。
+    pub traits: UnitTraits,
+    /// 克制规则列表：按声明顺序首条命中生效，不叠乘；未命中默认 1.0。
+    pub counter_rules: &'static [CounterRule],
     /// 独立随机流盐值（保持既有确定性，不得随意变动）。
     pub rng_salt: u64,
     /// 是否可积累冲锋值并应用冲锋姿态/加成（骑兵、长矛兵）。
@@ -108,6 +181,8 @@ pub struct UnitDef {
     pub secondary_weapon: Option<MeleeWeaponDef>,
     /// 骑射/风筝参数；非骑射单位为 `None`。
     pub skirmisher: Option<SkirmisherDef>,
+    /// 特殊能力配置；无特殊能力为 `None`。
+    pub special: Option<SpecialAbilityDef>,
 }
 
 impl UnitDef {
@@ -164,7 +239,7 @@ impl UnitKind {
 }
 
 /// 兵种目录（数组下标必须与 `UnitKind` 枚举判别值一致，由目录完整性测试校验）。
-pub static UNIT_DEFS: [UnitDef; 8] = [
+pub static UNIT_DEFS: [UnitDef; UnitKind::COUNT] = [
     UnitDef {
         kind: UnitKind::Swordsman,
         id: "Swordsman",
@@ -194,7 +269,8 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             ranged_armor: 0.15,
         },
         mass: 1.0,
-        counters: &[],
+        traits: UnitTraits::NONE,
+        counter_rules: &[],
         rng_salt: 0,
         can_charge: false,
         projectile_kind: None,
@@ -208,6 +284,7 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
         },
         secondary_weapon: None,
         skirmisher: None,
+        special: None,
     },
     UnitDef {
         kind: UnitKind::Archer,
@@ -237,7 +314,11 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             ranged_armor: 0.0,
         },
         mass: 0.75,
-        counters: &[(UnitKind::Spearman, 1.35)],
+        traits: UnitTraits::FOOT_ARCHER,
+        counter_rules: &[CounterRule {
+            target_traits: UnitTraits::SPEAR_INFANTRY,
+            multiplier: 1.35,
+        }],
         rng_salt: 1,
         can_charge: false,
         projectile_kind: Some(ProjectileKind::Arrow),
@@ -251,6 +332,7 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
         },
         secondary_weapon: None,
         skirmisher: None,
+        special: None,
     },
     UnitDef {
         kind: UnitKind::Cavalry,
@@ -280,10 +362,16 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             ranged_armor: 0.20,
         },
         mass: 4.5,
-        counters: &[
-            (UnitKind::Archer, 1.6),
-            (UnitKind::HighArcArcher, 1.6),
-            (UnitKind::HorseArcher, 1.4),
+        traits: UnitTraits::MOUNTED.union(UnitTraits::SHOCK_CAVALRY),
+        counter_rules: &[
+            CounterRule {
+                target_traits: UnitTraits::FOOT_ARCHER,
+                multiplier: 1.6,
+            },
+            CounterRule {
+                target_traits: UnitTraits::MOUNTED_ARCHER,
+                multiplier: 1.4,
+            },
         ],
         rng_salt: 2,
         can_charge: true,
@@ -298,6 +386,7 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
         },
         secondary_weapon: None,
         skirmisher: None,
+        special: None,
     },
     UnitDef {
         kind: UnitKind::Cannon,
@@ -326,7 +415,8 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             ranged_armor: 0.10,
         },
         mass: 4.0,
-        counters: &[],
+        traits: UnitTraits::ARTILLERY,
+        counter_rules: &[],
         rng_salt: 3,
         can_charge: false,
         projectile_kind: Some(ProjectileKind::Shell),
@@ -340,6 +430,7 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
         },
         secondary_weapon: None,
         skirmisher: None,
+        special: None,
     },
     UnitDef {
         kind: UnitKind::HighArcArcher,
@@ -368,7 +459,11 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             ranged_armor: 0.0,
         },
         mass: 0.75,
-        counters: &[(UnitKind::Spearman, 1.35)],
+        traits: UnitTraits::FOOT_ARCHER,
+        counter_rules: &[CounterRule {
+            target_traits: UnitTraits::SPEAR_INFANTRY,
+            multiplier: 1.35,
+        }],
         rng_salt: 4,
         can_charge: false,
         projectile_kind: Some(ProjectileKind::LongArrow),
@@ -382,6 +477,7 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
         },
         secondary_weapon: None,
         skirmisher: None,
+        special: None,
     },
     UnitDef {
         kind: UnitKind::Spearman,
@@ -411,7 +507,17 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             ranged_armor: 0.10,
         },
         mass: 1.1,
-        counters: &[(UnitKind::Cavalry, 2.5), (UnitKind::HorseArcher, 1.5)],
+        traits: UnitTraits::SPEAR_INFANTRY,
+        counter_rules: &[
+            CounterRule {
+                target_traits: UnitTraits::SHOCK_CAVALRY,
+                multiplier: 2.5,
+            },
+            CounterRule {
+                target_traits: UnitTraits::MOUNTED,
+                multiplier: 1.5,
+            },
+        ],
         rng_salt: 5,
         can_charge: true,
         projectile_kind: None,
@@ -425,6 +531,7 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
         },
         secondary_weapon: None,
         skirmisher: None,
+        special: None,
     },
     UnitDef {
         kind: UnitKind::RoseKnight,
@@ -454,7 +561,8 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             ranged_armor: 0.30,
         },
         mass: 5.5,
-        counters: &[],
+        traits: UnitTraits::NONE,
+        counter_rules: &[],
         rng_salt: 6,
         can_charge: false,
         projectile_kind: None,
@@ -468,6 +576,23 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
         },
         secondary_weapon: None,
         skirmisher: None,
+        special: Some(SpecialAbilityDef {
+            spin: Some(SpinAttackDef {
+                radius: ROSE_SPIN_RADIUS,
+                damage_mult: ROSE_SPIN_DAMAGE_MULT,
+                duration: ROSE_SPIN_DURATION,
+                cooldown: ROSE_SPIN_COOLDOWN,
+                knockback: ROSE_SPIN_KNOCKBACK,
+                stagger: ROSE_SPIN_STAGGER,
+                morale_shock: ROSE_SPIN_MORALE_SHOCK,
+            }),
+            heavy: Some(HeavyStrikeDef {
+                damage_mult: ROSE_HEAVY_DAMAGE_MULT,
+                cooldown: ROSE_HEAVY_COOLDOWN,
+                stagger: ROSE_HEAVY_STAGGER,
+                morale_shock: ROSE_HEAVY_MORALE_SHOCK,
+            }),
+        }),
     },
     UnitDef {
         kind: UnitKind::HorseArcher,
@@ -496,10 +621,16 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             ranged_armor: 0.10,
         },
         mass: 4.0,
-        counters: &[
-            (UnitKind::Archer, 1.2),
-            (UnitKind::HighArcArcher, 1.2),
-            (UnitKind::Cannon, 1.5),
+        traits: UnitTraits::MOUNTED.union(UnitTraits::MOUNTED_ARCHER),
+        counter_rules: &[
+            CounterRule {
+                target_traits: UnitTraits::FOOT_ARCHER,
+                multiplier: 1.2,
+            },
+            CounterRule {
+                target_traits: UnitTraits::ARTILLERY,
+                multiplier: 1.5,
+            },
         ],
         rng_salt: 7,
         can_charge: false,
@@ -534,6 +665,7 @@ pub static UNIT_DEFS: [UnitDef; 8] = [
             move_spread: 0.04,
             threat_refresh_ticks: 4,
         }),
+        special: None,
     },
 ];
 
@@ -543,7 +675,8 @@ mod tests {
 
     #[test]
     fn catalog_covers_all_kinds_and_is_consistent() {
-        assert_eq!(UNIT_DEFS.len(), UnitKind::ALL.len());
+        assert_eq!(UnitKind::ALL.len(), UnitKind::COUNT);
+        assert_eq!(UNIT_DEFS.len(), UnitKind::COUNT);
         for (index, kind) in UnitKind::ALL.into_iter().enumerate() {
             let def = kind.def();
             assert_eq!(kind.index(), index, "枚举顺序应与目录下标一致");
@@ -638,10 +771,15 @@ mod tests {
                     "{kind:?} 攻击动作周期不应超过攻击间隔"
                 );
             }
-            for &(target, mult) in def.counters {
-                assert_ne!(target, kind, "兵种不应克制自身");
-                assert!(mult > 0.0);
-                assert_eq!(kind.counter_multiplier(target), mult);
+            for rule in def.counter_rules {
+                assert!(
+                    !def.traits.contains(rule.target_traits),
+                    "{kind:?} 的克制规则不应匹配自身"
+                );
+                assert!(rule.multiplier > 0.0);
+            }
+            if let Some(special) = def.special {
+                assert!(special.spin.is_some() || special.heavy.is_some());
             }
         }
         // 目录 id 与别名全局唯一。
@@ -653,7 +791,33 @@ mod tests {
                 seen.push(lower);
             }
         }
-        // 克制关系按既有“马叉弓”规则生效。
+        // 克制关系按特性规则生效，完整矩阵与既有“马叉弓”数值逐项一致。
+        let expected_counters: &[(UnitKind, UnitKind, f32)] = &[
+            (UnitKind::Archer, UnitKind::Spearman, 1.35),
+            (UnitKind::HighArcArcher, UnitKind::Spearman, 1.35),
+            (UnitKind::Cavalry, UnitKind::Archer, 1.6),
+            (UnitKind::Cavalry, UnitKind::HighArcArcher, 1.6),
+            (UnitKind::Cavalry, UnitKind::HorseArcher, 1.4),
+            (UnitKind::Spearman, UnitKind::Cavalry, 2.5),
+            (UnitKind::Spearman, UnitKind::HorseArcher, 1.5),
+            (UnitKind::HorseArcher, UnitKind::Archer, 1.2),
+            (UnitKind::HorseArcher, UnitKind::HighArcArcher, 1.2),
+            (UnitKind::HorseArcher, UnitKind::Cannon, 1.5),
+        ];
+        for attacker in UnitKind::ALL {
+            for target in UnitKind::ALL {
+                let want = expected_counters
+                    .iter()
+                    .find(|&&(a, t, _)| a == attacker && t == target)
+                    .map_or(1.0, |&(_, _, multiplier)| multiplier);
+                let got = attacker.counter_multiplier(target);
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "{attacker:?} → {target:?}: got {got}, want {want}"
+                );
+            }
+        }
+        // 复合特性不叠乘：长矛兵克制重骑取首条规则 2.5，而非 2.5 × 1.5。
         assert_eq!(
             UnitKind::Spearman.counter_multiplier(UnitKind::Cavalry),
             2.5
@@ -667,18 +831,50 @@ mod tests {
             UnitKind::Swordsman.counter_multiplier(UnitKind::Spearman),
             1.0
         );
+        // 特性分层：重骑同时具备骑乘/冲阵特性，弓骑兵仅骑乘 + 骑射。
+        assert!(
+            UnitKind::Cavalry
+                .def()
+                .traits
+                .contains(UnitTraits::MOUNTED)
+        );
+        assert!(
+            UnitKind::Cavalry
+                .def()
+                .traits
+                .contains(UnitTraits::SHOCK_CAVALRY)
+        );
+        assert!(
+            UnitKind::HorseArcher
+                .def()
+                .traits
+                .contains(UnitTraits::MOUNTED)
+        );
+        assert!(
+            !UnitKind::HorseArcher
+                .def()
+                .traits
+                .contains(UnitTraits::SHOCK_CAVALRY)
+        );
         assert_eq!(UnitKind::Cannon.default_stats().splash_radius, 5.0);
         assert_eq!(UnitKind::Cavalry.default_stats().speed, 6.0);
         assert_eq!(UnitKind::Cavalry.mass(), 4.5);
         assert!(UnitKind::Cavalry.def().can_charge);
         assert!(UnitKind::Spearman.def().can_charge);
         assert!(!UnitKind::Archer.def().can_charge);
-        // 传说单位玫瑰骑士：高生命、双手大剑动作类型。
+        // 传说单位玫瑰骑士：高生命、双手大剑动作类型与特殊能力配置。
         assert!(UnitKind::RoseKnight.default_stats().max_hp >= 1000.0);
         assert_eq!(
             UnitKind::RoseKnight.def().archetype,
             UnitArchetype::InfantryGreatsword
         );
+        let special = UnitKind::RoseKnight
+            .def()
+            .special
+            .expect("玫瑰骑士应配置特殊能力");
+        assert!(special.spin.is_some());
+        assert!(special.heavy.is_some());
+        assert!(UnitKind::Swordsman.def().special.is_none());
         assert_eq!(UnitKind::RoseKnight.display_name(), "玫瑰骑士");
     }
 }

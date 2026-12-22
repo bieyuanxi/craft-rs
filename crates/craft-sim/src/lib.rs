@@ -37,8 +37,8 @@ pub use unit::{
     typical_launch_pitch,
 };
 pub use unit_def::{
-    AttackEnvelope, MeleeWeaponDef, SkirmisherDef, UNIT_DEFS, UnitActionDef, UnitArchetype,
-    UnitDef,
+    AttackEnvelope, CounterRule, HeavyStrikeDef, MeleeWeaponDef, SkirmisherDef, SpecialAbilityDef,
+    SpinAttackDef, UNIT_DEFS, UnitActionDef, UnitArchetype, UnitDef, UnitTraits,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -215,6 +215,8 @@ pub const ROSE_HEAVY_COOLDOWN: f32 = 4.5;
 pub const ROSE_HEAVY_DAMAGE_MULT: f32 = 2.0;
 /// 玫瑰骑士「玫瑰重斩」附加失调值。
 pub const ROSE_HEAVY_STAGGER: f32 = 0.4;
+/// 玫瑰骑士「玫瑰重斩」附加士气冲击。
+pub const ROSE_HEAVY_MORALE_SHOCK: f32 = 0.08;
 
 /// 权威模拟世界。
 pub struct SimWorld {

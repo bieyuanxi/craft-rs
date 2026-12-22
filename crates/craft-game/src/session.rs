@@ -3,8 +3,8 @@
 use craft_core::{TeamId, Vec2};
 use craft_nav::NavGrid;
 use craft_sim::{
-    CampaignOrders, GroupRole, Order, ProjectileKind, SimConfig, SimEvent, SimWorld, SquadId,
-    SimSnapshot, TeamStats, UnitId, UnitKind, UnitState, default_group_role,
+    CampaignOrders, GroupRole, Order, SimConfig, SimEvent, SimWorld, SquadId, SimSnapshot,
+    TeamStats, UnitId, default_group_role,
 };
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
@@ -436,16 +436,16 @@ impl GameSession {
         for u in &units {
             h.write_u32(u.id.0);
             h.write_u8(u.team.0);
-            h.write_u8(kind_tag(u.kind));
+            h.write_u8(u.kind.tag());
             h.write_f32(u.pos.x);
             h.write_f32(u.pos.y);
             h.write_f32(u.pos.z);
             h.write_f32(u.yaw);
             h.write_f32(u.hp_ratio);
             h.write_f32(u.morale);
-            h.write_u8(state_tag(u.state));
-            // 仅在双武器兵种存在时写入新增字段，保持既有不含弓骑兵场景的哈希不变。
-            if u.kind == craft_sim::UnitKind::HorseArcher {
+            h.write_u8(u.state.tag());
+            // 仅具备骑射/副武器能力的兵种写入双武器字段，保持既有不含该类单位场景的哈希不变。
+            if u.kind.def().skirmisher.is_some() {
                 h.write_u8(u.weapon_mode.tag());
                 h.write_f32(u.weapon_swap_progress);
             }
@@ -454,7 +454,7 @@ impl GameSession {
         self.sim.projectiles_snapshot(&mut projectiles);
         h.write_u64(projectiles.len() as u64);
         for p in &projectiles {
-            h.write_u8(projectile_tag(p.kind));
+            h.write_u8(p.kind.tag());
             h.write_u8(p.team.0);
             h.write_f32(p.pos.x);
             h.write_f32(p.pos.y);
@@ -480,30 +480,6 @@ pub fn build_nav(world: &VoxelWorld, size_x: usize, size_z: usize, max_height: u
     // 场景地图允许跨越最高 3 格的高度差：山丘起伏与爆炸弹坑壁不会形成孤立不可达区域，
     // 避免残兵掉入小坑后与主战场永久割裂（既有单测地图使用各自 max_step，不受影响）。
     NavGrid::from_surface_heights(size_x, size_z, 1.0, Vec2::ZERO, 3.0, heights)
-}
-
-fn kind_tag(kind: UnitKind) -> u8 {
-    kind.tag()
-}
-
-fn state_tag(state: UnitState) -> u8 {
-    match state {
-        UnitState::Idle => 0,
-        UnitState::Moving => 1,
-        UnitState::Attacking => 2,
-        UnitState::Routing => 3,
-        UnitState::Dead => 4,
-    }
-}
-
-fn projectile_tag(kind: ProjectileKind) -> u8 {
-    match kind {
-        ProjectileKind::Arrow => 0,
-        ProjectileKind::Bullet => 1,
-        ProjectileKind::Cannonball => 2,
-        ProjectileKind::Shell => 3,
-        ProjectileKind::LongArrow => 4,
-    }
 }
 
 /// FNV-1a 64 位增量哈希器（无堆分配，逐字段写入）。
