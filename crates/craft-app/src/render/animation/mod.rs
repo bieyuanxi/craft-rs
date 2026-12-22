@@ -8,14 +8,13 @@ pub(crate) mod pose;
 
 pub(crate) use attack::{AttackMotion, apply_charge_pose, apply_part_attack, apply_walk_limbs};
 pub(crate) use death::death_pose;
-pub(crate) use pose::{
-    AttackAnim, attack_anim, attack_body_pose_from_anim, compute_unit_pose, lerp_yaw,
-};
+pub(crate) use pose::{AttackAnim, compute_unit_pose};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::attack::{GREATSWORD_LEFT_ARM, GREATSWORD_RIGHT_ARM, GREATSWORD_REST_PIVOT};
+    use super::pose::{attack_anim, attack_body_pose_from_anim};
     use bevy::prelude::*;
     use craft_sim::{UnitKind, UnitState, WeaponMode};
     use craft_core::{TeamId, UnitId};

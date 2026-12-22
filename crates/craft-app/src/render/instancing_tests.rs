@@ -3,6 +3,7 @@
     use super::*;
     use super::super::VIEW_UNIFORM_SIZE;
     use super::super::gpu::view_uniform_bytes;
+    use crate::render::animation::pose::lerp_yaw;
     use craft_core::{TeamId, UnitId, Vec3};
     use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitKind, UnitState};
 
