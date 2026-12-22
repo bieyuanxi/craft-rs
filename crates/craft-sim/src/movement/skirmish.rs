@@ -19,12 +19,12 @@ impl SimWorld {
     ) -> KiteCommand {
         let (team, pos2, retreating, next_refresh) = {
             let u = &self.units[idx];
-            let special = u.special();
+            let state = self.horse_archer_state(idx);
             (
                 u.team,
                 Vec2::new(u.pos.x, u.pos.z),
-                special.is_some_and(|s| s.kite_retreating),
-                special.map_or(0, |s| s.next_threat_refresh),
+                state.is_some_and(|s| s.kite_retreating),
+                state.map_or(0, |s| s.next_threat_refresh),
             )
         };
         if active_tick >= next_refresh {
@@ -55,16 +55,15 @@ impl SimWorld {
                     best = Some((d2, uid));
                 }
             }
-            let u = &mut self.units[idx];
-            if let Some(special) = u.special_mut() {
-                special.skirmish_threat = best.map(|(_, uid)| UnitId(uid));
-                special.next_threat_refresh =
+            if let Some(state) = self.horse_archer_state_mut(idx) {
+                state.skirmish_threat = best.map(|(_, uid)| UnitId(uid));
+                state.next_threat_refresh =
                     active_tick.saturating_add(sk.threat_refresh_ticks.max(1));
             }
         }
-        let cached = self.units[idx]
-            .special()
-            .and_then(|special| special.skirmish_threat);
+        let cached = self
+            .horse_archer_state(idx)
+            .and_then(|state| state.skirmish_threat);
         let mut threat: Option<(UnitId, f32, Vec2)> = None;
         if let Some(tid) = cached
             && let Some(v) = self.units.get(tid.0 as usize)
@@ -79,32 +78,27 @@ impl SimWorld {
             }
         }
         let Some((tid, dist, threat_pos)) = threat else {
-            let u = &mut self.units[idx];
-            if let Some(special) = u.special_mut() {
-                special.skirmish_threat = None;
-                special.kite_retreating = false;
-                special.kite_blocked = false;
-                special.kite_anchor = pos2;
+            if let Some(state) = self.horse_archer_state_mut(idx) {
+                state.skirmish_threat = None;
+                state.kite_retreating = false;
+                state.kite_blocked = false;
+                state.kite_anchor = pos2;
             }
             return KiteCommand::None;
         };
-        let (mut retreating, blocked, anchor) = {
-            let u = &self.units[idx];
-            match u.special() {
-                Some(special) => (
-                    special.kite_retreating,
-                    special.kite_blocked,
-                    special.kite_anchor,
-                ),
-                None => (false, false, pos2),
-            }
+        let (mut retreating, blocked, anchor) = match self.horse_archer_state(idx) {
+            Some(state) => (
+                state.kite_retreating,
+                state.kite_blocked,
+                state.kite_anchor,
+            ),
+            None => (false, false, pos2),
         };
         if blocked {
-            let u = &mut self.units[idx];
-            if let Some(special) = u.special_mut() {
-                special.skirmish_threat = Some(tid);
-                special.kite_retreating = false;
-                special.kite_blocked = true;
+            if let Some(state) = self.horse_archer_state_mut(idx) {
+                state.skirmish_threat = Some(tid);
+                state.kite_retreating = false;
+                state.kite_blocked = true;
             }
             return KiteCommand::Hold;
         }
@@ -112,26 +106,24 @@ impl SimWorld {
             retreating = true;
         }
         if dist >= sk.kite_stop {
-            let u = &mut self.units[idx];
-            if let Some(special) = u.special_mut() {
-                special.skirmish_threat = None;
-                special.kite_retreating = false;
-                special.kite_blocked = false;
-                special.kite_anchor = pos2;
+            if let Some(state) = self.horse_archer_state_mut(idx) {
+                state.skirmish_threat = None;
+                state.kite_retreating = false;
+                state.kite_blocked = false;
+                state.kite_anchor = pos2;
             }
             return KiteCommand::None;
         }
         if !retreating {
-            let u = &mut self.units[idx];
-            if let Some(special) = u.special_mut() {
-                special.kite_retreating = false;
-                special.kite_anchor = pos2;
+            if let Some(state) = self.horse_archer_state_mut(idx) {
+                state.kite_retreating = false;
+                state.kite_anchor = pos2;
             }
             return KiteCommand::None;
         }
-        if let Some(special) = self.units[idx].special_mut() {
-            special.skirmish_threat = Some(tid);
-            special.kite_retreating = true;
+        if let Some(state) = self.horse_archer_state_mut(idx) {
+            state.skirmish_threat = Some(tid);
+            state.kite_retreating = true;
         }
         if (pos2 - anchor).length() >= sk.leash_radius {
             return KiteCommand::Hold;

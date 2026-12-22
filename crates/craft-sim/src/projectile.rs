@@ -228,7 +228,7 @@ impl SimWorld {
                 continue;
             }
             let center = Vec2::new(u.pos.x, u.pos.z);
-            let r = u.stats.radius.max(0.0);
+            let r = u.stats().radius.max(0.0);
             let t = if seg_len2 > 1e-12 {
                 let f = p0 - center;
                 let b = 2.0 * f.dot(seg);

@@ -141,7 +141,7 @@ impl SimWorld {
                 u.alive,
                 Vec2::new(u.pos.x, u.pos.z),
                 u.yaw,
-                u.stats.speed,
+                u.stats().speed,
                 u.pos.y,
             )
         };
@@ -319,7 +319,7 @@ impl SimWorld {
         let unit_radius = self
             .units
             .get(idx)
-            .map(|u| u.stats.radius.max(0.0))
+            .map(|u| u.stats().radius.max(0.0))
             .unwrap_or(0.0);
         let dest = self.clamp_to_map_with_margin(dest, unit_radius);
         let delta = dest - cur;

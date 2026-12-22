@@ -1,7 +1,6 @@
 use super::*;
 use crate::tuning::*;
 use crate::movement::{NavEdgeCheck, NAV_EDGE_NEIGHBORS, flow_points_along_edge};
-use crate::unit::SpecialState;
 use crate::util::is_valid_enemy_target;
 use std::time::Instant;
 
@@ -41,6 +40,10 @@ impl SimWorld {
             fire_patches: Vec::new(),
             fire_patch_seq: 0,
             burning_units: Vec::new(),
+            burning_states: HashMap::new(),
+            rose_states: HashMap::new(),
+            horse_archer_states: HashMap::new(),
+            avoid_targets: HashMap::new(),
             events: Vec::new(),
             flow_cache: FlowCacheMap::default(),
             spatial: SpatialHash::new(HASH_CELL_SIZE),
@@ -97,7 +100,8 @@ impl SimWorld {
         self.acquire_grid = AcquireGrid::from_nav_grid(&self.nav_grid);
         self.reach = NavReach::new(&self.nav_grid);
         let grid = &self.nav_grid;
-        for unit in self.units.iter_mut() {
+        for idx in 0..self.units.len() {
+            let unit = &mut self.units[idx];
             if unit.alive {
                 let p = Vec2::new(unit.pos.x, unit.pos.z);
                 // 无地表高度（不可行走/界外）时保留原 y，避免静默埋到 0。
@@ -107,10 +111,11 @@ impl SimWorld {
                     unit.pos.y = h;
                 }
                 unit.stuck_ticks = 0;
-                unit.clear_avoid_targets();
+                unit.has_avoid_targets = false;
                 unit.momentum = Vec2::ZERO;
                 unit.knockback = Vec2::ZERO;
                 unit.stagger = 0.0;
+                self.avoid_targets.remove(&(idx as u32));
             }
         }
     }
@@ -187,7 +192,8 @@ impl SimWorld {
         let wz0 = origin.y + (min_z as f32 - 1.0) * cs;
         let wz1 = origin.y + (max_z as f32 + 2.0) * cs;
         let grid = &self.nav_grid;
-        for unit in self.units.iter_mut() {
+        for idx in 0..self.units.len() {
+            let unit = &mut self.units[idx];
             if !unit.alive {
                 continue;
             }
@@ -201,10 +207,11 @@ impl SimWorld {
                 unit.pos.y = h;
             }
             unit.stuck_ticks = 0;
-            unit.clear_avoid_targets();
+            unit.has_avoid_targets = false;
             unit.momentum = Vec2::ZERO;
             unit.knockback = Vec2::ZERO;
             unit.stagger = 0.0;
+            self.avoid_targets.remove(&(idx as u32));
         }
     }
 
@@ -480,14 +487,15 @@ impl SimWorld {
         };
         let members = sq.members.clone();
         for uid in members {
-            let Some(u) = self.units.get_mut(uid.0 as usize) else {
+            let idx = uid.0 as usize;
+            let Some(u) = self.units.get_mut(idx) else {
                 continue;
             };
             u.manual_order = false;
             u.order = None;
             u.manual_stance = None;
             u.charge_arrived = false;
-            u.reset_skirmish_state();
+            self.reset_skirmish_state(idx);
         }
     }
 
@@ -521,7 +529,7 @@ impl SimWorld {
                 || !(u.knockback.x.is_finite() && u.knockback.y.is_finite())
                 || !u.stagger.is_finite()
                 || !u.impact_cooldown.is_finite()
-                || !u.special().is_none_or(|s| {
+                || !self.rose_knight_state(idx).is_none_or(|s| {
                     s.spin_timer.is_finite()
                         && s.spin_cooldown.is_finite()
                         && s.heavy_cooldown.is_finite()
@@ -661,12 +669,9 @@ impl SimWorld {
         let id = UnitId(self.units.len() as u32);
         let rng = derive_unit_rng(self.seed, id.0, kind);
         let spawn_pos = Vec3::new(pos.x, y, pos.y);
-        let special_state = Unit::needs_special_state(kind)
-            .then(|| Box::new(SpecialState::new(kind, id, pos)));
         self.units.push(Unit {
             team,
             kind,
-            stats,
             pos: spawn_pos,
             yaw: 0.0,
             hp: stats.max_hp,
@@ -697,8 +702,9 @@ impl SimWorld {
             manual_stance: None,
             manual_tracked: false,
             charge_arrived: false,
-            special_state,
+            has_avoid_targets: false,
         });
+        self.init_unit_capabilities(kind, id, pos);
         self.alive_unit_count += 1;
         if squad.is_none() {
             self.solo_units.push(id.0);
@@ -764,10 +770,9 @@ impl SimWorld {
         // 新指令重置弓骑兵骑射状态（风筝锚点/威胁缓存），避免沿用旧路线继续后撤。
         let member_ids = self.squads[idx].members.clone();
         for uid in member_ids {
-            if let Some(u) = self.units.get_mut(uid.0 as usize)
-                && u.alive
-            {
-                u.reset_skirmish_state();
+            let member_idx = uid.0 as usize;
+            if self.units.get(member_idx).is_some_and(|u| u.alive) {
+                self.reset_skirmish_state(member_idx);
             }
         }
         match &order {
@@ -805,14 +810,23 @@ impl SimWorld {
                 self.reset_squad_target(idx);
                 let members = self.squads[idx].members.clone();
                 for uid in members {
-                    if let Some(u) = self.units.get_mut(uid.0 as usize)
-                        && u.alive
-                    {
-                        u.target = None;
-                        u.state = UnitState::Idle;
-                        u.stuck_ticks = 0;
-                        u.clear_avoid_targets();
-                        u.charge_arrived = false;
+                    let member_idx = uid.0 as usize;
+                    let cleared = {
+                        let Some(u) = self.units.get_mut(member_idx) else {
+                            continue;
+                        };
+                        if u.alive {
+                            u.target = None;
+                            u.state = UnitState::Idle;
+                            u.stuck_ticks = 0;
+                            u.charge_arrived = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cleared {
+                        self.clear_avoid_targets(member_idx);
                     }
                 }
             }
@@ -821,14 +835,23 @@ impl SimWorld {
                 self.reset_squad_target(idx);
                 let members = self.squads[idx].members.clone();
                 for uid in members {
-                    if let Some(u) = self.units.get_mut(uid.0 as usize)
-                        && u.alive
-                    {
-                        u.target = None;
-                        u.state = UnitState::Idle;
-                        u.stuck_ticks = 0;
-                        u.clear_avoid_targets();
-                        u.charge_arrived = false;
+                    let member_idx = uid.0 as usize;
+                    let cleared = {
+                        let Some(u) = self.units.get_mut(member_idx) else {
+                            continue;
+                        };
+                        if u.alive {
+                            u.target = None;
+                            u.state = UnitState::Idle;
+                            u.stuck_ticks = 0;
+                            u.charge_arrived = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cleared {
+                        self.clear_avoid_targets(member_idx);
                     }
                 }
             }
@@ -837,11 +860,18 @@ impl SimWorld {
                 self.reset_squad_target(idx);
                 let members = self.squads[idx].members.clone();
                 for uid in members {
-                    if let Some(u) = self.units.get_mut(uid.0 as usize) {
+                    let member_idx = uid.0 as usize;
+                    let cleared = {
+                        let Some(u) = self.units.get_mut(member_idx) else {
+                            continue;
+                        };
                         u.target = None;
                         u.stuck_ticks = 0;
-                        u.clear_avoid_targets();
                         u.charge_arrived = false;
+                        true
+                    };
+                    if cleared {
+                        self.clear_avoid_targets(member_idx);
                     }
                 }
             }
@@ -860,39 +890,46 @@ impl SimWorld {
 
     pub(crate) fn apply_solo_order(&mut self, uid: UnitId, order: &Order) {
         let order = self.clamp_order_to_map(order);
-        let Some(unit) = self.units.get_mut(uid.0 as usize) else {
-            return;
-        };
-        if !unit.alive {
+        let idx = uid.0 as usize;
+        if !self.units.get(idx).is_some_and(|u| u.alive) {
             return;
         }
-        unit.reset_skirmish_state();
-        match &order {
-            Order::SetStance(stance) => unit.stance = *stance,
-            Order::SetFormation(_) => {}
-            Order::Stop => {
-                unit.order = Some(Order::Stop);
-                unit.target = None;
-                unit.state = UnitState::Idle;
-                unit.stuck_ticks = 0;
-                unit.clear_avoid_targets();
-                unit.charge_arrived = false;
+        self.reset_skirmish_state(idx);
+        let mut clear_avoid = false;
+        {
+            let Some(unit) = self.units.get_mut(idx) else {
+                return;
+            };
+            match &order {
+                Order::SetStance(stance) => unit.stance = *stance,
+                Order::SetFormation(_) => {}
+                Order::Stop => {
+                    unit.order = Some(Order::Stop);
+                    unit.target = None;
+                    unit.state = UnitState::Idle;
+                    unit.stuck_ticks = 0;
+                    unit.charge_arrived = false;
+                    clear_avoid = true;
+                }
+                Order::Hold => {
+                    unit.order = Some(Order::Hold);
+                    unit.target = None;
+                    unit.state = UnitState::Idle;
+                    unit.stuck_ticks = 0;
+                    unit.charge_arrived = false;
+                    clear_avoid = true;
+                }
+                other => {
+                    unit.order = Some(*other);
+                    unit.target = None;
+                    unit.stuck_ticks = 0;
+                    unit.charge_arrived = false;
+                    clear_avoid = true;
+                }
             }
-            Order::Hold => {
-                unit.order = Some(Order::Hold);
-                unit.target = None;
-                unit.state = UnitState::Idle;
-                unit.stuck_ticks = 0;
-                unit.clear_avoid_targets();
-                unit.charge_arrived = false;
-            }
-            other => {
-                unit.order = Some(*other);
-                unit.target = None;
-                unit.stuck_ticks = 0;
-                unit.clear_avoid_targets();
-                unit.charge_arrived = false;
-            }
+        }
+        if clear_avoid {
+            self.clear_avoid_targets(idx);
         }
     }
 
@@ -900,15 +937,15 @@ impl SimWorld {
     pub(crate) fn apply_manual_unit_order(&mut self, uid: UnitId, order: &Order) {
         let order = self.clamp_order_to_map(order);
         let idx = uid.0 as usize;
+        if !self.units.get(idx).is_some_and(|u| u.alive) {
+            return;
+        }
+        self.reset_skirmish_state(idx);
         let mut register = false;
         {
             let Some(unit) = self.units.get_mut(idx) else {
                 return;
             };
-            if !unit.alive {
-                return;
-            }
-            unit.reset_skirmish_state();
             match &order {
                 Order::SetStance(stance) => {
                     unit.manual_stance = Some(*stance);
@@ -925,7 +962,6 @@ impl SimWorld {
                     unit.target = None;
                     unit.state = UnitState::Idle;
                     unit.stuck_ticks = 0;
-                    unit.clear_avoid_targets();
                     unit.charge_arrived = false;
                 }
                 other => {
@@ -934,7 +970,6 @@ impl SimWorld {
                     unit.target = None;
                     unit.state = UnitState::Idle;
                     unit.stuck_ticks = 0;
-                    unit.clear_avoid_targets();
                     unit.charge_arrived = false;
                 }
             }
@@ -943,6 +978,8 @@ impl SimWorld {
                 register = true;
             }
         }
+        // 能走到这里说明是 Stop/Hold/行动类指令：清理避让目标。
+        self.clear_avoid_targets(idx);
         if register {
             self.solo_units.push(uid.0);
         }

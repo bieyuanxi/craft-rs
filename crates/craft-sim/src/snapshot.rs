@@ -421,12 +421,31 @@ impl SimWorld {
     pub fn units_snapshot(&self, out: &mut Vec<SimSnapshot>) {
         out.clear();
         out.reserve(self.alive_unit_count);
+        // 灼烧列表与单位列表同为按 UnitId 升序：顺序归并读取，避免对每个存活单位查侧表。
+        let mut burn_iter = self.burning_units.iter().copied().peekable();
         for (idx, u) in self.units.iter().enumerate() {
             if !u.alive {
                 continue;
             }
-            let hp_ratio = if u.stats.max_hp > 0.0 && u.stats.max_hp.is_finite() {
-                (u.hp / u.stats.max_hp).clamp(0.0, 1.0)
+            let uid = idx as u32;
+            let mut burn_ticks = 0u32;
+            while let Some(&burn_uid) = burn_iter.peek() {
+                if burn_uid < uid {
+                    burn_iter.next();
+                    continue;
+                }
+                if burn_uid == uid {
+                    burn_iter.next();
+                    burn_ticks = self
+                        .burning_states
+                        .get(&burn_uid)
+                        .map_or(0, |state| state.ticks_remaining);
+                }
+                break;
+            }
+            let max_hp = u.stats().max_hp;
+            let hp_ratio = if max_hp > 0.0 && max_hp.is_finite() {
+                (u.hp / max_hp).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -439,8 +458,32 @@ impl SimWorld {
                     .clamp(0.0, 1.0),
                 None => 1.0,
             };
+            let spin_timer = if u.kind == UnitKind::RoseKnight {
+                self.rose_states
+                    .get(&uid)
+                    .map_or(0.0, |state| state.spin_timer)
+            } else {
+                0.0
+            };
+            let (weapon_mode, weapon_swap_progress) = if u.kind == UnitKind::HorseArcher {
+                self.horse_archer_states
+                    .get(&uid)
+                    .map_or((WeaponMode::Bow, 0.0), |state| {
+                        let progress = if state.weapon_swap_timer > 0.0
+                            && state.weapon_swap_total > 0.0
+                        {
+                            (1.0 - state.weapon_swap_timer / state.weapon_swap_total)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        (state.weapon_mode, progress)
+                    })
+            } else {
+                (WeaponMode::Bow, 0.0)
+            };
             out.push(SimSnapshot {
-                id: UnitId(idx as u32),
+                id: UnitId(uid),
                 team: u.team,
                 kind: u.kind,
                 pos: u.pos,
@@ -456,22 +499,22 @@ impl SimWorld {
                     0.0
                 },
                 charge: u.charge.clamp(0.0, 1.0),
-                spin_progress: if u.spin_timer() > 0.0 {
+                spin_progress: if spin_timer > 0.0 {
                     let duration = u
                         .kind
                         .def()
                         .special
                         .and_then(|special| special.spin)
                         .map_or(ROSE_SPIN_DURATION, |spin| spin.duration);
-                    (1.0 - u.spin_timer() / duration).clamp(0.0, 1.0)
+                    (1.0 - spin_timer / duration).clamp(0.0, 1.0)
                 } else {
                     0.0
                 },
-                weapon_mode: u.weapon_mode(),
-                weapon_swap_progress: u.weapon_swap_progress(),
-                burn_ratio: if u.burn_ticks_remaining() > 0 {
+                weapon_mode,
+                weapon_swap_progress,
+                burn_ratio: if burn_ticks > 0 {
                     let linger = self.fire_burn_linger_ticks().max(1) as f32;
-                    (u.burn_ticks_remaining() as f32 / linger).clamp(0.0, 1.0)
+                    (burn_ticks as f32 / linger).clamp(0.0, 1.0)
                 } else {
                     0.0
                 },

@@ -73,7 +73,7 @@ impl SimWorld {
                 continue;
             }
             // 旋转大剑期间原地施放：不移动、不转向，仅保留动量/失调衰减。
-            if self.units[idx].spin_timer() > 0.0 {
+            if self.spin_timer(idx) > 0.0 {
                 self.update_unit_momentum(idx, start_xz, momentum_step);
                 self.units[idx].state = UnitState::Attacking;
                 self.units[idx].charge = 0.0;
@@ -136,7 +136,7 @@ impl SimWorld {
                     reached_dest,
                     slot,
                     team: u.team,
-                    stats: u.stats,
+                    stats: u.stats(),
                     cur_target: u.target,
                     attack_cooldown: u.attack_cooldown,
                     charge: u.charge,
@@ -145,7 +145,7 @@ impl SimWorld {
                     kind: u.kind,
                     solo_control,
                     charge_arrived: u.charge_arrived,
-                    weapon_mode: u.weapon_mode(),
+                    weapon_mode: self.weapon_mode(idx),
                 }
             };
             let skirmisher = kind.def().skirmisher;
@@ -257,12 +257,11 @@ impl SimWorld {
                             if self.units[idx].stuck_ticks >= SKIRMISH_STUCK_LIMIT
                                 || outcome == SteerOutcome::Unreachable
                             {
-                                let u = &mut self.units[idx];
-                                if let Some(special) = u.special_mut() {
-                                    special.kite_blocked = true;
-                                    special.kite_retreating = false;
+                                self.units[idx].stuck_ticks = 0;
+                                if let Some(state) = self.horse_archer_state_mut(idx) {
+                                    state.kite_blocked = true;
+                                    state.kite_retreating = false;
                                 }
-                                u.stuck_ticks = 0;
                             }
                         }
                     }

@@ -494,13 +494,14 @@ impl SimWorld {
             if !u.alive {
                 continue;
             }
-            let radius = u.stats.radius.max(0.0);
+            let stats = u.stats();
+            let radius = stats.radius.max(0.0);
             max_radius = max_radius.max(radius);
             sep_units.push(SepUnit {
                 pos: Vec2::new(u.pos.x, u.pos.z),
                 radius,
                 mass: u.kind.mass().max(1e-4),
-                speed: u.stats.speed.max(0.5),
+                speed: stats.speed.max(0.5),
                 team: u.team,
                 kind: u.kind,
                 impact_cooldown: u.impact_cooldown,

@@ -3,6 +3,7 @@
 use craft_core::{Vec2, Vec3};
 
 use crate::SimWorld;
+use crate::capability::BurningState;
 use crate::projectile::ImpactSpec;
 use crate::tuning::*;
 use crate::{SimEvent, TeamId, UnitKind, effective_damage};
@@ -180,23 +181,27 @@ impl SimWorld {
         let mut i = 0usize;
         while i < self.burning_units.len() {
             let uid = self.burning_units[i];
-            let Some(u) = self.units.get(uid as usize) else {
+            let Some(unit_info) = self
+                .units
+                .get(uid as usize)
+                .map(|u| (u.kind, u.alive))
+            else {
+                self.burning_states.remove(&uid);
                 self.burning_units.remove(i);
                 continue;
             };
-            if !u.alive || u.burn_ticks_remaining() == 0 {
-                if let Some(u) = self.units.get_mut(uid as usize) {
-                    u.clear_burn_state();
-                }
+            let (kind, alive) = unit_info;
+            let Some(state) = self.burning_states.get(&uid).copied() else {
+                self.burning_units.remove(i);
+                continue;
+            };
+            if !alive || state.ticks_remaining == 0 {
+                self.burning_states.remove(&uid);
                 self.burning_units.remove(i);
                 continue;
             }
-            let should_damage = u.special().is_some_and(|s| s.burn_tick_timer == 0);
-            let (kind, attacker) = (
-                u.kind,
-                u.special()
-                    .map_or(UnitKind::FirePotThrower, |s| s.burn_attacker),
-            );
+            let should_damage = state.tick_timer == 0;
+            let attacker = state.attacker;
             if should_damage {
                 let damage = effective_damage(attacker, kind, FIRE_BURN_DAMAGE, true);
                 self.apply_damage_to_unit(uid, damage);
@@ -209,56 +214,53 @@ impl SimWorld {
                     self.apply_morale_damage_to_unit(uid, FIRE_BURN_MORALE * mult);
                 }
             }
-            let still_burning = {
-                let Some(u) = self.units.get_mut(uid as usize) else {
-                    self.burning_units.remove(i);
-                    continue;
-                };
-                if !u.alive {
-                    u.clear_burn_state();
-                    false
-                } else if let Some(s) = u.special_mut() {
-                    if should_damage {
-                        s.burn_tick_timer = burn_interval;
-                    }
-                    s.burn_tick_timer = s.burn_tick_timer.saturating_sub(1);
-                    s.burn_ticks_remaining = s.burn_ticks_remaining.saturating_sub(1);
-                    if s.burn_ticks_remaining == 0 {
-                        s.burn_tick_timer = 0;
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
+            let still_burning = if !self.units.get(uid as usize).is_some_and(|u| u.alive) {
+                false
+            } else if let Some(s) = self.burning_states.get_mut(&uid) {
+                if should_damage {
+                    s.tick_timer = burn_interval;
                 }
+                s.tick_timer = s.tick_timer.saturating_sub(1);
+                s.ticks_remaining = s.ticks_remaining.saturating_sub(1);
+                if s.ticks_remaining == 0 {
+                    s.tick_timer = 0;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
             };
             if still_burning {
                 i += 1;
             } else {
+                self.burning_states.remove(&uid);
                 self.burning_units.remove(i);
             }
         }
     }
 
     fn ignite_unit(&mut self, uid: u32, linger_ticks: u32, attacker: UnitKind) {
-        let was_burning;
-        {
-            let Some(u) = self.units.get_mut(uid as usize) else {
-                return;
-            };
-            if !u.alive {
-                return;
-            }
-            was_burning = u.burn_ticks_remaining() > 0;
-            let s = u.ensure_special();
-            s.burn_ticks_remaining = linger_ticks;
-            if !was_burning {
-                s.burn_tick_timer = 0;
-                s.burn_attacker = attacker;
-            }
+        if !self.units.get(uid as usize).is_some_and(|u| u.alive) {
+            return;
         }
-        if !was_burning {
+        let was_burning = self
+            .burning_states
+            .get(&uid)
+            .is_some_and(|s| s.ticks_remaining > 0);
+        if was_burning {
+            if let Some(s) = self.burning_states.get_mut(&uid) {
+                s.ticks_remaining = linger_ticks;
+            }
+        } else {
+            self.burning_states.insert(
+                uid,
+                BurningState {
+                    ticks_remaining: linger_ticks,
+                    tick_timer: 0,
+                    attacker,
+                },
+            );
             match self.burning_units.binary_search(&uid) {
                 Ok(_) => {}
                 Err(pos) => self.burning_units.insert(pos, uid),
@@ -552,6 +554,31 @@ mod tests {
                 > 100.0
                     - effective_damage(UnitKind::FirePotThrower, UnitKind::Swordsman, 50.0, true)
         );
+    }
+
+    #[test]
+    fn burning_state_is_sparse_for_regular_units() {
+        let mut w = test_world(SimConfig::default());
+        let uid = w
+            .spawn_unit(UnitKind::Swordsman, TeamId(1), Vec2::new(10.0, 10.0))
+            .0;
+        assert!(
+            w.rose_states.is_empty()
+                && w.horse_archer_states.is_empty()
+                && w.avoid_targets.is_empty()
+                && w.burning_states.is_empty(),
+            "普通单位生成时不应占用任何能力稀疏表"
+        );
+        w.ignite_unit(uid, 10, UnitKind::FirePotThrower);
+        assert!(w.burning_states.contains_key(&uid));
+        assert!(
+            w.rose_states.is_empty() && w.horse_archer_states.is_empty() && w.avoid_targets.is_empty(),
+            "普通单位被灼烧不应连带分配玫瑰/骑射/避让状态"
+        );
+        let mut snaps = Vec::new();
+        w.units_snapshot(&mut snaps);
+        let snap = snaps.iter().find(|s| s.id.0 == uid).expect("单位快照");
+        assert!(snap.burn_ratio > 0.0, "灼烧中的普通单位应输出 burn_ratio");
     }
 
     #[test]

@@ -241,7 +241,6 @@ pub enum AttackPhase {
 pub(crate) struct Unit {
     pub(crate) team: TeamId,
     pub(crate) kind: UnitKind,
-    pub(crate) stats: UnitStats,
     /// 脚底中心坐标；y 为地表高度。
     pub(crate) pos: Vec3,
     pub(crate) yaw: f32,
@@ -296,171 +295,17 @@ pub(crate) struct Unit {
     pub(crate) manual_tracked: bool,
     /// Charge 指令是否已抵达冲锋目标：持久化后不再在“追击敌人/返回目标点”之间逐 tick 切换。
     pub(crate) charge_arrived: bool,
-    /// 兵种专属状态（玫瑰骑士技能计时、弓骑兵双武器/骑射风筝、避让目标列表）。
-    /// 稀疏装箱：仅需要这些能力的单位分配，避免所有兵种常驻 71B 冷字段。
-    pub(crate) special_state: Option<Box<SpecialState>>,
-}
-
-/// 兵种专属/稀疏状态集合。
-pub(crate) struct SpecialState {
-    /// 玫瑰骑士旋转大剑剩余持续时间（秒；0 表示未在旋转）。
-    pub(crate) spin_timer: f32,
-    /// 玫瑰骑士旋转大剑冷却剩余秒数。
-    pub(crate) spin_cooldown: f32,
-    /// 玫瑰骑士玫瑰重斩冷却剩余秒数。
-    pub(crate) heavy_cooldown: f32,
-    /// 当前武器模式（弓/短剑）。
-    pub(crate) weapon_mode: WeaponMode,
-    /// 换武器剩余锁定秒数；> 0 时不能攻击。
-    pub(crate) weapon_swap_timer: f32,
-    /// 换武器锁定总时长（用于快照换武器进度）。
-    pub(crate) weapon_swap_total: f32,
-    /// 骑射威胁缓存（最近 9m 内威胁；脱战/目标死亡后清空）。
-    pub(crate) skirmish_threat: Option<UnitId>,
-    /// 下次刷新骑射威胁缓存的活跃 tick。
-    pub(crate) next_threat_refresh: u64,
-    /// 风筝后撤滞回状态（进入 9m 开启，退到 14m 或受阻解除）。
-    pub(crate) kite_retreating: bool,
-    /// 后撤受阻标记：贴墙/地形阻挡后停止后撤，待脱险或切短剑。
-    pub(crate) kite_blocked: bool,
-    /// 风筝锚点：未后撤时随当前位置更新，后撤距离不超过 leash_radius。
-    pub(crate) kite_anchor: Vec2,
-    /// 暂时避开的目标及过期 tick（不可达 / LOS 受阻）。
-    pub(crate) avoid_targets: Vec<(UnitId, u64)>,
-    /// 灼烧剩余持续时间（整数 tick；0 表示未灼烧）。
-    pub(crate) burn_ticks_remaining: u32,
-    /// 距下一次灼烧跳伤的剩余 tick（0 表示本 tick 立即跳伤）。
-    pub(crate) burn_tick_timer: u32,
-    /// 灼烧来源发射者兵种（用于伤害结算与克制口径）。
-    pub(crate) burn_attacker: UnitKind,
-}
-
-impl SpecialState {
-    pub(crate) fn new(kind: UnitKind, id: UnitId, pos: Vec2) -> Self {
-        Self {
-            spin_timer: 0.0,
-            spin_cooldown: 0.0,
-            heavy_cooldown: 0.0,
-            weapon_mode: WeaponMode::Bow,
-            weapon_swap_timer: 0.0,
-            weapon_swap_total: 0.0,
-            skirmish_threat: None,
-            next_threat_refresh: (id.0 as u64).wrapping_add(kind.index() as u64) % 4,
-            kite_retreating: false,
-            kite_blocked: false,
-            kite_anchor: pos,
-            avoid_targets: Vec::new(),
-            burn_ticks_remaining: 0,
-            burn_tick_timer: 0,
-            burn_attacker: UnitKind::FirePotThrower,
-        }
-    }
-
-    fn new_at_pos(pos: Vec2) -> Self {
-        Self {
-            spin_timer: 0.0,
-            spin_cooldown: 0.0,
-            heavy_cooldown: 0.0,
-            weapon_mode: WeaponMode::Bow,
-            weapon_swap_timer: 0.0,
-            weapon_swap_total: 0.0,
-            skirmish_threat: None,
-            next_threat_refresh: 0,
-            kite_retreating: false,
-            kite_blocked: false,
-            kite_anchor: pos,
-            avoid_targets: Vec::new(),
-            burn_ticks_remaining: 0,
-            burn_tick_timer: 0,
-            burn_attacker: UnitKind::FirePotThrower,
-        }
-    }
+    /// 是否存在避让目标表项：普通单位热路径仅做 1 字节早退，避免访问稀疏侧表。
+    pub(crate) has_avoid_targets: bool,
 }
 
 impl Unit {
-    /// 该兵种是否需要保留专属状态（特殊能力或骑射双武器能力）。
-    pub(crate) fn needs_special_state(kind: UnitKind) -> bool {
-        kind.def().special.is_some() || kind.def().skirmisher.is_some()
-    }
-
-    pub(crate) fn special(&self) -> Option<&SpecialState> {
-        self.special_state.as_deref()
-    }
-
-    pub(crate) fn special_mut(&mut self) -> Option<&mut SpecialState> {
-        self.special_state.as_deref_mut()
-    }
-
-    /// 取得专属状态；若此前未分配（如首次需要避让目标）则按当前坐标惰性创建。
-    pub(crate) fn ensure_special(&mut self) -> &mut SpecialState {
-        if self.special_state.is_none() {
-            let pos = Vec2::new(self.pos.x, self.pos.z);
-            self.special_state = Some(Box::new(SpecialState::new_at_pos(pos)));
-        }
-        self.special_state.as_deref_mut().expect("special_state 已创建")
-    }
-
+    /// 兵种目录数值配置（热/冷拆分：不再在 Unit 内复制一份 64B 只读目录数据）。
     #[inline]
-    pub(crate) fn weapon_mode(&self) -> WeaponMode {
-        self.special().map_or(WeaponMode::Bow, |s| s.weapon_mode)
+    pub(crate) fn stats(&self) -> UnitStats {
+        self.kind.default_stats()
     }
 
-    #[inline]
-    pub(crate) fn spin_timer(&self) -> f32 {
-        self.special().map_or(0.0, |s| s.spin_timer)
-    }
-
-    #[inline]
-    pub(crate) fn weapon_swap_progress(&self) -> f32 {
-        self.special().map_or(0.0, |s| {
-            if s.weapon_swap_timer > 0.0 && s.weapon_swap_total > 0.0 {
-                (1.0 - s.weapon_swap_timer / s.weapon_swap_total).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        })
-    }
-
-    #[inline]
-    pub(crate) fn avoid_targets(&self) -> &[(UnitId, u64)] {
-        self.special()
-            .map_or(&[], |s| s.avoid_targets.as_slice())
-    }
-
-    /// 灼烧剩余 tick（0 表示未灼烧）。
-    #[inline]
-    pub(crate) fn burn_ticks_remaining(&self) -> u32 {
-        self.special().map_or(0, |s| s.burn_ticks_remaining)
-    }
-
-    /// 重置灼烧状态（灼烧结束/阵亡时调用，避免残留计时）。
-    pub(crate) fn clear_burn_state(&mut self) {
-        if let Some(special) = self.special_mut() {
-            special.burn_ticks_remaining = 0;
-            special.burn_tick_timer = 0;
-        }
-    }
-
-    pub(crate) fn clear_avoid_targets(&mut self) {
-        if let Some(special) = self.special_mut() {
-            special.avoid_targets.clear();
-        }
-    }
-
-    /// 清理骑射风筝状态（新指令/重置时调用）。
-    pub(crate) fn reset_skirmish_state(&mut self) {
-        let pos = Vec2::new(self.pos.x, self.pos.z);
-        if let Some(special) = self.special_mut() {
-            special.skirmish_threat = None;
-            special.kite_retreating = false;
-            special.kite_blocked = false;
-            special.kite_anchor = pos;
-            special.next_threat_refresh = 0;
-        }
-    }
-}
-
-impl Unit {
     /// 单位是否按独立指令移动（不属于小队，或存在单兵独立指令覆盖）。
     #[inline]
     pub(crate) fn uses_solo_order(&self) -> bool {
