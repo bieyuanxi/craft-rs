@@ -414,8 +414,11 @@ impl SimWorld {
         if !lo.is_finite() || !hi.is_finite() {
             return;
         }
-        let (cx0, cz0) = self.sep_query_cell(lo);
-        let (cx1, cz1) = self.sep_query_cell(hi);
+        let slack = self.sep_query_slack.max(0.0);
+        let query_lo = lo - Vec2::splat(slack);
+        let query_hi = hi + Vec2::splat(slack);
+        let (cx0, cz0) = self.sep_query_cell(query_lo);
+        let (cx1, cz1) = self.sep_query_cell(query_hi);
         for cz in cz0..=cz1 {
             for cx in cx0..=cx1 {
                 let Some(bucket) = self.sep_grid.bucket(cx as i32, cz as i32) else {
@@ -455,8 +458,9 @@ impl SimWorld {
                 }
             }
         } else {
-            let lo = center - Vec2::splat(radius);
-            let hi = center + Vec2::splat(radius);
+            let slack = self.sep_query_slack.max(0.0);
+            let lo = center - Vec2::splat(radius + slack);
+            let hi = center + Vec2::splat(radius + slack);
             let (cx0, cz0) = self.sep_query_cell(lo);
             let (cx1, cz1) = self.sep_query_cell(hi);
             for cz in cz0..=cz1 {
