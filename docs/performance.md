@@ -328,6 +328,62 @@ TICKS=200 SKIP_BUILD=1 HIGH_SCALES=1 VERIFY_HASH=1 scripts/perf_bench.sh
 - `alpha_300k.ron`：默认相机焦点 `(768, ground+1.5, 256)`，视距 420；截图 `target/perf-bench/camera-fix/alpha_300k_default.png` 确认蓝方（z 小）位于画面下方、红方（z 大）位于上方，镜头从南侧朝 +Z 看向阵线中心，整条 1536 宽阵线正常入画；`[perf] fps=102.9 units=299888 inst=151281 lod=[0,0,149127] sim_ms=39.67 pack_ms=4.50`（首条 2 秒采样参考，非门限）。
 - `alpha_500k.ron`：默认相机焦点 `(1280, ground+1.5, 256)`，视距 420；截图 `target/perf-bench/camera-fix/alpha_500k_default.png` 确认蓝方在下、红方在上、方向与构图正确；`[perf] fps=92.0 units=500000 inst=149576 lod=[0,0,149113] sim_ms=112.09 pack_ms=4.33`（首条 2 秒采样参考，非门限）。
 
+#### Windows 平台复测（补充，2026-12-22）
+
+环境：Windows 10 Home 10.0.19045（Build 19045），AMD Ryzen 7 6800H（8 核 16 线程），15.2 GiB RAM，NVIDIA GeForce RTX 3060 Laptop GPU（驱动 617.42，Vulkan），rustc 1.100.1（`20ddd0171`）/ cargo 1.100.1（`3acc79c0c`），release `lto="thin"` + `codegen-units=1`，commit `74d74bc`，200 tick。
+
+基础检查：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline --workspace` 273 passed / 0 failed / 1 ignored doc-test（其中 `craft-app` 72 项，4 个新增非正方形地图测试全部通过）；`cargo clippy --offline -p craft-app -p craft-game --all-targets` 完成（仓库既有告警未改动；新增测试 `camera.rs:371-372` 有 1 条 `clippy::field_reassign_with_default` 告警）；`cargo build --release --offline --bin craft-tools --bin craft-app` 成功（3m31s）。
+
+采集命令：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -Ticks 200 -HighScales -VerifyHash
+```
+
+Windows 四档 headless（`summary.json`：`passed=true`、`failures=[]`；四档 `--expect-hash` 重复运行均通过）：
+
+| 场景 | tick avg | p50 | p95 | p99 | max | RSS (KB) | build_ms | wall_ms | alive_units | LOD [L0,L1,L2] | state_hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 10k (`alpha_10k.ron`) | 2.519 | 2.266 | 3.294 | 6.947 | 7.547 | 33,332 | 77.8 | 524.6 | 9,904 | `[5000, 4904, 0]` | `0xda20d345ebd98766` |
+| 100k (`alpha_100k.ron`) | 25.698 | 23.252 | 43.544 | 56.042 | 58.570 | 189,264 | 423.7 | 5507.8 | 99,905 | `[5000, 49971, 44934]` | `0x2e45cc977bdcfc98` |
+| 300k (`alpha_300k.ron`) | 76.119 | 69.848 | 117.194 | 124.419 | 128.867 | 536,904 | 1436.2 | 16286.8 | 299,411 | `[14988, 149759, 134664]` | `0x0c46b16abd0d11eb` |
+| 500k (`alpha_500k.ron`) | 128.148 | 117.803 | 201.819 | 219.341 | 268.697 | 866,476 | 2506.0 | 27410.5 | 499,317 | `[24997, 249846, 224474]` | `0xdbd22f3293bfd4f6` |
+
+> Windows 四档 `state_hash` 与 §4.2/§4.3 macOS 记录（10k `0x30e917f82dc33578`、100k `0x4dafb9161cf16962`、300k `0x21b1c221c5283507`、500k `0x34f5a66f9d2facc3`）不同；但 Windows 同平台重复运行 `--expect-hash` 全部通过，`alive_units`、`lod_counts`、`alive_by_kind` 与 macOS 一致。按 PRD「仅承诺同平台确定性」，这属于跨平台浮点差异；本次修复仅涉及 `craft-app` 相机/输入，不影响 `craft-tools` 无头模拟路径。
+
+Windows 300k / 500k 分阶段耗时（单位 ms，`snapshot` 不计入 `tick_ms`）：
+
+| 场景 | 阶段 | avg | p50 | p95 | p99 | max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 300k | AI | 0.388 | 0.058 | 1.712 | 3.174 | 3.539 |
+| 300k | 索敌 acquire | 5.978 | 5.785 | 8.430 | 9.902 | 11.217 |
+| 300k | 移动 movement | 30.328 | 24.850 | 75.367 | 80.082 | 81.498 |
+| 300k | 分离 separation | 28.321 | 27.290 | 36.672 | 40.332 | 43.564 |
+| 300k | 战斗 combat | 5.474 | 5.351 | 7.259 | 9.491 | 9.740 |
+| 300k | 弹道 projectile | 4.880 | 4.938 | 6.736 | 7.556 | 8.345 |
+| 300k | 快照 snapshot | 5.314 | 5.188 | 7.456 | 8.566 | 9.113 |
+| 500k | AI | 0.628 | 0.100 | 2.575 | 4.514 | 5.616 |
+| 500k | 索敌 acquire | 10.241 | 9.797 | 14.322 | 16.611 | 19.668 |
+| 500k | 移动 movement | 49.719 | 40.944 | 128.589 | 137.117 | 164.574 |
+| 500k | 分离 separation | 48.235 | 46.653 | 61.390 | 66.742 | 68.708 |
+| 500k | 战斗 combat | 9.350 | 9.003 | 12.695 | 15.247 | 17.921 |
+| 500k | 弹道 projectile | 8.312 | 8.306 | 11.092 | 13.034 | 13.376 |
+| 500k | 快照 snapshot | 8.903 | 8.558 | 12.257 | 13.657 | 14.725 |
+
+Windows GUI 100k 回归（360 帧且至少 2.5 秒，阈值全部通过）：
+
+| 视角 | fps | sim_ms | pack_ms | instances | LOD [L0,L1,L2] | 阈值结果 |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| 默认远景 (`alpha_100k.ron`) | 70.2 | 82.22 | 15.93 | 100,985 | `[0, 25504, 49948]` | pack ≤ 50、fps ≥ 20 通过（2 采样） |
+| 固定近景 (`CRAFT_CAM_*` x=256,z=110,yaw=π,pitch=0.45,dist=70) | 66.3 | 38.07 | 9.67 | 233,955 | `[14718, 24141, 23775]` | pack ≤ 30、fps ≥ 20 通过（3 采样） |
+
+Windows GUI 阈值汇总：10k avg 2.519 ≤ 8、100k avg 25.698 ≤ 40、100k p95 43.544 ≤ 55、默认/近景 pack/fps 全部通过，`passed=true`、`failures=[]`。
+
+Windows 300k / 500k GUI 默认相机视觉验证（仅作视觉/冒烟参考，非性能门限）：
+
+- `alpha_300k.ron`：截图 `target/perf-bench/camera-fix/alpha_300k_default_win.png` 确认蓝方（z 小）在画面下方、红方（z 大）在画面上方，镜头从南侧朝 +Z 看向阵线中心，1536 宽阵线完整入画；`[perf]` 首条采样 `fps=35.8 units=300000 inst=127500 lod=[0,0,127222] sim_ms=226.73 pack_ms=16.78 tick=9`。
+- `alpha_500k.ron`：截图 `target/perf-bench/camera-fix/alpha_500k_default_win.png` 确认蓝方在下、红方在上、方向与构图正确；`[perf]` 首条采样 `fps=33.4 units=500000 inst=127640 lod=[0,0,127178] sim_ms=303.17 pack_ms=11.71 tick=7`。
+
 ---
 
 ## 5. Windows 性能排查步骤
