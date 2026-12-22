@@ -39,6 +39,7 @@ pub(crate) struct RecycledBuffers {
     pub units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
     pub events: Vec<SimEvent>,
+    pub team_stats: Vec<(TeamId, TeamStats)>,
 }
 
 /// 模拟线程侧最多保留的空闲缓冲数（与主线程 `MAX_IN_FLIGHT_STEPS = 4` 匹配），
@@ -141,12 +142,14 @@ impl SimWorker {
         units: Vec<UnitSnapshot>,
         projectiles: Vec<ProjectileSnapshot>,
         events: Vec<SimEvent>,
+        team_stats: Vec<(TeamId, TeamStats)>,
     ) {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let _ = inner.recycle_tx.send(RecycledBuffers {
             units,
             projectiles,
             events,
+            team_stats,
         });
     }
 
@@ -222,6 +225,7 @@ fn worker_main(
                     mut units,
                     mut projectiles,
                     mut events,
+                    mut team_stats,
                 } = pool.take(&recycle_rx);
                 // 模拟步进、事件分类计数、爆炸地形/导航同步与胜负判定统一走 craft-game 内核；
                 // 主线程只按本步地形补丁更新渲染副本。
@@ -240,6 +244,7 @@ fn worker_main(
                 let mut fire_patches = Vec::new();
                 sim.fire_patches_snapshot(&mut fire_patches);
                 projector.project(tick_count, &sim_snapshots, &projectiles, &events, &mut units);
+                sim.all_team_stats_into(&mut team_stats);
                 let out = StepOutput {
                     tick_count,
                     units,
@@ -248,7 +253,7 @@ fn worker_main(
                     events,
                     terrain_patch: outcome.terrain.patch,
                     terrain_version,
-                    team_stats: sim.all_team_stats(),
+                    team_stats,
                     ai_stats: sim.ai_stats(),
                     battle_groups: sim.battle_groups().len(),
                     winner: outcome.winner,
@@ -261,6 +266,7 @@ fn worker_main(
                         units: out.units,
                         projectiles: out.projectiles,
                         events: out.events,
+                        team_stats: out.team_stats,
                     });
                     break;
                 }
@@ -300,10 +306,12 @@ mod tests {
         });
         first.projectiles.reserve(64);
         first.events.reserve(32);
+        first.team_stats.reserve(4);
         let units_ptr = first.units.as_ptr();
         let units_cap = first.units.capacity();
         let projectiles_cap = first.projectiles.capacity();
         let events_cap = first.events.capacity();
+        let team_stats_cap = first.team_stats.capacity();
 
         tx.send(first).unwrap();
         let mut second = pool.take(&rx);
@@ -311,6 +319,7 @@ mod tests {
         assert_eq!(second.units.capacity(), units_cap);
         assert_eq!(second.projectiles.capacity(), projectiles_cap);
         assert_eq!(second.events.capacity(), events_cap);
+        assert_eq!(second.team_stats.capacity(), team_stats_cap);
 
         second.units.clear();
         pool.put(second);

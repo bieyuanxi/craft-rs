@@ -4,6 +4,7 @@
     use super::super::VIEW_UNIFORM_SIZE;
     use super::super::gpu::view_uniform_bytes;
     use crate::render::animation::pose::lerp_yaw;
+    use std::collections::VecDeque;
     use craft_core::{TeamId, UnitId, Vec3};
     use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitKind, UnitState};
 
@@ -78,7 +79,7 @@
         }];
         let mut bytes = Vec::new();
         let elapsed = 0.5;
-        let count = pack_instances_into(&units, &projectiles, &[], elapsed, &mut bytes);
+        let count = pack_instances_into(&units, &projectiles, &VecDeque::new(), elapsed, &mut bytes);
         let sword_parts = unit_parts(UnitKind::Swordsman).len();
         let archer_parts = unit_parts(UnitKind::Archer).len();
         assert_eq!(
@@ -162,10 +163,10 @@
         // 同输入重复打包字节完全一致（确定性），并复用缓冲容量。
         let cap = bytes.capacity();
         let mut again = Vec::new();
-        let count2 = pack_instances_into(&units, &projectiles, &[], elapsed, &mut again);
+        let count2 = pack_instances_into(&units, &projectiles, &VecDeque::new(), elapsed, &mut again);
         assert_eq!(count2, count);
         assert_eq!(again, bytes);
-        let count3 = pack_instances_into(&units, &projectiles, &[], elapsed, &mut bytes);
+        let count3 = pack_instances_into(&units, &projectiles, &VecDeque::new(), elapsed, &mut bytes);
         assert_eq!(count3, count);
         assert!(bytes.capacity() >= cap);
         assert_eq!(bytes.len(), count as usize * INSTANCE_STRIDE);
@@ -253,7 +254,7 @@
         assert!(done_bytes.is_empty());
 
         // 满上限 256 个并发爆炸仍保持线性有界实例数（<= 256 × 16）。
-        let many: Vec<ExplosionFx> = (0..256u32)
+        let many: VecDeque<ExplosionFx> = (0..256u32)
             .map(|i| ExplosionFx {
                 pos: Vec3::new(i as f32, 8.0, 0.0),
                 radius: 5.0,
@@ -293,7 +294,7 @@
             ..prev[0]
         }];
         let mut bytes = Vec::new();
-        let count = pack_scene_into(&cur, &prev, 0.25, &[], 0.0, &[], 1.234, &mut bytes);
+        let count = pack_scene_into(&cur, &prev, 0.25, &[], 0.0, &VecDeque::new(), 1.234, &mut bytes);
         assert_eq!(count as usize, unit_parts(UnitKind::Swordsman).len());
         // 位置线性插值（取躯干部件 1）：x = 0 + 4 * 0.25 = 1；y 为基准高度 + 躯干偏移 + 行走起伏。
         let bob = (1.234_f32 * 9.0).sin() * 0.06;
@@ -302,7 +303,7 @@
         assert!((f32_at(&bytes, 1, 1) - (10.0 + torso_y + bob)).abs() < 1e-5);
         // 朝向跨 ±π 走短弧：中点应为 ±π（绕 Y 旋转四元数 y≈±1, w≈0）。
         let mut half = Vec::new();
-        pack_scene_into(&cur, &prev, 0.5, &[], 0.0, &[], 1.234, &mut half);
+        pack_scene_into(&cur, &prev, 0.5, &[], 0.0, &VecDeque::new(), 1.234, &mut half);
         assert!((f32_at(&half, 1, 5).abs() - 1.0).abs() < 1e-4);
         assert!(f32_at(&half, 1, 7).abs() < 1e-4);
         assert!((lerp_yaw(std::f32::consts::PI - 0.1, -std::f32::consts::PI + 0.1, 0.5).abs()
@@ -323,7 +324,7 @@
             launch_pitch: 0.0,
         }];
         let mut bytes = Vec::new();
-        let count = pack_scene_into(&[], &[], 0.0, &proj, 0.025, &[], 0.0, &mut bytes);
+        let count = pack_scene_into(&[], &[], 0.0, &proj, 0.025, &VecDeque::new(), 0.0, &mut bytes);
         assert_eq!(count, ARROW_MODEL_PARTS as u32);
         // 箭杆中心位于弹丸中心后方 0.04*scale，x 应外推 5*0.025 后再减该偏移。
         let expected_x = 2.0 + 5.0 * 0.025 - 0.04 * ARROW_MODEL_SCALE;
@@ -354,7 +355,7 @@
             burn_ratio: 0.0,
             }];
             let mut bytes = Vec::new();
-            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &VecDeque::new(), 0.0, &mut bytes);
             bytes
         };
         let z_of = |bytes: &[u8], part: usize| f32_at(bytes, part, 2);
@@ -495,7 +496,7 @@
             burn_ratio: 0.0,
             }];
             let mut bytes = Vec::new();
-            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &VecDeque::new(), 0.0, &mut bytes);
             bytes
         };
         let y_of = |bytes: &[u8], part: usize| f32_at(bytes, part, 1);
@@ -552,7 +553,7 @@
             burn_ratio: 0.0,
             }];
             let mut bytes = Vec::new();
-            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], elapsed, &mut bytes);
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &VecDeque::new(), elapsed, &mut bytes);
             bytes
         };
         // 取行走相位 sin 接近 1 的时刻，对比静止与行走姿态的腿/手臂位置。
@@ -610,7 +611,7 @@
             burn_ratio: 0.0,
             }];
             let mut bytes = Vec::new();
-            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+            pack_scene_into(&unit, &[], 0.0, &[], 0.0, &VecDeque::new(), 0.0, &mut bytes);
             bytes
         };
         let rest = pack_cav(0.0, UnitState::Idle);
@@ -648,7 +649,7 @@
             burn_ratio: 0.0,
                 }];
                 let mut bytes = Vec::new();
-                pack_scene_into(&unit, &[], 0.0, &[], 0.0, &[], 0.0, &mut bytes);
+                pack_scene_into(&unit, &[], 0.0, &[], 0.0, &VecDeque::new(), 0.0, &mut bytes);
                 bytes
             };
         let rest = pack_spear(0.0, UnitState::Idle, f32::INFINITY);
@@ -717,7 +718,7 @@
             0.0,
             &[],
             0.0,
-            &[],
+            &VecDeque::new(),
             0.0,
             Some(camera),
             &mut counts,
@@ -739,7 +740,7 @@
             0.0,
             &[],
             0.0,
-            &[],
+            &VecDeque::new(),
             0.0,
             Some(camera),
             &mut counts,
@@ -758,7 +759,7 @@
             0.0,
             &[],
             0.0,
-            &[],
+            &VecDeque::new(),
             0.0,
             Some(camera),
             &mut counts,
@@ -835,12 +836,12 @@
             0.35,
             &[],
             0.0,
-            &[],
+            &VecDeque::new(),
             1.25,
             Some(camera),
             &mut seq_counts,
             &mut seq_bytes,
-            &[],
+            &VecDeque::new(),
             Some(1),
         );
         let mut par_bytes = Vec::new();
@@ -851,12 +852,12 @@
             0.35,
             &[],
             0.0,
-            &[],
+            &VecDeque::new(),
             1.25,
             Some(camera),
             &mut par_counts,
             &mut par_bytes,
-            &[],
+            &VecDeque::new(),
             Some(4),
         );
         assert!(
@@ -895,18 +896,20 @@
         let render = |fx: &DeathFx| {
             let mut bytes = Vec::new();
             let mut counts = [0usize; 3];
+            let mut deaths = VecDeque::new();
+            deaths.push_back(*fx);
             let n = pack_scene_into_lod_inner(
                 &[],
                 &[],
                 0.0,
                 &[],
                 0.0,
-                &[],
+                &VecDeque::new(),
                 0.0,
                 Some(camera),
                 &mut counts,
                 &mut bytes,
-                &[*fx],
+                &deaths,
                 None,
             );
             (n, bytes, counts)
