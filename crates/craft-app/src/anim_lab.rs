@@ -40,7 +40,7 @@ const SKILL_CYCLE: f32 = 2.20;
 const TURN_RATE: f32 = 1.5;
 
 /// 回归台可切换的兵种顺序（直接复用兵种目录）。
-pub const LAB_KINDS: [UnitKind; 8] = UnitKind::ALL;
+pub const LAB_KINDS: [UnitKind; UnitKind::COUNT] = UnitKind::ALL;
 
 /// 回归台可播放的独立动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

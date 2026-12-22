@@ -236,8 +236,8 @@ impl SimWorld {
     }
 
     /// 存活单位按兵种统计：`[剑士, 弓手, 骑兵, 炮兵, 抛射弓手, 长矛兵, 玫瑰骑士, 弓骑兵]`。
-    pub fn alive_kind_counts(&self) -> [usize; 8] {
-        let mut counts = [0usize; 8];
+    pub fn alive_kind_counts(&self) -> [usize; UnitKind::COUNT] {
+        let mut counts = [0usize; UnitKind::COUNT];
         for u in &self.units {
             if !u.alive {
                 continue;
@@ -426,7 +426,13 @@ impl SimWorld {
                 },
                 charge: u.charge.clamp(0.0, 1.0),
                 spin_progress: if u.spin_timer > 0.0 {
-                    (1.0 - u.spin_timer / ROSE_SPIN_DURATION).clamp(0.0, 1.0)
+                    let duration = u
+                        .kind
+                        .def()
+                        .special
+                        .and_then(|special| special.spin)
+                        .map_or(ROSE_SPIN_DURATION, |spin| spin.duration);
+                    (1.0 - u.spin_timer / duration).clamp(0.0, 1.0)
                 } else {
                     0.0
                 },

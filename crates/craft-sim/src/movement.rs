@@ -1553,6 +1553,7 @@ impl SimWorld {
                 )
             };
             let skirmisher = kind.def().skirmisher;
+            let shock_cavalry = kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY);
             let active = kind.active_weapon(weapon_mode);
             let weapon_range = active.range;
             let weapon_is_ranged = active.is_ranged;
@@ -1561,7 +1562,7 @@ impl SimWorld {
             if stagger > 0.0 {
                 stats.speed *= (1.0 - STAGGER_SPEED_SLOW * stagger.clamp(0.0, 1.0)).max(0.2);
             }
-            if !routing && kind == UnitKind::Cavalry {
+            if !routing && shock_cavalry {
                 stats.speed *= 1.0 + CAVALRY_CHARGE_SPEED_BONUS * charge.clamp(0.0, 1.0);
             }
             // 压入接触：高冲锋骑兵或冲锋指令下的近战单位不提前停在攻击距离外，
@@ -1574,7 +1575,7 @@ impl SimWorld {
                     && order
                         .as_ref()
                         .is_some_and(|o| matches!(o, Order::Charge { .. })))
-                    || (kind == UnitKind::Cavalry && charge >= PRESS_CHARGE_MIN));
+                    || (shock_cavalry && charge >= PRESS_CHARGE_MIN));
             let pos2 = start_xz;
             // 单位相对共享指令目标的总偏移 = 小队编组偏移 + 小队内阵型槽位。
             let slot_total = order_offset + slot;

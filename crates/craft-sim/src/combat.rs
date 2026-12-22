@@ -59,19 +59,19 @@ impl SimWorld {
             let scale = 8.0 / initial.max(8) as f32;
             self.apply_morale_damage_to_unit(tid.0, FLANK_MORALE_DAMAGE * scale);
         }
-        let charge_mult = if kind == UnitKind::Cavalry {
+        let charge_mult = if kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
             1.0 + CAVALRY_CHARGE_DAMAGE_BONUS * self.units[idx].charge.clamp(0.0, 1.0)
         } else {
             1.0
         };
         let target_kind = self.units[tid.0 as usize].kind;
-        // 玫瑰骑士「玫瑰重斩」：冷却就绪的普通攻击强化为重斩，附加失调与士气冲击。
-        let heavy = kind == UnitKind::RoseKnight && self.units[idx].heavy_cooldown <= 0.0;
-        let heavy_mult = if heavy {
-            ROSE_HEAVY_DAMAGE_MULT
-        } else {
-            1.0
-        };
+        // 特殊能力「重斩」：冷却就绪的普通攻击强化为重斩，附加失调与士气冲击。
+        let heavy = kind
+            .def()
+            .special
+            .and_then(|special| special.heavy)
+            .filter(|_| self.units[idx].heavy_cooldown <= 0.0);
+        let heavy_mult = heavy.map_or(1.0, |heavy| heavy.damage_mult);
         let final_damage = effective_damage(
             kind,
             target_kind,
@@ -79,15 +79,15 @@ impl SimWorld {
             false,
         );
         self.apply_damage_to_unit(tid.0, final_damage);
-        if heavy {
-            self.units[idx].heavy_cooldown = ROSE_HEAVY_COOLDOWN;
+        if let Some(heavy) = heavy {
+            self.units[idx].heavy_cooldown = heavy.cooldown;
             if self.units[tid.0 as usize].alive {
                 let target = &mut self.units[tid.0 as usize];
-                target.stagger = (target.stagger + ROSE_HEAVY_STAGGER).clamp(0.0, 1.0);
+                target.stagger = (target.stagger + heavy.stagger).clamp(0.0, 1.0);
             }
-            self.apply_morale_damage_to_unit(tid.0, 0.08);
+            self.apply_morale_damage_to_unit(tid.0, heavy.morale_shock);
         }
-        if kind == UnitKind::Cavalry {
+        if kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
             // 冲锋撞击结算后消耗积累的冲锋值，需要重新加速才能再次获得加成。
             self.units[idx].charge = 0.0;
         }
@@ -118,7 +118,7 @@ impl SimWorld {
                 if u.attack_phase == AttackPhase::Recovery && u.attack_cooldown <= 0.0 {
                     u.attack_phase = AttackPhase::Idle;
                 }
-                if u.kind == UnitKind::RoseKnight {
+                if u.kind.def().special.is_some() {
                     u.spin_timer = (u.spin_timer - dt).max(0.0);
                     u.spin_cooldown = (u.spin_cooldown - dt).max(0.0);
                     u.heavy_cooldown = (u.heavy_cooldown - dt).max(0.0);
@@ -308,13 +308,13 @@ impl SimWorld {
             if !dist.is_finite() {
                 continue;
             }
-            // 玫瑰骑士「旋转大剑」：敌人进入技能半径且冷却就绪时优先触发（先于普攻距离判定）。
+            // 特殊能力「旋转大剑」：敌人进入技能半径且冷却就绪时优先触发（先于普攻距离判定）。
             // 设计说明：以当前有效目标进入半径作为触发条件（与普攻共用小队集火目标），
             // 避免无目标/隔墙时凭空触发；半径内其他敌人由空间查询统一收集结算，不要求逐个成为目标。
             // 旋转大剑为近战范围攻击，固定使用近战低位视线。
-            if kind == UnitKind::RoseKnight
+            if let Some(spin) = kind.def().special.and_then(|special| special.spin)
                 && spin_cooldown <= 0.0
-                && dist <= ROSE_SPIN_RADIUS
+                && dist <= spin.radius
                 && attack_line_clear(terrain, false, pos, target_pos)
             {
                 let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
@@ -346,7 +346,8 @@ impl SimWorld {
                 let pressing = stagger < PRESS_STAGGER_LIMIT
                     && impact_cooldown <= 0.0
                     && skirmisher.is_none()
-                    && ((kind == UnitKind::Cavalry && charge.clamp(0.0, 1.0) >= PRESS_CHARGE_MIN)
+                    && ((kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY)
+                        && charge.clamp(0.0, 1.0) >= PRESS_CHARGE_MIN)
                         || (!charge_arrived && order_is_charge));
                 if pressing
                     && dist > stats.radius + self.units[tid.0 as usize].stats.radius
@@ -450,7 +451,7 @@ impl SimWorld {
 
     /// 玫瑰骑士「旋转大剑」：通过空间索引收集周围敌方候选，按 `UnitId` 升序做确定性结算，
     /// 造成范围伤害、径向击退、失调与士气冲击。触发与结算在当前 tick 一次性完成，
-    /// 后续 `ROSE_SPIN_DURATION` 秒内仅播放旋转动作；`scratch` 复用调用方缓冲避免每次分配。
+    /// 后续 `spin.duration` 秒内仅播放旋转动作；`scratch` 复用调用方缓冲避免每次分配。
     fn perform_rose_spin(
         &mut self,
         idx: usize,
@@ -463,8 +464,11 @@ impl SimWorld {
             let u = &self.units[idx];
             (u.team, u.kind, u.stats)
         };
-        self.units[idx].spin_timer = ROSE_SPIN_DURATION;
-        self.units[idx].spin_cooldown = ROSE_SPIN_COOLDOWN;
+        let Some(spin) = kind.def().special.and_then(|special| special.spin) else {
+            return;
+        };
+        self.units[idx].spin_timer = spin.duration;
+        self.units[idx].spin_cooldown = spin.cooldown;
         self.units[idx].state = UnitState::Attacking;
         // 兜底：未启用分离（separation_strength=0）或分离网格未构建时，空间哈希可能停留在
         // 上一 tick；仅在技能触发时按需重建一次，保证命中查询基于最新单位位置。
@@ -476,12 +480,12 @@ impl SimWorld {
         // 单侧位移上界为 `(SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt`，双方相对位移
         // 最多为其 2 倍；查询半径按该安全上界扩展，随后仍以当前坐标做精确距离/高度/视线过滤。
         let max_unit_disp = (SEP_MAX_SPEED + IMPACT_MAX_KNOCKBACK_SPEED) * dt.max(0.0);
-        let query_radius = ROSE_SPIN_RADIUS + 2.0 * max_unit_disp;
+        let query_radius = spin.radius + 2.0 * max_unit_disp;
         self.query_units_radius(Vec2::new(pos.x, pos.z), query_radius, scratch);
         // 空间查询本身已升序去重；这里显式再保证一次，避免未来索引实现变化破坏确定性。
         scratch.sort_unstable();
         scratch.dedup();
-        let radius_sq = ROSE_SPIN_RADIUS * ROSE_SPIN_RADIUS;
+        let radius_sq = spin.radius * spin.radius;
         let mut write = 0usize;
         for read in 0..scratch.len() {
             let vidx = scratch[read];
@@ -515,7 +519,7 @@ impl SimWorld {
             let dx = victim.pos.x - pos.x;
             let dz = victim.pos.z - pos.z;
             let dist = (dx * dx + dz * dz).sqrt();
-            let raw = stats.attack_damage * ROSE_SPIN_DAMAGE_MULT;
+            let raw = stats.attack_damage * spin.damage_mult;
             let final_damage = effective_damage(kind, target_kind, raw, false);
             self.apply_damage_to_unit(vidx, final_damage);
             if !self.units[vidx as usize].alive {
@@ -528,10 +532,10 @@ impl SimWorld {
             };
             {
                 let u = &mut self.units[vidx as usize];
-                u.knockback += dir * ROSE_SPIN_KNOCKBACK;
-                u.stagger = (u.stagger + ROSE_SPIN_STAGGER).clamp(0.0, 1.0);
+                u.knockback += dir * spin.knockback;
+                u.stagger = (u.stagger + spin.stagger).clamp(0.0, 1.0);
             }
-            self.apply_morale_damage_to_unit(vidx, ROSE_SPIN_MORALE_SHOCK);
+            self.apply_morale_damage_to_unit(vidx, spin.morale_shock);
         }
     }
 

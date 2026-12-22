@@ -24,8 +24,11 @@ pub enum UnitKind {
 }
 
 impl UnitKind {
+    /// 兵种数量（定长数组与统计槽位的唯一长度来源）。
+    pub const COUNT: usize = 8;
+
     /// 全部兵种（顺序与枚举判别值 / 场景与回放 tag 一致）。
-    pub const ALL: [UnitKind; 8] = [
+    pub const ALL: [UnitKind; Self::COUNT] = [
         UnitKind::Swordsman,
         UnitKind::Archer,
         UnitKind::Cavalry,
@@ -119,13 +122,14 @@ impl UnitKind {
         self.def().counter_summary
     }
 
-    /// “马叉弓”克制倍率：长矛克骑兵、骑兵克弓兵、弓兵克长矛兵，其余 1.0。
+    /// 克制倍率：按目录中的特性规则顺序匹配，首条命中生效、不叠乘；未命中默认 1.0。
     pub fn counter_multiplier(self, target: UnitKind) -> f32 {
+        let target_traits = target.def().traits;
         self.def()
-            .counters
+            .counter_rules
             .iter()
-            .find(|(kind, _)| *kind == target)
-            .map(|(_, mult)| *mult)
+            .find(|rule| target_traits.contains(rule.target_traits))
+            .map(|rule| rule.multiplier)
             .unwrap_or(1.0)
     }
 

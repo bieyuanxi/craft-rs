@@ -650,7 +650,7 @@ impl SimWorld {
                 if has_impact {
                     u.impact_seq = u.impact_seq.wrapping_add(1);
                     u.stagger = (u.stagger + acc.impact.clamp(0.0, 1.0)).min(1.0);
-                    if u.kind == UnitKind::Cavalry {
+                    if u.kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
                         // 冲撞消耗冲势：骑兵必须在减速/停顿后重新加速才能再次获得满冲锋。
                         u.charge = (u.charge - acc.impact * IMPACT_DISRUPTION_GAIN).max(0.0);
                     }
