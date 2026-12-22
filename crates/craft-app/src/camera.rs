@@ -368,12 +368,17 @@ mod tests {
 
     #[test]
     fn clamp_focus_to_map_uses_independent_x_and_z_extents() {
-        let mut cam = RtsCamera::default();
-        cam.focus = Vec3::new(-50.0, 10.0, 999.0);
+        let mut cam = RtsCamera {
+            focus: Vec3::new(-50.0, 10.0, 999.0),
+            ..Default::default()
+        };
         cam.clamp_focus_to_map(1536, 512);
         assert_eq!(cam.focus.x, 2.0);
         assert_eq!(cam.focus.z, 510.0);
-        cam.focus = Vec3::new(9999.0, 10.0, -50.0);
+        let mut cam = RtsCamera {
+            focus: Vec3::new(9999.0, 10.0, -50.0),
+            ..Default::default()
+        };
         cam.clamp_focus_to_map(1536, 512);
         assert_eq!(cam.focus.x, 1534.0);
         assert_eq!(cam.focus.z, 2.0);
