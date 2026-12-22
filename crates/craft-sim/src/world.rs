@@ -1,5 +1,6 @@
 use super::*;
 use crate::movement::{NavEdgeCheck, NAV_EDGE_NEIGHBORS, flow_points_along_edge};
+use crate::unit::SpecialState;
 use crate::util::is_valid_enemy_target;
 use std::time::Instant;
 
@@ -101,7 +102,7 @@ impl SimWorld {
                     unit.pos.y = h;
                 }
                 unit.stuck_ticks = 0;
-                unit.avoid_targets.clear();
+                unit.clear_avoid_targets();
                 unit.momentum = Vec2::ZERO;
                 unit.knockback = Vec2::ZERO;
                 unit.stagger = 0.0;
@@ -195,7 +196,7 @@ impl SimWorld {
                 unit.pos.y = h;
             }
             unit.stuck_ticks = 0;
-            unit.avoid_targets.clear();
+            unit.clear_avoid_targets();
             unit.momentum = Vec2::ZERO;
             unit.knockback = Vec2::ZERO;
             unit.stagger = 0.0;
@@ -513,9 +514,11 @@ impl SimWorld {
                 || !(u.knockback.x.is_finite() && u.knockback.y.is_finite())
                 || !u.stagger.is_finite()
                 || !u.impact_cooldown.is_finite()
-                || !u.spin_timer.is_finite()
-                || !u.spin_cooldown.is_finite()
-                || !u.heavy_cooldown.is_finite()
+                || !u.special().is_none_or(|s| {
+                    s.spin_timer.is_finite()
+                        && s.spin_cooldown.is_finite()
+                        && s.heavy_cooldown.is_finite()
+                })
                 || !u.windup_timer.is_finite()
                 || !u.windup_total.is_finite())
                 && errors.len() < MAX_ERRORS
@@ -651,6 +654,8 @@ impl SimWorld {
         let id = UnitId(self.units.len() as u32);
         let rng = derive_unit_rng(self.seed, id.0, kind);
         let spawn_pos = Vec3::new(pos.x, y, pos.y);
+        let special_state = Unit::needs_special_state(kind)
+            .then(|| Box::new(SpecialState::new(kind, id, pos)));
         self.units.push(Unit {
             team,
             kind,
@@ -679,24 +684,13 @@ impl SimWorld {
             knockback: Vec2::ZERO,
             stagger: 0.0,
             impact_cooldown: 0.0,
-            spin_timer: 0.0,
-            spin_cooldown: 0.0,
-            heavy_cooldown: 0.0,
             rng,
-            avoid_targets: Vec::new(),
             stuck_ticks: 0,
             manual_order: false,
             manual_stance: None,
             manual_tracked: false,
             charge_arrived: false,
-            weapon_mode: WeaponMode::Bow,
-            weapon_swap_timer: 0.0,
-            weapon_swap_total: 0.0,
-            skirmish_threat: None,
-            next_threat_refresh: (id.0 as u64).wrapping_add(kind.index() as u64) % 4,
-            kite_retreating: false,
-            kite_blocked: false,
-            kite_anchor: pos,
+            special_state,
         });
         self.alive_unit_count += 1;
         if squad.is_none() {
@@ -723,7 +717,7 @@ impl SimWorld {
             Order::Retreat { target } => Order::Retreat {
                 target: self.clamp_to_map(*target),
             },
-            other => other.clone(),
+            other => *other,
         }
     }
 
@@ -810,7 +804,7 @@ impl SimWorld {
                         u.target = None;
                         u.state = UnitState::Idle;
                         u.stuck_ticks = 0;
-                        u.avoid_targets.clear();
+                        u.clear_avoid_targets();
                         u.charge_arrived = false;
                     }
                 }
@@ -826,20 +820,20 @@ impl SimWorld {
                         u.target = None;
                         u.state = UnitState::Idle;
                         u.stuck_ticks = 0;
-                        u.avoid_targets.clear();
+                        u.clear_avoid_targets();
                         u.charge_arrived = false;
                     }
                 }
             }
             other => {
-                self.squads[idx].order = Some(other.clone());
+                self.squads[idx].order = Some(*other);
                 self.reset_squad_target(idx);
                 let members = self.squads[idx].members.clone();
                 for uid in members {
                     if let Some(u) = self.units.get_mut(uid.0 as usize) {
                         u.target = None;
                         u.stuck_ticks = 0;
-                        u.avoid_targets.clear();
+                        u.clear_avoid_targets();
                         u.charge_arrived = false;
                     }
                 }
@@ -874,7 +868,7 @@ impl SimWorld {
                 unit.target = None;
                 unit.state = UnitState::Idle;
                 unit.stuck_ticks = 0;
-                unit.avoid_targets.clear();
+                unit.clear_avoid_targets();
                 unit.charge_arrived = false;
             }
             Order::Hold => {
@@ -882,14 +876,14 @@ impl SimWorld {
                 unit.target = None;
                 unit.state = UnitState::Idle;
                 unit.stuck_ticks = 0;
-                unit.avoid_targets.clear();
+                unit.clear_avoid_targets();
                 unit.charge_arrived = false;
             }
             other => {
-                unit.order = Some(other.clone());
+                unit.order = Some(*other);
                 unit.target = None;
                 unit.stuck_ticks = 0;
-                unit.avoid_targets.clear();
+                unit.clear_avoid_targets();
                 unit.charge_arrived = false;
             }
         }
@@ -920,20 +914,20 @@ impl SimWorld {
                 }
                 Order::Stop | Order::Hold => {
                     unit.manual_order = true;
-                    unit.order = Some(order.clone());
+                    unit.order = Some(order);
                     unit.target = None;
                     unit.state = UnitState::Idle;
                     unit.stuck_ticks = 0;
-                    unit.avoid_targets.clear();
+                    unit.clear_avoid_targets();
                     unit.charge_arrived = false;
                 }
                 other => {
                     unit.manual_order = true;
-                    unit.order = Some(other.clone());
+                    unit.order = Some(*other);
                     unit.target = None;
                     unit.state = UnitState::Idle;
                     unit.stuck_ticks = 0;
-                    unit.avoid_targets.clear();
+                    unit.clear_avoid_targets();
                     unit.charge_arrived = false;
                 }
             }

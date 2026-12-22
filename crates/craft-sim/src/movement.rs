@@ -901,7 +901,7 @@ impl SimWorld {
                 && u.alive
             {
                 u.target = None;
-                u.avoid_targets.clear();
+                u.clear_avoid_targets();
                 u.stuck_ticks = 0;
             }
         }
@@ -1129,7 +1129,7 @@ impl SimWorld {
                 let u = &self.units[leader_idx];
                 (u.team, Vec2::new(u.pos.x, u.pos.z))
             };
-            let order = self.squads[sid].order.clone();
+            let order = self.squads[sid].order;
             let order_offset = self.squads[sid].order_offset;
             // 玩家接管的小队只执行常规攻击移动（视野内索敌），不套用 AI 的清剿/向地图中心集结，
             // 否则到达点击区域后会自行离开目标点（不同兵种速度不同时表现为部分编队跑偏）。
@@ -1194,7 +1194,7 @@ impl SimWorld {
                 let existing = prev_cleanup.filter(|&t| {
                     is_valid_enemy_target(&self.units, leader_team, t)
                         && !avoid_unreachable(
-                            &self.units[leader_idx].avoid_targets,
+                            self.units[leader_idx].avoid_targets(),
                             t,
                             tick_index,
                         )
@@ -1210,7 +1210,7 @@ impl SimWorld {
                     // 用小队目标中心判定到达（成员槽位可能因伤亡/位移偏离自身槽位）。
                     let was_sweeping = prior_sweep.is_some();
                     if near_dest || was_sweeping {
-                        let avoid = &self.units[leader_idx].avoid_targets;
+                        let avoid = self.units[leader_idx].avoid_targets();
                         let exclude_until = tick_index.saturating_add(LOS_AVOID_TICKS);
                         if let Some(leader_cell) = self.nav_grid.world_to_cell(leader_pos2) {
                             let nav = &self.nav_grid;
@@ -1312,7 +1312,7 @@ impl SimWorld {
             return None;
         }
         // 清剿目标允许忽略普通 LOS 避让继续靠近，但真正不可达时放弃该成员。
-        if avoid_unreachable(&u.avoid_targets, target, tick_index) {
+        if avoid_unreachable(u.avoid_targets(), target, tick_index) {
             return None;
         }
         Some(target)
@@ -1328,11 +1328,12 @@ impl SimWorld {
     ) -> KiteCommand {
         let (team, pos2, retreating, next_refresh) = {
             let u = &self.units[idx];
+            let special = u.special();
             (
                 u.team,
                 Vec2::new(u.pos.x, u.pos.z),
-                u.kite_retreating,
-                u.next_threat_refresh,
+                special.is_some_and(|s| s.kite_retreating),
+                special.map_or(0, |s| s.next_threat_refresh),
             )
         };
         if active_tick >= next_refresh {
@@ -1364,11 +1365,15 @@ impl SimWorld {
                 }
             }
             let u = &mut self.units[idx];
-            u.skirmish_threat = best.map(|(_, uid)| UnitId(uid));
-            u.next_threat_refresh =
-                active_tick.saturating_add(sk.threat_refresh_ticks.max(1));
+            if let Some(special) = u.special_mut() {
+                special.skirmish_threat = best.map(|(_, uid)| UnitId(uid));
+                special.next_threat_refresh =
+                    active_tick.saturating_add(sk.threat_refresh_ticks.max(1));
+            }
         }
-        let cached = self.units[idx].skirmish_threat;
+        let cached = self.units[idx]
+            .special()
+            .and_then(|special| special.skirmish_threat);
         let mut threat: Option<(UnitId, f32, Vec2)> = None;
         if let Some(tid) = cached
             && let Some(v) = self.units.get(tid.0 as usize)
@@ -1387,21 +1392,32 @@ impl SimWorld {
         }
         let Some((tid, dist, threat_pos)) = threat else {
             let u = &mut self.units[idx];
-            u.skirmish_threat = None;
-            u.kite_retreating = false;
-            u.kite_blocked = false;
-            u.kite_anchor = pos2;
+            if let Some(special) = u.special_mut() {
+                special.skirmish_threat = None;
+                special.kite_retreating = false;
+                special.kite_blocked = false;
+                special.kite_anchor = pos2;
+            }
             return KiteCommand::None;
         };
         let (mut retreating, blocked, anchor) = {
             let u = &self.units[idx];
-            (u.kite_retreating, u.kite_blocked, u.kite_anchor)
+            match u.special() {
+                Some(special) => (
+                    special.kite_retreating,
+                    special.kite_blocked,
+                    special.kite_anchor,
+                ),
+                None => (false, false, pos2),
+            }
         };
         if blocked {
             let u = &mut self.units[idx];
-            u.skirmish_threat = Some(tid);
-            u.kite_retreating = false;
-            u.kite_blocked = true;
+            if let Some(special) = u.special_mut() {
+                special.skirmish_threat = Some(tid);
+                special.kite_retreating = false;
+                special.kite_blocked = true;
+            }
             return KiteCommand::Hold;
         }
         if dist <= sk.kite_start {
@@ -1409,20 +1425,26 @@ impl SimWorld {
         }
         if dist >= sk.kite_stop {
             let u = &mut self.units[idx];
-            u.skirmish_threat = None;
-            u.kite_retreating = false;
-            u.kite_blocked = false;
-            u.kite_anchor = pos2;
+            if let Some(special) = u.special_mut() {
+                special.skirmish_threat = None;
+                special.kite_retreating = false;
+                special.kite_blocked = false;
+                special.kite_anchor = pos2;
+            }
             return KiteCommand::None;
         }
         if !retreating {
             let u = &mut self.units[idx];
-            u.kite_retreating = false;
-            u.kite_anchor = pos2;
+            if let Some(special) = u.special_mut() {
+                special.kite_retreating = false;
+                special.kite_anchor = pos2;
+            }
             return KiteCommand::None;
         }
-        self.units[idx].skirmish_threat = Some(tid);
-        self.units[idx].kite_retreating = true;
+        if let Some(special) = self.units[idx].special_mut() {
+            special.skirmish_threat = Some(tid);
+            special.kite_retreating = true;
+        }
         if (pos2 - anchor).length() >= sk.leash_radius {
             return KiteCommand::Hold;
         }
@@ -1471,7 +1493,7 @@ impl SimWorld {
                 continue;
             }
             // 旋转大剑期间原地施放：不移动、不转向，仅保留动量/失调衰减。
-            if self.units[idx].spin_timer > 0.0 {
+            if self.units[idx].spin_timer() > 0.0 {
                 self.update_unit_momentum(idx, start_xz, momentum_step);
                 self.units[idx].state = UnitState::Attacking;
                 self.units[idx].charge = 0.0;
@@ -1512,10 +1534,10 @@ impl SimWorld {
                     reached_dest,
                 ) = if solo_control {
                     // 独立单位或单兵独立指令：忽略小队阵型/偏移/溃逃状态，按自身指令行动。
-                    (u.order.clone(), 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
+                    (u.order, 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
                 } else if let Some(sq) = squad {
                     (
-                        sq.order.clone(),
+                        sq.order,
                         sq.formation_radius,
                         sq.routing,
                         sq.rout_target,
@@ -1523,7 +1545,7 @@ impl SimWorld {
                         sq.reached_dest,
                     )
                 } else {
-                    (u.order.clone(), 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
+                    (u.order, 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
                 };
                 let slot = if u.manual_order {
                     Vec2::ZERO
@@ -1549,7 +1571,7 @@ impl SimWorld {
                     u.kind,
                     solo_control,
                     u.charge_arrived,
-                    u.weapon_mode,
+                    u.weapon_mode(),
                 )
             };
             let skirmisher = kind.def().skirmisher;
@@ -1660,8 +1682,10 @@ impl SimWorld {
                                 || outcome == SteerOutcome::Unreachable
                             {
                                 let u = &mut self.units[idx];
-                                u.kite_blocked = true;
-                                u.kite_retreating = false;
+                                if let Some(special) = u.special_mut() {
+                                    special.kite_blocked = true;
+                                    special.kite_retreating = false;
+                                }
                                 u.stuck_ticks = 0;
                             }
                         }
@@ -2134,13 +2158,14 @@ impl SimWorld {
     pub(crate) fn mark_target_avoid(&mut self, idx: usize, target: UnitId, tick_index: u64, ttl: u64) {
         let u = &mut self.units[idx];
         let expires = tick_index.saturating_add(ttl);
-        if let Some(entry) = u.avoid_targets.iter_mut().find(|(id, _)| *id == target) {
+        let special = u.ensure_special();
+        if let Some(entry) = special.avoid_targets.iter_mut().find(|(id, _)| *id == target) {
             entry.1 = expires;
         } else {
-            if u.avoid_targets.len() >= MAX_AVOID_TARGETS {
-                u.avoid_targets.remove(0);
+            if special.avoid_targets.len() >= MAX_AVOID_TARGETS {
+                special.avoid_targets.remove(0);
             }
-            u.avoid_targets.push((target, expires));
+            special.avoid_targets.push((target, expires));
         }
     }
 
@@ -2225,7 +2250,7 @@ impl SimWorld {
         if !t.alive || t.team == origin.team || !t.pos.is_finite() {
             return false;
         }
-        !avoid_active(&origin.avoid_targets, target, tick_index)
+        !avoid_active(origin.avoid_targets(), target, tick_index)
     }
 
     pub(crate) fn quick_target_usable(
@@ -2264,7 +2289,7 @@ impl SimWorld {
         }
         let (team, cur_pos, stats, alive, weapon_mode) = {
             let u = self.units.get(origin_idx)?;
-            (u.team, u.pos, u.stats, u.alive, u.weapon_mode)
+            (u.team, u.pos, u.stats, u.alive, u.weapon_mode())
         };
         let active = self.units[origin_idx]
             .kind
@@ -2273,9 +2298,11 @@ impl SimWorld {
             return None;
         }
         let pos2 = Vec2::new(cur_pos.x, cur_pos.z);
-        self.units[origin_idx]
-            .avoid_targets
-            .retain(|&(_, expires)| expires > tick_index);
+        if let Some(special) = self.units[origin_idx].special_mut() {
+            special
+                .avoid_targets
+                .retain(|&(_, expires)| expires > tick_index);
+        }
 
         // 1. 已有目标仍有效时只做一次 LOS 校验。
         if let Some(t) = cur_target
@@ -2299,7 +2326,7 @@ impl SimWorld {
         // 常见路径：不排序，直接单遍找最近候选，LOS 通过即返回。
         let nearest = {
             let units = &self.units;
-            let avoid = &units[origin_idx].avoid_targets;
+            let avoid = units[origin_idx].avoid_targets();
             let avoid_empty = avoid.is_empty();
             let mut best: Option<(f32, u32)> = None;
             for &uid in scratch.iter() {
@@ -2369,7 +2396,7 @@ impl SimWorld {
                 continue;
             }
             let tid = UnitId(uid);
-            if avoid_active(&self.units[origin_idx].avoid_targets, tid, tick_index) {
+            if avoid_active(self.units[origin_idx].avoid_targets(), tid, tick_index) {
                 continue;
             }
             if !attack_los_clear(terrain, &stats, active, cur_pos, u.pos) {
@@ -2408,7 +2435,7 @@ impl SimWorld {
                 u.stats,
                 u.squad,
                 u.manual_order || u.manual_stance.is_some(),
-                u.weapon_mode,
+                u.weapon_mode(),
             )
         };
         let active = self.units[idx].kind.active_weapon(weapon_mode);

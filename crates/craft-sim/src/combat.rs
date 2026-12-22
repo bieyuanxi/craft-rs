@@ -70,7 +70,11 @@ impl SimWorld {
             .def()
             .special
             .and_then(|special| special.heavy)
-            .filter(|_| self.units[idx].heavy_cooldown <= 0.0);
+            .filter(|_| {
+                self.units[idx]
+                    .special()
+                    .is_none_or(|state| state.heavy_cooldown <= 0.0)
+            });
         let heavy_mult = heavy.map_or(1.0, |heavy| heavy.damage_mult);
         let final_damage = effective_damage(
             kind,
@@ -80,7 +84,9 @@ impl SimWorld {
         );
         self.apply_damage_to_unit(tid.0, final_damage);
         if let Some(heavy) = heavy {
-            self.units[idx].heavy_cooldown = heavy.cooldown;
+            if let Some(special) = self.units[idx].special_mut() {
+                special.heavy_cooldown = heavy.cooldown;
+            }
             if self.units[tid.0 as usize].alive {
                 let target = &mut self.units[tid.0 as usize];
                 target.stagger = (target.stagger + heavy.stagger).clamp(0.0, 1.0);
@@ -109,19 +115,19 @@ impl SimWorld {
             {
                 let u = &mut self.units[idx];
                 u.attack_cooldown = (u.attack_cooldown - dt).max(0.0);
-                if u.weapon_swap_timer > 0.0 {
-                    u.weapon_swap_timer = (u.weapon_swap_timer - dt).max(0.0);
-                    if u.weapon_swap_timer <= 0.0 {
-                        u.weapon_swap_total = 0.0;
-                    }
-                }
                 if u.attack_phase == AttackPhase::Recovery && u.attack_cooldown <= 0.0 {
                     u.attack_phase = AttackPhase::Idle;
                 }
-                if u.kind.def().special.is_some() {
-                    u.spin_timer = (u.spin_timer - dt).max(0.0);
-                    u.spin_cooldown = (u.spin_cooldown - dt).max(0.0);
-                    u.heavy_cooldown = (u.heavy_cooldown - dt).max(0.0);
+                if let Some(special) = u.special_mut() {
+                    if special.weapon_swap_timer > 0.0 {
+                        special.weapon_swap_timer = (special.weapon_swap_timer - dt).max(0.0);
+                        if special.weapon_swap_timer <= 0.0 {
+                            special.weapon_swap_total = 0.0;
+                        }
+                    }
+                    special.spin_timer = (special.spin_timer - dt).max(0.0);
+                    special.spin_cooldown = (special.spin_cooldown - dt).max(0.0);
+                    special.heavy_cooldown = (special.heavy_cooldown - dt).max(0.0);
                 }
             }
             let (
@@ -169,6 +175,11 @@ impl SimWorld {
                 } else {
                     (false, matches!(u.order, Some(Order::Charge { .. })))
                 };
+                let special = u.special();
+                let spin_timer = special.map_or(0.0, |s| s.spin_timer);
+                let spin_cooldown = special.map_or(0.0, |s| s.spin_cooldown);
+                let weapon_mode = special.map_or(WeaponMode::Bow, |s| s.weapon_mode);
+                let weapon_swap_timer = special.map_or(0.0, |s| s.weapon_swap_timer);
                 (
                     stance,
                     routing,
@@ -183,8 +194,8 @@ impl SimWorld {
                     u.charge,
                     u.stagger,
                     u.impact_cooldown,
-                    u.spin_timer,
-                    u.spin_cooldown,
+                    spin_timer,
+                    spin_cooldown,
                     u.charge_arrived,
                     u.attack_phase,
                     u.windup_timer,
@@ -192,15 +203,17 @@ impl SimWorld {
                     u.windup_target,
                     u.windup_impact_seq,
                     u.impact_seq,
-                    u.weapon_mode,
-                    u.weapon_swap_timer,
+                    weapon_mode,
+                    weapon_swap_timer,
                     u.momentum,
                 )
             };
             if stance == Stance::HoldFire || routing {
                 // 收火/溃逃时立即中断旋转大剑与前摇，避免状态残留。
-                if spin_timer > 0.0 {
-                    self.units[idx].spin_timer = 0.0;
+                if spin_timer > 0.0
+                    && let Some(special) = self.units[idx].special_mut()
+                {
+                    special.spin_timer = 0.0;
                 }
                 self.clear_attack_phase(idx);
                 continue;
@@ -238,14 +251,16 @@ impl SimWorld {
                 };
                 if let Some(mode) = switch_to {
                     let u = &mut self.units[idx];
-                    u.weapon_mode = mode;
-                    u.weapon_swap_timer = sk.swap_time;
-                    u.weapon_swap_total = sk.swap_time;
+                    if let Some(special) = u.special_mut() {
+                        special.weapon_mode = mode;
+                        special.weapon_swap_timer = sk.swap_time;
+                        special.weapon_swap_total = sk.swap_time;
+                    }
                     self.clear_attack_phase(idx);
                     continue;
                 }
             }
-            let active = kind.active_weapon(self.units[idx].weapon_mode);
+            let active = kind.active_weapon(weapon_mode);
             // 近战前摇阶段：逐 tick 校验目标/失稳并推进计时；归零当 tick 为命中帧（Release）。
             if attack_phase == AttackPhase::Windup {
                 let Some(tid) = windup_target else {
@@ -467,8 +482,10 @@ impl SimWorld {
         let Some(spin) = kind.def().special.and_then(|special| special.spin) else {
             return;
         };
-        self.units[idx].spin_timer = spin.duration;
-        self.units[idx].spin_cooldown = spin.cooldown;
+        if let Some(special) = self.units[idx].special_mut() {
+            special.spin_timer = spin.duration;
+            special.spin_cooldown = spin.cooldown;
+        }
         self.units[idx].state = UnitState::Attacking;
         // 兜底：未启用分离（separation_strength=0）或分离网格未构建时，空间哈希可能停留在
         // 上一 tick；仅在技能触发时按需重建一次，保证命中查询基于最新单位位置。
@@ -708,6 +725,33 @@ mod tests {
     }
 
     #[test]
+    fn special_state_is_sparse_and_lazily_created_for_avoid_targets() {
+        let mut world = SimWorld::new(flat_nav(), SimConfig::default());
+        let sword = world.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(4.0, 4.0));
+        let rose = world.spawn_unit(UnitKind::RoseKnight, TeamId(0), Vec2::new(6.0, 4.0));
+        let horse = world.spawn_unit(UnitKind::HorseArcher, TeamId(0), Vec2::new(8.0, 4.0));
+        assert!(
+            world.units[sword.0 as usize].special_state.is_none(),
+            "普通兵种不应常驻专属状态"
+        );
+        assert!(world.units[rose.0 as usize].special_state.is_some());
+        assert!(world.units[horse.0 as usize].special_state.is_some());
+
+        // 普通兵种清空骑射状态不应触发额外分配。
+        world.units[sword.0 as usize].reset_skirmish_state();
+        assert!(world.units[sword.0 as usize].special_state.is_none());
+
+        // 首次避让目标时再惰性分配，并保持默认武器模式与避让记录语义。
+        world.mark_target_avoid(sword.0 as usize, UnitId(99), 10, 20);
+        let unit = &world.units[sword.0 as usize];
+        assert!(unit.special_state.is_some());
+        assert_eq!(unit.weapon_mode(), WeaponMode::Bow);
+        assert_eq!(unit.avoid_targets(), &[(UnitId(99), 30)]);
+        world.units[sword.0 as usize].clear_avoid_targets();
+        assert!(world.units[sword.0 as usize].avoid_targets().is_empty());
+    }
+
+    #[test]
     fn horse_archer_active_weapon_controls_attack_los_height() {
         let dt = 1.0 / 32.0;
         let terrain = LowWallTerrain {
@@ -723,8 +767,9 @@ mod tests {
         // 短剑模式：攻击距离 2.0m，但 1m 矮墙应挡住 0.6m 近战视线。
         {
             let u = &mut world.units[ha.0 as usize];
-            u.weapon_mode = WeaponMode::Sword;
-            u.weapon_swap_timer = 0.0;
+            let special = u.special_mut().expect("弓骑兵应持有骑射/双武器专属状态");
+            special.weapon_mode = WeaponMode::Sword;
+            special.weapon_swap_timer = 0.0;
             u.target = Some(enemy);
             u.attack_cooldown = 0.0;
         }
@@ -743,8 +788,9 @@ mod tests {
         world.units[enemy.0 as usize].pos = Vec3::new(20.0, 0.0, 25.0);
         {
             let u = &mut world.units[ha.0 as usize];
-            u.weapon_mode = WeaponMode::Bow;
-            u.weapon_swap_timer = 0.0;
+            let special = u.special_mut().expect("弓骑兵应持有骑射/双武器专属状态");
+            special.weapon_mode = WeaponMode::Bow;
+            special.weapon_swap_timer = 0.0;
             u.target = Some(enemy);
             u.attack_cooldown = 0.0;
         }
@@ -895,7 +941,7 @@ mod tests {
         for _ in 0..60 {
             w.tick(&terrain);
             let u = &w.units[ha.0 as usize];
-            if u.weapon_mode == WeaponMode::Sword && u.attack_phase == AttackPhase::Windup {
+            if u.weapon_mode() == WeaponMode::Sword && u.attack_phase == AttackPhase::Windup {
                 started = true;
                 break;
             }
@@ -910,7 +956,7 @@ mod tests {
             let u = &w.units[ha.0 as usize];
             if u.attack_phase == AttackPhase::Recovery {
                 whiffed = true;
-                assert_eq!(u.weapon_mode, WeaponMode::Sword);
+                assert_eq!(u.weapon_mode(), WeaponMode::Sword);
                 break;
             }
         }
