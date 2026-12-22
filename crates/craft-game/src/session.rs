@@ -9,8 +9,11 @@ use craft_sim::{
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
 use crate::rules::{order_target, resolve_winner};
-use crate::scene::{OrderConfig, SceneConfig, SceneError, VictoryConfig, validate_scene};
-use crate::terrain::{INITIAL_TERRAIN_VERSION, apply_explosion_events};
+use crate::scene::{
+    LodConfig, MapConfig, OrderConfig, SceneConfig, SceneError, VictoryConfig, validate_scene,
+};
+use crate::step::step_world;
+use crate::terrain::INITIAL_TERRAIN_VERSION;
 
 /// 场景构建产物：体素世界、导航/模拟、地图高度与阵营列表。
 pub struct SceneSetup {
@@ -20,12 +23,13 @@ pub struct SceneSetup {
     pub teams: Vec<TeamId>,
 }
 
-/// 校验并构建场景运行时（体素世界 + 导航 + 模拟 + 初始部署/指令）。
-///
-/// 无头 `GameSession` 与窗口 `craft-app` 共用本函数，保证两侧初始局面与玩法规则一致。
-pub fn build_scene(scene: &SceneConfig) -> Result<SceneSetup, SceneError> {
-    validate_scene(scene)?;
-    let map = &scene.map;
+/// 按场景地图与模拟参数生成共享底层世界（体素世界 + 导航 + 模拟），不包含部队部署。
+pub(crate) fn build_scene_layers(
+    map: &MapConfig,
+    seed: u64,
+    tick_hz: u32,
+    lod: &LodConfig,
+) -> (VoxelWorld, SimWorld) {
     let world_cfg = WorldGenConfig {
         seed: map.seed,
         size_x: map.size_x,
@@ -38,12 +42,34 @@ pub fn build_scene(scene: &SceneConfig) -> Result<SceneSetup, SceneError> {
     world.mark_all_dirty();
     let nav = build_nav(&world, map.size_x, map.size_z, map.max_height);
     let sim_cfg = SimConfig {
-        tick_hz: scene.tick_hz,
-        l0_quota: scene.lod.l0_quota,
-        l1_quota: scene.lod.l1_quota,
+        tick_hz,
+        l0_quota: lod.l0_quota,
+        l1_quota: lod.l1_quota,
         ..SimConfig::default()
     };
-    let mut sim = SimWorld::with_seed(nav, sim_cfg, scene.seed);
+    let sim = SimWorld::with_seed(nav, sim_cfg, seed);
+    (world, sim)
+}
+
+/// 部署完成后的统一收尾：分配模拟 LOD 并预热初始指令目标共享流场。
+pub(crate) fn finalize_scene_sim(
+    sim: &mut SimWorld,
+    flow_targets: impl IntoIterator<Item = Vec2>,
+) {
+    sim.assign_simulation_lod();
+    // 预热初始指令目标的共享流场：把整图流场计算移出模拟步，避免首个 tick 尖峰。
+    for target in flow_targets {
+        sim.precompute_flow_at(target);
+    }
+}
+
+/// 校验并构建场景运行时（体素世界 + 导航 + 模拟 + 初始部署/指令）。
+///
+/// 无头 `GameSession` 与窗口 `craft-app` 共用本函数，保证两侧初始局面与玩法规则一致。
+pub fn build_scene(scene: &SceneConfig) -> Result<SceneSetup, SceneError> {
+    validate_scene(scene)?;
+    let (world, mut sim) =
+        build_scene_layers(&scene.map, scene.seed, scene.tick_hz, &scene.lod);
 
     // 每个部署块编为一个战斗群；按部署目标生成阵营战役推进目标。
     struct PendingGroup {
@@ -108,19 +134,19 @@ pub fn build_scene(scene: &SceneConfig) -> Result<SceneSetup, SceneError> {
         sim.create_battle_group(pg.team, pg.role, pg.squads);
     }
 
-    sim.assign_simulation_lod();
-    // 预热初始指令目标的共享流场：把整图流场计算移出模拟步，避免首个 tick 尖峰。
-    for dep in &scene.deployments {
-        if let Some(target) = order_target(&dep.order) {
-            sim.precompute_flow_at(target);
-        }
-    }
+    finalize_scene_sim(
+        &mut sim,
+        scene
+            .deployments
+            .iter()
+            .filter_map(|dep| order_target(&dep.order)),
+    );
 
     let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
     Ok(SceneSetup {
         world,
         sim,
-        world_height: map.max_height,
+        world_height: scene.map.max_height,
         teams,
     })
 }
@@ -152,15 +178,42 @@ impl GameSession {
     /// 校验场景并构建完整对局（体素世界 + 导航 + 模拟 + 初始部署与指令）。
     pub fn from_scene(scene: &SceneConfig) -> Result<Self, SceneError> {
         let setup = build_scene(scene)?;
+        Ok(Self::from_setup(
+            setup,
+            scene.name.clone(),
+            scene.seed,
+            scene.tick_hz,
+            scene.victory.clone(),
+        ))
+    }
+
+    /// 构建内置演示会战的无头会话（与窗口默认启动共用 `build_demo_scene` 初始化语义）。
+    pub fn from_demo() -> Self {
+        Self::from_setup(
+            crate::scenario::build_demo_scene(),
+            crate::scenario::DEMO_SCENE_NAME.to_string(),
+            craft_sim::DEFAULT_SIM_SEED,
+            craft_core::DEFAULT_TICK_HZ,
+            VictoryConfig::Annihilation,
+        )
+    }
+
+    fn from_setup(
+        setup: SceneSetup,
+        scene_name: String,
+        seed: u64,
+        tick_hz: u32,
+        victory: VictoryConfig,
+    ) -> Self {
         let mut session = Self {
-            scene_name: scene.name.clone(),
-            seed: scene.seed,
-            tick_hz: scene.tick_hz,
+            scene_name,
+            seed,
+            tick_hz,
             world: setup.world,
             sim: setup.sim,
             world_height: setup.world_height,
             teams: setup.teams,
-            victory: scene.victory.clone(),
+            victory,
             winner: None,
             tick_count: 0,
             deaths: 0,
@@ -172,7 +225,7 @@ impl GameSession {
             continue_after_winner: false,
         };
         session.update_victory();
-        Ok(session)
+        session
     }
 
     pub fn scene_name(&self) -> &str {
@@ -250,13 +303,7 @@ impl GameSession {
                 format!("指令引用未声明阵营 id {team}"),
             ));
         }
-        let mut units = Vec::new();
-        self.sim.units_snapshot(&mut units);
-        let ids: Vec<_> = units
-            .iter()
-            .filter(|u| u.team == team_id)
-            .map(|u| u.id)
-            .collect();
+        let ids = self.sim.alive_unit_ids_for_team(team_id);
         if ids.is_empty() {
             return Ok(());
         }
@@ -283,14 +330,10 @@ impl GameSession {
         if unit_ids.is_empty() {
             return self.apply_order(team, order);
         }
-        let mut units = Vec::new();
-        self.sim.units_snapshot(&mut units);
-        let owners: std::collections::BTreeMap<UnitId, TeamId> =
-            units.iter().map(|u| (u.id, u.team)).collect();
         let mut ids = Vec::with_capacity(unit_ids.len());
         for &raw in unit_ids {
             let id = UnitId(raw);
-            let Some(&owner) = owners.get(&id) else {
+            let Some(owner) = self.sim.unit_team(id) else {
                 continue;
             };
             if owner != team_id {
@@ -368,39 +411,33 @@ impl GameSession {
         errors
     }
 
-    /// 推进一个固定模拟步；处理爆炸对体素/导航的影响与胜负判定。结束后不再推进。
+    /// 推进一个固定模拟步；与窗口 worker 共用 `step_world` 内核（事件计数、地形/导航与胜负）。
     pub fn step(&mut self) {
         if self.winner.is_some() && !self.continue_after_winner {
             return;
         }
-        self.sim.tick(&self.world);
-        self.tick_count += 1;
-
         let mut events = std::mem::take(&mut self.events_buf);
-        self.sim.drain_events(&mut events);
-        for ev in &events {
-            match ev {
-                SimEvent::Explosion { .. } => self.explosions += 1,
-                SimEvent::UnitDied { .. } => self.deaths += 1,
-                SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
-            }
-        }
-        // 爆炸开坑与导航同步统一走共享实现，避免与窗口 worker 出现双份规则。
-        let outcome = apply_explosion_events(
+        let outcome = step_world(
             &mut self.sim,
             &mut self.world,
-            &events,
+            &mut events,
             self.world_height,
-            self.tick_count,
+            &mut self.tick_count,
             &mut self.terrain_version,
+            &self.victory,
+            &self.teams,
         );
-        if outcome.nav_updated {
+        self.explosions += outcome.events.explosions;
+        self.deaths += outcome.events.deaths;
+        if outcome.terrain.nav_updated {
             self.nav_updates += 1;
         }
-        if outcome.nav_topology_changed {
+        if outcome.terrain.nav_topology_changed {
             self.nav_topology_changes += 1;
         }
-        self.update_victory();
+        if self.winner.is_none() {
+            self.winner = outcome.winner;
+        }
         self.events_buf = events;
     }
 

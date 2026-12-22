@@ -6,16 +6,16 @@ use bevy::prelude::*;
 
 use craft_core::{TeamId, UnitId, Vec2, Vec3};
 use craft_game::session::build_scene;
+use craft_game::step::{SessionEventCounts, classify_event};
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, apply_terrain_patch};
 use craft_game::{
-    OrderConfig, ReplayLog, SceneConfig, VictoryConfig, load_scene, order_to_config, resolve_winner,
-    spawn_demo_armies,
+    DEMO_SCENE_NAME, OrderConfig, ReplayLog, SceneConfig, SceneSetup, VictoryConfig,
+    build_demo_scene, load_scene, order_to_config,
 };
 use craft_sim::{
-    AiStats, Formation, Order, ProjectileSnapshot, SimConfig, SimEvent, SimWorld, Stance,
-    TeamStats, UnitKind,
+    AiStats, Formation, Order, ProjectileSnapshot, SimEvent, Stance, TeamStats, UnitKind,
 };
-use craft_voxel::{BlockRegistry, VoxelWorld};
+use craft_voxel::VoxelWorld;
 
 use crate::presentation::UnitSnapshot;
 use crate::sim_worker::{SimWorker, StepOutput, WorkerOrder};
@@ -52,7 +52,6 @@ fn retain_alive_selection(
 }
 
 pub const MAP_SIZE: usize = craft_game::DEMO_MAP_SIZE;
-pub const WORLD_HEIGHT: usize = craft_game::DEMO_WORLD_HEIGHT;
 pub const PLAYER_TEAM: TeamId = craft_game::DEMO_PLAYER_TEAM;
 pub const ENEMY_TEAM: TeamId = craft_game::DEMO_ENEMY_TEAM;
 
@@ -216,10 +215,6 @@ pub struct GameState {
     pub world_height: usize,
     /// 场景显示名（HUD 展示）。
     pub scene_name: String,
-    /// 当前对局阵营列表（胜负判定用）。
-    teams: Vec<TeamId>,
-    /// 胜负规则（歼灭或士气崩溃）。
-    victory: VictoryConfig,
     /// 由 RON 场景构建时保留配置，用于按 R 重开同一场景。
     scene_cfg: Option<SceneConfig>,
     /// 回放源：按 tick 在模拟步开始前应用指令。
@@ -233,12 +228,46 @@ pub struct GameState {
 
 impl GameState {
     fn build() -> Self {
-        let cfg = craft_game::demo_world_config();
-        let mut world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
-        world.mark_all_dirty();
-        let nav = craft_game::session::build_nav(&world, MAP_SIZE, MAP_SIZE, WORLD_HEIGHT);
-        let mut sim = SimWorld::new(nav, SimConfig::default());
-        spawn_demo_armies(&mut sim);
+        Self::from_setup(
+            build_demo_scene(),
+            MAP_SIZE,
+            DEMO_SCENE_NAME.to_string(),
+            VictoryConfig::Annihilation,
+            None,
+        )
+    }
+
+    /// 由 RON 场景配置构建窗口对局（与无头 GameSession 共用同一套场景初始化语义）。
+    pub fn from_scene_path(path: &std::path::Path) -> Result<Self, String> {
+        let scene = load_scene(path).map_err(|e| e.to_string())?;
+        Self::from_scene(&scene)
+    }
+
+    pub fn from_scene(scene: &SceneConfig) -> Result<Self, String> {
+        let setup = build_scene(scene).map_err(|e| e.to_string())?;
+        Ok(Self::from_setup(
+            setup,
+            scene.map.size_x.max(scene.map.size_z),
+            scene.name.clone(),
+            scene.victory.clone(),
+            Some(scene.clone()),
+        ))
+    }
+
+    /// 由场景构建产物创建窗口对局（内置演示与 RON 场景共用）。
+    fn from_setup(
+        setup: SceneSetup,
+        map_size: usize,
+        scene_name: String,
+        victory: VictoryConfig,
+        scene_cfg: Option<SceneConfig>,
+    ) -> Self {
+        let SceneSetup {
+            world,
+            sim,
+            world_height,
+            teams,
+        } = setup;
         let mut units = Vec::new();
         crate::snapshot_projection::project_initial_snapshot(&sim, &mut units);
         let prev_units = units.clone();
@@ -246,7 +275,13 @@ impl GameState {
         let cached_ai_stats = sim.ai_stats();
         let cached_battle_groups = sim.battle_groups().len();
         let cached_team_stats = sim.all_team_stats();
-        let worker = SimWorker::spawn(sim, world.clone(), WORLD_HEIGHT);
+        let worker = SimWorker::spawn(
+            sim,
+            world.clone(),
+            world_height,
+            victory.clone(),
+            teams.clone(),
+        );
         Self {
             world,
             terrain_version: INITIAL_TERRAIN_VERSION,
@@ -282,82 +317,15 @@ impl GameState {
             explosion_fx: Vec::new(),
             death_fx: Vec::new(),
             next_death_fx_key: 0,
-            map_size: MAP_SIZE,
-            world_height: WORLD_HEIGHT,
-            scene_name: "内置演示会战".into(),
-            teams: vec![PLAYER_TEAM, ENEMY_TEAM],
-            victory: VictoryConfig::Annihilation,
-            scene_cfg: None,
+            map_size,
+            world_height,
+            scene_name,
+            scene_cfg,
             replay_log: None,
             replay_cursor: 0,
             record_log: None,
             record_path: None,
         }
-    }
-
-    /// 由 RON 场景配置构建窗口对局（与无头 GameSession 共用同一套场景初始化语义）。
-    pub fn from_scene_path(path: &std::path::Path) -> Result<Self, String> {
-        let scene = load_scene(path).map_err(|e| e.to_string())?;
-        Self::from_scene(&scene)
-    }
-
-    pub fn from_scene(scene: &SceneConfig) -> Result<Self, String> {
-        let setup = build_scene(scene).map_err(|e| e.to_string())?;
-        let mut units = Vec::new();
-        crate::snapshot_projection::project_initial_snapshot(&setup.sim, &mut units);
-        let prev_units = units.clone();
-        let tick_hz = setup.sim.config().tick_hz.max(1);
-        let cached_ai_stats = setup.sim.ai_stats();
-        let cached_battle_groups = setup.sim.battle_groups().len();
-        let cached_team_stats = setup.sim.all_team_stats();
-        let world_height = setup.world_height;
-        let worker = SimWorker::spawn(setup.sim, setup.world.clone(), world_height);
-        Ok(Self {
-            world: setup.world,
-            terrain_version: INITIAL_TERRAIN_VERSION,
-            worker,
-            units,
-            prev_units,
-            projectiles: Vec::new(),
-            selection: BTreeSet::new(),
-            accumulator: 0.0,
-            interp_time: 0.0,
-            interp_span: 1.0 / tick_hz as f32,
-            render_clock: 0.0,
-            last_snapshot_clock: None,
-            arrival_interval: 0.0,
-            paused: false,
-            speed: 1.0,
-            winner: None,
-            tick_count: 0,
-            next_dispatch_tick: 0,
-            in_flight_steps: 0,
-            pending_orders: Vec::new(),
-            tick_hz,
-            cached_ai_stats,
-            cached_battle_groups,
-            cached_team_stats,
-            last_sim_ms: 0.0,
-            current_formation: Formation::Line,
-            current_stance: Stance::Aggressive,
-            marker: None,
-            explosion_count: 0,
-            death_count: 0,
-            generation: 0,
-            explosion_fx: Vec::new(),
-            death_fx: Vec::new(),
-            next_death_fx_key: 0,
-            map_size: scene.map.size_x.max(scene.map.size_z),
-            world_height,
-            scene_name: scene.name.clone(),
-            teams: setup.teams,
-            victory: scene.victory.clone(),
-            scene_cfg: Some(scene.clone()),
-            replay_log: None,
-            replay_cursor: 0,
-            record_log: None,
-            record_path: None,
-        })
     }
 
     /// 生成一次爆炸特效；超上限时丢弃最旧效果。
@@ -624,6 +592,7 @@ impl GameState {
             team_stats,
             ai_stats,
             battle_groups,
+            winner,
             elapsed_ms,
         } = out;
         self.in_flight_steps = self.in_flight_steps.saturating_sub(1);
@@ -632,10 +601,12 @@ impl GameState {
         self.cached_ai_stats = ai_stats;
         self.cached_battle_groups = battle_groups;
         self.cached_team_stats = team_stats;
+        let mut counts = SessionEventCounts::default();
         for ev in &events {
+            classify_event(ev, &mut counts);
+            // 表现层仅做视觉转换：爆炸/阵亡特效生成。
             match ev {
                 SimEvent::Explosion { pos, radius } => {
-                    self.explosion_count += 1;
                     self.spawn_explosion_fx(*pos, *radius);
                 }
                 SimEvent::UnitDied {
@@ -644,12 +615,13 @@ impl GameState {
                     kind,
                     pos,
                 } => {
-                    self.death_count += 1;
                     self.spawn_death_fx(*id, *team, *kind, *pos);
                 }
-                SimEvent::Impact { .. } | SimEvent::Shot { .. } => {}
+                _ => {}
             }
         }
+        self.explosion_count += counts.explosions;
+        self.death_count += counts.deaths;
         // 极端伤亡时一次只裁剪一次，保留最新触发的尸体动画，避免逐条 remove(0) 退化。
         if self.death_fx.len() > MAX_DEATH_FX {
             let excess = self.death_fx.len() - MAX_DEATH_FX;
@@ -688,7 +660,7 @@ impl GameState {
             );
         }
         if self.winner.is_none() {
-            self.update_victory();
+            self.winner = winner;
         }
         // 旧快照转为 prev_units，供渲染插值使用；最旧的一份 prev_units 与旧投射物/事件
         // 缓冲归还后台线程复用，避免每 tick 重新分配整块 Vec。
@@ -757,13 +729,6 @@ impl GameState {
             .retain(|fx| fx.age < fx.life && fx.life > 0.0);
     }
 
-    /// 按当前胜负规则更新 winner（歼灭 / 士气崩溃）。
-    fn update_victory(&mut self) {
-        if self.winner.is_some() {
-            return;
-        }
-        self.winner = resolve_winner(&self.victory, &self.teams, |team| self.team_stats(team));
-    }
 }
 
 pub fn setup_battle(mut commands: Commands, startup: Res<StartupScene>) {

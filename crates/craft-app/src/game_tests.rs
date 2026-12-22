@@ -1,7 +1,7 @@
 //! 应用状态与场景初始化单元测试（由 game.rs 的 mod tests 引入）。
 
     use super::*;
-    use craft_sim::UnitKind;
+    use craft_sim::{SimConfig, SimWorld, UnitKind};
 
     /// 无头集成测试：真实体素 + 导航 + 模拟，验证演示对局能自行交战并分出胜负。
     #[test]
@@ -425,7 +425,8 @@
         let session = craft_game::GameSession::from_scene(&scene).expect("无头场景应可构建");
 
         assert_eq!(game.tick_hz, session.tick_hz());
-        assert_eq!(game.teams, session.teams());
+        let game_teams: Vec<_> = game.cached_team_stats.iter().map(|(t, _)| *t).collect();
+        assert_eq!(game_teams, session.teams());
         assert_eq!(game.world_height, scene.map.max_height);
         assert_eq!(game.world.solid_count(), session.world().solid_count());
         assert_eq!(
@@ -442,6 +443,41 @@
         let mut auth = Vec::new();
         session.sim().units_snapshot(&mut auth);
         assert_eq!(game.units.len(), auth.len(), "初始单位数量应一致");
+        for (render_unit, sim_unit) in game.units.iter().zip(auth.iter()) {
+            assert_eq!(render_unit.id, sim_unit.id);
+            assert_eq!(render_unit.kind, sim_unit.kind);
+            assert_eq!(render_unit.team, sim_unit.team);
+            assert_eq!(render_unit.pos, sim_unit.pos);
+            assert_eq!(render_unit.yaw, sim_unit.yaw);
+        }
+    }
+
+    #[test]
+    fn default_demo_matches_headless_demo_session() {
+        let game = GameState::build();
+        let session = craft_game::GameSession::from_demo();
+        assert_eq!(game.scene_name, craft_game::DEMO_SCENE_NAME);
+        assert_eq!(game.map_size, craft_game::DEMO_MAP_SIZE);
+        assert_eq!(game.world_height, craft_game::DEMO_WORLD_HEIGHT);
+        assert_eq!(game.tick_hz(), session.tick_hz());
+        let game_teams: Vec<_> = game.cached_team_stats.iter().map(|(t, _)| *t).collect();
+        assert_eq!(game_teams, session.teams());
+        assert_eq!(game.world.content_hash(), session.world().content_hash());
+        assert_eq!(game.cached_team_stats, session.sim().all_team_stats());
+        assert_eq!(
+            game.cached_battle_groups,
+            session.sim().battle_groups().len()
+        );
+        assert!(
+            session.sim().slot_counts().flow_cache_entries > 0,
+            "默认演示应预热初始指令目标的共享流场"
+        );
+        let [l0, l1, _] = session.sim().sim_lod_counts();
+        assert!(l0 > 0 && l1 > 0, "默认演示应执行 LOD 分配: {l0}/{l1}");
+
+        let mut auth = Vec::new();
+        session.sim().units_snapshot(&mut auth);
+        assert_eq!(game.units.len(), auth.len(), "默认演示初始单位数量应一致");
         for (render_unit, sim_unit) in game.units.iter().zip(auth.iter()) {
             assert_eq!(render_unit.id, sim_unit.id);
             assert_eq!(render_unit.kind, sim_unit.kind);
