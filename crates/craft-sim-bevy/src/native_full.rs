@@ -1661,6 +1661,20 @@ pub fn full_combat(
             }
             let kind = unit_kind_from_tag(tag);
             let ext = store_ref.units.get(dense_idx).copied().unwrap_or_default();
+            // Fast path: idle unit with no target and no active timers cannot change combat
+            // state this tick (bow-mode skirmishers also have nothing to swap back to).
+            if !atk.has_target
+                && atk.phase == AttackPhase::Idle
+                && atk.cooldown <= 0.0
+                && ext.weapon_swap_timer <= 0.0
+                && ext.spin_timer <= 0.0
+                && ext.spin_cooldown <= 0.0
+                && ext.heavy_cooldown <= 0.0
+                && ext.kite_timer <= 0.0
+                && (!has_skirmisher || ext.weapon_mode == 0)
+            {
+                continue;
+            }
             atk.cooldown = (atk.cooldown - dt).max(0.0);
             if atk.phase == AttackPhase::Recovery && atk.cooldown <= 0.0 {
                 atk.phase = AttackPhase::Idle;

@@ -409,6 +409,12 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - combat 300k 约 10.1→9.2ms（100k 3.0→2.7ms）；完整 tick 约 100k 9.0ms / 300k 28.8ms；其余主瓶颈 separation ~6.8-7.4ms、acquire ~4.6ms、snapshot ~3.0-3.3ms；
 - `craft-sim-bevy` 15 tests passed，clippy、native-cap-table、perf_records 通过；下一步针对成功交战/能力分支过滤与确定性战斗事件队列并行化。
 
+### 3.19 战斗 idle fast-path 与后续队列优化方向
+
+- `full_combat` 在读取 dense 信息/能力位后增加 idle fast-path：无目标、Idle、冷却≤0、切武器/旋转/重斩/风筝计时全零且非短剑骑射的单位跳过 rest 逻辑（不修改任何状态）；
+- 哈希/事件保持不变（100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`），6 配置测试通过；100k tick 8.99→8.56ms（combat 2.7→2.42ms）；300k combat 约 9.2→9.0ms（整 tick 受机器波动约 28.8～32ms）；
+- `craft-sim-bevy` 15 tests、clippy、native-cap-table、perf_records 通过；下一步：成功交战单位稀疏列表 + 确定性战斗事件队列并行结算，继续压缩 combat/separation；同时将 GUI 300k 预算作为并行验收项。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -421,6 +427,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
 | GUI v2 快照桥优化 | §3.16 地形 dense 高度缓存 + prod-full 跳过宿主高度回填；GUI 300k full p95 101.1→63.4ms（-37.3%），截图复测正常；哈希不变 | ✅ 桥优化有效；⚠️ 300k 仍超 60Hz 预算 |
 | v2/v1 依赖解耦 | §3.15 `craft-sim-bevy` 已移除 `craft-sim` 依赖，只依赖共享 kernel+api（纯 Rust/API）+ Bevy/纯 Rust voxel/spatial；所有哈希/测试不变；🟡 GUI/驱动层仍共享同一 SimSnapshot/Event API | ✅ 依赖边界完成解耦 |
+| 战斗 idle fast-path | §3.19 idle 无目标/无计时单位跳过 rest 逻辑；100k tick 8.99→8.56ms、combat 2.7→2.42ms，哈希/事件不变 | ✅ 低风险收益 |
 | full combat contiguous 列切片 | §3.18 `full_combat` 改用 `contiguous_iter_mut()` 直接 Table 列切片，去掉 300k 次 `get_mut(entity)`；combat 300k 10.1→9.2ms（100k 3.0→2.7ms），哈希/事件不变 | ✅ 战斗热循环进一步缓存友好 |
 | 快照 store 哈希并行化 | §3.17 固定 4 分片 store digest；prod-full snapshot 300k 6.8→3.0ms、tick 100k 10.2→9.0ms/300k 32.8→28.5ms；新哈希 0xe50df748bcc8da31/0x5106cab0811be4a6，跨模式一致；旧模式哈希不变 | ✅ 全链路延迟进一步下降 |
 | 共享内核 crate | §3.14 已新增 `craft-sim-kernel` 纯 Rust 单一事实源（无 Bevy/无渲染/仅 craft-core+serde），v1/v2 共用目录/伤害/弹道/常量，哈希不变；尚余 snapshot/event API crate 抽取 | ✅ 内核边界已收敛；⏳ API crate 待抽 |

@@ -60,7 +60,7 @@
 
 - `FullCombatQuery` 只包含 Table 组件（`NtDenseIndex/NtSimId/NtTeam/NtBlueprintTag/NtPose/NtProdAttack/NtProdAim`），`full_combat` 改为 `Query::contiguous_iter_mut()` 直接拿列切片按表行顺序处理，避免 300k 次 `get_mut(entity)` 的实体定位/组件查找；
 - 保持单位处理顺序与写入语义不变，prod-full 哈希/事件计数逐位不变（100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`）；6 配置跨模式/worker/pool 测试全部通过；
-- combat 300k 10.1→9.2ms（100k 3.0→2.7ms）；完整 tick 约 100k 9.0ms / 300k 28.8ms；下一步可继续对成功目标分支/技能分支做稀疏筛选，以及把战斗决策/事件结算拆分为确定性队列并行化。
+- combat 300k 10.1→9.2ms（100k 3.0→2.7ms）；完整 tick 约 100k 9.0ms / 300k 28.8ms；新增 idle fast-path（无目标、Idle、冷却/切武器/旋转/风筝计时全零且非切短剑的骑射单位直接跳过），100k tick 进一步 8.99→8.56ms、combat 2.7→2.42ms，哈希/事件逐位不变；下一步可继续对成功目标分支/技能分支做稀疏筛选，以及把战斗决策/事件结算拆分为确定性队列并行化。
 
 ### 2.3 战斗、LOS、技能
 
