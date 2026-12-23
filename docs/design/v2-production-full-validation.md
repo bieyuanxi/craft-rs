@@ -219,3 +219,13 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - 哈希：prod-full 因新增 stance 字段 digest 更新为 100k `0x483f835f76e0f967`、300k `0x916305bb26e5656b`；旧模式 off/acquire/combat/sep 仍为 `0x04e7dffd1d5752b0`/`0x652495e72cf1675b`/`0x4d2662a77bb3ee77`/`0xf7a7ca47c3b4e15d`；
 - 性能：headless 100k ~5.28/5.84ms、300k ~18.96/20.93ms；GUI 300k w4 稳态 25.00/25.28/26.73/27.12ms（avg/p50/p95/p99，pack 4.0ms，60fps，截图正常）；
 - 局限：Defensive 仅收窄索敌/开火距离，未实现 v1 的射程外停止行军/清剿集结点。
+
+
+## GUI 场景姿态与 AI 战斗群/统计接入（2026-12-23）
+
+- `DeploymentConfig.stance` 解析并初始化单位 `stance`；
+- prod-full 建立 `NtCampaign/NtBattleGroup`：部署块按 AttackMove/Move/Charge 编组，推进目标按小队数加权平均，32 tick 错峰重算 assault/support/flank 目标并仅变化时下发 AttackMove/Hold；玩家指令标记小队 `manual_control`；
+- `native_ai_stats` / `native_battle_groups` 暴露给 worker，HUD 显示真实决策/指令/战斗群/耗时；`manual_control` 与 AI 状态纳入 store digest；
+- 哈希更新：prod-full 100k `0x5568b479fb1eee1f`、300k `0x46d1a0189a54af5b`；旧模式哈希不变；
+- headless 100k ~5.09/5.52ms、300k ~18.47/20.25ms；`craft-sim-bevy` 19 tests、`craft-app` lib 78 tests 通过；GUI HUD 冒烟显示决策15/指令1/战斗群1；
+- 局限：仅默认 CampaignOrders::advance；partial selection 保护整个受影响小队；动态地形补丁未做。

@@ -20,8 +20,9 @@ use craft_sim::{
 use craft_sim_bevy::ScenarioSpec;
 use craft_sim_bevy::native::{
     NativeArch, NativeFormation, NativeOptions, NativeOrder, NativeStance, PoolMode,
-    apply_native_order, build_native_app, snapshot_native_events, snapshot_native_fire_patches,
-    snapshot_native_projectiles, snapshot_native_sim, step_native_app,
+    apply_native_order, build_native_app, native_ai_stats, native_battle_groups,
+    snapshot_native_events, snapshot_native_fire_patches, snapshot_native_projectiles,
+    snapshot_native_sim, step_native_app,
 };
 use craft_voxel::VoxelWorld;
 use std::sync::Arc;
@@ -496,6 +497,8 @@ fn worker_main_v2(
                     ));
                 }
                 let winner = resolve_v2_winner(&victory, &teams, &team_stats);
+                let ai = native_ai_stats(&app);
+                let battle_groups = native_battle_groups(&app);
                 projector.project(
                     tick_count,
                     &sim_snapshots,
@@ -512,8 +515,13 @@ fn worker_main_v2(
                     terrain_patch: None,
                     terrain_version: INITIAL_TERRAIN_VERSION,
                     team_stats,
-                    ai_stats: AiStats::default(),
-                    battle_groups: 0,
+                    ai_stats: AiStats {
+                        decisions: ai.decisions,
+                        orders_issued: ai.orders_issued,
+                        last_us: ai.last_us,
+                        max_us: ai.max_us,
+                    },
+                    battle_groups,
                     winner,
                     elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
                 };
@@ -656,6 +664,43 @@ mod tests {
             resolve_v2_winner(&VictoryConfig::MoraleCollapse, &teams, &stats),
             Some(TeamId(0))
         );
+    }
+
+    #[test]
+    fn v2_worker_reports_ai_stats_and_battle_groups() {
+        let ron = r#"SceneConfig(
+            name: "v2战斗群统计回归",
+            seed: 62,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 0.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            lod: LodConfig(l0_quota: 100, l1_quota: 100),
+            victory: Annihilation,
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 4, squads_x: 2, squads_z: 1, origin: (24.0, 28.0), stride: (6.0, 6.0), order: AttackMove(30.0, 40.0)),
+                DeploymentConfig(team: 1, kind: Archer, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (40.0, 40.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let worker = SimWorker::spawn_v2(
+            ron.to_string(),
+            Arc::new(vec![8.0; 64 * 64]),
+            64,
+            64,
+            VictoryConfig::Annihilation,
+            vec![TeamId(0), TeamId(1)],
+        );
+        let mut last = None;
+        for _ in 0..48 {
+            assert!(worker.send_step(Vec::new()));
+            last = Some(worker.recv().expect("v2 step output"));
+        }
+        let out = last.expect("steps ran");
+        assert_eq!(out.battle_groups, 1);
+        assert!(out.ai_stats.decisions > 0);
+        assert!(out.ai_stats.orders_issued > 0);
     }
 
     #[test]

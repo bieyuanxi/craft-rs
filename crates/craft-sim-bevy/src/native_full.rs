@@ -18,16 +18,17 @@ use craft_core::{Rng, TeamId, TerrainQuery, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
 use craft_sim_api::SimEvent;
 use craft_sim_kernel::{
-    ActiveWeapon, AttackPhase, ProjectileKind, SpinAttackDef, UnitKind, UnitStats, UnitTraits,
-    WeaponMode, effective_damage,
+    ActiveWeapon, AttackPhase, GroupRole, ProjectileKind, SpinAttackDef, UnitKind, UnitStats,
+    UnitTraits, WeaponMode, effective_damage,
 };
 use craft_spatial::SpatialHash;
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
 use crate::native::{
-    NativeOptions, NativeOrder, NativeTimings, NtAcquireGrid, NtBlueprintTag, NtDenseIndex,
-    NtEntityIndex, NtHealth, NtMorale, NtMotion, NtMoveDelta, NtOrder, NtPose, NtProdAim,
-    NtProdAttack, NtSimId, NtTeam, T_ACQUIRE, T_COMBAT, T_INTEGRATE, T_MOVE, unit_kind_from_tag,
+    NativeAiStats, NativeOptions, NativeOrder, NativeTimings, NtAcquireGrid, NtBlueprintTag,
+    NtDenseIndex, NtEntityIndex, NtHealth, NtMorale, NtMotion, NtMoveDelta, NtOrder, NtPose,
+    NtProdAim, NtProdAttack, NtSimId, NtTeam, T_ACQUIRE, T_COMBAT, T_INTEGRATE, T_MOVE,
+    unit_kind_from_tag,
 };
 use crate::native_sep_prod;
 use crate::resources::{SimClock, SimConfig, SimNav};
@@ -76,6 +77,16 @@ const HASH_CELL_SIZE: f32 = 4.0;
 const STANCE_AGGRESSIVE: u8 = 0;
 const STANCE_DEFENSIVE: u8 = 1;
 const STANCE_HOLDFIRE: u8 = 2;
+
+// Hierarchical AI tuning mirrored from production craft-sim/src/ai.rs.
+const AI_DECISION_INTERVAL: u64 = 32;
+const RESERVE_HOLD_TICKS: u64 = 480;
+const RESERVE_COMMIT_ALIVE_RATIO: f32 = 0.55;
+const SUPPORT_STANDOFF: f32 = 18.0;
+const FLANK_OFFSET: f32 = 28.0;
+const FLANK_MIDLINE_BAND: f32 = 8.0;
+const DEFEND_ARRIVE_RADIUS: f32 = 8.0;
+const ORDER_TARGET_EPS: f32 = 2.0;
 const FIRE_PATCH_CAP_DEFAULT: usize = 256;
 const ACQUIRE_REFRESH_TICKS: u64 = 6;
 const SQUAD_ACQUIRE_STRIDE: u64 = 13;
@@ -236,6 +247,7 @@ pub struct NtSquadState {
     pub next_target_refresh: u64,
     pub order_offset: Vec2,
     pub formation_radius: f32,
+    pub manual_control: bool,
     pub members: Vec<u32>,
 }
 
@@ -280,6 +292,65 @@ pub struct NtProdStats {
     pub weapon_swaps: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct NtAiGroupSeed {
+    pub(crate) team: u8,
+    pub(crate) kind: UnitKind,
+    pub(crate) squads: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NtGroupAction {
+    Hold,
+    AttackMove(Vec2),
+}
+
+impl NtGroupAction {
+    #[inline]
+    fn tag(self) -> u32 {
+        match self {
+            Self::Hold => 0,
+            Self::AttackMove(_) => 1,
+        }
+    }
+
+    #[inline]
+    fn target(self) -> Vec2 {
+        match self {
+            Self::Hold => Vec2::ZERO,
+            Self::AttackMove(target) => target,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NtBattleGroup {
+    pub(crate) team: u8,
+    pub(crate) role: GroupRole,
+    pub(crate) squads: Vec<u32>,
+    pub(crate) objective: Vec2,
+    pub(crate) home: Vec2,
+    pub(crate) squad_offsets: Vec<Vec2>,
+    pub(crate) next_decision_tick: u64,
+    pub(crate) committed: bool,
+    pub(crate) hold_until: u64,
+    pub(crate) last_action: Option<NtGroupAction>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NtCampaign {
+    pub(crate) team: u8,
+    pub(crate) advance_to: Vec2,
+    pub(crate) start_centroid: Vec2,
+    pub(crate) axis_dir: Vec2,
+    pub(crate) axis_perp: Vec2,
+    pub(crate) assault_objective: Vec2,
+    pub(crate) support_objective: Vec2,
+    pub(crate) flank_objective: Vec2,
+    pub(crate) flank_side: f32,
+    pub(crate) next_decision_tick: u64,
+}
+
 #[derive(Resource)]
 pub struct NtProdStore {
     pub units: Vec<NtProdUnitExt>,
@@ -295,6 +366,9 @@ pub struct NtProdStore {
     pub max_projectile_time: f32,
     pub fire_friendly_fire: bool,
     pub max_fire_patches: usize,
+    pub(crate) battle_groups: Vec<NtBattleGroup>,
+    pub(crate) campaigns: Vec<NtCampaign>,
+    pub ai_stats: NativeAiStats,
 }
 
 impl Default for NtProdStore {
@@ -313,6 +387,9 @@ impl Default for NtProdStore {
             max_projectile_time: 12.0,
             fire_friendly_fire: false,
             max_fire_patches: 256,
+            battle_groups: Vec::new(),
+            campaigns: Vec::new(),
+            ai_stats: NativeAiStats::default(),
         }
     }
 }
@@ -504,15 +581,19 @@ pub fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {
     base.fork(stream)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn init_prod_state(
     world: &mut World,
     squad_of: &[u32],
-    squad_meta: &[(u8, u32, Vec2, f32)],
+    squad_meta: &[(u8, u32, Vec2, f32, u8)],
     kinds: &[UnitKind],
     positions: &[Vec2],
     slot_offsets: &[Vec2],
+    ai_group_seeds: &[NtAiGroupSeed],
+    campaign_seeds: &[(u8, Vec2)],
     seed: u64,
 ) {
+    let squad_stances: Vec<u8> = squad_meta.iter().map(|meta| meta.4).collect();
     let mut units = Vec::with_capacity(squad_of.len());
     let mut rngs = Vec::with_capacity(squad_of.len());
     for (idx, &squad) in squad_of.iter().enumerate() {
@@ -521,6 +602,7 @@ pub fn init_prod_state(
             squad,
             kite_anchor: positions.get(idx).copied().unwrap_or(Vec2::ZERO),
             slot_offset: slot_offsets.get(idx).copied().unwrap_or(Vec2::ZERO),
+            stance: squad_stances.get(squad as usize).copied().unwrap_or(0),
             ..NtProdUnitExt::default()
         });
         rngs.push(derive_unit_rng(seed, idx as u32, kind));
@@ -528,7 +610,7 @@ pub fn init_prod_state(
     let mut squads: Vec<NtSquadState> = squad_meta
         .iter()
         .map(
-            |&(team, count, order_offset, formation_radius)| NtSquadState {
+            |&(team, count, order_offset, formation_radius, _)| NtSquadState {
                 team,
                 initial_members: count,
                 alive: count,
@@ -542,6 +624,7 @@ pub fn init_prod_state(
                 next_target_refresh: 0,
                 order_offset,
                 formation_radius,
+                manual_control: true,
                 members: Vec::new(),
             },
         )
@@ -551,14 +634,163 @@ pub fn init_prod_state(
             sq.members.push(idx as u32);
         }
     }
+
+    // Build AI battle groups/campaigns from scene deployment seeds (mirrors build_scene).
+    let mut battle_groups = Vec::with_capacity(ai_group_seeds.len());
+    for seed_group in ai_group_seeds {
+        let mut home_sum = Vec2::ZERO;
+        let mut home_weight = 0usize;
+        for &sid in &seed_group.squads {
+            let Some(sq) = squads.get(sid as usize) else {
+                continue;
+            };
+            if sq.members.is_empty() {
+                continue;
+            }
+            let mut sum = Vec2::ZERO;
+            for &mid in &sq.members {
+                sum += positions.get(mid as usize).copied().unwrap_or(Vec2::ZERO);
+            }
+            let center = sum / sq.members.len() as f32;
+            home_sum += center * sq.members.len() as f32;
+            home_weight += sq.members.len();
+        }
+        let home = if home_weight > 0 {
+            home_sum / home_weight as f32
+        } else {
+            Vec2::ZERO
+        };
+        let mut squad_offsets = Vec::with_capacity(seed_group.squads.len());
+        for &sid in &seed_group.squads {
+            let offset = squads
+                .get(sid as usize)
+                .filter(|sq| !sq.members.is_empty())
+                .map(|sq| {
+                    let mut sum = Vec2::ZERO;
+                    for &mid in &sq.members {
+                        sum += positions.get(mid as usize).copied().unwrap_or(Vec2::ZERO);
+                    }
+                    sum / sq.members.len() as f32 - home
+                })
+                .unwrap_or(Vec2::ZERO);
+            squad_offsets.push(offset);
+        }
+        for &sid in &seed_group.squads {
+            if let Some(sq) = squads.get_mut(sid as usize) {
+                sq.manual_control = false;
+            }
+        }
+        let next_decision_tick = (battle_groups.len() as u64) % AI_DECISION_INTERVAL;
+        battle_groups.push(NtBattleGroup {
+            team: seed_group.team,
+            role: seed_group.kind.def().group_role,
+            squads: seed_group.squads.clone(),
+            objective: home,
+            home,
+            squad_offsets,
+            next_decision_tick,
+            committed: false,
+            hold_until: 0,
+            last_action: None,
+        });
+    }
+    let mut campaigns: Vec<NtCampaign> = campaign_seeds
+        .iter()
+        .map(|&(team, advance_to)| {
+            let mut sum = Vec2::ZERO;
+            let mut weight = 0usize;
+            for sq in &squads {
+                if sq.team != team || sq.members.is_empty() {
+                    continue;
+                }
+                let mut squad_sum = Vec2::ZERO;
+                for &mid in &sq.members {
+                    squad_sum += positions.get(mid as usize).copied().unwrap_or(Vec2::ZERO);
+                }
+                let center = squad_sum / sq.members.len() as f32;
+                sum += center * sq.members.len() as f32;
+                weight += sq.members.len();
+            }
+            let start_centroid = if weight > 0 {
+                sum / weight as f32
+            } else {
+                advance_to
+            };
+            let mut axis_dir = advance_to - start_centroid;
+            if axis_dir.length_squared() <= 1e-4 {
+                axis_dir = Vec2::new(0.0, 1.0);
+            } else {
+                axis_dir = axis_dir.normalize();
+            }
+            let axis_perp = Vec2::new(-axis_dir.y, axis_dir.x);
+            let next_decision_tick = AI_DECISION_INTERVAL
+                + (u64::from(team) * (AI_DECISION_INTERVAL / 2)) % AI_DECISION_INTERVAL;
+            NtCampaign {
+                team,
+                advance_to,
+                start_centroid,
+                axis_dir,
+                axis_perp,
+                assault_objective: advance_to,
+                support_objective: advance_to - axis_dir * SUPPORT_STANDOFF,
+                flank_objective: advance_to + axis_perp * FLANK_OFFSET,
+                flank_side: 1.0,
+                next_decision_tick,
+            }
+        })
+        .collect();
+    campaigns.sort_unstable_by_key(|c| c.team);
+    // Mirror set_campaign_orders(): refresh initial flank side immediately.
+    for camp in &mut campaigns {
+        let perp = camp.axis_perp;
+        let assault = camp.advance_to;
+        let mut side_pos = 0.0f32;
+        let mut side_neg = 0.0f32;
+        for sq in &squads {
+            if sq.team == camp.team || sq.members.is_empty() {
+                continue;
+            }
+            let mut sum = Vec2::ZERO;
+            for &mid in &sq.members {
+                sum += positions.get(mid as usize).copied().unwrap_or(Vec2::ZERO);
+            }
+            let center = sum / sq.members.len() as f32;
+            let offset = (center - assault).dot(perp);
+            let count = sq.members.len() as f32;
+            if offset > FLANK_MIDLINE_BAND {
+                side_pos += count;
+            } else if offset < -FLANK_MIDLINE_BAND {
+                side_neg += count;
+            }
+        }
+        let side = if side_pos <= side_neg { 1.0 } else { -1.0 };
+        camp.flank_side = side;
+        camp.flank_objective = assault + perp * (side * FLANK_OFFSET);
+    }
     let _ = seed;
     world.insert_resource(NtProdStore {
         units,
         rngs,
         squads,
+        battle_groups,
+        campaigns,
         ..NtProdStore::default()
     });
     world.insert_resource(NtProdInfo::default());
+}
+
+/// Current AI counters for HUD/report.
+pub fn native_ai_stats(app: &App) -> NativeAiStats {
+    app.world()
+        .get_resource::<NtProdStore>()
+        .map_or_default(|s| s.ai_stats)
+}
+
+/// Number of AI battle groups created from scene deployments.
+pub fn native_battle_groups(app: &App) -> usize {
+    app.world()
+        .get_resource::<NtProdStore>()
+        .map_or(0, |s| s.battle_groups.len())
 }
 
 pub fn build_flow_cache(grid: &NavGrid, targets: &[Vec2]) -> NtFlowCache {
@@ -1035,6 +1267,349 @@ fn auto_acquire_radius(stats: UnitStats, stance: u8, vision: f32) -> f32 {
         STANCE_DEFENSIVE => stats.attack_range.max(4.0).min(stats.vision_range),
         STANCE_HOLDFIRE => 0.0,
         _ => vision,
+    }
+}
+
+fn info_squad_alive_centroid(
+    store: &NtProdStore,
+    info: &NtProdInfo,
+    sid: u32,
+) -> Option<(Vec2, usize)> {
+    let sq = store.squads.get(sid as usize)?;
+    let mut sum = Vec2::ZERO;
+    let mut count = 0usize;
+    for &mid in &sq.members {
+        if let Some(u) = info.units.get(mid as usize)
+            && u.alive
+        {
+            sum += u.pos;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some((sum / count as f32, count))
+    }
+}
+
+fn info_group_centroid(store: &NtProdStore, info: &NtProdInfo, squads: &[u32]) -> Option<Vec2> {
+    let mut sum = Vec2::ZERO;
+    let mut weight = 0usize;
+    for &sid in squads {
+        if let Some((center, count)) = info_squad_alive_centroid(store, info, sid) {
+            sum += center * count as f32;
+            weight += count;
+        }
+    }
+    (weight > 0).then(|| sum / weight as f32)
+}
+
+fn group_action_close(a: NtGroupAction, b: NtGroupAction) -> bool {
+    match (a, b) {
+        (NtGroupAction::Hold, NtGroupAction::Hold) => true,
+        (NtGroupAction::AttackMove(p), NtGroupAction::AttackMove(q)) => {
+            (p - q).length_squared() <= ORDER_TARGET_EPS * ORDER_TARGET_EPS
+        }
+        _ => false,
+    }
+}
+
+fn refresh_campaign_v2(camp: &mut NtCampaign, store: &NtProdStore, info: &NtProdInfo) {
+    let perp = camp.axis_perp;
+    let assault = camp.advance_to;
+    let mut side_pos = 0.0f32;
+    let mut side_neg = 0.0f32;
+    for (sid, sq) in store.squads.iter().enumerate() {
+        if sq.team == camp.team {
+            continue;
+        }
+        if let Some((center, count)) = info_squad_alive_centroid(store, info, sid as u32) {
+            let offset = (center - assault).dot(perp);
+            if offset > FLANK_MIDLINE_BAND {
+                side_pos += count as f32;
+            } else if offset < -FLANK_MIDLINE_BAND {
+                side_neg += count as f32;
+            }
+        }
+    }
+    let side = if side_pos <= side_neg { 1.0 } else { -1.0 };
+    camp.assault_objective = assault;
+    camp.support_objective = assault - camp.axis_dir * SUPPORT_STANDOFF;
+    camp.flank_objective = assault + perp * (side * FLANK_OFFSET);
+    camp.flank_side = side;
+}
+
+fn clamp_group_objective_v2(
+    store: &NtProdStore,
+    info: &NtProdInfo,
+    nav: &NavGrid,
+    group: &NtBattleGroup,
+    point: Vec2,
+) -> Vec2 {
+    if !point.is_finite() {
+        return point;
+    }
+    let cell = nav.cell_size();
+    let width = nav.width() as f32 * cell;
+    let depth = nav.depth() as f32 * cell;
+    if !cell.is_finite()
+        || cell <= 0.0
+        || !width.is_finite()
+        || !depth.is_finite()
+        || width <= 0.0
+        || depth <= 0.0
+    {
+        return point;
+    }
+    let origin = nav.origin();
+    let mut margin_x = 2.0f32.min(width * 0.5);
+    let mut margin_z = 2.0f32.min(depth * 0.5);
+    for (si, &sid) in group.squads.iter().enumerate() {
+        let Some(sq) = store.squads.get(sid as usize) else {
+            continue;
+        };
+        let mut has_alive = false;
+        let mut slot_x = 0.0f32;
+        let mut slot_z = 0.0f32;
+        let mut radius = 0.0f32;
+        for &mid in &sq.members {
+            let Some(u) = info.units.get(mid as usize) else {
+                continue;
+            };
+            if !u.alive {
+                continue;
+            }
+            has_alive = true;
+            if let Some(ext) = store.units.get(mid as usize) {
+                slot_x = slot_x.max(ext.slot_offset.x.abs());
+                slot_z = slot_z.max(ext.slot_offset.y.abs());
+            }
+            if let Some(kind) = u.kind {
+                radius = radius.max(kind.default_stats().radius);
+            }
+        }
+        if !has_alive {
+            continue;
+        }
+        let off = group.squad_offsets.get(si).copied().unwrap_or(Vec2::ZERO);
+        margin_x = margin_x.max(2.0 + off.x.abs() + slot_x + radius);
+        margin_z = margin_z.max(2.0 + off.y.abs() + slot_z + radius);
+    }
+    margin_x = margin_x.min(width * 0.5);
+    margin_z = margin_z.min(depth * 0.5);
+    Vec2::new(
+        point
+            .x
+            .clamp(origin.x + margin_x, origin.x + width - margin_x),
+        point
+            .y
+            .clamp(origin.y + margin_z, origin.y + depth - margin_z),
+    )
+}
+
+/// Production hierarchical AI tick entry: stagger-refresh campaigns and battle groups.
+pub fn update_ai_full(
+    mut store: ResMut<NtProdStore>,
+    info: Res<NtProdInfo>,
+    nav: Res<SimNav>,
+    clock: Res<SimClock>,
+    index: Res<NtEntityIndex>,
+    mut order_query: Query<&mut NtOrder>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let tick = clock.tick;
+    let store_ref = &mut *store;
+    if store_ref.campaigns.is_empty() && store_ref.battle_groups.is_empty() {
+        timings.finish(T_ACQUIRE, started);
+        return;
+    }
+    let campaign_due = store_ref
+        .campaigns
+        .iter()
+        .any(|c| tick >= c.next_decision_tick);
+    let group_due = store_ref
+        .battle_groups
+        .iter()
+        .any(|g| tick >= g.next_decision_tick);
+    if !campaign_due && !group_due {
+        timings.finish(T_ACQUIRE, started);
+        return;
+    }
+    let ai_started = Instant::now();
+    let mut order_updates: Vec<(u32, NtOrder)> = Vec::new();
+    let campaign_count = store_ref.campaigns.len();
+    for ci in 0..campaign_count {
+        if tick < store_ref.campaigns[ci].next_decision_tick {
+            continue;
+        }
+        let mut camp = store_ref.campaigns[ci];
+        refresh_campaign_v2(&mut camp, store_ref, &info);
+        camp.next_decision_tick = tick.saturating_add(AI_DECISION_INTERVAL);
+        store_ref.campaigns[ci] = camp;
+        store_ref.ai_stats.decisions = store_ref.ai_stats.decisions.saturating_add(1);
+    }
+    let group_count = store_ref.battle_groups.len();
+    for gi in 0..group_count {
+        if tick < store_ref.battle_groups[gi].next_decision_tick {
+            continue;
+        }
+        let mut g = store_ref.battle_groups[gi].clone();
+        g.next_decision_tick = tick.saturating_add(AI_DECISION_INTERVAL);
+        let Some(camp) = store_ref
+            .campaigns
+            .iter()
+            .find(|c| c.team == g.team)
+            .copied()
+        else {
+            store_ref.battle_groups[gi] = g;
+            store_ref.ai_stats.decisions = store_ref.ai_stats.decisions.saturating_add(1);
+            continue;
+        };
+        let centroid = info_group_centroid(store_ref, &info, &g.squads).unwrap_or(g.home);
+        let lateral = (g.home - camp.start_centroid).dot(camp.axis_perp);
+        let lane_offset = camp.axis_perp * lateral;
+        let (desired, objective_raw) = match g.role {
+            GroupRole::Assault => {
+                let point = camp.assault_objective + lane_offset;
+                (NtGroupAction::AttackMove(point), point)
+            }
+            GroupRole::RangedSupport => {
+                let point = camp.support_objective + lane_offset;
+                (NtGroupAction::AttackMove(point), point)
+            }
+            GroupRole::Flank => {
+                let group_side = if lateral.abs() > 1.0 {
+                    lateral.signum()
+                } else {
+                    camp.flank_side
+                };
+                let point = if group_side == camp.flank_side {
+                    camp.flank_objective + camp.axis_perp * lateral
+                } else {
+                    camp.assault_objective + camp.axis_perp * lateral
+                };
+                (NtGroupAction::AttackMove(point), point)
+            }
+            GroupRole::Reserve => {
+                let mut initial = 0u32;
+                let mut alive = 0u32;
+                for sq in &store_ref.squads {
+                    if sq.team == g.team {
+                        initial = initial.saturating_add(sq.initial_members);
+                        alive = alive.saturating_add(sq.alive);
+                    }
+                }
+                let ratio = if initial == 0 {
+                    1.0
+                } else {
+                    alive as f32 / initial as f32
+                };
+                if !g.committed {
+                    if g.hold_until == 0 {
+                        g.hold_until = tick.saturating_add(RESERVE_HOLD_TICKS);
+                    }
+                    if tick >= g.hold_until || ratio < RESERVE_COMMIT_ALIVE_RATIO {
+                        g.committed = true;
+                    }
+                }
+                if g.committed {
+                    let point = camp.assault_objective + lane_offset;
+                    (NtGroupAction::AttackMove(point), point)
+                } else {
+                    (NtGroupAction::Hold, g.home)
+                }
+            }
+            GroupRole::Defend => {
+                let point = camp.advance_to;
+                if (centroid - point).length_squared()
+                    <= DEFEND_ARRIVE_RADIUS * DEFEND_ARRIVE_RADIUS
+                {
+                    (NtGroupAction::Hold, point)
+                } else {
+                    (NtGroupAction::AttackMove(point), point)
+                }
+            }
+        };
+        let objective = clamp_group_objective_v2(store_ref, &info, &nav.grid, &g, objective_raw);
+        let desired = match desired {
+            NtGroupAction::AttackMove(_) => NtGroupAction::AttackMove(objective),
+            NtGroupAction::Hold => NtGroupAction::Hold,
+        };
+        g.objective = objective;
+        let unchanged = g
+            .last_action
+            .is_some_and(|prev| group_action_close(prev, desired));
+        if !unchanged {
+            let mut applied = 0u32;
+            for (si, &sid) in g.squads.iter().enumerate() {
+                let Some(sq) = store_ref.squads.get(sid as usize) else {
+                    continue;
+                };
+                if sq.routing || sq.manual_control || sq.alive == 0 {
+                    continue;
+                }
+                let members = sq.members.clone();
+                let offset = g.squad_offsets.get(si).copied().unwrap_or(Vec2::ZERO);
+                let active = matches!(desired, NtGroupAction::AttackMove(_));
+                if let Some(sq_mut) = store_ref.squads.get_mut(sid as usize) {
+                    if active {
+                        sq_mut.order_offset = if offset.is_finite() {
+                            offset
+                        } else {
+                            Vec2::ZERO
+                        };
+                    } else {
+                        sq_mut.order_offset = Vec2::ZERO;
+                    }
+                    sq_mut.target_id = u32::MAX;
+                    sq_mut.next_target_refresh = 0;
+                }
+                for mid in members {
+                    let Some(u) = info.units.get(mid as usize) else {
+                        continue;
+                    };
+                    if !u.alive {
+                        continue;
+                    }
+                    if let Some(ext) = store_ref.units.get_mut(mid as usize) {
+                        ext.kite_retreating = false;
+                        ext.kite_timer = 0.0;
+                        ext.kite_dir = Vec2::ZERO;
+                    }
+                    let target = if active { objective } else { u.pos };
+                    order_updates.push((
+                        mid,
+                        NtOrder {
+                            target,
+                            active,
+                            kite_allowed: active,
+                        },
+                    ));
+                }
+                applied += 1;
+            }
+            if applied > 0 {
+                g.last_action = Some(desired);
+                store_ref.ai_stats.orders_issued =
+                    store_ref.ai_stats.orders_issued.saturating_add(applied);
+            }
+        }
+        store_ref.battle_groups[gi] = g;
+        store_ref.ai_stats.decisions = store_ref.ai_stats.decisions.saturating_add(1);
+    }
+    let us = ai_started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+    store_ref.ai_stats.last_us = us;
+    store_ref.ai_stats.max_us = store_ref.ai_stats.max_us.max(us);
+    timings.finish(T_ACQUIRE, started);
+    for (dense, new_order) in order_updates {
+        let Some(&entity) = index.entities.get(dense as usize) else {
+            continue;
+        };
+        if let Ok(mut order) = order_query.get_mut(entity) {
+            *order = new_order;
+        }
     }
 }
 
@@ -3073,6 +3648,7 @@ pub fn hash_store_digest(
         hash_f32(&mut h, sq.order_offset.x);
         hash_f32(&mut h, sq.order_offset.y);
         hash_f32(&mut h, sq.formation_radius);
+        hash_u32(&mut h, u32::from(sq.manual_control));
     }
     hash_u32(&mut h, store.projectiles.len() as u32);
     for p in &store.projectiles {
@@ -3107,6 +3683,68 @@ pub fn hash_store_digest(
     hash_u32(&mut h, store.fire_seq);
     hash_u32(&mut h, store.burn_units.len() as u32);
     hash_u32(&mut h, store.events.len() as u32);
+    hash_u32(&mut h, store.battle_groups.len() as u32);
+    for g in &store.battle_groups {
+        let role_tag = match g.role {
+            GroupRole::Assault => 0u32,
+            GroupRole::Flank => 1,
+            GroupRole::RangedSupport => 2,
+            GroupRole::Reserve => 3,
+            GroupRole::Defend => 4,
+        };
+        hash_u32(&mut h, u32::from(g.team));
+        hash_u32(&mut h, role_tag);
+        hash_u32(&mut h, g.squads.len() as u32);
+        for &sid in &g.squads {
+            hash_u32(&mut h, sid);
+        }
+        hash_f32(&mut h, g.objective.x);
+        hash_f32(&mut h, g.objective.y);
+        hash_f32(&mut h, g.home.x);
+        hash_f32(&mut h, g.home.y);
+        for off in &g.squad_offsets {
+            hash_f32(&mut h, off.x);
+            hash_f32(&mut h, off.y);
+        }
+        hash_u32(&mut h, (g.next_decision_tick & 0xFFFF_FFFF) as u32);
+        hash_u32(&mut h, (g.next_decision_tick >> 32) as u32);
+        hash_u32(&mut h, u32::from(g.committed));
+        hash_u32(&mut h, (g.hold_until & 0xFFFF_FFFF) as u32);
+        hash_u32(&mut h, (g.hold_until >> 32) as u32);
+        if let Some(action) = g.last_action {
+            hash_u32(&mut h, action.tag());
+            let target = action.target();
+            hash_f32(&mut h, target.x);
+            hash_f32(&mut h, target.y);
+        } else {
+            hash_u32(&mut h, 2);
+        }
+    }
+    hash_u32(&mut h, store.campaigns.len() as u32);
+    for c in &store.campaigns {
+        hash_u32(&mut h, u32::from(c.team));
+        hash_f32(&mut h, c.advance_to.x);
+        hash_f32(&mut h, c.advance_to.y);
+        hash_f32(&mut h, c.start_centroid.x);
+        hash_f32(&mut h, c.start_centroid.y);
+        hash_f32(&mut h, c.axis_dir.x);
+        hash_f32(&mut h, c.axis_dir.y);
+        hash_f32(&mut h, c.axis_perp.x);
+        hash_f32(&mut h, c.axis_perp.y);
+        hash_f32(&mut h, c.assault_objective.x);
+        hash_f32(&mut h, c.assault_objective.y);
+        hash_f32(&mut h, c.support_objective.x);
+        hash_f32(&mut h, c.support_objective.y);
+        hash_f32(&mut h, c.flank_objective.x);
+        hash_f32(&mut h, c.flank_objective.y);
+        hash_f32(&mut h, c.flank_side);
+        hash_u32(&mut h, (c.next_decision_tick & 0xFFFF_FFFF) as u32);
+        hash_u32(&mut h, (c.next_decision_tick >> 32) as u32);
+    }
+    hash_u32(&mut h, store.ai_stats.decisions);
+    hash_u32(&mut h, store.ai_stats.orders_issued);
+    hash_u32(&mut h, store.ai_stats.last_us);
+    hash_u32(&mut h, store.ai_stats.max_us);
     let s = &store.stats;
     for v in [
         s.shots,
@@ -3265,6 +3903,7 @@ pub fn apply_native_order(
         for (sid, radius) in squad_radii {
             if let Some(sq) = store.squads.get_mut(sid as usize) {
                 sq.formation_radius = radius;
+                sq.manual_control = true;
             }
         }
         return;
@@ -3285,6 +3924,7 @@ pub fn apply_native_order(
                 if let Some(sq) = store.squads.get_mut(sid as usize) {
                     sq.target_id = u32::MAX;
                     sq.next_target_refresh = 0;
+                    sq.manual_control = true;
                 }
             }
         }
@@ -3393,6 +4033,7 @@ pub fn apply_native_order(
         let mut store = world.resource_mut::<NtProdStore>();
         for &sid in &touched_squads {
             if let Some(sq) = store.squads.get_mut(sid as usize) {
+                sq.manual_control = true;
                 if active {
                     if let Some(off) = group_offsets.get(&sid) {
                         sq.order_offset = *off;
@@ -3502,6 +4143,73 @@ mod tests {
     }
 
     #[test]
+    fn production_ai_builds_groups_and_updates_stats() {
+        use crate::native::{
+            NativeArch, NativeOptions, PoolMode, build_native_app, native_ai_stats,
+            native_battle_groups, step_native_app,
+        };
+        use crate::resources::ScenarioSpec;
+
+        let ron = r#"SceneConfig(
+            name: "AI战斗群测试",
+            seed: 61,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 0.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            lod: LodConfig(l0_quota: 100, l1_quota: 100),
+            victory: Annihilation,
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 4, squads_x: 2, squads_z: 1, origin: (24.0, 28.0), stride: (6.0, 6.0), order: AttackMove(30.0, 40.0)),
+                DeploymentConfig(team: 1, kind: Archer, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (40.0, 40.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let spec = ScenarioSpec {
+            units: 0,
+            map_size_x: 64,
+            map_size_z: 64,
+            seed: 0,
+            scene_path: None,
+            scene_ron: Some(ron.to_string()),
+        };
+        let options = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: false,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: false,
+            combat_prod: false,
+            sep_prod: false,
+            prod_full: true,
+        };
+        let mut app = build_native_app(spec, options);
+        assert_eq!(native_battle_groups(&app), 1);
+        {
+            let store = app.world().resource::<NtProdStore>();
+            assert!(!store.squads[0].manual_control);
+            assert!(
+                store.squads[2].manual_control,
+                "Hold deployment stays manual"
+            );
+        }
+        for _ in 0..48 {
+            step_native_app(&mut app);
+        }
+        let ai = native_ai_stats(&app);
+        assert!(ai.decisions > 0, "AI decisions should run");
+        assert!(
+            ai.orders_issued > 0,
+            "AI should issue orders to battle groups"
+        );
+        assert!(ai.last_us > 0 || ai.max_us > 0 || ai.decisions > 0);
+    }
+
+    #[test]
     fn apply_native_order_formation_and_stance_gate_firing() {
         use crate::native::{
             NativeArch, NativeFormation, NativeOptions, NativeStance, PoolMode, build_native_app,
@@ -3522,7 +4230,7 @@ mod tests {
             victory: Annihilation,
             deployments: [
                 DeploymentConfig(team: 0, kind: Archer, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (30.0, 32.0), stride: (6.0, 6.0), order: Hold),
-                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (36.0, 32.0), stride: (6.0, 6.0), order: Hold),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (36.0, 32.0), stride: (6.0, 6.0), order: Hold, stance: Defensive),
             ],
         )"#;
         let spec = ScenarioSpec {
@@ -3549,6 +4257,11 @@ mod tests {
         let mut app = build_native_app(spec, options);
         step_native_app(&mut app);
         let baseline_shots = native_stats(&app).shots;
+        assert_eq!(
+            app.world().resource::<NtProdStore>().units[2].stance,
+            1,
+            "scene deployment stance must initialize unit stance"
+        );
 
         let initial_slots: Vec<Vec2> = (0..2)
             .map(|i| app.world().resource::<NtProdStore>().units[i].slot_offset)

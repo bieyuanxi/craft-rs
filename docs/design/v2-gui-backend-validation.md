@@ -129,3 +129,31 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
   - `order_mapping_covers_formation_and_stance` 与 `v2_worker_applies_formation_and_stance_orders`：经 `SimWorker::spawn_v2` 的 `WorkerOrder` 路径验证 F/G 指令映射与开火门控；
 - 哈希/性能：prod-full 因 `stance` 纳入 store digest 更新为 100k `0x483f835f76e0f967`、300k `0x916305bb26e5656b`（旧模式四项哈希仍不变）；headless 100k 约 5.28/5.84ms、300k 约 18.96/20.93ms；真实 GUI 300k w4 稳态 `sim_avg/p50/p95/p99 = 25.00/25.28/26.73/27.12ms`（60fps，预算内，截图正常）；
 - 局限：`Defensive` 当前只收窄索敌/开火距离，未实现 v1 的“射程外停止行军”与清剿集结点；后续按需补齐。
+
+
+## 8. 场景姿态解析与 AI 战斗群/统计回传
+
+### 8.1 场景部署姿态
+
+- `craft-sim-bevy` 的 `DeploymentConfig` 新增 `#[serde(default)] stance: StanceLite`（默认 Aggressive），setup 时把部署姿态写入该小队所有单位的 `NtProdUnitExt.stance`；
+- 测试 `apply_native_order_formation_and_stance_gate_firing` 同时验证场景 `stance: Defensive` 初始化（unit stance=1）以及命令行 SetStance 行为。
+
+### 8.2 AI 战役目标 / 战斗群
+
+- 依据生产 `craft-game::build_scene` 语义，在 prod-full setup 中为 `AttackMove / Move / Charge` 部署块创建 `NtBattleGroup`（一个部署块一个战斗群；`Hold/Stop/Retreat` 保持人工接管，不编入 AI）；
+- 每阵营建立 `NtCampaign`：推进目标取各 AI 部署目标按小队数加权平均，初始重心/主攻轴/两翼薄弱侧与 v1 `set_campaign_orders` 一致（初始化即刷新 flank 侧）；
+- 运行时 `update_ai_full` 接入 Acquire 链（`refresh_info_pre → update_ai_full → rebuild_acquire_full → update_squads → acquire_targets`），按 32 tick 错峰刷新：
+  - 阵营层按敌军两翼质量重算 `assault/support/flank` 目标；
+  - 战斗群按 `Assault / RangedSupport / Flank / Reserve / Defend` 角色生成 AttackMove/Hold 目标，带 `home + lane_offset` 车道、`clamp_group_objective` 按小队偏移/阵型槽位/半径内缩边界；
+  - 仅目标变化时向非溃逃且未被玩家接管的小队下发 AttackMove/Hold，更新 `order_offset`、重置索敌并同步单位 `NtOrder`；
+  - 跟踪 `decisions / orders_issued / last_us / max_us` 并写入 `NtProdStore.ai_stats`；
+- 玩家指令（`apply_native_order`）将受影响小队 `manual_control=true`，AI 不再覆盖；`manual_control` 与战斗群/战役/AI 统计一并纳入 prod-full store digest；
+- 新增 API `native_ai_stats(app)` / `native_battle_groups(app)`，`SimWorker::spawn_v2` 的 `StepOutput` 现在回传真实 AI 统计与战斗群数量（不再为默认 0）。
+
+### 8.3 验证与数据
+
+- 测试：`craft-sim-bevy` **19 tests**、`craft-app` lib **78 tests** 通过（新增 `production_ai_builds_groups_and_updates_stats`、`v2_worker_reports_ai_stats_and_battle_groups`）；clippy（spatial / sim-bevy / compare）`-D warnings` 通过；
+- 真实 GUI 小场景冒烟：HUD 显示 `决策: 15 指令: 1 战斗群: 1`、AI max ~0.00～0.08ms，60fps，截图正常；
+- prod-full 哈希因新增 `manual_control`/AI 状态进入 digest 更新为 100k `0x5568b479fb1eee1f`、300k `0x46d1a0189a54af5b`；旧模式四项哈希仍不变；
+- 性能：headless 100k 约 **5.09/5.52ms**、300k 约 **18.47/20.25ms**（AI 决策错峰 32 tick，开销在 acquire 中）；
+- 局限：当前场景仅使用默认 `CampaignOrders::advance`，未配置 `focus_area / flank_target / reserve_point / defend_point`（Reserve/Defend 分支已按生产规则实现但场景默认不用）；部分选择小队时 v2 将整个受影响小队标记人工接管；动态地形补丁仍待实现。

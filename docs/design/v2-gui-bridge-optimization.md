@@ -109,3 +109,6 @@ Headless prod-full（200 tick，4 worker，prod-full 哈希不变）：
 
 
 > 注（2026-12-23）：后续 P0.2 将单位 `stance` 纳入 prod-full store digest，prod-full 哈希更新为 100k `0x483f835f76e0f967`、300k `0x916305bb26e5656b`；旧模式哈希不变，性能同量级（§6 数据仍为当时口径）。
+
+
+> 注（2026-12-23 追加）：场景姿态 + AI 战斗群/统计接入后，prod-full 哈希更新为 100k `0x5568b479fb1eee1f`、300k `0x46d1a0189a54af5b`；旧模式哈希不变。

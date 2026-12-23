@@ -110,7 +110,16 @@ pub struct NtOrder {
     pub kite_allowed: bool,
 }
 
-pub use crate::native_full::apply_native_order;
+pub use crate::native_full::{apply_native_order, native_ai_stats, native_battle_groups};
+
+/// Lightweight HUD/report AI counters exposed by the production native backend.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeAiStats {
+    pub decisions: u32,
+    pub orders_issued: u32,
+    pub last_us: u32,
+    pub max_us: u32,
+}
 
 /// Formation selector accepted by the production native backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -741,11 +750,14 @@ pub fn setup_native(world: &mut World) {
     let mut batch: Vec<NtUnitBundle> = Vec::new();
     let mut next_id = 0u32;
     let mut squad_of: Vec<u32> = Vec::new();
-    let mut squad_meta: Vec<(u8, u32, Vec2, f32)> = Vec::new();
+    let mut squad_meta: Vec<(u8, u32, Vec2, f32, u8)> = Vec::new();
     let mut unit_kinds: Vec<UnitKind> = Vec::new();
     let mut flow_targets: Vec<Vec2> = Vec::new();
     let mut unit_positions: Vec<Vec2> = Vec::new();
     let mut unit_slots: Vec<Vec2> = Vec::new();
+    let mut ai_group_seeds: Vec<crate::native_full::NtAiGroupSeed> = Vec::new();
+    let mut order_weight: Vec<(u8, Vec2, f32)> = Vec::new();
+    let mut scene_team_ids: Vec<u8> = Vec::new();
 
     let push_unit = |batch: &mut Vec<NtUnitBundle>,
                      squad_of: &mut Vec<u32>,
@@ -807,6 +819,9 @@ pub fn setup_native(world: &mut World) {
 
     if let Some(deployments) = deployments {
         for dep in deployments {
+            if options.prod_full && !scene_team_ids.contains(&dep.team) {
+                scene_team_ids.push(dep.team);
+            }
             let total = dep.squads_x * dep.squads_z * dep.count;
             batch.reserve(total);
             let order_target = Vec2::new(
@@ -828,6 +843,19 @@ pub fn setup_native(world: &mut World) {
                 .fold(0.0f32, f32::max);
             let order_active = dep.order.target().is_some();
             let order_kite_allowed = matches!(dep.order, scene::OrderLite::AttackMove(..));
+            let stance_tag = match dep.stance {
+                scene::StanceLite::Aggressive => 0u8,
+                scene::StanceLite::Defensive => 1u8,
+                scene::StanceLite::HoldFire => 2u8,
+            };
+            let ai_managed = options.prod_full
+                && matches!(
+                    dep.order,
+                    scene::OrderLite::AttackMove(..)
+                        | scene::OrderLite::Move(..)
+                        | scene::OrderLite::Charge(..)
+                );
+            let mut dep_squad_ids: Vec<u32> = Vec::new();
             let squad_count = dep.squads_x * dep.squads_z;
             let group_center = if squad_count > 1 {
                 let mut sum = Vec2::ZERO;
@@ -855,11 +883,13 @@ pub fn setup_native(world: &mut World) {
                         Vec2::ZERO
                     };
                     let squad_id = squad_meta.len() as u32;
+                    dep_squad_ids.push(squad_id);
                     squad_meta.push((
                         dep.team,
                         dep.count as u32,
                         squad_order_offset,
                         formation_radius,
+                        stance_tag,
                     ));
                     if options.prod_full {
                         for offset in &formation_offsets {
@@ -913,6 +943,25 @@ pub fn setup_native(world: &mut World) {
                     }
                 }
             }
+            if ai_managed {
+                if let Some((tx, tz)) = dep.order.target() {
+                    let target = Vec2::new(tx, tz);
+                    let weight = dep_squad_ids.len() as f32;
+                    if let Some(entry) = order_weight.iter_mut().find(|(t, _, _)| *t == dep.team) {
+                        entry.1 += target * weight;
+                        entry.2 += weight;
+                    } else {
+                        order_weight.push((dep.team, target * weight, weight));
+                    }
+                }
+                if let Some(kind) = UnitKind::from_index(dep.kind.index()) {
+                    ai_group_seeds.push(crate::native_full::NtAiGroupSeed {
+                        team: dep.team,
+                        kind,
+                        squads: dep_squad_ids,
+                    });
+                }
+            }
         }
     } else {
         let count = spec.units;
@@ -936,7 +985,7 @@ pub fn setup_native(world: &mut World) {
             let squad_slot = (local / 16) as usize;
             while squads_for_team[team as usize].len() <= squad_slot {
                 let sid = squad_meta.len() as u32;
-                squad_meta.push((team, 0, Vec2::ZERO, 0.0));
+                squad_meta.push((team, 0, Vec2::ZERO, 0.0, 0));
                 squads_for_team[team as usize].push(sid);
             }
             let sid = squads_for_team[team as usize][squad_slot];
@@ -960,6 +1009,27 @@ pub fn setup_native(world: &mut World) {
             );
         }
     }
+
+    let campaign_seeds: Vec<(u8, Vec2)> = if options.prod_full {
+        scene_team_ids.sort_unstable();
+        scene_team_ids
+            .iter()
+            .map(|&team| {
+                let (sum, weight) = order_weight
+                    .iter()
+                    .find(|(t, _, _)| *t == team)
+                    .map_or((Vec2::ZERO, 0.0), |(_, sum, weight)| (*sum, *weight));
+                let advance = if weight > 0.0 {
+                    sum / weight
+                } else {
+                    Vec2::ZERO
+                };
+                (team, advance)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let entities: Vec<Entity> = world.spawn_batch(batch).collect();
     if options.caps && !options.prod_full {
@@ -1040,6 +1110,8 @@ pub fn setup_native(world: &mut World) {
             &unit_kinds,
             &unit_positions,
             &unit_slots,
+            &ai_group_seeds,
+            &campaign_seeds,
             seed,
         );
         let flow_cache = {
@@ -2594,6 +2666,7 @@ pub fn build_native_app(spec: ScenarioSpec, options: NativeOptions) -> App {
             NativeTick,
             (
                 crate::native_full::refresh_info_pre,
+                crate::native_full::update_ai_full,
                 crate::native_full::rebuild_acquire_full,
                 crate::native_full::update_squads_full,
                 crate::native_full::acquire_targets_full,

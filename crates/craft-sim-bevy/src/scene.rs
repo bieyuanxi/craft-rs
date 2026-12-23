@@ -88,8 +88,9 @@ pub enum FormationLite {
     Loose,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 pub enum StanceLite {
+    #[default]
     Aggressive,
     Defensive,
     HoldFire,
@@ -131,6 +132,8 @@ pub struct DeploymentConfig {
     pub origin: (f32, f32),
     pub stride: (f32, f32),
     pub order: OrderLite,
+    #[serde(default)]
+    pub stance: StanceLite,
 }
 
 pub fn parse_scene(text: &str) -> Result<SceneConfig, String> {
