@@ -128,20 +128,31 @@ pub fn run_anim_lab() {
 }
 
 /// 设置环境变量 `CRAFT_PERF_LOG=1` 时每 2 秒输出一行性能统计（用于 10 万单位 GUI 验收）。
+fn perf_percentile(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f32 * p / 100.0).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
 fn perf_log(
     time: Res<Time>,
     game: Res<GameState>,
     render: Res<InstancedRenderData>,
     mut elapsed: Local<f32>,
     mut frames: Local<u32>,
+    mut frame_samples: Local<Vec<f32>>,
 ) {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var_os("CRAFT_PERF_LOG").is_some()) {
         return;
     }
-    *elapsed += time.delta_secs();
+    let dt = time.delta_secs();
+    *elapsed += dt;
     *frames += 1;
+    frame_samples.push(dt * 1000.0);
     if *elapsed >= 2.0 {
         let fps = *frames as f32 / *elapsed;
         eprintln!(
@@ -153,8 +164,30 @@ fn perf_log(
             render.pack_ms,
             game.tick_count
         );
+        frame_samples.sort_by(|a, b| a.total_cmp(b));
+        let mut sim_samples = crate::game::take_live_sim_ms();
+        sim_samples.sort_by(|a, b| a.total_cmp(b));
+        let sim_avg = if sim_samples.is_empty() {
+            0.0
+        } else {
+            sim_samples.iter().sum::<f32>() / sim_samples.len() as f32
+        };
+        eprintln!(
+            "[perf-detail] frames={} frame_p50={:.2} frame_p95={:.2} frame_p99={:.2} sim_n={} sim_avg={:.2} sim_p50={:.2} sim_p95={:.2} sim_p99={:.2} sim_max={:.2}",
+            *frames,
+            perf_percentile(&frame_samples, 50.0),
+            perf_percentile(&frame_samples, 95.0),
+            perf_percentile(&frame_samples, 99.0),
+            sim_samples.len(),
+            sim_avg,
+            perf_percentile(&sim_samples, 50.0),
+            perf_percentile(&sim_samples, 95.0),
+            perf_percentile(&sim_samples, 99.0),
+            sim_samples.last().copied().unwrap_or(0.0),
+        );
         *elapsed = 0.0;
         *frames = 0;
+        frame_samples.clear();
     }
 }
 

@@ -4,7 +4,7 @@
 - 分支：`v2/bevy-poc`
 - 探针：`crates/craft-sim-bevy/src/bin/craft_v2_pool_probe.rs`（`craft-v2-pool-probe`）
 - 关联实现：`crates/craft-sim-bevy/src/native.rs`（`PoolMode::Dedicated`）
-- 关联文档：[clean-slate 重新架构评估](bevy-v2-native-rearchitecture.md)、[v1 生产会话池竞争对照](v1-pool-contention.md)、[验证报告](bevy-v2-validation-report.md)、[RFC](bevy-v2.md)
+- 关联文档：[clean-slate 重新架构评估](bevy-v2-native-rearchitecture.md)、[v1 生产会话池竞争对照](v1-pool-contention.md)、[真实 craft-app GUI 基线](craft-app-gui-validation.md)、[验证报告](bevy-v2-validation-report.md)、[RFC](bevy-v2.md)
 - 环境：macOS / Apple M4（10 核：4P+6E）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - 结论：**共享全局 `ComputeTaskPool` 竞争是严重高 p95 风险（连续竞争 100k p95 +166%、300k +82%；60Hz 占空比帧负载下轻帧 p95 +39%/+18%、重帧 +212%/+78%，哈希不变）。全私有池 + `Query::contiguous_iter_mut()` 直写同列表/组件切片已消除缓冲复制代价：4-worker 私有池无竞争已与共享池持平/略快（100k 2.094 vs 2.140ms，300k 6.317 vs 6.267ms）；2-worker 私有池在 4 并发渲染任务下接近隔离（100k p95 +9.3% / 300k +3.3%），强竞争下 100k p95 3.300 vs 共享 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价是无竞争基线慢 32%～37%。worker 预算（w2 稳定 / w4 过订阅）是 GUI 并发的关键旋钮。**
 
@@ -128,4 +128,5 @@
 3. **推荐架构模式**：模拟 worker = `SingleThreadedExecutor` + 私有固定 worker 数的确定性 `TaskPool` + `Query::contiguous_iter_mut()` 原地列内核 + 稳定 SimId 索引快照；worker 数按 GUI 预留预算（本机竞争下 w2），或使用 v1 式私有 `StagePool`。不再依赖 `Query::par_iter*`/共享 `MultiThreadedExecutor` 驱动热点阶段。
 4. **权衡与 60Hz 帧负载**：私有 w4 中性吞吐已与共享持平，重帧下 100k/300k 仍是 avg/p95 双优；w2 用 32%～37% 无竞争吞吐换取接近隔离的尾延迟（重帧 100k p95 3.347、300k 9.368）；共享池轻帧已 +39%/+18% p95，重帧 +212%/+78%，必须预算/门禁；
 5. **真实 v1 对照（见 [v1-pool-contention.md](v1-pool-contention.md)）**：真实 `GameSession` 私有 Rayon `StagePool` 在轻帧下 100k p95 +3.3%，但重帧 +55.5%、连续争抢 +35.9%（sim_workers=2 重帧 +42.8%），300k 重帧 +9.1%，哈希全部一致。**私有池隔离全局任务队列，但不免疫渲染突发与模拟 worker 争抢 4P 核**；v1/v2 都必须做线程预算、帧限流/核心隔离。
-6. **下一步**：接入真实 `craft-app` 主 App 负载/占空比（非 burn 任务）验证，并把生产 movement/separation/缺失阶段（Acquire/Combat/Projectile/Fire、生产 steering/精确分离）接入 contiguous 私有池路径，做同功能集/语义/哈希对照。
+6. **真实 GUI 校准（[craft-app-gui-validation.md](craft-app-gui-validation.md)）**：真实 `craft-app` 窗口 1440×900/Metal/60fps 下，v1 SimWorker 4 worker 100k sim p95 7.70ms、300k 19.76ms（`pack_ms` 2.2～3.1ms/帧，fps 60；2/1 worker 更慢、无尾延迟优势），实际 GUI 默认负载轻于合成重帧，但 300k worker 已占 31.25ms tick 周期约 58%～63%，未来扩展余量有限；v2 尚未接入真实 GUI。
+7. **下一步**：在真实 `craft-app` 窗口接入/切换 v2 contiguous 私有池 SimBackend 做同 GUI 对照，并把生产 movement/separation/缺失阶段（Acquire/Combat/Projectile/Fire、生产 steering/精确分离）接入 contiguous 私有池路径，做同功能集/语义/哈希对照。

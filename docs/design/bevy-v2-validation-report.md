@@ -7,6 +7,7 @@
 - Clean-slate 重新分层复评：[bevy-v2-native-rearchitecture.md](bevy-v2-native-rearchitecture.md)
 - 共享 ComputeTaskPool 竞争验证：[bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)
 - v1 生产会话池竞争对照：[v1-pool-contention.md](v1-pool-contention.md)
+- 真实 `craft-app` GUI 负载基线：[craft-app-gui-validation.md](craft-app-gui-validation.md)
 - 验证日期：2026-12-23（并行架构复评补测同日）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
@@ -21,7 +22,7 @@
 | 确定性（重复 + 线程扩展） | 真实 `alpha_10k/100k/300k` 场景重复运行哈希一致；1/2/4/8 worker 及 `MultiThreadedExecutor` 哈希一致；PoC 哈希与 v1 不具可比性（内核/阶段不同） | ✅ 线程数无关验证通过；未达到 v1 全阶段哈希对齐 |
 | 并行架构（补测） | 初始 PoC 为单线程、未初始化 TaskPool；补测启用 `multi_threaded`、`Query::par_iter_mut`（movement）与 `ComputeTaskPool::scope` 固定 4 逻辑分片（separation）：100k tick avg 3.899→2.170 ms（**-44.3%**），300k 11.233→6.290 ms（**-44.0%**），movement **3.56x/3.99x**、separation **2.12x/2.09x**；纯 `MultiThreadedExecutor` 对阶段链无额外收益 | ✅ 证明机制可行；但需显式并行契约，非 ECS 自动获得 |
 | Clean-slate 重新分层 + 组件缓存 | 独立探针（合成能力负载）把独立能力拆成访问集不相交 system：阶段内并行仍贡献约 -44%～-52% tick；叠加 system 级并行再降约 **5%～9%**（轻能力）/可达 **10%～12%**（重位置读能力 + dataflow 意图层，但语义/写回成本需权衡）；同逻辑下能力组件 SparseSet→Table 因 archetype 碎片导致 100k/300k tick **+84%/+92%**、separation **+142%/+166%** | ✅ 缓存布局/分层价值明确；⚠️ system 级并行受共享组件/关键路径限制，不是无限扩展 |
-| GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.140→4.585 ms（+114.3%）、p95 2.361→6.271 ms（**+165.6%**）；300k 6.267→10.004 ms（+59.6%）、p95 6.597→12.005 ms（**+82.0%**）；全私有池用 `Query::contiguous_iter_mut()` 直接对 Table 列切片原地计算（无缓冲复制）：4-worker 无竞争与共享持平/略快（100k 2.094 vs 2.140，300k 6.317 vs 6.267），竞争下仍因 4+4 线程过订阅；**2-worker 私有池竞争 p95 仅 +9.3%/+3.3%**，强竞争下 100k p95 3.300 vs 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价无竞争慢 32%～37%；所有哈希不变 | ✅ 风险量化；私有 contiguous 路径恢复吞吐且可按 worker 预算隔离；另用真实 v1 `GameSession` 对照：轻帧 100k p95 +3.3%（私有 Rayon StagePool 隔离全局队列），但重帧/连续拥塞 p95 **+55.5%/+35.9%**（sim_workers=4；=2 时 +42.8%/+27.5%），300k 重帧 +9.1%；全部哈希不变 | ✅ 隔离≠CPU 预算免疫；v1/v2 都需 worker 预算/帧限流 |
+| GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.140→4.585 ms（+114.3%）、p95 2.361→6.271 ms（**+165.6%**）；300k 6.267→10.004 ms（+59.6%）、p95 6.597→12.005 ms（**+82.0%**）；全私有池用 `Query::contiguous_iter_mut()` 直接对 Table 列切片原地计算（无缓冲复制）：4-worker 无竞争与共享持平/略快（100k 2.094 vs 2.140，300k 6.317 vs 6.267），竞争下仍因 4+4 线程过订阅；**2-worker 私有池竞争 p95 仅 +9.3%/+3.3%**，强竞争下 100k p95 3.300 vs 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价无竞争慢 32%～37%；所有哈希不变 | ✅ 风险量化；私有 contiguous 路径恢复吞吐且可按 worker 预算隔离；另用真实 v1 `GameSession` 对照：轻帧 100k p95 +3.3%（私有 Rayon StagePool 隔离全局队列），但重帧/连续拥塞 p95 **+55.5%/+35.9%**（sim_workers=4；=2 时 +42.8%/+27.5%），300k 重帧 +9.1%；全部哈希不变 | ✅ 隔离≠CPU 预算免疫；v1/v2 都需 worker 预算/帧限流；真实 `craft-app` GUI（60fps、pack ~2.2～3.1ms）验证 v1 SimWorker 4 worker：100k sim p95 7.70ms、300k 19.76ms，2/1 worker 更慢且无尾延迟优势；300k worker 已占 tick 周期 ~58%～63% | ✅ 真实 GUI 基线完成；⚠️ 未来扩展余量有限 |
 | 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
 | 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
 | 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 3,368 行（含约 1.85k 行 clean-slate/池竞争探针）+ v1 池竞争探针约 319 行仍只是垂直切片/探针，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
@@ -226,6 +227,22 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 结论：用户担忧的“v1 未来特性扩展导致性能退化”成立，且即使保持 v1 同步/私有池架构，也必须治理 GUI 线程预算、渲染帧限流/突发与核心隔离；v2 clean-slate contiguous 私有池同样要按 w2/w4 预算（v2 重帧 p95 相对自身 +98%（w4）/+10.8%（w2），绝对仍优于 shared；v1 需要同等级别的线程/渲染预算治理）；
 - 下一步：将生产 v1 movement/separation/combat/projectile/fire 内核与 v2 contiguous 私有池路径做同功能集/语义/哈希对照，并在真实 `craft-app` 渲染 App 验证 worker 预算/帧限流。
 
+### 3.8 真实 `craft-app` GUI 负载验证（v1 SimWorker 基线）
+
+为替代纯合成 burn 模型，扩展 `CRAFT_PERF_LOG=1` 输出 `[perf-detail]`（worker `sim_ms` 与 frame time 的 p50/p95/p99；未设置环境变量时行为不变），并用 `CRAFT_SCREENSHOT` 自动运行真实 `craft-app` 窗口（1440×900、Metal、60fps、alpha_100k/300k）。详见 [craft-app-gui-validation.md](craft-app-gui-validation.md)：
+
+| 场景 / SimWorker worker | 稳态 `sim_ms` avg / p95 中位 | p99 中位 | fps | pack_ms 中位 | frame p95 中位 |
+| --- | --- | --- | ---: | ---: | ---: |
+| alpha_100k / 4（默认） | **7.03 / 7.70 ms** | 7.95 | 60.0 | 2.57 | ~18.5 ms |
+| alpha_100k / 2 | 7.80 / 8.42 ms | 8.50 | 60.0 | 2.22～2.41 | ~18.3 ms |
+| alpha_100k / 1 | 9.47 / 9.90 ms | 10.12 | 60.0 | 2.03～2.24 | ~18.1 ms |
+| alpha_300k / 4 | **18.17 / 19.76 ms** | 20.23 | 60.0 | 2.84 | ~19.9 ms |
+| alpha_300k / 2 | 21.47 / 23.27 ms | 23.47 | 60.0 | 2.59 | ~18.1 ms |
+
+- 真实 GUI 默认负载明显轻于合成“重帧 4M burn”（`pack_ms` ~2.2～3.1ms/帧且多数渲染在 GPU）；100k/300k worker p95 7.7/19.8ms 均低于 31.25ms tick 周期，fps 60；默认 4 worker 最优，减少 worker 不会降低尾延迟只会更慢；
+- 但 300k 稳态 worker 平均 18.2ms 已占 tick 周期 ~58%，p95 ~63%；未来新单位/能力增加计算或渲染资源加载/多窗口等突发会快速侵蚀 real-time 余量——与 v1池竞争重帧 p95 +55.5% 的结论一致；
+- 该验证仍是 **v1 SimWorker 在真实 GUI**（`craft-app` 尚未接 v2 SimBackend）；下一步需在真实 GUI 窗口内对比 v2 contiguous 私有池，并接入生产内核/同功能集语义/哈希。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -233,7 +250,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 100k/300k 不退化于当前优化 v1（p95 不退化，最好有可解释收益） | 并行 PoC 100k/300k tick 2.170/6.290 ms 已低于完整 v1 3.185/12.209 ms，但仍缺 Acquire/Combat/Projectile/Fire 与生产内核、快照未优化，无法做同算法/同功能集对照 | ❌ 无法证明等价；并行机制可行 |
 | 确定性（重复运行、线程扩展） | 重复运行及 1/2/4/8 worker、MultiThreadedExecutor 哈希均一致；仍需生产内核/全阶段 v1 对齐 | ✅ 线程确定性通过 / ⚠️ 哈希对齐未完成 |
 | 并行架构可行性 | 补测 1/4 worker tick 100k -44.3%、300k -44.0%，movement/separation 显著加速；`MultiThreadedExecutor` 对当前阶段链无收益，但 clean-slate 探针证明按访问集分层后 system 级并行可额外带来约 5%～12% 收益（见 §3.5） | ✅ 机制可行；⚠️ 需显式阶段内并行 + 访问集/组件布局契约 |
-| GUI/共享池并发 p95 | v2 共享池竞争 100k p95 +165.6%、300k +82.0%；v2 全私有 contiguous w4/w2 重帧 p95 优于共享但相对自身 +98%/+10.8%；**真实 v1 轻帧 +3.3% 但重帧/连续拥塞 +55.5%/+35.9%**（300k 重帧 +9.1%），哈希均不变 | ⚠️ 私有池隔离排队真实有效，但不免疫 CPU 争抢；v1/v2 均需 worker 预算/帧限流/核心隔离，真实 craft-app 待验 |
+| 真实 GUI 渲染负载基线 | `craft-app` 真实窗口 60fps：v1 默认 4 worker 100k sim p95 7.70ms / 300k 19.76ms（均 <31.25ms tick），2/1 worker 更慢；300k worker 已占 tick ~58%～63%，未来扩展余量有限；v2 尚未接入真实 GUI | ✅ 真实 GUI 基线校准；⚠️ v2 GUI 集成与生产内核对照待做 |
 | 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖规模约 29→88（初版口径 36→106）、编译成本增加 | ⚠️ |
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
 | 完整行为/阶段/测试迁移可接受 | 仅约 1.5k 行垂直切片，距完整 14.6k 行 sim + 15k 行 app/game 仍有巨大差距 | ❌ |
@@ -250,7 +267,8 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 4. **快照/表现桥规范化**：继续复用当前快照/投影/worker 通道，并避免并行查询乱序直出；快照按稳定 SimId 稠密索引/固定分块生成；
 5. **clean-slate 重新分层的取舍**：采用「热组件稳定 Table + 稀有/能力 SparseSet + 阶段内固定分片 + 独立能力域 system 级并行 + 可选意图/快照层」；Dataflow/意图层只在重位置读负载且规则语义允许时启用，不作为默认重写理由；
 6. **GUI 共享池隔离/预算**：共享池竞争 p95 可放大 1.7～2.2 倍；全私有池用 `Query::contiguous_iter_mut()` 直写 Table 列切片可保留吞吐（w4 无竞争≈共享），2-worker 私有池在本机 4 渲染并发下近乎隔离且强竞争下 p95 优 23%～47%，但无竞争慢 32%～37%；**真实 v1 轻帧 p95 +3.3% 但重帧 +55.5%/连续 +35.9%**——私有 Rayon StagePool 只隔离全局队列，不免疫 4P 核 CPU 争抢；v1/v2 GUI worker 都必须做线程预算、渲染帧限流/核心隔离，并以 p95 门禁；
-7. **保留 v2 PoC/探针**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
+7. **真实 GUI 集成验证**：已用 `craft-app` 真实窗口校准 v1 SimWorker 60fps 基线（100k/300k sim p95 7.7/19.8ms，4 worker 最优，300k 已占 tick ~58%～63%）；下一步需在真实 GUI 窗口中接入/切换 v2 contiguous 私有池 SimBackend，并继续生产内核同功能集/语义/哈希对照；
+8. **保留 v2 PoC/探针**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
 
 ### 5.1 若继续 v2：必须遵守的并行契约
 

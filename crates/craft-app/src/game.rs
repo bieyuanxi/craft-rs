@@ -1,6 +1,7 @@
 //! 对局状态、场景初始化与模拟推进。
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 use bevy::prelude::*;
 
@@ -19,6 +20,33 @@ use craft_voxel::VoxelWorld;
 
 use crate::presentation::UnitSnapshot;
 use crate::sim_worker::{SimWorker, StepOutput, WorkerOrder};
+
+static LIVE_SIM_SAMPLES: OnceLock<Mutex<Vec<f32>>> = OnceLock::new();
+
+fn live_sim_perf_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CRAFT_PERF_LOG").is_some())
+}
+
+pub(crate) fn record_live_sim_ms(ms: f32) {
+    if live_sim_perf_enabled() {
+        LIVE_SIM_SAMPLES
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(ms);
+    }
+}
+
+pub(crate) fn take_live_sim_ms() -> Vec<f32> {
+    LIVE_SIM_SAMPLES
+        .get()
+        .map(|samples| {
+            let mut guard = samples.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        })
+        .unwrap_or_default()
+}
 
 /// 仅保留仍存活的选区单位。
 ///
@@ -607,6 +635,7 @@ impl GameState {
         } = out;
         self.in_flight_steps = self.in_flight_steps.saturating_sub(1);
         self.last_sim_ms = elapsed_ms;
+        record_live_sim_ms(elapsed_ms);
         self.tick_count = tick_count;
         self.cached_ai_stats = ai_stats;
         self.cached_battle_groups = battle_groups;

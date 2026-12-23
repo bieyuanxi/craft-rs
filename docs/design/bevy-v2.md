@@ -1,7 +1,7 @@
 # Craft-rs Bevy v2 架构设计 RFC
 
 - 关联 issue：#71（Bevy 原生 v2 架构设计与效果评估 Demo）
-- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§3.5/§5](bevy-v2-validation-report.md) 与 [clean-slate 重新分层探针](bevy-v2-native-rearchitecture.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)、[v1 生产会话池竞争对照](v1-pool-contention.md)
+- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§3.5/§5](bevy-v2-validation-report.md) 与 [clean-slate 重新分层探针](bevy-v2-native-rearchitecture.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)、[v1 生产会话池竞争对照](v1-pool-contention.md)、[真实 craft-app GUI 基线](craft-app-gui-validation.md)
 - 分支：`v2/bevy-poc`（验证分支，不修改 `main` 现有性能路线）
 - 目标：在充分利用 Bevy 机制的前提下，复刻当前模拟/玩法/表现能力，获得更好的性能、可维护性与可扩展性；支持未来飞行单位、火枪手等内容，同时保持固定步长确定性与现有工具链可用。
 
@@ -335,7 +335,7 @@ Go 条件（建议）：
 
 - **ECS 查询/调度开销**：100k 单位下 Bevy 系统/查询可能比手写 dense 循环慢（初版单线程 PoC 100k 慢于完整 v1）；必须用混合内核并基准验证，不能假设自动变快；并行收益需显式用 `par_iter`/TaskPool/固定分片兑现；
 - **Archetype 碎片化（已量化风险）**：能力组件频繁 add/remove 会导致 archetype 迁移；clean-slate 探针中把能力组件从 SparseSet 改为普通 Table（同逻辑/同哈希）使 100k/300k tick +84%/+92%、separation +142%/+166%；优先稳定热组件 + SparseSet/侧表能力状态，避免 tick 内 Table 组件增删；
-- **并行调度非确定性/收益边界**：固定逻辑分片 + 固定归约顺序已验证 1/2/4/8 worker 哈希一致；但系统级并行只对无冲突访问有效，快照/哈希/共享组件可能成为 Amdahl 瓶颈；**GUI 共享池竞争已实测**（[bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)）：渲染类 4×1M burn 任务使共享池 100k p95 +166%、300k +82%；局部专用池仍 +74%；全私有池用 `Query::contiguous_iter_mut()` 直写 Table 列切片后 4-worker 无竞争吞吐已追平共享池（100k 2.094 vs 2.140、300k 6.317 vs 6.267），2-worker 竞争 p95 仅 +9.3%/+3.3%，强竞争下 p95 优 23%～47%，代价 w2 无竞争慢 32%～37%；**真实 v1 对照**（[v1-pool-contention.md](v1-pool-contention.md)）轻帧 p95 +3.3%，但重帧 +55.5%/连续 +35.9%（300k 重帧 +9.1%），证明私有 StagePool 同样无法免疫 CPU 争抢，线程预算/帧限流/核心隔离是 v1/v2 共同约束；
+- **并行调度非确定性/收益边界**：固定逻辑分片 + 固定归约顺序已验证 1/2/4/8 worker 哈希一致；但系统级并行只对无冲突访问有效，快照/哈希/共享组件可能成为 Amdahl 瓶颈；**GUI 共享池竞争已实测**（[bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)）：渲染类 4×1M burn 任务使共享池 100k p95 +166%、300k +82%；局部专用池仍 +74%；全私有池用 `Query::contiguous_iter_mut()` 直写 Table 列切片后 4-worker 无竞争吞吐已追平共享池（100k 2.094 vs 2.140、300k 6.317 vs 6.267），2-worker 竞争 p95 仅 +9.3%/+3.3%，强竞争下 p95 优 23%～47%，代价 w2 无竞争慢 32%～37%；**真实 v1 对照**（[v1-pool-contention.md](v1-pool-contention.md)）轻帧 p95 +3.3%，但重帧 +55.5%/连续 +35.9%（300k 重帧 +9.1%），证明私有 StagePool 同样无法免疫 CPU 争抢，线程预算/帧限流/核心隔离是 v1/v2 共同约束；**真实 `craft-app` GUI 基线**（[craft-app-gui-validation.md](craft-app-gui-validation.md)）60fps 下 v1 SimWorker 4 worker 100k sim p95 7.70ms、300k 19.76ms（<31.25ms tick，pack 2.2～3.1ms；2/1 worker 更慢无尾延迟优势），300k worker 已占 tick ~58%～63%，未来扩展余量有限；v2 尚未接入真实 GUI；
 - **SubApp/Asset 时机**：SubApps 无序集合/更新方向与 Asset 异步加载不能泄漏到确定性 tick；蓝图加载必须在 tick 外完成；
 - **数学/类型一致性**：`bevy_math` 与 `craft-core` 的 glam 版本/类型布局需核对；跨平台浮点哈希口径沿用现有约定；
 - **外观/表现边界**：不要因为迁移 Bevy 而让模拟层直接操作渲染组件；继续通过权威快照/事件隔离，便于无头工具、回放和未来帧同步；
@@ -345,5 +345,5 @@ Go 条件（建议）：
 
 1. ~~先建 PoC crate/基准脚手架，完成 Phase 0 机制与依赖验证~~（已完成）；
 2. ~~实现 Phase 1 的 `craft-sim-bevy` 垂直切片并发布首轮性能/确定性数据~~（已完成，含 1/2/4/8 worker 并行补测）；
-3. 若继续 Phase 2/3：先用真实 `craft-app` 主 App 渲染/提取负载验证（替代 burn 模型），再把生产移动/分离/快照与缺失阶段（Acquire/Combat/Projectile/Fire）接入“**contiguous 列切片 + 私有确定性池 + 稳定 SimId 索引快照**”路径并做同功能集/语义/哈希对照；
+3. 若继续 Phase 2/3：用真实 GUI 基线（已完成 v1 校准）下一步在真实 `craft-app` 窗口内切换/接入 v2 contiguous 私有池 SimBackend，并把生产移动/分离/快照与缺失阶段（Acquire/Combat/Projectile/Fire）接入“**contiguous 列切片 + 私有确定性池 + 稳定 SimId 索引快照**”路径，做同功能集/语义/哈希对照；
 4. 对主线 v1：优先回流“能力/蓝图组件化 + 稀疏能力侧表/缓存局部性 + 并行意图/固定分片契约 + SimId 有序快照”，不引入 Bevy 依赖；v1 私有 `StagePool` 已在并发隔离上具备架构优势。
