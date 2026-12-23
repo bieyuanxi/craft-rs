@@ -81,3 +81,20 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
 - 300k full w4：`sim_ms` avg/p95/p99 **58.09/63.42/69.60 → 36.22/45.02/49.73ms**（p95 -29.0%；累计相对最初 101.1ms 降 -55.5%）；
 - 100k full w4：16.23/23.30/24.32ms（机器波动），截图回写正常（300k 3.22MB/3004 色，100k 2.84MB/2927 色）；
 - 300k p95 仍高于 31.25ms 实时预算，下一步继续优化投影/渲染打包与 worker 主阶段。
+
+
+## 5. v2 GUI 玩家指令接入（2026-12-23）
+
+此前 `worker_main_v2` 的 `WorkerCommand::Step { orders: _ }` 直接忽略主线程指令；本轮接入基础玩家指令：
+
+- `craft-sim-bevy` 新增 `NativeOrder` 与 `apply_native_order(app, team, whole_team, unit_ids, order)`（从 `craft_sim_bevy::native` 导出）；
+- `worker_main_v2` 在每步前把 `WorkerOrder` 的 `Move / AttackMove / AttackTarget / Charge / Retreat / Hold / Stop` 映射为 `NativeOrder` 并应用；`SetFormation / SetStance` 暂仍忽略（v2 尚未建模阵型/姿态状态）；
+- 语义：
+  - 整队/完整小队选择：按存活成员重心重算各小队 `order_offset`（单小队为 0），共享指令目标并保留 `slot_offset` 阵型；
+  - 部分小队选择：按现有 `squad.order_offset + ext.slot_offset` 反推单兵目标，使选中单位收敛到点击点；
+  - `Hold/Stop`：清零 `order_offset`、停止移动、清除骑射风筝状态；
+  - `AttackTarget`：解析目标位置作为移动目标，并把受影响小队的共享目标 `target_id` 钉到该敌人；
+  - 目标 `clamp_to_map` 到地图可用范围（margin 2m）；新目标格若不在流场缓存则即时计算 `FlowField`（缓存上限 256）；
+  - 受控小队若处于溃逃则解除溃逃并抬升士气至 `MORALE_RALLY_VALUE=0.55`，同时重置索敌刷新；
+- 验证：`craft-sim-bevy` 16 tests（新增 `apply_native_order_updates_target_flags_and_attack_target`）、`craft-app` lib 72 tests 通过；真实 GUI 300k w4 稳态 `sim_avg/p50/p95/p99 = 23.67/23.97/24.82/25.06ms`（pack 3.48ms，60fps），截图正常；
+- 仍待补齐：`SetFormation/SetStance`、胜负判定回传（v2 worker `winner` 仍为 None）、AI/战斗群统计与动态地形补丁；后续继续。

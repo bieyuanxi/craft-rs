@@ -18,9 +18,9 @@ use craft_sim::{
 };
 use craft_sim_bevy::ScenarioSpec;
 use craft_sim_bevy::native::{
-    NativeArch, NativeOptions, PoolMode, build_native_app, snapshot_native_events,
-    snapshot_native_fire_patches, snapshot_native_projectiles, snapshot_native_sim,
-    step_native_app,
+    NativeArch, NativeOptions, NativeOrder, PoolMode, apply_native_order, build_native_app,
+    snapshot_native_events, snapshot_native_fire_patches, snapshot_native_projectiles,
+    snapshot_native_sim, step_native_app,
 };
 use craft_voxel::VoxelWorld;
 use std::sync::Arc;
@@ -395,8 +395,24 @@ fn worker_main_v2(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Shutdown => break,
-            WorkerCommand::Step { orders: _ } => {
+            WorkerCommand::Step { orders } => {
                 let start = Instant::now();
+                for o in orders {
+                    let native = match o.order {
+                        Order::Move { target } => NativeOrder::Move { target },
+                        Order::AttackMove { target } => NativeOrder::AttackMove { target },
+                        Order::AttackTarget { target } => {
+                            NativeOrder::AttackTarget { target: target.0 }
+                        }
+                        Order::Charge { target } => NativeOrder::Charge { target },
+                        Order::Retreat { target } => NativeOrder::Retreat { target },
+                        Order::Hold => NativeOrder::Hold,
+                        Order::Stop => NativeOrder::Stop,
+                        // Formation/stance mutation is not yet modeled in the v2 worker.
+                        Order::SetFormation(_) | Order::SetStance(_) => continue,
+                    };
+                    apply_native_order(&mut app, o.team, o.whole_team, &o.unit_ids, native);
+                }
                 step_native_app(&mut app);
                 tick_count += 1;
                 snapshot_native_sim(&mut app, &mut sim_snapshots);

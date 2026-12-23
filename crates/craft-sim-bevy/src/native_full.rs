@@ -9,9 +9,10 @@
 //! It intentionally lives behind a separate flag so the earlier `--acquire/--combat-prod/
 //! --sep-prod` validation hashes stay byte-for-byte reproducible.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use bevy_app::App;
 use bevy_ecs::prelude::*;
 use craft_core::{Rng, TeamId, TerrainQuery, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
@@ -24,9 +25,9 @@ use craft_spatial::SpatialHash;
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
 use crate::native::{
-    NativeOptions, NativeTimings, NtAcquireGrid, NtBlueprintTag, NtDenseIndex, NtEntityIndex,
-    NtHealth, NtMorale, NtMotion, NtMoveDelta, NtOrder, NtPose, NtProdAim, NtProdAttack, NtSimId,
-    NtTeam, T_ACQUIRE, T_COMBAT, T_INTEGRATE, T_MOVE, unit_kind_from_tag,
+    NativeOptions, NativeOrder, NativeTimings, NtAcquireGrid, NtBlueprintTag, NtDenseIndex,
+    NtEntityIndex, NtHealth, NtMorale, NtMotion, NtMoveDelta, NtOrder, NtPose, NtProdAim,
+    NtProdAttack, NtSimId, NtTeam, T_ACQUIRE, T_COMBAT, T_INTEGRATE, T_MOVE, unit_kind_from_tag,
 };
 use crate::native_sep_prod;
 use crate::resources::{SimClock, SimConfig, SimNav};
@@ -3064,6 +3065,236 @@ pub fn hash_store_digest(
     h
 }
 
+/// Apply a player/API command to the production native ECS backend.
+///
+/// Semantics mirror production `issue_order` at squad granularity: whole selected
+/// squads get a shared target with group offsets recomputed from alive squad centroids;
+/// partially selected squads get per-unit targets adjusted by existing formation offsets;
+/// `AttackTarget` also pins the touched squads' shared target id (subject to vision-cache
+/// validation on later ticks).
+pub fn apply_native_order(
+    app: &mut App,
+    team: u8,
+    whole_team: bool,
+    unit_ids: &[u32],
+    order: NativeOrder,
+) {
+    let world = app.world_mut();
+    let selected: Vec<usize> = {
+        let info = world.resource::<NtProdInfo>();
+        let wanted: HashSet<u32> = if whole_team {
+            HashSet::new()
+        } else {
+            unit_ids.iter().copied().collect()
+        };
+        info.units
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, u)| {
+                if !u.alive || u.team != team {
+                    return None;
+                }
+                if whole_team || wanted.contains(&u.id) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if selected.is_empty() {
+        return;
+    }
+    let (raw_target, active, kite_allowed, attack_target_id) = match order {
+        NativeOrder::Move { target } => (Some(target), true, false, u32::MAX),
+        NativeOrder::AttackMove { target } => (Some(target), true, true, u32::MAX),
+        NativeOrder::Charge { target } => (Some(target), true, false, u32::MAX),
+        NativeOrder::Retreat { target } => (Some(target), true, false, u32::MAX),
+        NativeOrder::AttackTarget { target } => {
+            let info = world.resource::<NtProdInfo>();
+            let Some(t) = info
+                .units
+                .get(target as usize)
+                .filter(|t| t.alive && t.team != team)
+            else {
+                return;
+            };
+            (Some(t.pos), true, true, target)
+        }
+        NativeOrder::Hold | NativeOrder::Stop => (None, false, false, u32::MAX),
+    };
+    let desired_target = raw_target.map(|t| {
+        let nav = world.resource::<SimNav>();
+        clamp_to_map(&nav.grid, t, 2.0)
+    });
+
+    // Group whole-squad selections and compute alive-member centroids.
+    let touched_squads: Vec<u32> = {
+        let store = world.resource::<NtProdStore>();
+        let mut sids: Vec<u32> = selected
+            .iter()
+            .filter_map(|&d| store.units.get(d).map(|e| e.squad))
+            .collect();
+        sids.sort_unstable();
+        sids.dedup();
+        sids
+    };
+    if touched_squads.is_empty() {
+        return;
+    }
+    let (whole_squads, centers) = {
+        let info = world.resource::<NtProdInfo>();
+        let store = world.resource::<NtProdStore>();
+        let mut selected_counts: HashMap<u32, u32> = HashMap::new();
+        for &d in &selected {
+            if let Some(ext) = store.units.get(d) {
+                *selected_counts.entry(ext.squad).or_default() += 1;
+            }
+        }
+        let mut whole: Vec<u32> = Vec::new();
+        let mut centers: Vec<(u32, Vec2)> = Vec::new();
+        for &sid in &touched_squads {
+            let Some(sq) = store.squads.get(sid as usize) else {
+                continue;
+            };
+            let mut alive = 0u32;
+            let mut sum = Vec2::ZERO;
+            for &mid in &sq.members {
+                if let Some(u) = info.units.get(mid as usize)
+                    && u.alive
+                {
+                    alive += 1;
+                    sum += u.pos;
+                }
+            }
+            if alive > 0 && selected_counts.get(&sid).copied().unwrap_or(0) == alive {
+                whole.push(sid);
+                centers.push((sid, sum / alive as f32));
+            }
+        }
+        (whole, centers)
+    };
+    let mut group_offsets: HashMap<u32, Vec2> = HashMap::new();
+    if active && !centers.is_empty() {
+        let mut sum = Vec2::ZERO;
+        for (_, c) in &centers {
+            sum += *c;
+        }
+        let group_center = sum / centers.len() as f32;
+        let single = centers.len() == 1;
+        for (sid, c) in &centers {
+            group_offsets.insert(
+                *sid,
+                if single {
+                    Vec2::ZERO
+                } else {
+                    *c - group_center
+                },
+            );
+        }
+    }
+
+    // Precompute per-unit final targets before mutating store/ECS.
+    let updates: Vec<(usize, Entity, Vec2)> = {
+        let info = world.resource::<NtProdInfo>();
+        let index = world.resource::<NtEntityIndex>();
+        let store = world.resource::<NtProdStore>();
+        let mut updates = Vec::with_capacity(selected.len());
+        for &d in &selected {
+            let Some(&entity) = index.entities.get(d) else {
+                continue;
+            };
+            let Some(unit) = info.units.get(d) else {
+                continue;
+            };
+            let ext = store.units.get(d).copied().unwrap_or_default();
+            let sid = ext.squad;
+            let target = if !active {
+                unit.pos
+            } else if whole_squads.binary_search(&sid).is_ok() {
+                desired_target.unwrap_or(unit.pos)
+            } else {
+                let offset = store
+                    .squads
+                    .get(sid as usize)
+                    .map_or(Vec2::ZERO, |sq| sq.order_offset)
+                    + ext.slot_offset;
+                desired_target.unwrap_or(unit.pos) - offset
+            };
+            updates.push((d, entity, target));
+        }
+        updates
+    };
+
+    // Ensure steering flow is available for the new shared target cell.
+    if active && let Some(target) = desired_target {
+        let cell = {
+            let nav = world.resource::<SimNav>();
+            nav.grid.world_to_cell(target)
+        };
+        if let Some(cell) = cell {
+            let need = {
+                let flow = world.resource::<NtFlowCache>();
+                !flow.fields.contains_key(&cell) && flow.fields.len() < 256
+            };
+            if need {
+                let grid = world.resource::<SimNav>().grid.clone();
+                let field = FlowField::compute(&grid, cell);
+                world
+                    .resource_mut::<NtFlowCache>()
+                    .fields
+                    .insert(cell, field);
+            }
+        }
+    }
+
+    let tick = world.resource::<SimClock>().tick;
+    {
+        let mut store = world.resource_mut::<NtProdStore>();
+        for &sid in &touched_squads {
+            if let Some(sq) = store.squads.get_mut(sid as usize) {
+                if active {
+                    if let Some(off) = group_offsets.get(&sid) {
+                        sq.order_offset = *off;
+                    }
+                } else {
+                    sq.order_offset = Vec2::ZERO;
+                }
+                if active && attack_target_id != u32::MAX {
+                    sq.target_id = attack_target_id;
+                    sq.next_target_refresh = tick.saturating_add(10_000);
+                } else {
+                    sq.target_id = u32::MAX;
+                    sq.next_target_refresh = 0;
+                }
+                if sq.routing {
+                    sq.routing = false;
+                    sq.calm_ticks = 0;
+                    if sq.morale < MORALE_RALLY_VALUE {
+                        sq.morale = MORALE_RALLY_VALUE;
+                    }
+                }
+            }
+        }
+        for &(d, _, _) in &updates {
+            if let Some(ext) = store.units.get_mut(d) {
+                ext.kite_retreating = false;
+                ext.kite_timer = 0.0;
+                ext.kite_dir = Vec2::ZERO;
+            }
+        }
+    }
+    for (_, entity, target) in updates {
+        if let Some(mut order_comp) = world.get_mut::<NtOrder>(entity) {
+            *order_comp = NtOrder {
+                target,
+                active,
+                kite_allowed,
+            };
+        }
+    }
+}
+
 // ------------------------- Schedule registration -------------------------
 
 #[cfg(test)]
@@ -3140,6 +3371,73 @@ mod tests {
             height: 2.0,
         };
         assert!(!attack_line_clear(&tall, true, from, to));
+    }
+
+    #[test]
+    fn apply_native_order_updates_target_flags_and_attack_target() {
+        use crate::native::{NativeArch, NativeOptions, PoolMode, build_native_app};
+        use crate::resources::ScenarioSpec;
+
+        let spec = ScenarioSpec {
+            units: 2,
+            map_size_x: 32,
+            map_size_z: 32,
+            seed: 1,
+            scene_path: None,
+            scene_ron: None,
+        };
+        let options = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: false,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: false,
+            combat_prod: false,
+            sep_prod: false,
+            prod_full: true,
+        };
+        let mut app = build_native_app(spec, options);
+        crate::native::step_native_app(&mut app);
+        let (e0, e1) = {
+            let index = app.world().resource::<NtEntityIndex>();
+            (index.entities[0], index.entities[1])
+        };
+        let unit1_pos = app.world().resource::<NtProdInfo>().units[1].pos;
+
+        apply_native_order(
+            &mut app,
+            0,
+            false,
+            &[0],
+            NativeOrder::Move {
+                target: Vec2::new(10.0, 12.0),
+            },
+        );
+        let order = *app.world().get::<NtOrder>(e0).unwrap();
+        assert!(order.active);
+        assert!(!order.kite_allowed);
+        assert_eq!(order.target, Vec2::new(10.0, 12.0));
+
+        apply_native_order(
+            &mut app,
+            0,
+            false,
+            &[0],
+            NativeOrder::AttackTarget { target: 1 },
+        );
+        let order = *app.world().get::<NtOrder>(e0).unwrap();
+        assert!(order.active && order.kite_allowed);
+        assert_eq!(order.target, unit1_pos);
+        assert_eq!(app.world().resource::<NtProdStore>().squads[0].target_id, 1);
+
+        apply_native_order(&mut app, 0, true, &[], NativeOrder::Hold);
+        assert!(!app.world().get::<NtOrder>(e0).unwrap().active);
+        // Enemy team selection must not affect team 0's orders.
+        apply_native_order(&mut app, 1, true, &[], NativeOrder::Stop);
+        assert!(app.world().get::<NtOrder>(e1).is_some());
     }
 
     #[test]

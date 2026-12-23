@@ -192,3 +192,11 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - headless prod-full 300k：21.36/23.48 → **19.0/20.9～21.7ms**，100k：6.06/6.53 → **5.26/5.81ms**；acquire 300k 4.73→2.47ms；
 - 真实 GUI 300k w4 稳态 sim avg/p50/p95/p99 **23.54/23.73/25.18/25.93ms**（pack 3.50ms，60fps）；100k avg6.69/p95 7.09ms；
 - prod-full 100k/300k 哈希与旧模式哈希不变；`craft-sim-bevy` 15 tests 通过。
+
+
+## 真实 GUI 玩家指令接入（2026-12-23）
+
+- 新增 `NativeOrder` 与 `apply_native_order`：支持 Move/AttackMove/AttackTarget/Charge/Retreat/Hold/Stop；
+- `worker_main_v2` 每步前应用 `WorkerOrder`；完整小队/整队按存活重心重算 `order_offset`，部分选择按 `order_offset + slot_offset` 反推单兵目标；目标钳制到地图并补算缺失 FlowField；受控小队解除溃逃、重置索敌；AttackTarget 钉住小队共享目标；
+- `SetFormation/SetStance` 暂忽略；胜负判定回传/AI 统计/动态地形补丁仍待补齐；
+- `craft-sim-bevy` 16 tests、`craft-app` lib 72 tests 通过；GUI 300k w4 稳态 23.67/24.82ms（pack 3.48ms，60fps）无回退。

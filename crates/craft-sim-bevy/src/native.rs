@@ -110,6 +110,20 @@ pub struct NtOrder {
     pub kite_allowed: bool,
 }
 
+pub use crate::native_full::apply_native_order;
+
+/// Coarse external command accepted by the production native backend (GUI/API bridge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NativeOrder {
+    Move { target: Vec2 },
+    AttackMove { target: Vec2 },
+    AttackTarget { target: u32 },
+    Charge { target: Vec2 },
+    Retreat { target: Vec2 },
+    Hold,
+    Stop,
+}
+
 #[derive(Component, Clone, Copy, Debug)]
 pub struct NtMoveStats {
     pub speed: f32,
