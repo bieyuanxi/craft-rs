@@ -1,0 +1,8 @@
+[package]
+name = "craft-sim-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+craft-core.workspace = true
+craft-sim-kernel.workspace = true

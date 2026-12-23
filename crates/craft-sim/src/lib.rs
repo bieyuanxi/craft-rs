@@ -33,10 +33,10 @@ pub use craft_sim_kernel::{
     SpinAttackDef, UNIT_DEFS, UnitActionDef, UnitArchetype, UnitDef, UnitKind, UnitStats,
     UnitTraits, WeaponMode, effective_damage, typical_launch_pitch,
 };
-pub use order::{Formation, Order, Stance, UnitState};
-pub use snapshot::{
+pub use order::{Formation, Order, Stance};
+pub use craft_sim_api::{
     FirePatchSnapshot, ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot,
-    TeamStats,
+    TeamStats, UnitState,
 };
 pub use stage_profile::StageDurations;
 

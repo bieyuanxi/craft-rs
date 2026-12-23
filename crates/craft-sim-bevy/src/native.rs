@@ -1915,9 +1915,9 @@ fn separate_prod(
                 let died = hp_before > 0.0 && health.hp <= 0.0;
                 ps.record_hit_morale(su.unit_idx, acc.damage, health.max_hp, clock.tick, died);
                 if died {
-                    ps.push_event(craft_sim::SimEvent::UnitDied {
-                        id: craft_sim::UnitId(su.unit_idx),
-                        team: craft_sim::TeamId(su.team),
+                    ps.push_event(craft_sim_api::SimEvent::UnitDied {
+                        id: craft_sim_api::UnitId(su.unit_idx),
+                        team: craft_sim_api::TeamId(su.team),
                         kind: su.kind,
                         pos: craft_core::Vec3::new(su.pos.x, 0.0, su.pos.y),
                     });
@@ -2442,11 +2442,11 @@ pub fn step_native_app(app: &mut App) {
     app.world_mut().run_schedule(NativeTick);
 }
 
-/// Capture the current ECS state as render-facing `craft_sim::SimSnapshot` records.
+/// Capture the current ECS state as render-facing `craft_sim_api::SimSnapshot` records.
 /// This is the narrow bridge for the real `craft-app` GUI v2 backend probe.
-pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim::SimSnapshot>) {
+pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim_api::SimSnapshot>) {
     use craft_core::Vec3;
-    use craft_sim::{SimSnapshot, TeamId, UnitId, UnitState};
+    use craft_sim_api::{SimSnapshot, TeamId, UnitId, UnitState};
     use craft_sim_kernel::{AttackPhase, WeaponMode};
     {
         let world = app.world_mut();
@@ -2565,7 +2565,10 @@ pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim::SimSnapshot>)
 }
 
 /// Export active v2 projectiles via the existing GUI contract.
-pub fn snapshot_native_projectiles(app: &mut App, out: &mut Vec<craft_sim::ProjectileSnapshot>) {
+pub fn snapshot_native_projectiles(
+    app: &mut App,
+    out: &mut Vec<craft_sim_api::ProjectileSnapshot>,
+) {
     out.clear();
     let Some(store) = app
         .world()
@@ -2574,10 +2577,10 @@ pub fn snapshot_native_projectiles(app: &mut App, out: &mut Vec<craft_sim::Proje
         return;
     };
     for p in &store.projectiles {
-        out.push(craft_sim::ProjectileSnapshot {
+        out.push(craft_sim_api::ProjectileSnapshot {
             kind: p.kind,
-            team: craft_sim::TeamId(p.team),
-            owner: craft_sim::UnitId(p.owner),
+            team: craft_sim_api::TeamId(p.team),
+            owner: craft_sim_api::UnitId(p.owner),
             attacker: p.attacker,
             pos: p.pos,
             velocity: p.velocity,
@@ -2587,7 +2590,10 @@ pub fn snapshot_native_projectiles(app: &mut App, out: &mut Vec<craft_sim::Proje
 }
 
 /// Export active v2 fire patches via the existing GUI contract.
-pub fn snapshot_native_fire_patches(app: &mut App, out: &mut Vec<craft_sim::FirePatchSnapshot>) {
+pub fn snapshot_native_fire_patches(
+    app: &mut App,
+    out: &mut Vec<craft_sim_api::FirePatchSnapshot>,
+) {
     out.clear();
     let Some(store) = app
         .world()
@@ -2600,18 +2606,18 @@ pub fn snapshot_native_fire_patches(app: &mut App, out: &mut Vec<craft_sim::Fire
         .get_resource::<SimConfig>()
         .map_or(32, |c| c.tick_hz.max(1));
     for f in &store.fires {
-        out.push(craft_sim::FirePatchSnapshot {
+        out.push(craft_sim_api::FirePatchSnapshot {
             pos: f.pos,
             radius: f.radius,
             remaining: f.remaining_ticks as f32 / tick_hz as f32,
-            owner_team: craft_sim::TeamId(f.owner_team),
+            owner_team: craft_sim_api::TeamId(f.owner_team),
             seed: f.seed,
         });
     }
 }
 
 /// Append this tick's production events to the GUI event buffer.
-pub fn snapshot_native_events(app: &mut App, out: &mut Vec<craft_sim::SimEvent>) {
+pub fn snapshot_native_events(app: &mut App, out: &mut Vec<craft_sim_api::SimEvent>) {
     let Some(store) = app
         .world()
         .get_resource::<crate::native_full::NtProdStore>()

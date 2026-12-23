@@ -23,6 +23,7 @@ craft-voxel = { path = "crates/craft-voxel" }
 craft-nav = { path = "crates/craft-nav" }
 craft-sim = { path = "crates/craft-sim" }
 craft-sim-kernel = { path = "crates/craft-sim-kernel" }
+craft-sim-api = { path = "crates/craft-sim-api" }
 craft-sim-bevy = { path = "crates/craft-sim-bevy" }
 craft-game = { path = "crates/craft-game" }
 

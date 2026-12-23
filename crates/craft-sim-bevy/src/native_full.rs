@@ -15,7 +15,7 @@ use std::time::Instant;
 use bevy_ecs::prelude::*;
 use craft_core::{Rng, TeamId, TerrainQuery, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
-use craft_sim::SimEvent;
+use craft_sim_api::SimEvent;
 use craft_sim_kernel::{
     ActiveWeapon, AttackPhase, ProjectileKind, SpinAttackDef, UnitKind, UnitStats, UnitTraits,
     WeaponMode, effective_damage,

@@ -26,7 +26,7 @@
 - `craft-sim` 依赖 `craft-sim-kernel`，通过 `pub use craft_sim_kernel::{...}` 保持原有公开 API（`UnitKind`/`UnitDef`/`ProjectileKind`/`GroupRole`/`ROSE_SPIN_DURATION`/`effective_damage` 等），原有 `craft-sim` 调用方、场景/回放/工具和 `craft-sim-bevy` 的快照契约无需改动；
 - `craft-sim/src/unit_def.rs`、`ballistic.rs` 的重复定义已删除（迁移到 kernel）；`unit.rs`/`projectile.rs`/`tuning.rs` 仅保留 v1 世界/单位/调参剩余部分并 re-export 共享常量；
 - `craft-sim-bevy` 的 `native.rs`/`native_full.rs`/`native_sep_prod.rs` 现在直接从 `craft_sim_kernel` 引用兵种定义、武器/伤害/弹道/常量；
-- 仍保留的临时边界：`craft-sim-bevy` 的 GUI/快照桥仍依赖 `craft_sim` 的 `SimSnapshot`/`SimEvent`/`ProjectileSnapshot`/`FirePatchSnapshot` 等 API 类型（以及 `craft-app` 的 `craft-sim` 依赖）；后续可把 simulation API/snapshot 契约也抽到独立 `craft-sim-api`，最终删除 `craft-sim-bevy -> craft-sim` 这条边。
+- 后续已在 [craft-sim-api-crate.md](craft-sim-api-crate.md) 中把 `SimSnapshot`/`SimEvent`/`ProjectileSnapshot`/`FirePatchSnapshot`/`SimConfig`/`UnitState` 抽到 `craft-sim-api`，并删除 `craft-sim-bevy -> craft-sim` 依赖边。
 
 ## 3. 验证
 
@@ -43,4 +43,4 @@
 
 - 该 crate 现在是 v1 与 v2 的**单一事实源**：任何新兵种/数值/克制/技能/弹道公式只需修改 `craft-sim-kernel`，不用在 v1 与 v2 同步维护；
 - 依赖图更清晰：`craft-core -> craft-sim-kernel -> {craft-sim, craft-sim-bevy}`，为后续把 v2 探针完全脱离 v1 `craft-sim` 世界实现、以及让纯 Rust 回放/平衡工具直接依赖 kernel 打好基础；
-- 下一步：把 `SimSnapshot`/`SimEvent`/`ProjectileSnapshot`/`FirePatchSnapshot`/`SimConfig` 等契约抽为 `craft-sim-api`（或纳入 kernel 的 api 模块），移除 `craft-sim-bevy -> craft-sim` 临时依赖，然后继续 v1 字段级哈希对齐与全链路性能/批量 combat 优化。
+- 下一步：继续 v1 字段级哈希对齐与全链路性能/批量 combat 优化（API 抽取已完成，见 [craft-sim-api-crate.md](craft-sim-api-crate.md)）。
