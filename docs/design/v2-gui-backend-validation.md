@@ -202,3 +202,15 @@ Windows 桌面环境（Win10 19045 / Ryzen 7 6800H / RTX 3060 Laptop / rustc 1.1
 - 真实 GUI 300k 截图：HUD `爆炸:242 阵亡:210`，蓝方伤亡110 + 红方伤亡100 = 210 吻合；中部白色方块簇消失；稳态 `sim_avg/p95 = 23.31/24.54ms`（60fps，pack 3.56ms）；
 - 测试：`craft-sim-bevy` **22 tests**、`craft-app` lib **78 tests** 通过；clippy 通过；旧模式四项哈希仍不变；
 - 待 Windows 重新验证：新 commit 上重复运行/矩阵哈希一致性与 GUI 事件 HUD/画面复测；Windows 300k GUI 性能是否作为独立平台基线/后续优化目标需确认。
+
+
+### Windows 复测通过（`a8ba0b1`）
+
+- 同一 Windows 环境复测：`craft-sim-bevy` **22 passed**、`craft-app --lib` **78 passed**、clippy `-D warnings`、release 构建通过；
+- prod-full Windows 稳定哈希（平台内逐位一致）：
+  - 100k `0x8ae60ce249664003`（w4 连续 5 个独立进程 + w1/w8/single/multi/direct/dataflow 矩阵全部一致）
+  - 300k `0x74511e5d978ff275`（w4 连续 3 个独立进程一致）
+- 旧模式 4 项与首轮 Windows 完全一致：off `0x5a646758d9b69730`、acquire `0xe6354e704a5801cf`、combat-prod `0x742eff063621e4d3`、sep-prod `0xc107fd5a7e348f03`（与 macOS 数值不同，属跨平台浮点差异）；
+- GUI 100k/300k 截图：`阵亡:179 = 蓝方伤亡 92 + 红方伤亡 87`、`阵亡:71 = 34+37`，与实际伤亡吻合；白色方块簇消失、无地形补丁/一致性告警、无崩溃；
+- Windows 性能（记录为平台基线）：headless 100k avg 14.8～15.4ms / 300k 约 50～58ms；GUI 300k avg 96～131ms、p95 119～306ms，100k avg 27～31ms；作为后续 Windows 性能优化项，不阻塞当前 v2 架构 Go/No-Go；
+- 验收口径确认：**确定性按同平台内逐位一致验收**；跨平台哈希逐位一致未纳入当前 Go/No-Go（若未来跨平台回放/联机需求再单独立项确定性数值方案）。

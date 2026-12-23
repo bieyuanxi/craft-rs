@@ -250,3 +250,12 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - 回归：新增 timing-not-hashed 与 recycled events buffer 测试；`craft-sim-bevy` 22 tests、`craft-app` 78 tests 通过；
 - 结果：macOS 跨进程 3× 与 w1/w4/w8/single/multi/direct/dataflow 矩阵哈希统一 100k `0xd8a21b33de39a03a`、300k `0x6c429d30a50b9924`；GUI 300k 截图 HUD 爆炸242/阵亡210 与实际伤亡 210 一致、白块消失、稳态 p95 24.54ms（60fps）；旧模式哈希不变；
 - 待 Windows 新 commit 复测；Windows 300k GUI ~98～116ms 性能显著慢于 macOS，需决定平台预算/基线或继续优化；旧模式跨平台哈希不同（macOS vs Windows 浮点差异）需确认是否按平台记录。
+
+
+## Windows 复测通过（2026-12-24 / `a8ba0b1`）
+
+- craft-sim-bevy 22 tests、craft-app lib 78 tests、clippy、release 构建通过；
+- prod-full Windows 稳定哈希：100k `0x8ae60ce249664003`（连续 5 进程 + w1/w4/w8/single/multi/direct/dataflow 全部一致）、300k `0x74511e5d978ff275`（连续 3 进程一致）；
+- 旧模式 Windows 四项重复稳定且与首轮一致；
+- GUI 100k/300k 统计与实际伤亡吻合、白色方块簇消失、无告警/无崩溃；
+- Windows 300k GUI avg 96～131ms / p95 119～306ms 记录为平台基线，后续按需优化；验收采用同平台内确定性口径，不要求跨平台哈希数值一致。
