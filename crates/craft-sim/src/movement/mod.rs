@@ -1,5 +1,6 @@
 mod acquire;
 mod flow;
+mod flow_prefetch;
 mod parallel;
 mod skirmish;
 mod squad;
@@ -12,6 +13,7 @@ use acquire::AcquireCtx;
 pub(crate) use flow::{
     FlowCacheMap, NAV_EDGE_NEIGHBORS, NavEdgeCheck, NavReach, flow_points_along_edge,
 };
+pub(crate) use flow_prefetch::FlowPrefetch;
 pub(crate) use parallel::MoveShardOut;
 use skirmish::KiteCommand;
 use steer::{MomentumStep, SteerOutcome};

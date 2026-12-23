@@ -297,8 +297,9 @@ impl SimWorld {
     ) -> Option<(bool, Vec2)> {
         let Self {
             flow_cache,
-            nav_grid,
             flow_budget,
+            nav_grid,
+            flow_prefetch,
             ..
         } = self;
         if let Some(field) = flow_cache.get(&cell) {
@@ -311,7 +312,13 @@ impl SimWorld {
         if flow_cache.len() >= MAX_FLOW_CACHE {
             flow_cache.clear();
         }
-        let field = FlowField::compute(nav_grid, cell);
+        let field = match flow_prefetch.take_staged(cell) {
+            Some(field) => field,
+            None => {
+                flow_prefetch.note_sync_fallback();
+                FlowField::compute(nav_grid, cell)
+            }
+        };
         let result = flow_step_from_field(&field, cur_cell);
         flow_cache.insert(cell, field);
         Some(result)

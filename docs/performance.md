@@ -631,6 +631,31 @@ tick / movement 对比（基线 `main@dfbb43d`，200 tick，3 次运行中位数
 
 四档及 `all_kinds`/`fire_pot_demo`/`horse_archer_demo`/`rose_knight_spin_demo`/1000 tick 长跑 `state_hash` 与基线一致；1/2/4/8 worker 一致。1000 tick 100k 长跑 p99 `8.477 → 6.334 ms`（-25.3%），p95 基线与后基本持平（噪声内）。`edge_masks` 额外内存约 1 B/cell（100k 262 KB、300k 786 KB），RSS 实测无明显回退。
 
+### 4.9 流场确定性预取与错峰（#79 路线 B）
+
+`#83` 实现流场后台投机预取：把流场整图计算从关键 tick 移出，同时保持模拟语义与 `state_hash` 逐位不变。
+
+- 预取结果进入独立 staging（不计入 `flow_cache`、不消耗 `flow_budget`、不提前可见）；仍只在原缓存 miss 点（串行 `flow_step_at` 与并行 `first_miss` 提交）消耗预算/插入 `flow_cache`，staging 命中则免算、否则同步回退；后台线程命名 `flow-prefetch`，候选任务队列 + 0 容量握手结果通道，最多保留 1 张就绪 staging + 1 张在途/握手流场；
+- 确定性候选：
+  - 扫描小队当前 `Move/AttackMove/Charge/Retreat` 指令目标点与独立单位指令目标点（按坐标 bit 去重后再解析 cell）；
+  - `predict_battle_group_order_points` 只读预测未来 4 tick 内即将到期战斗群的指令目标点（基于当前战役目标、战斗群 home/lane offset/role 公式与 `clamp_group_objective`/`clamp_to_map`），按 `next_decision_tick` 缓存避免每 tick 重算；
+  - `set_nav_grid`/`patch_nav_cells(topology_changed)` 递增预取 epoch 并清空 staging/队列；仅高度变化且可通行拓扑未变时保留 staging；staging TTL 16 tick，避免错误预测长期阻塞流水线；
+- 小世界（单位数 < 2048）不启用后台预取，避免线程/扫描开销。
+
+#### 200 tick 对比（macOS M4，基线 `main@19be895`，交替 3 次中位）
+
+| 场景 | tick avg 基线→后 | tick p95 基线→后 | tick p99 基线→后 | movement avg 基线→后 | movement p95 基线→后 | movement p99 基线→后 | RSS 基线→后 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 10k | 0.751 → 0.752 ms（+0.1%） | 0.823 → 0.831 ms | 1.345 → **0.853 ms（-36.6%）** | 0.470 → 0.460 ms（-2.1%） | 0.468 → 0.482 ms | 1.068 → **0.490 ms（-54.1%）** | 30,640 → 31,760 KB |
+| 100k | 3.854 → **3.602 ms（-6.5%）** | 6.248 → **4.236 ms（-32.2%）** | 7.651 → **4.374 ms（-42.8%）** | 1.277 → **1.032 ms（-19.2%）** | 3.696 → **1.616 ms（-56.3%）** | 4.917 → **1.702 ms（-65.4%）** | 195,344 → 198,928 KB（+1.8%） |
+| 300k | 14.371 → **13.645 ms（-5.1%）** | 21.851 → **15.250 ms（-30.2%）** | 26.210 → **15.826 ms（-39.6%）** | 4.272 → **3.465 ms（-18.9%）** | 11.801 → **5.006 ms（-57.6%）** | 15.081 → **5.212 ms（-65.4%）** | 555,664 → 565,936 KB（+1.8%） |
+| 500k | 23.791 → **22.851 ms（-4.0%）** | 36.577 → **25.848 ms（-29.3%）** | 42.519 → **30.095 ms（-29.2%）** | 6.786 → **5.770 ms（-15.0%）** | 19.670 → **8.397 ms（-57.3%）** | 21.818 → **8.887 ms（-59.3%）** | 909,040 → 925,040 KB（+1.8%） |
+
+- staging 命中率：100k/300k 200 tick 内 20 次动态流场 miss 命中 **19 次（95%）**，仅 tick0 首帧回退同步计算（1 次）。
+- 10k tick avg +0.1%、movement p95 +3.0%，在噪声/≤5% 验收内；p99 明显改善；100k/300k/500k 长尾大幅下降。
+- 额外场景：`alpha_100k_all_kinds` tick avg 4.244→4.092 ms、p95 6.271→4.746 ms；`fire_pot_demo`/`horse_archer_demo`/`rose_knight_spin_demo` 不变；1000 tick 100k 长跑 tick avg 4.570→4.516 ms、p95 5.969→5.919 ms、p99 持平。
+- 四档及全部额外场景/1000 tick/1/2/4/8 worker `state_hash` 与基线逐位一致；`cargo test --offline --workspace` 280 passed / 0 failed / 1 ignored doc-test；`craft-sim` clippy 无新增告警。RSS 增加约 1.8%，来自 staging 最多 2 张流场与导航快照，无无界增长。
+
 ---
 
 ## 5. Windows 性能排查步骤

@@ -323,6 +323,97 @@ impl SimWorld {
         self.ai_stats.max_us = self.ai_stats.max_us.max(us);
     }
 
+    /// 预测未来 `horizon` tick 内即将到期战斗群的指令目标点（只读，不修改 AI 状态）。
+    /// 仅用于流场投机预取候选；若预测与真实下发不一致只浪费一次后台计算，不影响模拟。
+    pub(crate) fn predict_battle_group_order_points(
+        &self,
+        tick_index: u64,
+        horizon: u64,
+        predicted_due: &mut Vec<u64>,
+    ) -> Vec<Vec2> {
+        let mut out = Vec::new();
+        let end = tick_index.saturating_add(horizon);
+        if predicted_due.len() < self.battle_groups.len() {
+            predicted_due.resize(self.battle_groups.len(), u64::MAX);
+        }
+        for (gi, g) in self.battle_groups.iter().enumerate() {
+            let due = g.next_decision_tick;
+            if due <= tick_index || due > end {
+                continue;
+            }
+            if predicted_due[gi] == due {
+                continue;
+            }
+            let Some(rt) = self.campaigns.get(&g.team) else {
+                continue;
+            };
+            // 若阵营指挥官在战斗群决策前会先刷新目标，当前战役状态可能过期，跳过等待刷新。
+            if rt.next_decision_tick <= due {
+                continue;
+            }
+            let lateral = (g.home - rt.start_centroid).dot(rt.axis_perp);
+            let lane_offset = rt.axis_perp * lateral;
+            let point = match g.role {
+                GroupRole::Assault => rt.assault_objective + lane_offset,
+                GroupRole::RangedSupport => rt.support_objective + lane_offset,
+                GroupRole::Flank => {
+                    if rt.orders.flank_target.is_some() {
+                        rt.flank_objective + lane_offset
+                    } else {
+                        let group_side = if lateral.abs() > 1.0 {
+                            lateral.signum()
+                        } else {
+                            rt.flank_side
+                        };
+                        if group_side == rt.flank_side {
+                            rt.flank_objective + rt.axis_perp * lateral
+                        } else {
+                            rt.assault_objective + rt.axis_perp * lateral
+                        }
+                    }
+                }
+                GroupRole::Reserve => {
+                    let stats = self.team_stats(g.team);
+                    let ratio = if stats.initial == 0 {
+                        1.0
+                    } else {
+                        stats.alive as f32 / stats.initial as f32
+                    };
+                    let hold_until = if g.hold_until == 0 {
+                        due.saturating_add(RESERVE_HOLD_TICKS)
+                    } else {
+                        g.hold_until
+                    };
+                    let committed =
+                        g.committed || due >= hold_until || ratio < RESERVE_COMMIT_ALIVE_RATIO;
+                    if !committed {
+                        continue;
+                    }
+                    rt.assault_objective + lane_offset
+                }
+                GroupRole::Defend => {
+                    let point = rt.orders.defend_point.unwrap_or(rt.orders.advance_to);
+                    let group_alive = self.group_centroid(&g.squads);
+                    let centroid = if self.group_has_alive(&g.squads) {
+                        group_alive
+                    } else {
+                        g.home
+                    };
+                    if (centroid - point).length_squared()
+                        <= DEFEND_ARRIVE_RADIUS * DEFEND_ARRIVE_RADIUS
+                    {
+                        continue;
+                    }
+                    point
+                }
+            };
+            let objective = self.clamp_group_objective(gi, point);
+            out.push(self.clamp_to_map(objective));
+            predicted_due[gi] = due;
+        }
+        out
+    }
+
     /// 计算阵营主攻轴与固定车道基准重心。
     fn campaign_frame(&self, team: TeamId, advance_to: Vec2) -> (Vec2, Vec2, Vec2) {
         let mut sum = Vec2::ZERO;
