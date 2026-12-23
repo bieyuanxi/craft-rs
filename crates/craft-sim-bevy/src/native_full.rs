@@ -197,6 +197,7 @@ pub struct NtProdUnitExt {
     pub kite_timer: f32,
     pub kite_anchor: Vec2,
     pub kite_retreating: bool,
+    pub slot_offset: Vec2,
 }
 
 impl NtProdUnitExt {
@@ -227,6 +228,8 @@ pub struct NtSquadState {
     pub next_rout_retarget: u64,
     pub target_id: u32,
     pub next_target_refresh: u64,
+    pub order_offset: Vec2,
+    pub formation_radius: f32,
     pub members: Vec<u32>,
 }
 
@@ -498,9 +501,10 @@ pub fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {
 pub fn init_prod_state(
     world: &mut World,
     squad_of: &[u32],
-    squad_meta: &[(u8, u32)],
+    squad_meta: &[(u8, u32, Vec2, f32)],
     kinds: &[UnitKind],
     positions: &[Vec2],
+    slot_offsets: &[Vec2],
     seed: u64,
 ) {
     let mut units = Vec::with_capacity(squad_of.len());
@@ -510,26 +514,31 @@ pub fn init_prod_state(
         units.push(NtProdUnitExt {
             squad,
             kite_anchor: positions.get(idx).copied().unwrap_or(Vec2::ZERO),
+            slot_offset: slot_offsets.get(idx).copied().unwrap_or(Vec2::ZERO),
             ..NtProdUnitExt::default()
         });
         rngs.push(derive_unit_rng(seed, idx as u32, kind));
     }
     let mut squads: Vec<NtSquadState> = squad_meta
         .iter()
-        .map(|&(team, count)| NtSquadState {
-            team,
-            initial_members: count,
-            alive: count,
-            morale: 1.0,
-            last_damage_tick: 0,
-            routing: false,
-            rout_target: Vec2::ZERO,
-            calm_ticks: 0,
-            next_rout_retarget: 0,
-            target_id: u32::MAX,
-            next_target_refresh: 0,
-            members: Vec::new(),
-        })
+        .map(
+            |&(team, count, order_offset, formation_radius)| NtSquadState {
+                team,
+                initial_members: count,
+                alive: count,
+                morale: 1.0,
+                last_damage_tick: 0,
+                routing: false,
+                rout_target: Vec2::ZERO,
+                calm_ticks: 0,
+                next_rout_retarget: 0,
+                target_id: u32::MAX,
+                next_target_refresh: 0,
+                order_offset,
+                formation_radius,
+                members: Vec::new(),
+            },
+        )
         .collect();
     for (idx, &sid) in squad_of.iter().enumerate() {
         if let Some(sq) = squads.get_mut(sid as usize) {
@@ -1282,12 +1291,18 @@ fn full_steer_one(
     let kind = unit_kind_from_tag(tag);
     let squad = store.squads.get(ext.squad as usize);
     let routing = squad.is_some_and(|sq| sq.routing);
-    let target = if routing {
-        squad.map_or(order.target, |sq| sq.rout_target)
-    } else {
-        order.target
-    };
+    if !routing && !order.active {
+        return None;
+    }
     let cur = pose.pos;
+    let flow_target = order.target;
+    let (target, formation_anchor) = if routing {
+        (squad.map_or(order.target, |sq| sq.rout_target), cur)
+    } else {
+        let order_offset = squad.map_or(Vec2::ZERO, |sq| sq.order_offset);
+        let slot_total = order_offset + ext.slot_offset;
+        (order.target + slot_total, cur - slot_total)
+    };
     let to_target = target - cur;
     let dist = to_target.length();
     if !dist.is_finite() || dist <= ARRIVE_EPS {
@@ -1323,11 +1338,11 @@ fn full_steer_one(
             direct
         };
     } else if !routing
-        && dist > DIRECT_NEAR
-        && let Some(cell) = nav.grid.world_to_cell(target)
+        && (flow_target - formation_anchor).length() > DIRECT_NEAR
+        && let Some(cell) = nav.grid.world_to_cell(flow_target)
         && let Some(field) = flow_cache.fields.get(&cell)
     {
-        let d = field.sample_world(cur);
+        let d = field.sample_world(formation_anchor);
         if d.length_squared() > 1e-8 {
             dir = d.normalize();
         }
@@ -2862,6 +2877,8 @@ fn hash_unit_ext(e: &NtProdUnitExt, h: &mut u64) {
     hash_f32(h, e.kite_dir.x);
     hash_f32(h, e.kite_dir.y);
     hash_f32(h, e.kite_timer);
+    hash_f32(h, e.slot_offset.x);
+    hash_f32(h, e.slot_offset.y);
     hash_f32(h, e.kite_anchor.x);
     hash_f32(h, e.kite_anchor.y);
     hash_u32(h, u32::from(e.kite_retreating));
@@ -2927,6 +2944,9 @@ pub fn hash_store_digest(
         hash_u32(&mut h, sq.target_id);
         hash_u32(&mut h, (sq.next_target_refresh & 0xFFFF_FFFF) as u32);
         hash_u32(&mut h, (sq.next_target_refresh >> 32) as u32);
+        hash_f32(&mut h, sq.order_offset.x);
+        hash_f32(&mut h, sq.order_offset.y);
+        hash_f32(&mut h, sq.formation_radius);
     }
     hash_u32(&mut h, store.projectiles.len() as u32);
     for p in &store.projectiles {

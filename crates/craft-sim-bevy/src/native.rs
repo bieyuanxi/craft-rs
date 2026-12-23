@@ -105,6 +105,7 @@ pub struct NtPose {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct NtOrder {
     pub target: Vec2,
+    pub active: bool,
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -663,21 +664,25 @@ pub fn setup_native(world: &mut World) {
     let mut batch: Vec<NtUnitBundle> = Vec::new();
     let mut next_id = 0u32;
     let mut squad_of: Vec<u32> = Vec::new();
-    let mut squad_meta: Vec<(u8, u32)> = Vec::new();
+    let mut squad_meta: Vec<(u8, u32, Vec2, f32)> = Vec::new();
     let mut unit_kinds: Vec<UnitKind> = Vec::new();
     let mut flow_targets: Vec<Vec2> = Vec::new();
     let mut unit_positions: Vec<Vec2> = Vec::new();
+    let mut unit_slots: Vec<Vec2> = Vec::new();
 
     let push_unit = |batch: &mut Vec<NtUnitBundle>,
                      squad_of: &mut Vec<u32>,
                      unit_kinds: &mut Vec<UnitKind>,
                      flow_targets: &mut Vec<Vec2>,
                      unit_positions: &mut Vec<Vec2>,
+                     unit_slots: &mut Vec<Vec2>,
                      id: u32,
                      kind_idx: usize,
                      team: u8,
                      pos: Vec2,
                      target: Vec2,
+                     order_active: bool,
+                     slot_offset: Vec2,
                      squad_id: u32| {
         let template = templates[kind_idx % templates.len()];
         let kind = UnitKind::from_index(kind_idx).unwrap_or(UnitKind::Swordsman);
@@ -696,12 +701,16 @@ pub fn setup_native(world: &mut World) {
         unit_kinds.push(kind);
         flow_targets.push(target);
         unit_positions.push(pos);
+        unit_slots.push(slot_offset);
         batch.push((
             NtSimId(id),
             NtTeam(team),
             NtBlueprintTag(kind_idx as u16),
             NtPose { pos, yaw: 0.0 },
-            NtOrder { target },
+            NtOrder {
+                target,
+                active: order_active,
+            },
             NtMoveStats {
                 speed,
                 radius,
@@ -733,14 +742,44 @@ pub fn setup_native(world: &mut World) {
                 template.radius * 2.0 + 0.4
             };
             let formation_offsets = native_formation_offsets(dep.formation, dep.count, spacing);
+            let formation_radius = formation_offsets
+                .iter()
+                .map(|o| o.length())
+                .fold(0.0f32, f32::max);
+            let order_active = dep.order.target().is_some();
+            let squad_count = dep.squads_x * dep.squads_z;
+            let group_center = if squad_count > 1 {
+                let mut sum = Vec2::ZERO;
+                for iz in 0..dep.squads_z {
+                    for ix in 0..dep.squads_x {
+                        sum += Vec2::new(
+                            dep.origin.0 + ix as f32 * dep.stride.0,
+                            dep.origin.1 + iz as f32 * dep.stride.1,
+                        );
+                    }
+                }
+                sum / squad_count as f32
+            } else {
+                Vec2::ZERO
+            };
             for iz in 0..dep.squads_z {
                 for ix in 0..dep.squads_x {
                     let center_squad = Vec2::new(
                         dep.origin.0 + ix as f32 * dep.stride.0,
                         dep.origin.1 + iz as f32 * dep.stride.1,
                     );
+                    let squad_order_offset = if squad_count > 1 {
+                        center_squad - group_center
+                    } else {
+                        Vec2::ZERO
+                    };
                     let squad_id = squad_meta.len() as u32;
-                    squad_meta.push((dep.team, dep.count as u32));
+                    squad_meta.push((
+                        dep.team,
+                        dep.count as u32,
+                        squad_order_offset,
+                        formation_radius,
+                    ));
                     if options.prod_full {
                         for offset in &formation_offsets {
                             let pos = native_resolve_spawn_pos(&spawn_grid, center_squad + *offset);
@@ -750,11 +789,14 @@ pub fn setup_native(world: &mut World) {
                                 &mut unit_kinds,
                                 &mut flow_targets,
                                 &mut unit_positions,
+                                &mut unit_slots,
                                 next_id,
                                 dep.kind.index(),
                                 dep.team,
                                 pos,
                                 order_target,
+                                order_active,
+                                *offset,
                                 squad_id,
                             );
                             next_id += 1;
@@ -773,11 +815,14 @@ pub fn setup_native(world: &mut World) {
                                 &mut unit_kinds,
                                 &mut flow_targets,
                                 &mut unit_positions,
+                                &mut unit_slots,
                                 next_id,
                                 dep.kind.index(),
                                 dep.team,
                                 pos,
                                 order_target,
+                                order_active,
+                                Vec2::ZERO,
                                 squad_id,
                             );
                             next_id += 1;
@@ -808,7 +853,7 @@ pub fn setup_native(world: &mut World) {
             let squad_slot = (local / 16) as usize;
             while squads_for_team[team as usize].len() <= squad_slot {
                 let sid = squad_meta.len() as u32;
-                squad_meta.push((team, 0));
+                squad_meta.push((team, 0, Vec2::ZERO, 0.0));
                 squads_for_team[team as usize].push(sid);
             }
             let sid = squads_for_team[team as usize][squad_slot];
@@ -819,11 +864,14 @@ pub fn setup_native(world: &mut World) {
                 &mut unit_kinds,
                 &mut flow_targets,
                 &mut unit_positions,
+                &mut unit_slots,
                 idx as u32,
                 idx % templates.len(),
                 team,
                 pos,
                 center,
+                true,
+                Vec2::ZERO,
                 sid,
             );
         }
@@ -907,6 +955,7 @@ pub fn setup_native(world: &mut World) {
             &squad_meta,
             &unit_kinds,
             &unit_positions,
+            &unit_slots,
             seed,
         );
         let flow_cache = {
