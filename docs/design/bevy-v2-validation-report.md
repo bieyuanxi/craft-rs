@@ -13,6 +13,7 @@
 - 生产 SepGrid 碰撞/动量接入验证：[v2-production-separation-validation.md](v2-production-separation-validation.md)
 - 真实 craft-app GUI v2 SimBackend 接入验证：[v2-gui-backend-validation.md](v2-gui-backend-validation.md)
 - v2 生产玩法全链路验证（prod-full）：[v2-production-full-validation.md](v2-production-full-validation.md)
+- 共享纯 Rust 模拟内核 crate：[shared-sim-kernel-crate.md](shared-sim-kernel-crate.md)
 - 验证日期：2026-12-23（并行架构复评补测同日）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
@@ -31,6 +32,7 @@
 | 生产内核接入（Combat 武器档案 + windup） | `--combat-prod on` 使用生产 `UnitKind::active_weapon` 射程/伤害/间隔、`vision_range`、`effective_damage` 护甲/克制、冷却与近战 `AttackPhase::Windup`：Direct/Dataflow × single/multi 哈希一致（100k `0x4d2662a77bb3ee77`/28 events、300k `0x5e5a60c9188339f4`/91）；旧 `--acquire on`/off 哈希不变；100k/300k Dataflow multi 2.510/7.543ms 比 Direct single -10.6%/-13.4%、比 Direct multi -2.9%/-4.3% | ✅ 生产武器档案/伤害/冷却/近战前摇接入；⚠️ 仍缺 LOS/弹丸/死亡移除/完整战斗 |
 | 生产内核接入（SepGrid 碰撞/动量） | 移植生产 SepGrid 网格/邻格/配对冲量/质量加权位移/伤害/地形合法移动核心到 `--sep-prod on`（NtMotion 动量/失调/击退/冲撞消耗；固定 4 分片）：Direct/Dataflow × single/multi 哈希与 affected events 一致（100k `0xf7a7ca47c3b4e15d`/1.625M、300k `0xc1f85ee2bd1f7292`/2.882M；与 combat 组合 100k `0x0a0ac51be309a7cd`/28 命中、300k `0x44def48a840d4812`/91 命中）；经列切片收集 + 活跃集合 apply 优化后 300k separation 7.75→5.85ms（接近 v1 生产 5.64ms）、tick 11.86→9.92ms；组合模式 100k 3.240ms/300k 11.697ms Direct single，Dataflow multi 2.909/10.582ms（-10.2%/-9.5%），哈希/事件逐位一致 | ✅ 生产分离物理内核接入并优化；⚠️ 仍缺死亡/士气/技能/事件 |
 | 生产玩法全链路接入（prod-full） | `--prod-full on` 接入真实 VoxelWorld terrain/NavGrid、LOS/高抛豁免、生产 steering+flow 预取、Squad 士气/溃逃/重整/共享目标、RoseKnight 旋转/重斩、HorseArcher 切武器/风筝、弹丸弹道/散布/连续子步/地形/单位命中、LongArrow 速度系数、Cannon 溅射+小队震慑、FirePot 火场/灼烧、死亡/事件；15 tests passed（含 SparseSet 能力组件 marker 校验），6 配置跨模式/worker/pool 哈希一致，5 个生产场景 event 覆盖；旧模式哈希逐位不变；能力组件方向落地 + 小队 13 tick 共享目标刷新优化后 100k prod-full 10.2ms、300k 32.8ms（哈希 0x7ca590095584742c / 0xb2f422c64ff83367）；GUI full 100k 最新 `sim_ms` avg/p95 14.83/15.42ms（60fps 预算内），300k 上一版 p95 101.1ms 超预算；尚未与 v1 字段级哈希对齐 | ✅ 功能类别补齐 + 能力组件/Squad 目标优化；⚠️ 性能/v1 逐字段等价未达 |
+| 共享内核抽取（craft-sim-kernel） | 新增纯 Rust `craft-sim-kernel`（1,647 行，仅 craft-core+serde）：UnitKind/UNIT_DEFS/属性/克制/武器档案/GroupRole/ProjectileKind/弹道纯数学/ROSE 常量；`craft-sim` re-export 保持 API 兼容，`craft-sim-bevy` 直接依赖 kernel 定义/弹道；kernel 9 tests、craft-sim 31+80 tests、craft-sim-bevy 15 tests；prod-full 与旧模式哈希不变 | ✅ 内核单一事实源/依赖收敛；⚠️ 快照/事件契约仍暂借 craft-sim，下一步拆 craft-sim-api |
 | 真实 GUI 接入 v2 SimBackend | `CRAFT_V2_BACKEND=1` 在真实 `craft-app` 窗口/渲染管线/`CRAFT_PERF_LOG` 下运行 clean-slate v2（Direct+Dedicated+Acquire/Combat/SepProd，`snapshot_native_sim`→既有 SnapshotProjector→渲染；地形高度由 v1 VoxelWorld 采样）；100k w4 `sim_ms` avg/p95 7.33/7.82ms（v1 7.26/8.11ms，p95 -3.6%）；300k w4 20.03/21.24ms（v1 17.88/19.13ms，p95 +11.0%）；w2 更慢（8.59/24.55ms）；60fps、pack_ms 2.35～3.19ms；截图复测正常（v2 100k 2468×1316/6.0MB/2707 色，蓝红阵列+地形+HUD 可见；v1 100k 与 v2 300k 同轮均正常） | ✅ GUI v2 路径贯通；⚠️ 功能未等价/300k 桥开销待优化 |
 | GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.140→4.585 ms（+114.3%）、p95 2.361→6.271 ms（**+165.6%**）；300k 6.267→10.004 ms（+59.6%）、p95 6.597→12.005 ms（**+82.0%**）；全私有池用 `Query::contiguous_iter_mut()` 直接对 Table 列切片原地计算（无缓冲复制）：4-worker 无竞争与共享持平/略快（100k 2.094 vs 2.140，300k 6.317 vs 6.267），竞争下仍因 4+4 线程过订阅；**2-worker 私有池竞争 p95 仅 +9.3%/+3.3%**，强竞争下 100k p95 3.300 vs 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价无竞争慢 32%～37%；所有哈希不变 | ✅ 风险量化；私有 contiguous 路径恢复吞吐且可按 worker 预算隔离；另用真实 v1 `GameSession` 对照：轻帧 100k p95 +3.3%（私有 Rayon StagePool 隔离全局队列），但重帧/连续拥塞 p95 **+55.5%/+35.9%**（sim_workers=4；=2 时 +42.8%/+27.5%），300k 重帧 +9.1%；全部哈希不变 | ✅ 隔离≠CPU 预算免疫；v1/v2 都需 worker 预算/帧限流；真实 `craft-app` GUI（60fps、pack ~2.2～3.1ms）验证 v1 SimWorker 4 worker：100k sim p95 7.70ms、300k 19.76ms，2/1 worker 更慢且无尾延迟优势；300k worker 已占 tick 周期 ~58%～63% | ✅ 真实 GUI 基线完成；⚠️ 未来扩展余量有限 |
 | 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
@@ -368,6 +370,13 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - Full 热状态组件化：全链路攻击/瞄准状态改用 Table 组件 `NtProdAttack/NtProdAim`（legacy `NtAttack/NtAim` SparseSet 保持不变）；`refresh_info_pre` 不探测能力 SparseSet、`refresh_info_post` 生成 dense `capability_bits`，`full_combat` 不再热探测 4 个 marker；prod-full 哈希与事件计数逐位不变（`0x7ca590095584742c` / `0xb2f422c64ff83367`），性能基本持平（100k ≈10.1ms、300k ≈32.7ms），主要收益是查询边界更清晰；
 - 剩余边界：非 v1 字段级哈希等价（Squad 阵型槽位/人工接管/战斗群 AI/动态流场预取/逐单位 LOD 顺序/部分冲锋消耗等仍有差异；弹丸/火场为确定性 Store 而非独立 ECS 实体）；性能需继续优化，GUI 300k full 超预算。详见 [v2-production-full-validation.md](v2-production-full-validation.md)。
 
+### 3.14 共享纯 Rust 模拟内核 `craft-sim-kernel`
+
+- 新增 `crates/craft-sim-kernel`（1,647 行；依赖仅 `craft-core`+`serde`，无 Bevy/ECS/渲染/导航/体素）：迁移 `UnitKind`、`UNIT_DEFS`/`UnitDef`/`UnitStats`/`UnitTraits`/`CounterRule`/动作与技能定义、`ActiveWeapon`/`WeaponMode`/`AttackPhase`、`effective_damage`、`typical_launch_pitch`、`GroupRole`、`ProjectileKind`、全部弹道纯数学与 `ROSE_*`/`EYE_HEIGHT` 常量及 9 个目录/弹道单测；
+- `craft-sim` 通过 `pub use craft_sim_kernel::{...}` 维持既有公开 API，删除 `unit_def.rs`/`ballistic.rs` 重复实现，`craft-sim` 31+80 tests 全部通过；`craft-sim-bevy` 的 native/native_full/native_sep_prod 直接从 kernel 引用定义/弹道/伤害，`craft-sim-bevy` 15 tests 通过；`craft-app` check 通过；
+- 验证哈希不变：prod-full 100k `0x7ca590095584742c`（~10.0ms）；旧模式 off/acquire/combat-prod/sep-prod 哈希仍为 `0x04e7dffd1d5752b0`/`0x652495e72cf1675b`/`0x4d2662a77bb3ee77`/`0xf7a7ca47c3b4e15d`；clippy/kernel、native-cap-table、perf_records 通过；
+- 边界：`craft-sim-bevy` 仍临时依赖 `craft_sim` 的 `SimSnapshot`/`SimEvent`/`ProjectileSnapshot`/`FirePatchSnapshot` 契约类型；下一步抽 `craft-sim-api` 后即可彻底移除 `craft-sim-bevy -> craft-sim` 边。详见 [shared-sim-kernel-crate.md](shared-sim-kernel-crate.md)。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -378,6 +387,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 真实 GUI 渲染负载基线 | `craft-app` 真实窗口 60fps：v1 默认 4 worker 100k sim p95 7.70ms / 300k 19.76ms（均 <31.25ms tick），2/1 worker 更慢；300k worker 已占 tick ~58%～63%，未来扩展余量有限；v2 尚未接入真实 GUI | ✅ 真实 GUI 基线校准；⚠️ v2 GUI 集成与生产内核对照待做 |
 | 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖规模约 29→88（初版口径 36→106）、编译成本增加 | ⚠️ |
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
+| 共享内核 crate | §3.14 已新增 `craft-sim-kernel` 纯 Rust 单一事实源（无 Bevy/无渲染/仅 craft-core+serde），v1/v2 共用目录/伤害/弹道/常量，哈希不变；尚余 snapshot/event API crate 抽取 | ✅ 内核边界已收敛；⏳ API crate 待抽 |
 | 真实 GUI v2 接入 | §3.12 已贯通真实窗口/渲染循环，100k w4 p95 略优 v1（7.82 vs 8.11ms），300k p95 +11.0%（桥开销+阶段差异），仍 60fps；功能未等价（ignored orders/无 Squad/Projectile/Fire/死亡事件/胜利判定） | ⚠️ 路径已通，功能/300k 性能未验收 |
 | 生产玩法全链路（第 2 点） | §3.13 已补齐地形/LOS、steering/flow 预取、Squad 士气/溃逃/共享目标、旋转大剑/重斩/切武器/风筝、弹道/溅射/火场、死亡/事件；能力 marker 组件化 + Squad 13tick 共享目标优化；15 tests、6 配置哈希一致、旧模式哈希不变；100k 10.2ms/300k 32.8ms；未与 v1 字段级哈希对齐 | ✅ 功能类别补齐 + 首轮性能优化；⚠️ 性能/v1 逐字段等价未达 |
 | 生产内核迁移进度 | 已接生产 AcquireGrid（§3.9）、Combat 武器档案/windup（§3.10）、SepGrid 网格/碰撞/动量/伤害内核（§3.11，100k/300k affected 1.63M/2.88M，跨模式哈希一致；并完成列切片收集/活跃集合 apply 优化，300k separation 5.85ms≈v1 5.64ms，全部 prod Dataflow multi 比 Direct single -10.2%/-9.5%）；后已通过 §3.13 `--prod-full` 补齐全链路 | ⚠️ 三大内核接入+分离优化，完整迁移/真实 GUI v2 未达标 |

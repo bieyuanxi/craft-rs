@@ -26,7 +26,7 @@ use bevy_ecs::schedule::{
 };
 use craft_core::Vec2;
 use craft_nav::{FlowField, NavGrid};
-use craft_sim::{AttackPhase, UnitKind, UnitTraits, WeaponMode, effective_damage};
+use craft_sim_kernel::{AttackPhase, UnitKind, UnitTraits, WeaponMode, effective_damage};
 
 use crate::native_acquire::AcquireGrid;
 use crate::native_sep_prod::{self, SepGrid, SepSparseAccum, SepUnit, SepUnitAccum};
@@ -2446,7 +2446,8 @@ pub fn step_native_app(app: &mut App) {
 /// This is the narrow bridge for the real `craft-app` GUI v2 backend probe.
 pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim::SimSnapshot>) {
     use craft_core::Vec3;
-    use craft_sim::{AttackPhase, SimSnapshot, TeamId, UnitId, UnitState, WeaponMode};
+    use craft_sim::{SimSnapshot, TeamId, UnitId, UnitState};
+    use craft_sim_kernel::{AttackPhase, WeaponMode};
     {
         let world = app.world_mut();
         let mut query = world.query::<(
@@ -2555,8 +2556,9 @@ pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim::SimSnapshot>)
                 0.0
             };
             if ext.spin_timer > 0.0 {
-                snap.spin_progress =
-                    (ext.spin_timer / craft_sim::ROSE_SPIN_DURATION.max(1e-4)).clamp(0.0, 1.0);
+                snap.spin_progress = (ext.spin_timer
+                    / craft_sim_kernel::ROSE_SPIN_DURATION.max(1e-4))
+                .clamp(0.0, 1.0);
             }
         }
     }

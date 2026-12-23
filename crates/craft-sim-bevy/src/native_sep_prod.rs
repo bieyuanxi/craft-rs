@@ -8,7 +8,7 @@
 
 use craft_core::Vec2;
 use craft_nav::NavGrid;
-use craft_sim::{UnitKind, effective_damage};
+use craft_sim_kernel::{UnitKind, effective_damage};
 
 pub(crate) const SEPARATION_FACTOR: f32 = 0.5;
 pub(crate) const SEP_MAX_SPEED: f32 = 4.0;

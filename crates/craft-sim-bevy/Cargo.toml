@@ -12,6 +12,7 @@ craft-nav.workspace = true
 craft-voxel.workspace = true
 craft-spatial.workspace = true
 craft-sim.workspace = true
+craft-sim-kernel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ron.workspace = true

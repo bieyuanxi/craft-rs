@@ -1,33 +1,6 @@
 use super::*;
 use crate::tuning::*;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ProjectileKind {
-    Arrow,
-    Bullet,
-    Cannonball,
-    Shell,
-    /// 高抛长箭（抛射弓手）。
-    LongArrow,
-    /// 火油罐（火油投手）：落地生成火场，不走爆炸/开坑分支。
-    FirePot,
-}
-
-impl ProjectileKind {
-    /// 稳定状态哈希/快照 tag。
-    #[inline]
-    pub fn tag(self) -> u8 {
-        match self {
-            ProjectileKind::Arrow => 0,
-            ProjectileKind::Bullet => 1,
-            ProjectileKind::Cannonball => 2,
-            ProjectileKind::Shell => 3,
-            ProjectileKind::LongArrow => 4,
-            ProjectileKind::FirePot => 5,
-        }
-    }
-}
-
 pub(crate) struct Projectile {
     pub(crate) kind: ProjectileKind,
     /// 发射者单位 id（供表现层投影关联瞄准角提示）。
@@ -70,7 +43,10 @@ pub(crate) fn long_arrow_speed_factor(attacker: UnitKind, impact_speed: f32) -> 
     if !v_ref.is_finite() || v_ref <= 0.0 {
         return 1.0;
     }
-    (impact_speed / v_ref).clamp(LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN, LONG_ARROW_SPEED_DAMAGE_FACTOR_MAX)
+    (impact_speed / v_ref).clamp(
+        LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN,
+        LONG_ARROW_SPEED_DAMAGE_FACTOR_MAX,
+    )
 }
 
 pub(crate) fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> ProjectileKind {
@@ -86,9 +62,7 @@ pub(crate) fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> Projecti
 
 impl SimWorld {
     pub(crate) fn rebuild_spatial(&mut self) {
-        let Self {
-            spatial, units, ..
-        } = self;
+        let Self { spatial, units, .. } = self;
         spatial.rebuild(units.iter().enumerate().filter_map(|(idx, u)| {
             if u.alive {
                 Some((idx as u32, Vec2::new(u.pos.x, u.pos.z)))
@@ -98,7 +72,12 @@ impl SimWorld {
         }));
     }
 
-    pub(crate) fn update_projectiles(&mut self, terrain: &dyn TerrainQuery, dt: f32, scratch: &mut Vec<u32>) {
+    pub(crate) fn update_projectiles(
+        &mut self,
+        terrain: &dyn TerrainQuery,
+        dt: f32,
+        scratch: &mut Vec<u32>,
+    ) {
         if self.projectiles.is_empty() {
             return;
         }
@@ -269,7 +248,12 @@ impl SimWorld {
         best.map(|(uid, t)| (uid, prev.lerp(next, t)))
     }
 
-    pub(crate) fn handle_impact(&mut self, impact: ImpactSpec, hit_unit: Option<u32>, scratch: &mut Vec<u32>) {
+    pub(crate) fn handle_impact(
+        &mut self,
+        impact: ImpactSpec,
+        hit_unit: Option<u32>,
+        scratch: &mut Vec<u32>,
+    ) {
         self.events.push(SimEvent::Impact {
             pos: impact.pos,
             kind: impact.kind,
@@ -288,13 +272,11 @@ impl SimWorld {
             && let Some(target_kind) = self.units.get(uid as usize).map(|u| u.kind)
         {
             let raw_damage = if impact.kind == ProjectileKind::LongArrow {
-                impact.damage
-                    * long_arrow_speed_factor(impact.attacker, impact.impact_speed)
+                impact.damage * long_arrow_speed_factor(impact.attacker, impact.impact_speed)
             } else {
                 impact.damage
             };
-            let final_damage =
-                effective_damage(impact.attacker, target_kind, raw_damage, true);
+            let final_damage = effective_damage(impact.attacker, target_kind, raw_damage, true);
             self.apply_damage_to_unit(uid, final_damage);
         }
     }
