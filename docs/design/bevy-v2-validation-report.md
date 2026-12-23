@@ -16,6 +16,7 @@
 - 共享纯 Rust 模拟内核 crate：[shared-sim-kernel-crate.md](shared-sim-kernel-crate.md)
 - 共享模拟 API 契约 crate：[craft-sim-api-crate.md](craft-sim-api-crate.md)
 - GUI v2 快照桥优化（地形高度缓存）：[v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md)
+- v1/v2 同场景差分对照 harness：[v2-differential-harness.md](v2-differential-harness.md)
 - 验证日期：2026-12-23（并行架构复评补测同日）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
@@ -421,6 +422,17 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 真实 GUI 300k full w4：sim avg/p95/p99 **58.09/63.42/69.60 → 36.22/45.02/49.73ms**（p95 -29.0%；累计相对最初 101.1ms -55.5%）；100k full w4 16.23/23.30/24.32ms（机器波动）；截图正常（300k 3.22MB/3004 色、100k 2.84MB/2927 色）；
 - `craft-app` lib 72 tests、`craft-sim-bevy` 15 tests、clippy、native-cap-table、perf_records 通过；headless 哈希路径未改；300k p95 仍高于 31.25ms 预算，继续优化渲染打包/投影并行与 worker 主阶段。
 
+### 3.21 v1/v2 同场景差分 harness 与首轮阵型/状态对齐
+
+- 新增 `craft-v2-compare`（`craft-compare`）：同场景构建 v1 `GameSession` 与 v2 `build_native_app(prod_full)`，按 checkpoint 输出存活/阵营/兵种差异、共同存活单位位置/HP/士气/攻击阶段/状态误差、投射物/火场数量、双方累计事件与 state_hash；
+- 首轮发现并修复：
+  1. v2 setup 忽略场景 `formation`、全部按 Square 排布 → 移植生产 5 种 `formation_offsets`（仅 prod_full 生效以保旧模式哈希），fire_pot_demo tick0 位置 mean 2.054→0.085m、p95 6.803→0.058m，horse_archer tick0 p95 0.000m；
+  2. v2 快照存活单位恒为 Moving、缺少 Idle → `NtMotion.moving` + prod-full 快照映射 Dead/Attacking/Moving/Idle，tick0 state mismatch 92→0；
+  3. HorseArcher 风筝增加 anchor/start-stop/leash(18m) 滞回；
+- 首轮差分：fire_pot_demo tick30 火场 8/8、投射物早期节奏一致，但 phase/state mismatch 29/53、death 0/1；horse_archer_demo tick300 存活 v1/v2 80/101、common74、v1 deaths28/v2 deaths7、pos mean18.34m，差异集中指向移动 Squad 阵型/共享目标/AI/skirmish/切武器与攻击时序（尚未对齐）；
+- 修复后 prod-full 哈希更新为 100k `0xb374dfc756b4ee37`、300k `0x7cf56ca40e020a46`（200 tick avg 8.2ms/26.4ms）；旧模式哈希不变；`craft-sim-bevy` 15 tests、`craft-app` 72 tests、`craft-v2-compare` clippy 通过；
+- 文档：[v2-differential-harness.md](v2-differential-harness.md)。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -433,6 +445,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
 | GUI v2 快照桥优化 | §3.16 地形 dense 高度缓存 + prod-full 跳过宿主高度回填；GUI 300k full p95 101.1→63.4ms（-37.3%），截图复测正常；哈希不变 | ✅ 桥优化有效；⚠️ 300k 仍超 60Hz 预算 |
 | v2/v1 依赖解耦 | §3.15 `craft-sim-bevy` 已移除 `craft-sim` 依赖，只依赖共享 kernel+api（纯 Rust/API）+ Bevy/纯 Rust voxel/spatial；所有哈希/测试不变；🟡 GUI/驱动层仍共享同一 SimSnapshot/Event API | ✅ 依赖边界完成解耦 |
+| v1/v2 差分 harness | §3.21 新增 `craft-v2-compare` 同场景字段/事件差分；定位并修复 v2 阵型排布（tick0 pos p95 6.8→0.058m）、快照 Idle/Moving（state mismatch 92→0）与 skirmish leash；暴露后续 Squad/AI/skirmish/时序差异；prod-full 哈希更新为 0xb374dfc756b4ee37/0x7cf56ca40e020a46 | ✅ 差分基线建立 + 首轮对齐；⏳ AI/技能时序待对齐 |
 | GUI 快照导出/投影快路径 | §3.20 SnapshotProjector stride=1/Idle 快路径 + snapshot_sim 纯 Table 查询；GUI 300k full p95 63.4→45.0ms（累计较 101.1 -55.5%），截图正常；哈希/测试不变 | ✅ GUI 桥持续优化；⚠️ 300k 仍超 31.25ms 预算 |
 | 战斗 idle fast-path | §3.19 idle 无目标/无计时单位跳过 rest 逻辑；100k tick 8.99→8.56ms、combat 2.7→2.42ms，哈希/事件不变 | ✅ 低风险收益 |
 | full combat contiguous 列切片 | §3.18 `full_combat` 改用 `contiguous_iter_mut()` 直接 Table 列切片，去掉 300k 次 `get_mut(entity)`；combat 300k 10.1→9.2ms（100k 3.0→2.7ms），哈希/事件不变 | ✅ 战斗热循环进一步缓存友好 |

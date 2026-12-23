@@ -1,0 +1,12 @@
+[package]
+name = "craft-v2-compare"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+craft-core.workspace = true
+craft-game.workspace = true
+craft-sim.workspace = true
+craft-sim-api.workspace = true
+craft-sim-bevy.workspace = true
+craft-sim-kernel.workspace = true

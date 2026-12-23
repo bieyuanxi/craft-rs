@@ -195,6 +195,8 @@ pub struct NtProdUnitExt {
     pub windup_impact_seq: u32,
     pub kite_dir: Vec2,
     pub kite_timer: f32,
+    pub kite_anchor: Vec2,
+    pub kite_retreating: bool,
 }
 
 impl NtProdUnitExt {
@@ -498,6 +500,7 @@ pub fn init_prod_state(
     squad_of: &[u32],
     squad_meta: &[(u8, u32)],
     kinds: &[UnitKind],
+    positions: &[Vec2],
     seed: u64,
 ) {
     let mut units = Vec::with_capacity(squad_of.len());
@@ -506,6 +509,7 @@ pub fn init_prod_state(
         let kind = kinds.get(idx).copied().unwrap_or(UnitKind::Swordsman);
         units.push(NtProdUnitExt {
             squad,
+            kite_anchor: positions.get(idx).copied().unwrap_or(Vec2::ZERO),
             ..NtProdUnitExt::default()
         });
         rngs.push(derive_unit_rng(seed, idx as u32, kind));
@@ -1308,7 +1312,11 @@ fn full_steer_one(
     }
     let direct = to_target / dist;
     let mut dir = direct;
-    if ext.kite_timer > 0.0 && ext.weapon() == WeaponMode::Bow && kind.def().skirmisher.is_some() {
+    if ext.kite_retreating
+        && ext.kite_timer > 0.0
+        && ext.weapon() == WeaponMode::Bow
+        && kind.def().skirmisher.is_some()
+    {
         dir = if ext.kite_dir.length_squared() > 1e-6 {
             ext.kite_dir.normalize()
         } else {
@@ -1671,6 +1679,7 @@ pub fn full_combat(
                 && ext.spin_cooldown <= 0.0
                 && ext.heavy_cooldown <= 0.0
                 && ext.kite_timer <= 0.0
+                && !ext.kite_retreating
                 && (!has_skirmisher || ext.weapon_mode == 0)
             {
                 continue;
@@ -1758,26 +1767,54 @@ pub fn full_combat(
                     continue;
                 }
             }
-            // Skirmisher kite: start retreating when a valid target enters the kite start radius.
+            // Skirmisher kite with start/stop hysteresis and leash radius.
             if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
                 let ext_now = store_ref.units.get(dense_idx).copied().unwrap_or_default();
-                if ext_now.weapon() == WeaponMode::Bow
-                    && ext_now.kite_timer <= 0.0
-                    && atk.has_target
-                    && let Some(t) = info_ref.units.get(atk.target_id as usize).copied()
-                    && t.alive
-                    && t.team != team.0
-                {
+                let target = if ext_now.weapon() == WeaponMode::Bow && atk.has_target {
+                    info_ref
+                        .units
+                        .get(atk.target_id as usize)
+                        .copied()
+                        .filter(|t| t.alive && t.team != team.0)
+                } else {
+                    None
+                };
+                if let Some(t) = target {
                     let dist = (t.pos - pose.pos).length();
-                    if dist <= sk.kite_start {
+                    let anchor_dist = (pose.pos - ext_now.kite_anchor).length();
+                    if ext_now.kite_retreating {
+                        if dist >= sk.kite_stop || anchor_dist >= sk.leash_radius {
+                            if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                                e.kite_retreating = false;
+                                e.kite_timer = 0.0;
+                                e.kite_anchor = pose.pos;
+                            }
+                        } else {
+                            let away = pose.pos - t.pos;
+                            if away.length_squared() > 1e-8
+                                && let Some(e) = store_ref.units.get_mut(dense_idx)
+                            {
+                                e.kite_dir = away.normalize();
+                                e.kite_timer = 0.8;
+                            }
+                        }
+                    } else if dist <= sk.kite_start && anchor_dist < sk.leash_radius {
                         let away = pose.pos - t.pos;
                         if away.length_squared() > 1e-8
                             && let Some(e) = store_ref.units.get_mut(dense_idx)
                         {
+                            e.kite_anchor = pose.pos;
+                            e.kite_retreating = true;
                             e.kite_dir = away.normalize();
                             e.kite_timer = 0.8;
                         }
                     }
+                } else if ext_now.kite_retreating
+                    && let Some(e) = store_ref.units.get_mut(dense_idx)
+                {
+                    e.kite_retreating = false;
+                    e.kite_timer = 0.0;
+                    e.kite_anchor = pose.pos;
                 }
             }
             let weapon = kind.active_weapon(ext.weapon());
@@ -2825,6 +2862,9 @@ fn hash_unit_ext(e: &NtProdUnitExt, h: &mut u64) {
     hash_f32(h, e.kite_dir.x);
     hash_f32(h, e.kite_dir.y);
     hash_f32(h, e.kite_timer);
+    hash_f32(h, e.kite_anchor.x);
+    hash_f32(h, e.kite_anchor.y);
+    hash_u32(h, u32::from(e.kite_retreating));
 }
 
 fn hash_unit_chunk(units: &[NtProdUnitExt], start: usize, end: usize) -> u64 {

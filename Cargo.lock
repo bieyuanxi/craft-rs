@@ -2476,6 +2476,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-v2-compare"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
+ "craft-game",
+ "craft-sim",
+ "craft-sim-api",
+ "craft-sim-bevy",
+ "craft-sim-kernel",
+]
+
+[[package]]
 name = "craft-voxel"
 version = "0.1.0"
 dependencies = [
