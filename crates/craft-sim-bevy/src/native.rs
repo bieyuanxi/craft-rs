@@ -62,8 +62,6 @@ enum NtSet {
     Caps,
     PoseRead,
     Move,
-    MoveKernel,
-    MoveApply,
     Integrate,
     Separation,
     Snapshot,
@@ -128,28 +126,6 @@ impl Default for NtMoveDelta {
             active: false,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct NtMoveInput {
-    pos: Vec2,
-    target: Vec2,
-    speed: f32,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct NtMoveOutput {
-    delta: Vec2,
-    yaw: f32,
-    active: bool,
-}
-
-/// Dense staging buffers for the fully private-pool movement kernel (dedicated pool path).
-#[derive(Resource, Default)]
-struct NtMoveScratch {
-    entities: Vec<Entity>,
-    inputs: Vec<NtMoveInput>,
-    outputs: Vec<NtMoveOutput>,
 }
 
 /// Rare/capability state components. Default SparseSet keeps the hot table archetype compact;
@@ -694,62 +670,10 @@ fn planned_move(
     }
 }
 
-#[inline]
-fn compute_buffered_move(input: &NtMoveInput, nav: &SimNav, dt: f32) -> NtMoveOutput {
-    let to_target = input.target - input.pos;
-    let dist = to_target.length();
-    if !dist.is_finite() || dist <= 0.001 {
-        return NtMoveOutput::default();
-    }
-    let direct = to_target / dist;
-    let dir = if dist > 8.0 {
-        let flow_dir = nav.flow.sample_world(input.pos);
-        if flow_dir.length_squared() > 1e-8 {
-            flow_dir.normalize()
-        } else {
-            direct
-        }
-    } else {
-        direct
-    };
-    let step = (input.speed.max(0.0) * dt).min(dist);
-    if step > 0.0 {
-        NtMoveOutput {
-            delta: dir * step,
-            yaw: dir.x.atan2(dir.y),
-            active: true,
-        }
-    } else {
-        NtMoveOutput::default()
-    }
-}
-
-fn move_prepare(
-    query: Query<(Entity, &NtPose, &NtOrder, &NtMoveStats)>,
-    mut scratch: ResMut<NtMoveScratch>,
-    timings: Res<NativeTimings>,
-) {
-    let started = Instant::now();
-    let count = query.iter().len();
-    scratch.entities.clear();
-    scratch.inputs.clear();
-    scratch.entities.reserve(count);
-    scratch.inputs.reserve(count);
-    for (entity, pose, order, stats) in &query {
-        scratch.entities.push(entity);
-        scratch.inputs.push(NtMoveInput {
-            pos: pose.pos,
-            target: order.target,
-            speed: stats.speed,
-        });
-    }
-    scratch.outputs.clear();
-    scratch.outputs.resize(count, NtMoveOutput::default());
-    timings.finish(T_MOVE, started);
-}
-
-fn move_kernel(
-    mut scratch: ResMut<NtMoveScratch>,
+/// Dedicated-pool movement directly over Bevy Table column slices exposed by
+/// `Query::contiguous_iter_mut()`: no query->buffer copy or per-Entity random write-back.
+fn move_contiguous(
+    mut query: Query<(&mut NtPose, &NtOrder, &NtMoveStats)>,
     nav: Res<SimNav>,
     cfg: Res<SimConfig>,
     options: Res<NativeOptions>,
@@ -758,41 +682,47 @@ fn move_kernel(
 ) {
     let started = Instant::now();
     let dt = 1.0 / cfg.tick_hz.max(1) as f32;
-    let count = scratch.inputs.len();
-    if count > 0 {
-        let scratch = &mut *scratch;
-        let inputs = &scratch.inputs;
-        let outputs = &mut scratch.outputs;
-        let nav_ref = &*nav;
-        let shard_len = count.div_ceil(NT_SEPARATION_SHARDS).max(1);
-        run_pool_scope(&options, dedicated.as_deref(), |scope| {
-            for (input_chunk, output_chunk) in
-                inputs.chunks(shard_len).zip(outputs.chunks_mut(shard_len))
-            {
-                scope.spawn(async move {
-                    for (input, output) in input_chunk.iter().zip(output_chunk) {
-                        *output = compute_buffered_move(input, nav_ref, dt);
-                    }
-                });
-            }
-        });
-    }
-    timings.finish(T_MOVE, started);
-}
-
-fn move_apply(
-    mut query: Query<&mut NtPose>,
-    scratch: Res<NtMoveScratch>,
-    timings: Res<NativeTimings>,
-) {
-    let started = Instant::now();
-    for (output, &entity) in scratch.outputs.iter().zip(&scratch.entities) {
-        if !output.active {
+    let nav_ref = &*nav;
+    let parallel = options.intra_parallel && options.workers > 1;
+    let Ok(tables) = query.contiguous_iter_mut() else {
+        // All movement components are Table components; contiguous iteration should succeed.
+        panic!("movement query must be dense");
+    };
+    for (mut poses, orders, stats) in tables {
+        let count = poses.len();
+        if count == 0 {
             continue;
         }
-        if let Ok(mut pose) = query.get_mut(entity) {
-            pose.pos += output.delta;
-            pose.yaw = output.yaw;
+        let pose_slice = poses.bypass_change_detection();
+        if parallel {
+            run_pool_scope(&options, dedicated.as_deref(), |scope| {
+                let shard_len = count.div_ceil(NT_SEPARATION_SHARDS).max(1);
+                for ((pose_chunk, order_chunk), stats_chunk) in pose_slice
+                    .chunks_mut(shard_len)
+                    .zip(orders.chunks(shard_len))
+                    .zip(stats.chunks(shard_len))
+                {
+                    scope.spawn(async move {
+                        for ((pose, order), stats) in
+                            pose_chunk.iter_mut().zip(order_chunk).zip(stats_chunk)
+                        {
+                            if let Some((delta, yaw)) =
+                                planned_move(pose, order, stats, nav_ref, dt)
+                            {
+                                pose.pos += delta;
+                                pose.yaw = yaw;
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for ((pose, order), stats) in pose_slice.iter_mut().zip(orders).zip(stats) {
+                if let Some((delta, yaw)) = planned_move(pose, order, stats, nav_ref, dt) {
+                    pose.pos += delta;
+                    pose.yaw = yaw;
+                }
+            }
         }
     }
     timings.finish(T_MOVE, started);
@@ -1274,7 +1204,6 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
     app.init_resource::<NativeOutput>();
     app.init_resource::<NtEntityIndex>();
     app.init_resource::<NtSepScratch>();
-    app.init_resource::<NtMoveScratch>();
     app.init_schedule(NativeTick);
     app.init_schedule(Startup);
     app.add_systems(Startup, setup_native);
@@ -1286,9 +1215,7 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
     app.add_systems(NativeTick, aim_eval.in_set(NtSet::PoseRead));
     match (options.arch, options.pool_mode) {
         (NativeArch::Direct, PoolMode::Dedicated) => {
-            app.add_systems(NativeTick, move_prepare.in_set(NtSet::Move));
-            app.add_systems(NativeTick, move_kernel.in_set(NtSet::MoveKernel));
-            app.add_systems(NativeTick, move_apply.in_set(NtSet::MoveApply));
+            app.add_systems(NativeTick, move_contiguous.in_set(NtSet::Move));
         }
         (NativeArch::Direct, PoolMode::Shared) => {
             app.add_systems(NativeTick, move_direct.in_set(NtSet::Move));
@@ -1307,8 +1234,6 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
             NtSet::TickBegin.before(NtSet::Caps),
             NtSet::TickBegin.before(NtSet::PoseRead),
             NtSet::TickBegin.before(NtSet::Move),
-            NtSet::TickBegin.before(NtSet::MoveKernel),
-            NtSet::TickBegin.before(NtSet::MoveApply),
             NtSet::TickBegin.before(NtSet::Separation),
             NtSet::TickBegin.before(NtSet::Snapshot),
             NtSet::Snapshot.after(NtSet::Separation),
@@ -1316,8 +1241,8 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
             NtSet::Snapshot.after(NtSet::PoseRead),
         ),
     );
-    match (options.arch, options.pool_mode) {
-        (NativeArch::Direct, PoolMode::Shared) => {
+    match options.arch {
+        NativeArch::Direct => {
             app.configure_sets(
                 NativeTick,
                 (
@@ -1326,18 +1251,7 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
                 ),
             );
         }
-        (NativeArch::Direct, PoolMode::Dedicated) => {
-            app.configure_sets(
-                NativeTick,
-                (
-                    NtSet::PoseRead.before(NtSet::Move),
-                    NtSet::MoveKernel.after(NtSet::Move),
-                    NtSet::MoveApply.after(NtSet::MoveKernel),
-                    NtSet::Separation.after(NtSet::MoveApply),
-                ),
-            );
-        }
-        (NativeArch::Dataflow, _) => {
+        NativeArch::Dataflow => {
             app.configure_sets(
                 NativeTick,
                 (
