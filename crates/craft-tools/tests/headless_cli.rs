@@ -415,3 +415,45 @@ fn headless_cli_reports_readable_config_error() {
     assert!(stderr.contains("tick_hz"), "stderr={stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn headless_cli_cross_process_worker_matrix_is_deterministic() {
+    let scene_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scenes/alpha_10k.ron");
+    let run = |workers: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_craft-tools"))
+            .arg("--headless")
+            .arg("--scene")
+            .arg(&scene_path)
+            .args(["--ticks", "8"])
+            .env("CRAFT_SIM_WORKERS", workers)
+            .output()
+            .expect("run craft-tools headless");
+        assert!(
+            out.status.success(),
+            "workers={workers} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&out.stdout))
+            .expect("headless output is valid JSON")
+    };
+
+    // 10k units exceed movement/separation parallel thresholds; each invocation is an
+    // independent process. Timing fields (tick_ms/stage_ms/wall_ms) may differ per run,
+    // while the authoritative state hash and logical counters must match bit-for-bit.
+    let w1_a = run("1");
+    let w1_b = run("1");
+    let w4_a = run("4");
+    let w4_b = run("4");
+    let reports = [&w1_a, &w1_b, &w4_a, &w4_b];
+    let baseline_hash = w1_a["state_hash"].as_str().expect("state_hash");
+    assert_eq!(w1_a["ticks_run"], 8);
+    for report in reports {
+        assert_eq!(report["state_hash"].as_str(), Some(baseline_hash));
+        for field in ["deaths", "explosions", "alive_units"] {
+            assert_eq!(report[field], w1_a[field], "field {field} must match");
+        }
+        assert!(report["tick_ms"]["avg"].as_f64().unwrap() >= 0.0);
+        assert!(report["stage_ms"]["separation"]["avg"].as_f64().unwrap() >= 0.0);
+    }
+}

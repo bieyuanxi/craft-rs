@@ -5,6 +5,7 @@
 Craft-rs 使用 Rust 2024 + Bevy 0.20（当前锁定 0.20.1）+ wgpu，采用“**单一权威模拟 + 固定步长 + 渲染只读快照**”的分层架构：核心模拟不依赖 Bevy，可在无窗口环境下运行、回放与做机器可读的性能验收。当前处于 **M2 Alpha（十万级）** 阶段，已内置 1 万 / 10 万 / 30 万 / 50 万规模基准场景。
 
 - 需求与设计约束：[docs/requirements.md](docs/requirements.md)
+- 确定性与状态哈希纪律：[docs/determinism.md](docs/determinism.md)
 - 性能验证方法：[docs/performance.md](docs/performance.md)
 - 性能基线记录规范与目录：[docs/perf/README.md](docs/perf/README.md)
 
