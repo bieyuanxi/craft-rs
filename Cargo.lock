@@ -2414,6 +2414,7 @@ dependencies = [
  "bevy_tasks",
  "craft-core",
  "craft-nav",
+ "craft-sim",
  "libc",
  "ron",
  "serde",

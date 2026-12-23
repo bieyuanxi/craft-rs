@@ -1,7 +1,7 @@
 # Craft-rs Bevy v2 架构设计 RFC
 
 - 关联 issue：#71（Bevy 原生 v2 架构设计与效果评估 Demo）
-- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§3.5/§5](bevy-v2-validation-report.md) 与 [clean-slate 重新分层探针](bevy-v2-native-rearchitecture.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)、[v1 生产会话池竞争对照](v1-pool-contention.md)、[真实 craft-app GUI 基线](craft-app-gui-validation.md)、[生产 AcquireGrid 接入验证](v2-production-acquire-validation.md)
+- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§3.5/§5](bevy-v2-validation-report.md) 与 [clean-slate 重新分层探针](bevy-v2-native-rearchitecture.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)、[v1 生产会话池竞争对照](v1-pool-contention.md)、[真实 craft-app GUI 基线](craft-app-gui-validation.md)、[生产 AcquireGrid 接入验证](v2-production-acquire-validation.md)、[生产 Combat 武器档案接入验证](v2-production-combat-validation.md)
 - 分支：`v2/bevy-poc`（验证分支，不修改 `main` 现有性能路线）
 - 目标：在充分利用 Bevy 机制的前提下，复刻当前模拟/玩法/表现能力，获得更好的性能、可维护性与可扩展性；支持未来飞行单位、火枪手等内容，同时保持固定步长确定性与现有工具链可用。
 
@@ -339,11 +339,11 @@ Go 条件（建议）：
 - **SubApp/Asset 时机**：SubApps 无序集合/更新方向与 Asset 异步加载不能泄漏到确定性 tick；蓝图加载必须在 tick 外完成；
 - **数学/类型一致性**：`bevy_math` 与 `craft-core` 的 glam 版本/类型布局需核对；跨平台浮点哈希口径沿用现有约定；
 - **外观/表现边界**：不要因为迁移 Bevy 而让模拟层直接操作渲染组件；继续通过权威快照/事件隔离，便于无头工具、回放和未来帧同步；
-- **迁移范围**：v2 分支先 PoC，不修改 `main` 的性能关键实现；每个阶段保留与 v1 的对照基准和开关。
+- **迁移范围**：v2 分支先 PoC，不修改 `main` 的性能关键实现；每个阶段保留与 v1 的对照基准和开关。生产内核接入阶段临时新增 `craft-sim` 依赖（复用 `UnitKind`/武器档案/`effective_damage`，依赖包 88→95，仍无 render/winit）；最终应把共享类型/内核抽成独立纯 Rust crate，避免 v2 依赖整个 v1 sim。
 
 ## 11. 下一步（本分支顺序，并行复评后）
 
 1. ~~先建 PoC crate/基准脚手架，完成 Phase 0 机制与依赖验证~~（已完成）；
 2. ~~实现 Phase 1 的 `craft-sim-bevy` 垂直切片并发布首轮性能/确定性数据~~（已完成，含 1/2/4/8 worker 并行补测）；
-3. 若继续 Phase 2/3：生产 AcquireGrid 已接入 clean-slate 路径（`--acquire on`，哈希/事件跨模式/线程一致；Dataflow multi 100k/300k 3.216/10.085ms，比 Direct single -7.7%/-10.0%）；下一步沿同一边界继续移植生产 movement steering、SepGrid 碰撞/动量/伤害、Combat/Projectile/Fire，再在真实 `craft-app` 窗口接入 v2 contiguous 私有池 SimBackend 做同 GUI 对照与 v1 字段/哈希对齐；
+3. 若继续 Phase 2/3：生产 AcquireGrid + Combat 武器档案/射程/冷却/`effective_damage` 已接入 clean-slate（`--acquire on`/`--combat-prod on`，哈希/事件跨模式/线程一致；`--combat-prod` Dataflow multi 100k/300k 2.497/7.469ms，比 Direct single -9.1%/-12.8%），临时依赖 `craft-sim` 的兵种定义/伤害函数（88→95 包，仍需拆共享 kernel crate）；下一步补齐 Combat windup/LOS/弹丸/Fire、生产 movement steering、SepGrid 碰撞/动量/伤害，再在真实 `craft-app` 窗口接入 v2 contiguous 私有池 SimBackend 做同 GUI 对照与 v1 字段/哈希对齐；
 4. 对主线 v1：优先回流“能力/蓝图组件化 + 稀疏能力侧表/缓存局部性 + 并行意图/固定分片契约 + SimId 有序快照”，不引入 Bevy 依赖；v1 私有 `StagePool` 已在并发隔离上具备架构优势。

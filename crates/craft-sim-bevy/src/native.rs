@@ -26,6 +26,7 @@ use bevy_ecs::schedule::{
 };
 use craft_core::Vec2;
 use craft_nav::{FlowField, NavGrid};
+use craft_sim::{UnitKind, WeaponMode, effective_damage};
 
 use crate::native_acquire::AcquireGrid;
 use crate::resources::{ScenarioSpec, SimClock, SimConfig, SimNav, StaticCatalog};
@@ -179,9 +180,14 @@ pub struct NtAim {
 pub struct NtAttack {
     pub target_id: u32,
     pub has_target: bool,
+    /// Pending damage from the latest shot (resolver applies and clears in combat_prod mode).
     pub damage: f32,
-    /// Next tick at which production-like staggered target acquisition refreshes.
+    /// Next tick at which staggered production target acquisition refreshes.
     pub next_scan_tick: u64,
+    /// Production combat attack cooldown remaining (seconds).
+    pub cooldown: f32,
+    /// Shots fired by this unit (probe deterministic state).
+    pub shots: u32,
 }
 
 impl Default for NtAttack {
@@ -191,6 +197,8 @@ impl Default for NtAttack {
             has_target: false,
             damage: 0.0,
             next_scan_tick: 1,
+            cooldown: 0.0,
+            shots: 0,
         }
     }
 }
@@ -246,6 +254,8 @@ pub struct NativeOptions {
     pub pool_mode: PoolMode,
     /// Production AcquireGrid + nearest-enemy attack/intent resolver mode.
     pub acquire: bool,
+    /// Production weapon profiles/effective_damage/cooldown combat mode (implies acquire grid).
+    pub combat_prod: bool,
 }
 
 #[derive(Resource)]
@@ -440,7 +450,7 @@ pub fn setup_native(world: &mut World) {
     let target_cell = (map_x as i32 / 2, map_z as i32 / 2);
     let flow = FlowField::compute(&grid, target_cell);
     let center = Vec2::new(map_x as f32 * 0.5, map_z as f32 * 0.5);
-    if options.acquire {
+    if options.acquire || options.combat_prod {
         world.insert_resource(NtAcquireGrid {
             grid: AcquireGrid::from_nav_grid(&grid),
         });
@@ -559,7 +569,7 @@ pub fn setup_native(world: &mut World) {
                     },
                     NtAim::default(),
                 ));
-                if options.acquire {
+                if options.acquire || options.combat_prod {
                     entity_mut.insert(NtAttack {
                         next_scan_tick: 1 + (idx as u64 % ACQUIRE_REFRESH_TICKS),
                         ..NtAttack::default()
@@ -672,6 +682,32 @@ fn update_flight(
     timings.finish(T_FLIGHT, started);
 }
 
+#[inline]
+fn unit_kind_from_tag(tag: NtBlueprintTag) -> UnitKind {
+    UnitKind::from_index(tag.0 as usize).unwrap_or(UnitKind::Swordsman)
+}
+
+#[inline]
+fn compute_aim(
+    pose: &NtPose,
+    target: Vec2,
+    stats: &NtMoveStats,
+    work: u32,
+    start_lock: f32,
+) -> (Vec2, f32) {
+    let mut dir = Vec2::ZERO;
+    let mut lock = start_lock;
+    for step in 0..work {
+        let s = step as f32;
+        let to = target + Vec2::new(s * 0.125, -s * 0.0625) - pose.pos;
+        let dist = to.length();
+        let inv = if dist > 1.0e-4 { 1.0 / dist } else { 0.0 };
+        dir = to * inv;
+        lock = (lock * 0.95 + inv * stats.speed * (1.0 - s * 0.001)).min(1.0);
+    }
+    (dir, lock)
+}
+
 fn acquire_rebuild(
     query: Query<(&NtSimId, &NtTeam, &NtPose)>,
     mut grid: ResMut<NtAcquireGrid>,
@@ -692,6 +728,7 @@ type NtAimQuery<'w, 's> = Query<
     (
         &'static NtSimId,
         &'static NtTeam,
+        &'static NtBlueprintTag,
         &'static NtPose,
         &'static NtOrder,
         &'static NtMoveStats,
@@ -702,19 +739,82 @@ type NtAimQuery<'w, 's> = Query<
 >;
 
 /// Reads `NtPose` (start-of-tick position) and writes only `NtAim`/`NtAttack` filtered state.
-/// With `acquire` enabled, uses production AcquireGrid nearest-enemy search on a per-unit
-/// staggered 64-tick refresh cadence (2s at 32Hz) and emits attack intents for a later resolver.
+/// - `acquire` mode: production AcquireGrid nearest-enemy search on staggered 64-tick refresh
+///   with a synthetic fixed attack intent cadence (legacy probe path);
+/// - `combat_prod` mode: production `UnitKind::active_weapon` range/damage/interval + cooldown,
+///   `effective_damage` armor/counter formula, and target refresh within production `vision_range`.
+#[allow(clippy::too_many_arguments)]
 fn aim_eval(
     mut query: NtAimQuery,
+    target_poses: Query<&NtPose>,
+    target_tags: Query<&NtBlueprintTag>,
+    index: Res<NtEntityIndex>,
     options: Res<NativeOptions>,
     clock: Res<SimClock>,
+    cfg: Res<SimConfig>,
     grid: Option<Res<NtAcquireGrid>>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
     let work = options.aim_work.max(1);
-    for (id, team, pose, order, stats, mut aim, attack) in &mut query {
-        let mut target = order.target;
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    for (id, team, tag, pose, order, stats, mut aim, attack) in &mut query {
+        if options.combat_prod {
+            let Some(mut atk) = attack else {
+                continue;
+            };
+            let kind = unit_kind_from_tag(*tag);
+            let weapon = kind.active_weapon(WeaponMode::Bow);
+            let vision = kind.default_stats().vision_range.max(weapon.range);
+            let grid_ref = grid.as_deref().expect("acquire grid resource");
+            atk.cooldown = (atk.cooldown - dt).max(0.0);
+            let mut aimed = false;
+            if clock.tick >= atk.next_scan_tick {
+                if let Some((target_id, target_pos, _dist)) =
+                    grid_ref.grid.nearest_enemy_target(team.0, pose.pos, vision)
+                {
+                    atk.target_id = target_id;
+                    atk.has_target = true;
+                    let (dir, lock) = compute_aim(pose, target_pos, stats, work, aim.lock);
+                    aim.dir = dir;
+                    aim.lock = lock;
+                    aimed = true;
+                } else {
+                    atk.target_id = u32::MAX;
+                    atk.has_target = false;
+                    atk.damage = 0.0;
+                }
+                atk.next_scan_tick = clock.tick + ACQUIRE_REFRESH_TICKS;
+            }
+            if atk.has_target
+                && let Ok(pos) = index.ids.binary_search(&atk.target_id)
+            {
+                let target_entity = index.entities[pos];
+                if let (Ok(target_pose), Ok(target_tag)) = (
+                    target_poses.get(target_entity),
+                    target_tags.get(target_entity),
+                ) {
+                    let to = target_pose.pos - pose.pos;
+                    let dist = to.length();
+                    if dist <= weapon.range && atk.cooldown <= 0.0 && dist.is_finite() {
+                        let target_kind = unit_kind_from_tag(*target_tag);
+                        atk.damage =
+                            effective_damage(kind, target_kind, weapon.damage, weapon.is_ranged);
+                        atk.cooldown = weapon.interval;
+                        atk.shots = atk.shots.wrapping_add(1);
+                        let (dir, lock) = compute_aim(pose, target_pose.pos, stats, work, aim.lock);
+                        aim.dir = dir;
+                        aim.lock = lock;
+                        aimed = true;
+                    }
+                }
+            }
+            if !aimed {
+                aim.lock *= 0.95;
+            }
+            let _ = id;
+            continue;
+        }
         if options.acquire {
             let Some(mut atk) = attack else {
                 continue;
@@ -726,20 +826,10 @@ fn aim_eval(
                         .grid
                         .nearest_enemy_target(team.0, pose.pos, ACQUIRE_RADIUS)
                 {
-                    target = target_pos;
                     atk.target_id = target_id;
                     atk.has_target = true;
                     atk.damage = ACQUIRE_DAMAGE;
-                    let mut dir = Vec2::ZERO;
-                    let mut lock = aim.lock;
-                    for step in 0..work {
-                        let s = step as f32;
-                        let to = target + Vec2::new(s * 0.125, -s * 0.0625) - pose.pos;
-                        let dist = to.length();
-                        let inv = if dist > 1.0e-4 { 1.0 / dist } else { 0.0 };
-                        dir = to * inv;
-                        lock = (lock * 0.95 + inv * stats.speed * (1.0 - s * 0.001)).min(1.0);
-                    }
+                    let (dir, lock) = compute_aim(pose, target_pos, stats, work, aim.lock);
                     aim.dir = dir;
                     aim.lock = lock;
                 } else {
@@ -749,23 +839,14 @@ fn aim_eval(
                     aim.dir = Vec2::ZERO;
                     aim.lock *= 0.95;
                 }
-                let _ = id;
                 atk.next_scan_tick = clock.tick + ACQUIRE_REFRESH_TICKS;
             } else {
                 aim.lock *= 0.95;
             }
+            let _ = id;
             continue;
         }
-        let mut dir = Vec2::ZERO;
-        let mut lock = aim.lock;
-        for step in 0..work {
-            let s = step as f32;
-            let to = target + Vec2::new(s * 0.125, -s * 0.0625) - pose.pos;
-            let dist = to.length();
-            let inv = if dist > 1.0e-4 { 1.0 / dist } else { 0.0 };
-            dir = to * inv;
-            lock = (lock * 0.95 + inv * stats.speed * (1.0 - s * 0.001)).min(1.0);
-        }
+        let (dir, lock) = compute_aim(pose, order.target, stats, work, aim.lock);
         aim.dir = dir;
         aim.lock = lock;
     }
@@ -773,7 +854,8 @@ fn aim_eval(
 }
 
 fn resolve_combat(
-    attackers: Query<(&NtSimId, &NtAttack)>,
+    mut attackers: Query<(&NtSimId, &mut NtAttack)>,
+    options: Res<NativeOptions>,
     index: Res<NtEntityIndex>,
     mut health: Query<&mut NtHealth>,
     mut combat: ResMut<NtCombatStats>,
@@ -781,9 +863,12 @@ fn resolve_combat(
 ) {
     let started = Instant::now();
     let mut attacks: Vec<(u32, u32, f32)> = Vec::new();
-    for (id, atk) in &attackers {
+    for (id, mut atk) in &mut attackers {
         if atk.has_target && atk.damage > 0.0 {
             attacks.push((id.0, atk.target_id, atk.damage));
+            if options.combat_prod {
+                atk.damage = 0.0;
+            }
         }
     }
     attacks.sort_unstable_by_key(|event| (event.0, event.1));
@@ -1228,7 +1313,12 @@ type NtSnapshotQuery<'w, 's> = Query<
 >;
 
 #[inline]
-fn nt_record_hash(query: &NtSnapshotQuery, entity: Entity, acquire: bool) -> u64 {
+fn nt_record_hash(
+    query: &NtSnapshotQuery,
+    entity: Entity,
+    acquire: bool,
+    combat_prod: bool,
+) -> u64 {
     let (id, team, tag, pose, health, morale, firearm, burning, flight, aim, attack) =
         query.get(entity).expect("indexed entity remains alive");
     let mut rh = 0xCBF2_9CE4_8422_2325u64;
@@ -1268,7 +1358,7 @@ fn nt_record_hash(query: &NtSnapshotQuery, entity: Entity, acquire: bool) -> u64
         fnv_write_f32(&mut rh, a.dir.y);
         fnv_write_f32(&mut rh, a.lock);
     }
-    if acquire {
+    if acquire || combat_prod {
         fnv_write_u32(&mut rh, u32::from(attack.is_some()));
         if let Some(atk) = attack {
             fnv_write_u32(&mut rh, atk.target_id);
@@ -1276,6 +1366,10 @@ fn nt_record_hash(query: &NtSnapshotQuery, entity: Entity, acquire: bool) -> u64
             fnv_write_f32(&mut rh, atk.damage);
             fnv_write_u32(&mut rh, (atk.next_scan_tick & 0xFFFF_FFFF) as u32);
             fnv_write_u32(&mut rh, (atk.next_scan_tick >> 32) as u32);
+            if combat_prod {
+                fnv_write_f32(&mut rh, atk.cooldown);
+                fnv_write_u32(&mut rh, atk.shots);
+            }
         }
     }
     rh
@@ -1294,6 +1388,7 @@ fn snapshot_native(
     let count = entities.len();
     let mut record_hashes = vec![0u64; count];
     let acquire = options.acquire;
+    let combat_prod = options.combat_prod;
     if options.intra_parallel && options.workers > 1 && count > 0 {
         let chunk_len = count.div_ceil(NT_SNAPSHOT_SHARDS).max(1);
         let query_ref = &query;
@@ -1304,14 +1399,14 @@ fn snapshot_native(
             {
                 scope.spawn(async move {
                     for (slot, &entity) in hash_chunk.iter_mut().zip(entity_chunk) {
-                        *slot = nt_record_hash(query_ref, entity, acquire);
+                        *slot = nt_record_hash(query_ref, entity, acquire, combat_prod);
                     }
                 });
             }
         });
     } else {
         for (slot, &entity) in record_hashes.iter_mut().zip(entities) {
-            *slot = nt_record_hash(&query, entity, options.acquire);
+            *slot = nt_record_hash(&query, entity, acquire, combat_prod);
         }
     }
     let mut hash = 0xCBF2_9CE4_8422_2325u64;
@@ -1344,6 +1439,7 @@ pub struct NativeReport {
     pub aim_work: u32,
     pub pool_mode: &'static str,
     pub acquire: bool,
+    pub combat_prod: bool,
     pub combat_damage_events: u64,
 }
 
@@ -1389,7 +1485,7 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         (update_morale, update_firearm, update_burning, update_flight).in_set(NtSet::Caps),
     );
     app.add_systems(NativeTick, aim_eval.in_set(NtSet::PoseRead));
-    if options.acquire {
+    if options.acquire || options.combat_prod {
         app.add_systems(NativeTick, acquire_rebuild.in_set(NtSet::Acquire));
         app.add_systems(NativeTick, resolve_combat.in_set(NtSet::Combat));
     }
@@ -1500,6 +1596,7 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         aim_work: options.aim_work.max(1),
         pool_mode: options.pool_mode.as_str(),
         acquire: options.acquire,
+        combat_prod: options.combat_prod,
         combat_damage_events,
     }
 }
@@ -1530,6 +1627,7 @@ mod tests {
             aim_work: 1,
             pool_mode: PoolMode::Shared,
             acquire: false,
+            combat_prod: false,
         };
         let shared = run_native_probe(spec(), 4, options);
         let dedicated = run_native_probe(
@@ -1555,6 +1653,7 @@ mod tests {
             aim_work: 1,
             pool_mode: PoolMode::Shared,
             acquire: true,
+            combat_prod: false,
         };
         let reference = run_native_probe(spec(), 70, base);
         assert!(reference.combat_damage_events > 0);
@@ -1584,6 +1683,46 @@ mod tests {
     }
 
     #[test]
+    fn production_combat_weapon_mode_matches_across_modes_and_workers() {
+        let base = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: true,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: false,
+            combat_prod: true,
+        };
+        let reference = run_native_probe(spec(), 70, base);
+        assert!(reference.combat_damage_events > 0);
+        for (arch, multi, workers, intra) in [
+            (NativeArch::Direct, false, 4, true),
+            (NativeArch::Direct, true, 4, true),
+            (NativeArch::Dataflow, false, 4, true),
+            (NativeArch::Dataflow, true, 4, true),
+        ] {
+            let out = run_native_probe(
+                spec(),
+                70,
+                NativeOptions {
+                    workers,
+                    multithreaded_executor: multi,
+                    arch,
+                    intra_parallel: intra,
+                    ..base
+                },
+            );
+            assert_eq!(
+                reference.state_hash, out.state_hash,
+                "combat_prod arch={arch:?} multi={multi} workers={workers} intra={intra}"
+            );
+            assert_eq!(reference.combat_damage_events, out.combat_damage_events);
+        }
+    }
+
+    #[test]
     fn direct_and_dataflow_match_across_executors_and_workers() {
         let base = run_native_probe(
             spec(),
@@ -1597,6 +1736,7 @@ mod tests {
                 aim_work: 1,
                 pool_mode: PoolMode::Shared,
                 acquire: false,
+                combat_prod: false,
             },
         );
         for (arch, multi, workers, intra) in [
@@ -1618,6 +1758,7 @@ mod tests {
                     aim_work: 1,
                     pool_mode: PoolMode::Shared,
                     acquire: false,
+                    combat_prod: false,
                 },
             );
             assert_eq!(

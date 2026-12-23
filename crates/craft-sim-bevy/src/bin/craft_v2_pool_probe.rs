@@ -63,6 +63,7 @@ fn main() {
     let mut aim_work = 1u32;
     let mut pool_mode = PoolMode::Shared;
     let mut acquire = false;
+    let mut combat_prod = false;
     let mut load = true;
     let mut load_mode = "pool".to_string();
     let mut render_tasks = 0usize;
@@ -147,6 +148,12 @@ fn main() {
                     .get(i)
                     .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "1" | "yes"));
             }
+            "--combat-prod" => {
+                i += 1;
+                combat_prod = args
+                    .get(i)
+                    .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "1" | "yes"));
+            }
             _ => {}
         }
         i += 1;
@@ -183,6 +190,7 @@ fn main() {
         aim_work,
         pool_mode,
         acquire,
+        combat_prod,
     };
 
     let finished = Arc::new(AtomicBool::new(false));
@@ -275,6 +283,7 @@ fn main() {
         "aim_work": report.aim_work,
         "pool_mode": report.pool_mode,
         "acquire": report.acquire,
+        "combat_prod": report.combat_prod,
         "contention": {
             "enabled": load,
             "mode": contention_mode,
