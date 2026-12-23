@@ -67,3 +67,10 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
 - 最新一轮本地 `CRAFT_SCREENSHOT` 采集出现黑屏，同轮 v1 对照也黑屏，属于当前显示会话限制而非 v2 后端差异；此前正常截图证据保留在上一轮记录；
 - GUI 桥已支持 v2 弹丸/火场/事件/旋转/切武器/灼烧导出（见 §1 更新）；
 - 详见 [生产玩法全链路验证](v2-production-full-validation.md) 与 [验证报告 §3.13](bevy-v2-validation-report.md)。
+
+## 5. 快照桥优化复测（地形高度缓存）
+
+- `NtTerrain` dense 高度缓存使 LOS/弹道/快照 `height_at` O(1)；worker `prod_full` 下跳过宿主高度场回填；
+- 300k full w4：`sim_ms` avg/p95/p99 **83.28/101.10/111.18 → 58.09/63.42/69.60ms**（p95 -37.3%）；100k full 实测约 14.75～15.59/16.59～18.62ms；
+- 截图复测恢复正常：300k 7.49MB/2972 色、100k 6.08MB/2889 色；
+- 详见 [v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md) 与验证报告 §3.16。

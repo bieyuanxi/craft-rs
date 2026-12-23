@@ -407,12 +407,22 @@ pub struct NtFlowCache {
 #[derive(Resource)]
 pub struct NtTerrain {
     pub world: VoxelWorld,
+    /// Dense 1m column surface heights; avoids per-query voxel column scans in hot paths/snapshot.
+    heights: Vec<f32>,
+    width: usize,
+    depth: usize,
 }
 
 impl NtTerrain {
+    #[inline]
     pub fn height_at(&self, p: Vec2) -> f32 {
-        TerrainQuery::surface_height(&self.world, p.x.floor() as i32, p.y.floor() as i32)
-            .unwrap_or(0.0)
+        let gx = p.x.floor() as i32;
+        let gz = p.y.floor() as i32;
+        if gx >= 0 && gz >= 0 && (gx as usize) < self.width && (gz as usize) < self.depth {
+            self.heights[gz as usize * self.width + gx as usize]
+        } else {
+            TerrainQuery::surface_height(&self.world, gx, gz).unwrap_or(0.0)
+        }
     }
     pub fn pos3(&self, p: Vec2) -> Vec3 {
         Vec3::new(p.x, self.height_at(p), p.y)
@@ -438,9 +448,19 @@ pub fn build_terrain(
         };
         let world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
         let heights = world.nav_heights(0, 0, map.size_x, map.size_z, 1, map.max_height as i32);
+        let height_cache: Vec<f32> = heights.iter().map(|h| h.unwrap_or(0.0)).collect();
         let grid =
             NavGrid::from_surface_heights(map.size_x, map.size_z, 1.0, Vec2::ZERO, 3.0, heights);
-        return (grid, NtTerrain { world }, true);
+        return (
+            grid,
+            NtTerrain {
+                world,
+                heights: height_cache,
+                width: map.size_x,
+                depth: map.size_z,
+            },
+            true,
+        );
     }
     let cfg = WorldGenConfig {
         seed: spec.seed,
@@ -452,8 +472,18 @@ pub fn build_terrain(
     };
     let world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
     let heights = world.nav_heights(0, 0, map_x, map_z, 1, 4);
+    let height_cache: Vec<f32> = heights.iter().map(|h| h.unwrap_or(0.0)).collect();
     let grid = NavGrid::from_surface_heights(map_x, map_z, 1.0, Vec2::ZERO, 3.0, heights);
-    (grid, NtTerrain { world }, false)
+    (
+        grid,
+        NtTerrain {
+            world,
+            heights: height_cache,
+            width: map_x,
+            depth: map_z,
+        },
+        false,
+    )
 }
 
 pub fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {

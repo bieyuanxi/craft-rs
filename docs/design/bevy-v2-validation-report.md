@@ -15,6 +15,7 @@
 - v2 生产玩法全链路验证（prod-full）：[v2-production-full-validation.md](v2-production-full-validation.md)
 - 共享纯 Rust 模拟内核 crate：[shared-sim-kernel-crate.md](shared-sim-kernel-crate.md)
 - 共享模拟 API 契约 crate：[craft-sim-api-crate.md](craft-sim-api-crate.md)
+- GUI v2 快照桥优化（地形高度缓存）：[v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md)
 - 验证日期：2026-12-23（并行架构复评补测同日）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
@@ -39,7 +40,7 @@
 | GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.140→4.585 ms（+114.3%）、p95 2.361→6.271 ms（**+165.6%**）；300k 6.267→10.004 ms（+59.6%）、p95 6.597→12.005 ms（**+82.0%**）；全私有池用 `Query::contiguous_iter_mut()` 直接对 Table 列切片原地计算（无缓冲复制）：4-worker 无竞争与共享持平/略快（100k 2.094 vs 2.140，300k 6.317 vs 6.267），竞争下仍因 4+4 线程过订阅；**2-worker 私有池竞争 p95 仅 +9.3%/+3.3%**，强竞争下 100k p95 3.300 vs 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价无竞争慢 32%～37%；所有哈希不变 | ✅ 风险量化；私有 contiguous 路径恢复吞吐且可按 worker 预算隔离；另用真实 v1 `GameSession` 对照：轻帧 100k p95 +3.3%（私有 Rayon StagePool 隔离全局队列），但重帧/连续拥塞 p95 **+55.5%/+35.9%**（sim_workers=4；=2 时 +42.8%/+27.5%），300k 重帧 +9.1%；全部哈希不变 | ✅ 隔离≠CPU 预算免疫；v1/v2 都需 worker 预算/帧限流；真实 `craft-app` GUI（60fps、pack ~2.2～3.1ms）验证 v1 SimWorker 4 worker：100k sim p95 7.70ms、300k 19.76ms，2/1 worker 更慢且无尾延迟优势；300k worker 已占 tick 周期 ~58%～63% | ✅ 真实 GUI 基线完成；⚠️ 未来扩展余量有限 |
 | 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
 | 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
-| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 9,139 行（含约 7.2k 行 clean-slate/池竞争/生产全链路探针含 native_full 2,918 行）+ v1 池竞争探针约 319 行；功能类别已补齐至 prod-full，但剩余 Squad 阵型/战斗群 AI/动态流场/地形破坏、v1 字段级哈希对齐及性能优化 | ❌ 全量迁移风险高 |
+| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 9,179 行（含约 7.2k 行 clean-slate/池竞争/生产全链路探针含 native_full 2,918 行）+ v1 池竞争探针约 319 行；功能类别已补齐至 prod-full，但剩余 Squad 阵型/战斗群 AI/动态流场/地形破坏、v1 字段级哈希对齐及性能优化 | ❌ 全量迁移风险高 |
 
 **决定（并行复评后修订）**：
 
@@ -78,7 +79,7 @@
 | 唯一依赖包（`cargo tree -e normal --prefix none --format '{p}'` 去重；初版口径 36/106；接入生产 Combat 前 88） | 29 | 95 |
 | Bevy 相关包（同上口径；初版 18） | 0（工具不依赖 Bevy） | 12（仅 ECS/App/Tasks/Reflect/Platform/Macro 等） |
 | `bevy_render` / `bevy_winit` / `bevy_asset` / `bevy_audio` / `wgpu` / `winit` | 无 | 无（验证通过） |
-| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | v2 **9,139**（垂直切片 1,518 + clean-slate/池竞争/生产全链路探针约 7.2k（含 `native_full.rs` 2,987 行））+ v1 对照探针约 319 行 |
+| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | v2 **9,179**（垂直切片 1,518 + clean-slate/池竞争/生产全链路探针约 7.2k（含 `native_full.rs` 3,019 行））+ v1 对照探针约 319 行 |
 
 - 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 10 passed（含 1/2/4/8 worker、MultiThreadedExecutor、native Direct/Dataflow、dedicated/shared pool 与生产 Acquire/Combat 模式哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets -- -D warnings` 无告警；`--features native-cap-table` check 通过；
 - 依赖边界目标“工具不编译渲染栈”可实现，但即使仅 ECS/App/Tasks，无头 PoC 依赖规模约为 v1 工具的 3.0 倍（初版口径约 2.9 倍）；并行补测新增直接依赖 `bevy_tasks`（原先已经间接存在）并启用 `multi_threaded` feature，未引入 render/winit/asset/audio。
@@ -386,6 +387,12 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 验证：`craft-sim-kernel` 9 tests、`craft-sim` 31+80 tests、`craft-sim-bevy` 15 tests、`craft-app` check、clippy `-D warnings`、`native-cap-table` check 均通过；哈希未变：prod-full 100k `0x7ca590095584742c`（~10.0ms），旧模式 off/acquire/combat/sep 仍为 `0x04e7dffd1d5752b0`/`0x652495e72cf1675b`/`0x4d2662a77bb3ee77`/`0xf7a7ca47c3b4e15d`；
 - 依赖图：`craft-core -> craft-sim-kernel -> craft-sim-api -> craft-sim-bevy`；`craft-sim`/`craft-app` 共享同一 kernel+api；v2 探针不再依赖 v1 SimWorld/阶段实现。详见 [craft-sim-api-crate.md](craft-sim-api-crate.md)。
 
+### 3.16 GUI v2 快照桥优化：地形高度缓存与宿主回填去重
+
+- `NtTerrain` 缓存 dense 1m 地表高度 `Vec<f32>`，`height_at` 由逐次 `VoxelWorld::surface_height` 列扫描改为 O(1) 索引（同时服务 LOS/弹道/火场/快照桥）；`craft-app` v2 worker 在 `prod_full` 下跳过宿主高度场逐单位覆盖，消除 300k×2 份逐单位回填；
+- 真实 GUI 300k full w4：`sim_ms` avg/p95/p99 **83.28/101.10/111.18 → 58.09/63.42/69.60ms**（p95 **-37.3%**）；100k full 约 14.75～15.59/16.59～18.62ms（噪声内持平）；截图 300k 7.49MB/2972 色、100k 6.08MB/2889 色，复测显示正常；
+- 无状态/哈希变化：prod-full 100k `0x7ca590095584742c`、300k `0xb2f422c64ff83367`；旧模式哈希不变；`craft-sim-bevy` 15 tests passed；300k GUI p95 仍高于 31.25ms 预算，需继续优化快照投影/批量阶段；详见 [v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md)。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -396,6 +403,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 真实 GUI 渲染负载基线 | `craft-app` 真实窗口 60fps：v1 默认 4 worker 100k sim p95 7.70ms / 300k 19.76ms（均 <31.25ms tick），2/1 worker 更慢；300k worker 已占 tick ~58%～63%，未来扩展余量有限；v2 尚未接入真实 GUI | ✅ 真实 GUI 基线校准；⚠️ v2 GUI 集成与生产内核对照待做 |
 | 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖规模约 29→88（初版口径 36→106）、编译成本增加 | ⚠️ |
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
+| GUI v2 快照桥优化 | §3.16 地形 dense 高度缓存 + prod-full 跳过宿主高度回填；GUI 300k full p95 101.1→63.4ms（-37.3%），截图复测正常；哈希不变 | ✅ 桥优化有效；⚠️ 300k 仍超 60Hz 预算 |
 | v2/v1 依赖解耦 | §3.15 `craft-sim-bevy` 已移除 `craft-sim` 依赖，只依赖共享 kernel+api（纯 Rust/API）+ Bevy/纯 Rust voxel/spatial；所有哈希/测试不变；🟡 GUI/驱动层仍共享同一 SimSnapshot/Event API | ✅ 依赖边界完成解耦 |
 | 共享内核 crate | §3.14 已新增 `craft-sim-kernel` 纯 Rust 单一事实源（无 Bevy/无渲染/仅 craft-core+serde），v1/v2 共用目录/伤害/弹道/常量，哈希不变；尚余 snapshot/event API crate 抽取 | ✅ 内核边界已收敛；⏳ API crate 待抽 |
 | 真实 GUI v2 接入 | §3.12 已贯通真实窗口/渲染循环，100k w4 p95 略优 v1（7.82 vs 8.11ms），300k p95 +11.0%（桥开销+阶段差异），仍 60fps；功能未等价（ignored orders/无 Squad/Projectile/Fire/死亡事件/胜利判定） | ⚠️ 路径已通，功能/300k 性能未验收 |

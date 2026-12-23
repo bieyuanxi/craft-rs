@@ -375,6 +375,7 @@ fn worker_main_v2(
         sep_prod: v2_env_bool("CRAFT_V2_SEP_PROD", true),
         prod_full: v2_env_bool("CRAFT_V2_PROD_FULL", true),
     };
+    let prod_full = options.prod_full;
     let spec = ScenarioSpec {
         units: 10_000,
         map_size_x,
@@ -398,17 +399,19 @@ fn worker_main_v2(
                 step_native_app(&mut app);
                 tick_count += 1;
                 snapshot_native_sim(&mut app, &mut sim_snapshots);
-                for s in &mut sim_snapshots {
-                    let gx = s.pos.x.floor() as i32;
-                    let gz = s.pos.z.floor() as i32;
-                    if gx >= 0
-                        && gz >= 0
-                        && (gx as usize) < map_size_x
-                        && (gz as usize) < map_size_z
-                    {
-                        let h = heightfield[gz as usize * map_size_x + gx as usize];
-                        if h.is_finite() {
-                            s.pos.y = h;
+                if !prod_full {
+                    for s in &mut sim_snapshots {
+                        let gx = s.pos.x.floor() as i32;
+                        let gz = s.pos.z.floor() as i32;
+                        if gx >= 0
+                            && gz >= 0
+                            && (gx as usize) < map_size_x
+                            && (gz as usize) < map_size_z
+                        {
+                            let h = heightfield[gz as usize * map_size_x + gx as usize];
+                            if h.is_finite() {
+                                s.pos.y = h;
+                            }
                         }
                     }
                 }
