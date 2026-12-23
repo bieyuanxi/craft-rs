@@ -106,3 +106,6 @@ Headless prod-full（200 tick，4 worker，prod-full 哈希不变）：
   - 100k：`sim_avg/p50/p95/p99 = 6.69/6.76/7.09/7.20ms`，pack 2.33～2.44ms；
   - 截图正常生成；prod-full 哈希 100k `0xe93ddfc9ee3d415a`、300k `0xc18f60b7da99fbf0` 不变；
 - `craft-sim-bevy` 15 tests 通过；`craft-spatial` 10 tests 通过；旧模式哈希不变。
+
+
+> 注（2026-12-23）：后续 P0.2 将单位 `stance` 纳入 prod-full store digest，prod-full 哈希更新为 100k `0x483f835f76e0f967`、300k `0x916305bb26e5656b`；旧模式哈希不变，性能同量级（§6 数据仍为当时口径）。

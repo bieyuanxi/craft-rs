@@ -14,14 +14,14 @@ use craft_game::resolve_winner;
 use craft_game::step::step_world;
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch};
 use craft_sim::{
-    AiStats, FirePatchSnapshot, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld,
-    TeamStats,
+    AiStats, FirePatchSnapshot, Formation, Order, ProjectileSnapshot, SimEvent, SimSnapshot,
+    SimWorld, Stance, TeamStats,
 };
 use craft_sim_bevy::ScenarioSpec;
 use craft_sim_bevy::native::{
-    NativeArch, NativeOptions, NativeOrder, PoolMode, apply_native_order, build_native_app,
-    snapshot_native_events, snapshot_native_fire_patches, snapshot_native_projectiles,
-    snapshot_native_sim, step_native_app,
+    NativeArch, NativeFormation, NativeOptions, NativeOrder, NativeStance, PoolMode,
+    apply_native_order, build_native_app, snapshot_native_events, snapshot_native_fire_patches,
+    snapshot_native_projectiles, snapshot_native_sim, step_native_app,
 };
 use craft_voxel::VoxelWorld;
 use std::sync::Arc;
@@ -339,6 +339,30 @@ fn v2_env_bool(name: &str, default: bool) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn map_order_to_native(order: &Order) -> NativeOrder {
+    match *order {
+        Order::Move { target } => NativeOrder::Move { target },
+        Order::AttackMove { target } => NativeOrder::AttackMove { target },
+        Order::AttackTarget { target } => NativeOrder::AttackTarget { target: target.0 },
+        Order::Charge { target } => NativeOrder::Charge { target },
+        Order::Retreat { target } => NativeOrder::Retreat { target },
+        Order::Hold => NativeOrder::Hold,
+        Order::Stop => NativeOrder::Stop,
+        Order::SetFormation(formation) => NativeOrder::SetFormation(match formation {
+            Formation::Line => NativeFormation::Line,
+            Formation::Column => NativeFormation::Column,
+            Formation::Square => NativeFormation::Square,
+            Formation::Wedge => NativeFormation::Wedge,
+            Formation::Loose => NativeFormation::Loose,
+        }),
+        Order::SetStance(stance) => NativeOrder::SetStance(match stance {
+            Stance::Aggressive => NativeStance::Aggressive,
+            Stance::Defensive => NativeStance::Defensive,
+            Stance::HoldFire => NativeStance::HoldFire,
+        }),
+    }
+}
+
 /// Resolve the configured victory rule from the worker's per-team counts using the
 /// same shared `craft_game::resolve_winner` implementation as the v1 GUI worker/session.
 fn resolve_v2_winner(
@@ -418,19 +442,7 @@ fn worker_main_v2(
             WorkerCommand::Step { orders } => {
                 let start = Instant::now();
                 for o in orders {
-                    let native = match o.order {
-                        Order::Move { target } => NativeOrder::Move { target },
-                        Order::AttackMove { target } => NativeOrder::AttackMove { target },
-                        Order::AttackTarget { target } => {
-                            NativeOrder::AttackTarget { target: target.0 }
-                        }
-                        Order::Charge { target } => NativeOrder::Charge { target },
-                        Order::Retreat { target } => NativeOrder::Retreat { target },
-                        Order::Hold => NativeOrder::Hold,
-                        Order::Stop => NativeOrder::Stop,
-                        // Formation/stance mutation is not yet modeled in the v2 worker.
-                        Order::SetFormation(_) | Order::SetStance(_) => continue,
-                    };
+                    let native = map_order_to_native(&o.order);
                     apply_native_order(&mut app, o.team, o.whole_team, &o.unit_ids, native);
                 }
                 step_native_app(&mut app);
@@ -525,6 +537,95 @@ mod tests {
     use super::*;
     use craft_core::Vec3;
     use craft_sim::{UnitKind, UnitState};
+
+    #[test]
+    fn v2_worker_applies_formation_and_stance_orders() {
+        let ron = r#"SceneConfig(
+            name: "v2姿态指令回归",
+            seed: 52,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 0.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            lod: LodConfig(l0_quota: 100, l1_quota: 100),
+            victory: Annihilation,
+            deployments: [
+                DeploymentConfig(team: 0, kind: Archer, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (30.0, 32.0), stride: (6.0, 6.0), order: Hold),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (36.0, 32.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let worker = SimWorker::spawn_v2(
+            ron.to_string(),
+            Arc::new(vec![8.0; 64 * 64]),
+            64,
+            64,
+            VictoryConfig::Annihilation,
+            vec![TeamId(0), TeamId(1)],
+        );
+        let mut shots = |worker: &SimWorker, tick_count: u64| -> u64 {
+            let mut total = 0u64;
+            for _ in 0..tick_count {
+                assert!(worker.send_step(Vec::new()));
+                let out = worker.recv().expect("v2 step output");
+                total += out
+                    .events
+                    .iter()
+                    .filter(|ev| matches!(ev, SimEvent::Shot { .. }))
+                    .count() as u64;
+            }
+            total
+        };
+        let _baseline = shots(&worker, 1);
+        assert!(worker.send_step(vec![
+            WorkerOrder {
+                team: 0,
+                whole_team: true,
+                unit_ids: Vec::new(),
+                order: Order::SetFormation(Formation::Loose),
+            },
+            WorkerOrder {
+                team: 0,
+                whole_team: true,
+                unit_ids: Vec::new(),
+                order: Order::SetStance(Stance::HoldFire),
+            },
+        ]));
+        let _ = worker.recv().expect("v2 order step output");
+        assert_eq!(shots(&worker, 40), 0, "HoldFire order must suppress shots");
+        assert!(worker.send_step(vec![WorkerOrder {
+            team: 0,
+            whole_team: true,
+            unit_ids: Vec::new(),
+            order: Order::SetStance(Stance::Aggressive),
+        }]));
+        let _ = worker.recv().expect("v2 aggressive step output");
+        assert!(
+            shots(&worker, 90) > 0,
+            "Aggressive order must resume shooting"
+        );
+    }
+
+    #[test]
+    fn order_mapping_covers_formation_and_stance() {
+        assert_eq!(
+            map_order_to_native(&Order::SetFormation(Formation::Wedge)),
+            NativeOrder::SetFormation(NativeFormation::Wedge)
+        );
+        assert_eq!(
+            map_order_to_native(&Order::SetStance(Stance::HoldFire)),
+            NativeOrder::SetStance(NativeStance::HoldFire)
+        );
+        assert_eq!(
+            map_order_to_native(&Order::Move {
+                target: craft_core::Vec2::new(1.0, 2.0)
+            }),
+            NativeOrder::Move {
+                target: craft_core::Vec2::new(1.0, 2.0)
+            }
+        );
+    }
 
     #[test]
     fn resolve_v2_winner_uses_shared_victory_rules() {

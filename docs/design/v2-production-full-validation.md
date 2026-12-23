@@ -208,3 +208,14 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - 小场景回归（6 剑士 vs 2 弓手，Annihilation）：v1 winner TeamId(0) @132 tick、v2 winner TeamId(0) @182 tick（差 50 ≤ 96 tick 容差）；
 - 真实 GUI 冒烟：tick182 判蓝方胜、HUD 显示“蓝方胜利（按 R 重开）”、`sim_n=0`、tick 冻结；`restart_battle` 清空结果并重建单位测试通过；
 - `craft-app` lib 75 tests 通过；剩余：SetFormation/SetStance、AI/战斗群统计、动态地形补丁与 Windows 验证。
+
+
+## GUI 阵型/姿态指令接入（2026-12-23）
+
+- `NativeOrder` 新增 `SetFormation(NativeFormation)` / `SetStance(NativeStance)`；worker 不再忽略 F/G 键指令；
+- 阵型：对完整选中存活小队按 `radius*2+0.4` 重算 `slot_offset/formation_radius`，保持 `order_offset`；部分选择忽略；
+- 姿态：`NtProdUnitExt.stance`（0/1/2）纳入 prod-full store digest；HoldFire 清零目标/取消前摇与旋转/禁风筝/禁开火；Defensive 索敌半径=`attack_range.max(4).min(vision_range)`；Aggressive 为最大视野；切换姿态重置受影响小队目标刷新；
+- 测试：`craft-sim-bevy` 18 tests、`craft-app` lib 77 tests 通过（含 Line→Loose 槽位/半径、HoldFire 零新增射击/Aggressive 恢复、worker 指令路径测试）；
+- 哈希：prod-full 因新增 stance 字段 digest 更新为 100k `0x483f835f76e0f967`、300k `0x916305bb26e5656b`；旧模式 off/acquire/combat/sep 仍为 `0x04e7dffd1d5752b0`/`0x652495e72cf1675b`/`0x4d2662a77bb3ee77`/`0xf7a7ca47c3b4e15d`；
+- 性能：headless 100k ~5.28/5.84ms、300k ~18.96/20.93ms；GUI 300k w4 稳态 25.00/25.28/26.73/27.12ms（avg/p50/p95/p99，pack 4.0ms，60fps，截图正常）；
+- 局限：Defensive 仅收窄索敌/开火距离，未实现 v1 的射程外停止行军/清剿集结点。

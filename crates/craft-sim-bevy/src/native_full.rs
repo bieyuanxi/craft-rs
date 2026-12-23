@@ -73,6 +73,9 @@ const ROUT_RETARGET_TICKS: u64 = 64;
 const ARRIVE_EPS: f32 = 1e-3;
 const DIRECT_NEAR: f32 = 2.0;
 const HASH_CELL_SIZE: f32 = 4.0;
+const STANCE_AGGRESSIVE: u8 = 0;
+const STANCE_DEFENSIVE: u8 = 1;
+const STANCE_HOLDFIRE: u8 = 2;
 const FIRE_PATCH_CAP_DEFAULT: usize = 256;
 const ACQUIRE_REFRESH_TICKS: u64 = 6;
 const SQUAD_ACQUIRE_STRIDE: u64 = 13;
@@ -199,6 +202,8 @@ pub struct NtProdUnitExt {
     pub kite_anchor: Vec2,
     pub kite_retreating: bool,
     pub slot_offset: Vec2,
+    /// 0 = Aggressive, 1 = Defensive, 2 = HoldFire.
+    pub stance: u8,
 }
 
 impl NtProdUnitExt {
@@ -1023,6 +1028,16 @@ fn clamp_scan_direction(p: Vec2, other: Vec2) -> Vec2 {
     }
 }
 
+#[inline]
+fn auto_acquire_radius(stats: UnitStats, stance: u8, vision: f32) -> f32 {
+    match stance {
+        STANCE_AGGRESSIVE => vision,
+        STANCE_DEFENSIVE => stats.attack_range.max(4.0).min(stats.vision_range),
+        STANCE_HOLDFIRE => 0.0,
+        _ => vision,
+    }
+}
+
 #[allow(clippy::needless_range_loop)]
 pub fn update_squads_full(
     mut store: ResMut<NtProdStore>,
@@ -1146,20 +1161,28 @@ pub fn update_squads_full(
             .get(leader_id as usize)
             .copied()
             .unwrap_or_default();
+        let stance = ext.stance;
+        if stance == STANCE_HOLDFIRE {
+            if sq.target_id != u32::MAX {
+                target_updates.push((sid, u32::MAX, tick.saturating_add(SQUAD_ACQUIRE_STRIDE)));
+            }
+            continue;
+        }
         let weapon = kind.active_weapon(ext.weapon());
         let vision = kind.default_stats().vision_range.max(weapon.range);
+        let radius = auto_acquire_radius(kind.default_stats(), stance, vision);
         let cached_valid = sq.target_id != u32::MAX
             && info.units.get(sq.target_id as usize).is_some_and(|t| {
                 t.alive
                     && t.team != sq.team
-                    && (t.pos - leader_pos).length_squared() <= vision * vision
+                    && (t.pos - leader_pos).length_squared() <= radius * radius
             });
         if tick >= sq.next_target_refresh || (sq.target_id != u32::MAX && !cached_valid) {
             let target = if cached_valid {
                 sq.target_id
             } else {
                 grid.grid
-                    .nearest_enemy_target(sq.team, leader_pos, vision)
+                    .nearest_enemy_target(sq.team, leader_pos, radius)
                     .map_or(u32::MAX, |(tid, _, _)| tid)
             };
             target_updates.push((sid, target, tick.saturating_add(SQUAD_ACQUIRE_STRIDE)));
@@ -1240,6 +1263,12 @@ pub fn acquire_targets_full(
                 continue;
             }
             let ext = store.units.get(dense_idx).copied().unwrap_or_default();
+            if ext.stance == STANCE_HOLDFIRE {
+                atk.target_id = u32::MAX;
+                atk.has_target = false;
+                atk.damage = 0.0;
+                continue;
+            }
             let squad = store.squads.get(ext.squad as usize);
             let routing = squad.is_some_and(|sq| sq.routing);
             let raw_target = if routing {
@@ -1252,7 +1281,18 @@ pub fn acquire_targets_full(
                     .units
                     .get(raw_target as usize)
                     .is_some_and(|t| t.alive && t.team != team.0);
-            let target = if valid { raw_target } else { u32::MAX };
+            let mut target = if valid { raw_target } else { u32::MAX };
+            if target != u32::MAX && ext.stance == STANCE_DEFENSIVE {
+                let radius = u.kind.map_or(f32::INFINITY, |kind| {
+                    let stats = kind.default_stats();
+                    auto_acquire_radius(stats, STANCE_DEFENSIVE, stats.vision_range)
+                });
+                if let Some(t) = info.units.get(target as usize)
+                    && (t.pos - u.pos).length_squared() > radius * radius
+                {
+                    target = u32::MAX;
+                }
+            }
             let has_target = target != u32::MAX;
             if atk.target_id != target || atk.has_target != has_target {
                 atk.target_id = target;
@@ -1293,6 +1333,7 @@ fn full_steer_one(
     let routing = squad.is_some_and(|sq| sq.routing);
     let kiting = ext.kite_retreating
         && ext.kite_timer > 0.0
+        && ext.stance != STANCE_HOLDFIRE
         && ext.weapon() == WeaponMode::Bow
         && kind.def().skirmisher.is_some();
     if !routing && !order.active && !kiting {
@@ -1764,6 +1805,23 @@ pub fn full_combat(
                 }
                 continue;
             }
+            if ext.stance == STANCE_HOLDFIRE {
+                atk.target_id = u32::MAX;
+                atk.has_target = false;
+                atk.damage = 0.0;
+                if atk.phase == AttackPhase::Windup {
+                    atk.phase = AttackPhase::Idle;
+                    atk.windup_timer = 0.0;
+                    atk.windup_total = 0.0;
+                    atk.windup_target = u32::MAX;
+                }
+                if ext.spin_timer > 0.0
+                    && let Some(e) = store_ref.units.get_mut(dense_idx)
+                {
+                    e.spin_timer = 0.0;
+                }
+                continue;
+            }
             if ext.spin_timer > 0.0 {
                 continue;
             }
@@ -1819,7 +1877,10 @@ pub fn full_combat(
             if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
                 let ext_now = store_ref.units.get(dense_idx).copied().unwrap_or_default();
                 let kite_order = orders[i];
-                let threat_pos = if kite_order.kite_allowed && ext_now.weapon() == WeaponMode::Bow {
+                let threat_pos = if kite_order.kite_allowed
+                    && ext_now.stance != STANCE_HOLDFIRE
+                    && ext_now.weapon() == WeaponMode::Bow
+                {
                     grid.grid
                         .collect_enemies(team.0, pose.pos, sk.kite_stop, &mut scratch);
                     let mut best: Option<(f32, u32, Vec2)> = None;
@@ -2946,6 +3007,7 @@ fn hash_unit_ext(e: &NtProdUnitExt, h: &mut u64) {
     hash_f32(h, e.kite_anchor.x);
     hash_f32(h, e.kite_anchor.y);
     hash_u32(h, u32::from(e.kite_retreating));
+    hash_u32(h, u32::from(e.stance));
 }
 
 fn hash_unit_chunk(units: &[NtProdUnitExt], start: usize, end: usize) -> u64 {
@@ -3105,29 +3167,6 @@ pub fn apply_native_order(
     if selected.is_empty() {
         return;
     }
-    let (raw_target, active, kite_allowed, attack_target_id) = match order {
-        NativeOrder::Move { target } => (Some(target), true, false, u32::MAX),
-        NativeOrder::AttackMove { target } => (Some(target), true, true, u32::MAX),
-        NativeOrder::Charge { target } => (Some(target), true, false, u32::MAX),
-        NativeOrder::Retreat { target } => (Some(target), true, false, u32::MAX),
-        NativeOrder::AttackTarget { target } => {
-            let info = world.resource::<NtProdInfo>();
-            let Some(t) = info
-                .units
-                .get(target as usize)
-                .filter(|t| t.alive && t.team != team)
-            else {
-                return;
-            };
-            (Some(t.pos), true, true, target)
-        }
-        NativeOrder::Hold | NativeOrder::Stop => (None, false, false, u32::MAX),
-    };
-    let desired_target = raw_target.map(|t| {
-        let nav = world.resource::<SimNav>();
-        clamp_to_map(&nav.grid, t, 2.0)
-    });
-
     // Group whole-squad selections and compute alive-member centroids.
     let touched_squads: Vec<u32> = {
         let store = world.resource::<NtProdStore>();
@@ -3174,6 +3213,107 @@ pub fn apply_native_order(
         }
         (whole, centers)
     };
+    if let NativeOrder::SetFormation(formation) = order {
+        let mut formation_updates: Vec<(usize, Vec2)> = Vec::new();
+        let mut squad_radii: Vec<(u32, f32)> = Vec::new();
+        {
+            let info = world.resource::<NtProdInfo>();
+            let store = world.resource::<NtProdStore>();
+            for &sid in &whole_squads {
+                let Some(sq) = store.squads.get(sid as usize) else {
+                    continue;
+                };
+                let alive: Vec<usize> = sq
+                    .members
+                    .iter()
+                    .filter_map(|&mid| {
+                        let idx = mid as usize;
+                        info.units.get(idx).is_some_and(|u| u.alive).then_some(idx)
+                    })
+                    .collect();
+                if alive.is_empty() {
+                    continue;
+                }
+                let mut max_radius = 0.0f32;
+                for &mid in &alive {
+                    if let Some(kind) = info.units[mid].kind {
+                        max_radius = max_radius.max(kind.default_stats().radius);
+                    }
+                }
+                let spacing = max_radius * 2.0 + 0.4;
+                let offsets =
+                    crate::native::native_formation_offsets(formation, alive.len(), spacing);
+                let radius = offsets.iter().map(|o| o.length()).fold(0.0f32, f32::max);
+                for (mid, off) in alive.into_iter().zip(offsets) {
+                    formation_updates.push((mid, off));
+                }
+                squad_radii.push((sid, radius));
+            }
+        }
+        if formation_updates.is_empty() {
+            return;
+        }
+        let mut store = world.resource_mut::<NtProdStore>();
+        for (mid, off) in formation_updates {
+            if let Some(ext) = store.units.get_mut(mid) {
+                ext.slot_offset = off;
+                ext.kite_retreating = false;
+                ext.kite_timer = 0.0;
+                ext.kite_dir = Vec2::ZERO;
+            }
+        }
+        for (sid, radius) in squad_radii {
+            if let Some(sq) = store.squads.get_mut(sid as usize) {
+                sq.formation_radius = radius;
+            }
+        }
+        return;
+    }
+    if let NativeOrder::SetStance(stance) = order {
+        let tag = stance.tag();
+        {
+            let mut store = world.resource_mut::<NtProdStore>();
+            for &d in &selected {
+                if let Some(ext) = store.units.get_mut(d) {
+                    ext.stance = tag;
+                    ext.kite_retreating = false;
+                    ext.kite_timer = 0.0;
+                    ext.kite_dir = Vec2::ZERO;
+                }
+            }
+            for &sid in &touched_squads {
+                if let Some(sq) = store.squads.get_mut(sid as usize) {
+                    sq.target_id = u32::MAX;
+                    sq.next_target_refresh = 0;
+                }
+            }
+        }
+        return;
+    }
+    let (raw_target, active, kite_allowed, attack_target_id) = match order {
+        NativeOrder::Move { target } => (Some(target), true, false, u32::MAX),
+        NativeOrder::AttackMove { target } => (Some(target), true, true, u32::MAX),
+        NativeOrder::Charge { target } => (Some(target), true, false, u32::MAX),
+        NativeOrder::Retreat { target } => (Some(target), true, false, u32::MAX),
+        NativeOrder::AttackTarget { target } => {
+            let info = world.resource::<NtProdInfo>();
+            let Some(t) = info
+                .units
+                .get(target as usize)
+                .filter(|t| t.alive && t.team != team)
+            else {
+                return;
+            };
+            (Some(t.pos), true, true, target)
+        }
+        NativeOrder::Hold | NativeOrder::Stop => (None, false, false, u32::MAX),
+        NativeOrder::SetFormation(_) | NativeOrder::SetStance(_) => return,
+    };
+    let desired_target = raw_target.map(|t| {
+        let nav = world.resource::<SimNav>();
+        clamp_to_map(&nav.grid, t, 2.0)
+    });
+
     let mut group_offsets: HashMap<u32, Vec2> = HashMap::new();
     if active && !centers.is_empty() {
         let mut sum = Vec2::ZERO;
@@ -3342,6 +3482,124 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn auto_acquire_radius_respects_stance() {
+        let stats = UnitKind::Archer.default_stats();
+        assert_eq!(
+            auto_acquire_radius(stats, STANCE_AGGRESSIVE, stats.vision_range),
+            stats.vision_range
+        );
+        assert_eq!(
+            auto_acquire_radius(stats, STANCE_DEFENSIVE, stats.vision_range),
+            stats.attack_range.max(4.0).min(stats.vision_range)
+        );
+        assert_eq!(
+            auto_acquire_radius(stats, STANCE_HOLDFIRE, stats.vision_range),
+            0.0
+        );
+    }
+
+    #[test]
+    fn apply_native_order_formation_and_stance_gate_firing() {
+        use crate::native::{
+            NativeArch, NativeFormation, NativeOptions, NativeStance, PoolMode, build_native_app,
+            native_stats, step_native_app,
+        };
+        use crate::resources::ScenarioSpec;
+
+        let ron = r#"SceneConfig(
+            name: "阵型姿态测试",
+            seed: 51,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 0.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            lod: LodConfig(l0_quota: 100, l1_quota: 100),
+            victory: Annihilation,
+            deployments: [
+                DeploymentConfig(team: 0, kind: Archer, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (30.0, 32.0), stride: (6.0, 6.0), order: Hold),
+                DeploymentConfig(team: 1, kind: Swordsman, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (36.0, 32.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let spec = ScenarioSpec {
+            units: 0,
+            map_size_x: 64,
+            map_size_z: 64,
+            seed: 0,
+            scene_path: None,
+            scene_ron: Some(ron.to_string()),
+        };
+        let options = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: false,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: false,
+            combat_prod: false,
+            sep_prod: false,
+            prod_full: true,
+        };
+        let mut app = build_native_app(spec, options);
+        step_native_app(&mut app);
+        let baseline_shots = native_stats(&app).shots;
+
+        let initial_slots: Vec<Vec2> = (0..2)
+            .map(|i| app.world().resource::<NtProdStore>().units[i].slot_offset)
+            .collect();
+        apply_native_order(
+            &mut app,
+            0,
+            true,
+            &[],
+            NativeOrder::SetFormation(NativeFormation::Loose),
+        );
+        {
+            let store = app.world().resource::<NtProdStore>();
+            let loose: Vec<Vec2> = (0..2).map(|i| store.units[i].slot_offset).collect();
+            assert_ne!(loose, initial_slots, "formation must change slot offsets");
+            assert!(loose[0].x < 0.0 && loose[1].x > 0.0);
+            assert!((loose[0].y + 0.66).abs() < 1e-3 && (loose[1].y - 0.66).abs() < 1e-3);
+            assert!((store.squads[0].formation_radius - 1.056).abs() < 0.02);
+        }
+
+        apply_native_order(
+            &mut app,
+            0,
+            true,
+            &[],
+            NativeOrder::SetStance(NativeStance::HoldFire),
+        );
+        for _ in 0..40 {
+            step_native_app(&mut app);
+        }
+        assert_eq!(app.world().resource::<NtProdStore>().units[0].stance, 2);
+        assert_eq!(
+            native_stats(&app).shots,
+            baseline_shots,
+            "HoldFire must not fire"
+        );
+
+        apply_native_order(
+            &mut app,
+            0,
+            true,
+            &[],
+            NativeOrder::SetStance(NativeStance::Aggressive),
+        );
+        for _ in 0..90 {
+            step_native_app(&mut app);
+        }
+        assert!(
+            native_stats(&app).shots > baseline_shots,
+            "Aggressive must resume firing"
+        );
     }
 
     #[test]

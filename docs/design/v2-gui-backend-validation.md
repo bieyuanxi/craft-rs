@@ -88,7 +88,7 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
 此前 `worker_main_v2` 的 `WorkerCommand::Step { orders: _ }` 直接忽略主线程指令；本轮接入基础玩家指令：
 
 - `craft-sim-bevy` 新增 `NativeOrder` 与 `apply_native_order(app, team, whole_team, unit_ids, order)`（从 `craft_sim_bevy::native` 导出）；
-- `worker_main_v2` 在每步前把 `WorkerOrder` 的 `Move / AttackMove / AttackTarget / Charge / Retreat / Hold / Stop` 映射为 `NativeOrder` 并应用；`SetFormation / SetStance` 暂仍忽略（v2 尚未建模阵型/姿态状态）；
+- `worker_main_v2` 在每步前把 `WorkerOrder` 的 `Move / AttackMove / AttackTarget / Charge / Retreat / Hold / Stop / SetFormation / SetStance` 映射为 `NativeOrder` 并应用（阵型/姿态见 §7）；
 - 语义：
   - 整队/完整小队选择：按存活成员重心重算各小队 `order_offset`（单小队为 0），共享指令目标并保留 `slot_offset` 阵型；
   - 部分小队选择：按现有 `squad.order_offset + ext.slot_offset` 反推单兵目标，使选中单位收敛到点击点；
@@ -97,7 +97,7 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
   - 目标 `clamp_to_map` 到地图可用范围（margin 2m）；新目标格若不在流场缓存则即时计算 `FlowField`（缓存上限 256）；
   - 受控小队若处于溃逃则解除溃逃并抬升士气至 `MORALE_RALLY_VALUE=0.55`，同时重置索敌刷新；
 - 验证：`craft-sim-bevy` 16 tests（新增 `apply_native_order_updates_target_flags_and_attack_target`）、`craft-app` lib 72 tests 通过；真实 GUI 300k w4 稳态 `sim_avg/p50/p95/p99 = 23.67/23.97/24.82/25.06ms`（pack 3.48ms，60fps），截图正常；
-- 仍待补齐：`SetFormation/SetStance`、AI/战斗群统计与动态地形补丁；胜负判定已在 §6 接入。
+- 仍待补齐：AI/战斗群统计与动态地形补丁；阵型/姿态与胜负已分别见 §7/§6。
 
 
 ## 6. v2 GUI 胜负判定与结算/重开闭环（2026-12-23）
@@ -110,3 +110,22 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
   - `winner_stops_battle_and_restart_clears_result`：验证收到 winner 后进入结算态、`restart_battle` 清空 winner/tick 并重建单位；
 - 真实 GUI 冒烟（`CRAFT_V2_BACKEND=1`，临时小场景）：对局在 tick182 判蓝方胜（6/6 vs 0/2），HUD 显示 `*** 蓝方胜利 ***（按 R 重开）`，之后 `sim_n=0`、tick 冻结在 182、60fps；自动截图已人工查看确认正常；
 - 当前剩余功能缺口：`SetFormation/SetStance`、AI/战斗群统计、动态地形补丁；Windows 仍未验证。
+
+
+## 7. v2 GUI 阵型/姿态指令（`SetFormation / SetStance`）
+
+- `NativeOrder` 新增 `SetFormation(NativeFormation)` 与 `SetStance(NativeStance)`；`worker_main_v2` 将 F 键 `Order::SetFormation`、G 键 `Order::SetStance` 完整映射，不再忽略；
+- 阵型（仅对完整选中的小队生效，与 v1 `issue_order` 语义一致）：
+  - 按存活成员数、该类兵种 `radius*2+0.4` 间距调用共享 `native_formation_offsets` 重算每个存活成员的 `slot_offset` 与小队 `formation_radius`；
+  - 保持当前 `order_offset`；单兵/部分小队选择忽略阵型指令；
+- 姿态（支持整队与部分选中单位）：
+  - `NtProdUnitExt.stance` 记录 `0=Aggressive / 1=Defensive / 2=HoldFire`，纳入 prod-full store digest 哈希；
+  - 切换姿态立即重置受影响小队的共享目标/索敌刷新并清除骑射风筝状态；
+  - 索敌半径对齐生产规则：`HoldFire=0`、`Defensive=attack_range.max(4).min(vision_range)`、`Aggressive=vision`（`update_squads_full` 与 `acquire_targets_full` 双层生效）；
+  - `HoldFire` 时 `acquire_targets_full` 清空目标、`full_combat` 取消前摇/旋转并跳过切武器/风筝/攻击，`full_steer_one` 禁止风筝；`Aggressive` 恢复索敌开火；
+- 测试（`craft-sim-bevy` **18 tests**、`craft-app` lib **77 tests** 通过）：
+  - `apply_native_order_formation_and_stance_gate_firing`：Line→Loose 槽位/半径更新，HoldFire 40 tick 零新增开火，Aggressive 后恢复射击；
+  - `auto_acquire_radius_respects_stance`：三姿态索敌半径公式；
+  - `order_mapping_covers_formation_and_stance` 与 `v2_worker_applies_formation_and_stance_orders`：经 `SimWorker::spawn_v2` 的 `WorkerOrder` 路径验证 F/G 指令映射与开火门控；
+- 哈希/性能：prod-full 因 `stance` 纳入 store digest 更新为 100k `0x483f835f76e0f967`、300k `0x916305bb26e5656b`（旧模式四项哈希仍不变）；headless 100k 约 5.28/5.84ms、300k 约 18.96/20.93ms；真实 GUI 300k w4 稳态 `sim_avg/p50/p95/p99 = 25.00/25.28/26.73/27.12ms`（60fps，预算内，截图正常）；
+- 局限：`Defensive` 当前只收窄索敌/开火距离，未实现 v1 的“射程外停止行军”与清剿集结点；后续按需补齐。

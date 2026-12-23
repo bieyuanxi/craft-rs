@@ -112,6 +112,47 @@ pub struct NtOrder {
 
 pub use crate::native_full::apply_native_order;
 
+/// Formation selector accepted by the production native backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeFormation {
+    Line,
+    Column,
+    Square,
+    Wedge,
+    Loose,
+}
+
+impl From<scene::FormationLite> for NativeFormation {
+    fn from(value: scene::FormationLite) -> Self {
+        match value {
+            scene::FormationLite::Line => Self::Line,
+            scene::FormationLite::Column => Self::Column,
+            scene::FormationLite::Square => Self::Square,
+            scene::FormationLite::Wedge => Self::Wedge,
+            scene::FormationLite::Loose => Self::Loose,
+        }
+    }
+}
+
+/// Stance selector accepted by the production native backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeStance {
+    Aggressive,
+    Defensive,
+    HoldFire,
+}
+
+impl NativeStance {
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Aggressive => 0,
+            Self::Defensive => 1,
+            Self::HoldFire => 2,
+        }
+    }
+}
+
 /// Coarse external command accepted by the production native backend (GUI/API bridge).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NativeOrder {
@@ -122,6 +163,8 @@ pub enum NativeOrder {
     Retreat { target: Vec2 },
     Hold,
     Stop,
+    SetFormation(NativeFormation),
+    SetStance(NativeStance),
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -544,8 +587,8 @@ fn native_resolve_spawn_pos(grid: &NavGrid, pos: Vec2) -> Vec2 {
     pos
 }
 
-fn native_formation_offsets(
-    formation: scene::FormationLite,
+pub(crate) fn native_formation_offsets(
+    formation: NativeFormation,
     count: usize,
     spacing: f32,
 ) -> Vec<Vec2> {
@@ -559,19 +602,19 @@ fn native_formation_offsets(
     };
     let mut offsets = Vec::with_capacity(count);
     match formation {
-        scene::FormationLite::Line => {
+        NativeFormation::Line => {
             let half = (count as f32 - 1.0) * 0.5;
             for i in 0..count {
                 offsets.push(Vec2::new((i as f32 - half) * s, 0.0));
             }
         }
-        scene::FormationLite::Column => {
+        NativeFormation::Column => {
             let half = (count as f32 - 1.0) * 0.5;
             for i in 0..count {
                 offsets.push(Vec2::new(0.0, (i as f32 - half) * s));
             }
         }
-        scene::FormationLite::Square => {
+        NativeFormation::Square => {
             let cols = ((count as f32).sqrt().ceil() as usize).max(1);
             let rows = count.div_ceil(cols);
             let half_cols = (cols as f32 - 1.0) * 0.5;
@@ -585,7 +628,7 @@ fn native_formation_offsets(
                 ));
             }
         }
-        scene::FormationLite::Wedge => {
+        NativeFormation::Wedge => {
             let mut rank = 0usize;
             'outer: while offsets.len() < count {
                 for j in 0..=rank {
@@ -600,7 +643,7 @@ fn native_formation_offsets(
                 rank += 1;
             }
         }
-        scene::FormationLite::Loose => {
+        NativeFormation::Loose => {
             let loose_s = s * 1.5;
             let half = (count as f32 - 1.0) * 0.5;
             for i in 0..count {
@@ -777,7 +820,8 @@ pub fn setup_native(world: &mut World) {
             } else {
                 template.radius * 2.0 + 0.4
             };
-            let formation_offsets = native_formation_offsets(dep.formation, dep.count, spacing);
+            let formation_offsets =
+                native_formation_offsets(dep.formation.into(), dep.count, spacing);
             let formation_radius = formation_offsets
                 .iter()
                 .map(|o| o.length())

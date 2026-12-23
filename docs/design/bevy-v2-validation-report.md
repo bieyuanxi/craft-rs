@@ -439,7 +439,8 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - **ACQUIRE 列式化 / INFO 减负**：`rebuild_acquire_full` 直接迭代 Query、`acquire_targets_full` contiguous Table 列切片、`refresh_info_pre` 轻量字段、post 仅骑射算 speed_ratio、SepGrid 复用数组长度；headless 300k **21.36→19.0ms**（p95 20.9～21.7），100k **6.06→5.26ms**；acquire 300k 4.73→2.47ms；GUI 300k 稳态 avg/p50/p95 **23.54/23.73/25.18ms**（p99 25.93，pack 3.50ms），100k avg6.69/p95 7.09ms；哈希/测试不变；
 - **真实 GUI v2 玩家指令接入**：新增 `NativeOrder`/`apply_native_order`，v2 worker 不再忽略 `Step { orders }`；支持 Move/AttackMove/AttackTarget/Charge/Retreat/Hold/Stop，按整队/完整小队/部分选择处理阵型偏移、目标钳制、流场补算、溃逃接管与共享目标；`SetFormation/SetStance` 暂忽略；`craft-sim-bevy` 16 tests（新增指令单测）、`craft-app` lib 72 tests 通过；GUI 300k w4 稳态 23.67/24.82ms 无回退；
 - **v2 GUI 胜负判定/结算/重开闭环**：v2 worker 接收 `VictoryConfig`，复用 `craft_game::resolve_winner` 回传 `StepOutput.winner`；小场景 v1/v2 胜者一致（tick 132 vs 182，差 50≤容差96）；真实 GUI 在 tick182 显示“蓝方胜利（按 R 重开）”、停止派发并冻结 tick；`restart_battle` 回归测试通过；`craft-app` lib **75 tests** 通过；
-- 文档：[v2-differential-harness.md](v2-differential-harness.md)、[v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md)、[v2-gui-backend-validation.md](v2-gui-backend-validation.md) §5/§6。
+- **v2 GUI 阵型/姿态指令**：`NativeOrder` 增加 `SetFormation/SetStance` 并接入 worker；完整小队重算 `slot_offset/formation_radius`；姿态 `Aggressive/Defensive/HoldFire` 进入 `NtProdUnitExt.stance` 与 store digest，HoldFire 清目标/取消前摇/禁风筝/禁开火，Defensive 收窄索敌半径；`craft-sim-bevy` **18 tests**、`craft-app` lib **77 tests** 通过；prod-full 哈希更新为 100k `0x483f835f76e0f967`、300k `0x916305bb26e5656b`（旧模式不变）；GUI 300k w4 稳态 p95 26.73ms；
+- 文档：[v2-differential-harness.md](v2-differential-harness.md)、[v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md)、[v2-gui-backend-validation.md](v2-gui-backend-validation.md) §5/§6/§7。
 
 ## 4. 对照 issue #71 Go 条件
 
@@ -459,7 +460,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | full combat contiguous 列切片 | §3.18 `full_combat` 改用 `contiguous_iter_mut()` 直接 Table 列切片，去掉 300k 次 `get_mut(entity)`；combat 300k 10.1→9.2ms（100k 3.0→2.7ms），哈希/事件不变 | ✅ 战斗热循环进一步缓存友好 |
 | 快照 store 哈希并行化 | §3.17 固定 4 分片 store digest；prod-full snapshot 300k 6.8→3.0ms、tick 100k 10.2→9.0ms/300k 32.8→28.5ms；新哈希 0xe50df748bcc8da31/0x5106cab0811be4a6，跨模式一致；旧模式哈希不变 | ✅ 全链路延迟进一步下降 |
 | 共享内核 crate | §3.14 已新增 `craft-sim-kernel` 纯 Rust 单一事实源（无 Bevy/无渲染/仅 craft-core+serde），v1/v2 共用目录/伤害/弹道/常量，哈希不变；尚余 snapshot/event API crate 抽取 | ✅ 内核边界已收敛；⏳ API crate 待抽 |
-| 真实 GUI v2 接入 | §3.12 已贯通真实窗口/渲染循环，§3.21 接入玩家基础指令（Move/AttackMove/AttackTarget/Charge/Retreat/Hold/Stop）与胜负判定/结算/重开（小场景 v1/v2 胜者一致，GUI 显示蓝方胜利并停止 tick）；300k w4 稳态 p95 24.82ms（预算内）；仍未接入 SetFormation/SetStance、AI/战斗群统计与动态地形补丁 | ⚠️ 路径/基础指令/胜负性能已通，功能仍未完全等价 |
+| 真实 GUI v2 接入 | §3.12 已贯通真实窗口/渲染循环，§3.21 接入玩家全部基础指令（Move/AttackMove/AttackTarget/Charge/Retreat/Hold/Stop/SetFormation/SetStance）、胜负判定/结算/重开（小场景 v1/v2 胜者一致，GUI 显示蓝方胜利并停止 tick）；300k w4 稳态 p95 ~25～26.7ms（预算内）；仍未接入 AI/战斗群统计与动态地形补丁；prod-full 最新哈希 0x483f835f76e0f967/0x916305bb26e5656b | ⚠️ 路径/指令/胜负/性能已通，剩余 AI 统计与地形补丁待补 |
 | 生产玩法全链路（第 2 点） | §3.13 已补齐地形/LOS、steering/flow 预取、Squad 士气/溃逃/共享目标、旋转大剑/重斩/切武器/风筝、弹道/溅射/火场、死亡/事件；能力 marker 组件化 + Squad 13tick 共享目标优化；15 tests、6 配置哈希一致、旧模式哈希不变；100k 10.2ms/300k 32.8ms；未与 v1 字段级哈希对齐 | ✅ 功能类别补齐 + 首轮性能优化；⚠️ 性能/v1 逐字段等价未达 |
 | 生产内核迁移进度 | 已接生产 AcquireGrid（§3.9）、Combat 武器档案/windup（§3.10）、SepGrid 网格/碰撞/动量/伤害内核（§3.11，100k/300k affected 1.63M/2.88M，跨模式哈希一致；并完成列切片收集/活跃集合 apply 优化，300k separation 5.85ms≈v1 5.64ms，全部 prod Dataflow multi 比 Direct single -10.2%/-9.5%）；后已通过 §3.13 `--prod-full` 补齐全链路 | ⚠️ 三大内核接入+分离优化，完整迁移/真实 GUI v2 未达标 |
 
