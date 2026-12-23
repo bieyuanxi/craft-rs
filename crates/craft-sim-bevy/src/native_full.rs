@@ -1626,178 +1626,314 @@ pub fn full_combat(
     let tick = clock.tick;
     let info_ref = &mut *info;
     let store_ref = &mut *store;
-    for &entity in &index.entities {
-        let Ok((dense, _id, team, tag, mut pose, mut atk_wrap, mut aim_wrap)) =
-            units.get_mut(entity)
-        else {
-            continue;
-        };
-        let atk = &mut atk_wrap.0;
-        let aim = &mut aim_wrap.0;
-        let dense_idx = dense.0 as usize;
-        let Some(self_info) = info_ref.units.get(dense_idx).copied() else {
-            continue;
-        };
-        let capability_bits = self_info.capability_bits;
-        let has_skirmisher = capability_bits & 1 != 0;
-        let has_shock = capability_bits & 2 != 0;
-        let has_spin = capability_bits & 4 != 0;
-        let has_heavy = capability_bits & 8 != 0;
-        if !self_info.alive {
-            atk.target_id = u32::MAX;
-            atk.has_target = false;
-            atk.damage = 0.0;
-            atk.phase = AttackPhase::Idle;
+    let Ok(tables) = units.contiguous_iter_mut() else {
+        panic!("full combat query must be dense");
+    };
+    for (dense_ids, _ids, team_ids, tags, mut poses, mut atk_wraps, mut aim_wraps) in tables {
+        let count = poses.len();
+        if count == 0 {
             continue;
         }
-        let kind = unit_kind_from_tag(*tag);
-        let ext = store_ref.units.get(dense_idx).copied().unwrap_or_default();
-        atk.cooldown = (atk.cooldown - dt).max(0.0);
-        if atk.phase == AttackPhase::Recovery && atk.cooldown <= 0.0 {
-            atk.phase = AttackPhase::Idle;
-        }
-        // Capability timers (real-time decremented).
-        if let Some(e) = store_ref.units.get_mut(dense_idx) {
-            if e.weapon_swap_timer > 0.0 {
-                e.weapon_swap_timer = (e.weapon_swap_timer - dt).max(0.0);
-                if e.weapon_swap_timer <= 0.0 {
-                    e.weapon_swap_total = 0.0;
-                }
-            }
-            if has_spin || has_heavy {
-                e.spin_timer = (e.spin_timer - dt).max(0.0);
-                e.spin_cooldown = (e.spin_cooldown - dt).max(0.0);
-                e.heavy_cooldown = (e.heavy_cooldown - dt).max(0.0);
-            }
-            if e.kite_timer > 0.0 {
-                e.kite_timer = (e.kite_timer - dt).max(0.0);
-            }
-        }
-        let _ = ext;
-        let ext = store_ref.units.get(dense_idx).copied().unwrap_or_default();
-        let squad = store_ref.squads.get(ext.squad as usize);
-        if squad.is_some_and(|sq| sq.routing) {
-            if atk.phase == AttackPhase::Windup {
-                atk.phase = AttackPhase::Idle;
-                atk.windup_timer = 0.0;
-                atk.windup_total = 0.0;
-                atk.windup_target = u32::MAX;
-            }
-            continue;
-        }
-        if ext.spin_timer > 0.0 {
-            continue;
-        }
-        if ext.weapon_swap_timer > 0.0 {
-            continue;
-        }
-        // Skirmisher weapon swap hysteresis (capability component gated).
-        if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
-            let tid = atk.target_id;
-            let target_dist = if atk.has_target
-                && info_ref
-                    .units
-                    .get(tid as usize)
-                    .is_some_and(|t| t.alive && t.team != team.0)
-            {
-                info_ref
-                    .units
-                    .get(tid as usize)
-                    .map(|t| (t.pos - pose.pos).length())
-            } else {
-                None
+        let pose_slice = poses.bypass_change_detection();
+        let atk_slice = atk_wraps.bypass_change_detection();
+        let aim_slice = aim_wraps.bypass_change_detection();
+        for i in 0..count {
+            let dense_idx = dense_ids[i].0 as usize;
+            let Some(self_info) = info_ref.units.get(dense_idx).copied() else {
+                continue;
             };
-            let mode = ext.weapon();
-            let switch_to = match mode {
-                WeaponMode::Bow if target_dist.is_some_and(|d| d <= sk.melee_enter_distance) => {
-                    Some(WeaponMode::Sword)
-                }
-                WeaponMode::Sword if target_dist.is_none_or(|d| d >= sk.melee_exit_distance) => {
-                    Some(WeaponMode::Bow)
-                }
-                _ => None,
-            };
-            if let Some(mode) = switch_to {
-                if let Some(e) = store_ref.units.get_mut(dense_idx) {
-                    e.set_weapon(mode);
-                    e.weapon_swap_timer = sk.swap_time;
-                    e.weapon_swap_total = sk.swap_time;
-                }
-                store_ref.stats.weapon_swaps += 1;
+            let pose = &mut pose_slice[i];
+            let atk = &mut atk_slice[i].0;
+            let aim = &mut aim_slice[i].0;
+            let team = team_ids[i];
+            let tag = tags[i];
+            let capability_bits = self_info.capability_bits;
+            let has_skirmisher = capability_bits & 1 != 0;
+            let has_shock = capability_bits & 2 != 0;
+            let has_spin = capability_bits & 4 != 0;
+            let has_heavy = capability_bits & 8 != 0;
+            if !self_info.alive {
+                atk.target_id = u32::MAX;
+                atk.has_target = false;
+                atk.damage = 0.0;
                 atk.phase = AttackPhase::Idle;
-                atk.windup_timer = 0.0;
-                atk.windup_total = 0.0;
-                atk.windup_target = u32::MAX;
                 continue;
             }
-        }
-        // Skirmisher kite: start retreating when a valid target enters the kite start radius.
-        if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
-            let ext_now = store_ref.units.get(dense_idx).copied().unwrap_or_default();
-            if ext_now.weapon() == WeaponMode::Bow
-                && ext_now.kite_timer <= 0.0
-                && atk.has_target
-                && let Some(t) = info_ref.units.get(atk.target_id as usize).copied()
-                && t.alive
-                && t.team != team.0
-            {
-                let dist = (t.pos - pose.pos).length();
-                if dist <= sk.kite_start {
-                    let away = pose.pos - t.pos;
-                    if away.length_squared() > 1e-8
-                        && let Some(e) = store_ref.units.get_mut(dense_idx)
+            let kind = unit_kind_from_tag(tag);
+            let ext = store_ref.units.get(dense_idx).copied().unwrap_or_default();
+            atk.cooldown = (atk.cooldown - dt).max(0.0);
+            if atk.phase == AttackPhase::Recovery && atk.cooldown <= 0.0 {
+                atk.phase = AttackPhase::Idle;
+            }
+            // Capability timers (real-time decremented).
+            if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                if e.weapon_swap_timer > 0.0 {
+                    e.weapon_swap_timer = (e.weapon_swap_timer - dt).max(0.0);
+                    if e.weapon_swap_timer <= 0.0 {
+                        e.weapon_swap_total = 0.0;
+                    }
+                }
+                if has_spin || has_heavy {
+                    e.spin_timer = (e.spin_timer - dt).max(0.0);
+                    e.spin_cooldown = (e.spin_cooldown - dt).max(0.0);
+                    e.heavy_cooldown = (e.heavy_cooldown - dt).max(0.0);
+                }
+                if e.kite_timer > 0.0 {
+                    e.kite_timer = (e.kite_timer - dt).max(0.0);
+                }
+            }
+            let _ = ext;
+            let ext = store_ref.units.get(dense_idx).copied().unwrap_or_default();
+            let squad = store_ref.squads.get(ext.squad as usize);
+            if squad.is_some_and(|sq| sq.routing) {
+                if atk.phase == AttackPhase::Windup {
+                    atk.phase = AttackPhase::Idle;
+                    atk.windup_timer = 0.0;
+                    atk.windup_total = 0.0;
+                    atk.windup_target = u32::MAX;
+                }
+                continue;
+            }
+            if ext.spin_timer > 0.0 {
+                continue;
+            }
+            if ext.weapon_swap_timer > 0.0 {
+                continue;
+            }
+            // Skirmisher weapon swap hysteresis (capability component gated).
+            if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
+                let tid = atk.target_id;
+                let target_dist = if atk.has_target
+                    && info_ref
+                        .units
+                        .get(tid as usize)
+                        .is_some_and(|t| t.alive && t.team != team.0)
+                {
+                    info_ref
+                        .units
+                        .get(tid as usize)
+                        .map(|t| (t.pos - pose.pos).length())
+                } else {
+                    None
+                };
+                let mode = ext.weapon();
+                let switch_to = match mode {
+                    WeaponMode::Bow
+                        if target_dist.is_some_and(|d| d <= sk.melee_enter_distance) =>
                     {
-                        e.kite_dir = away.normalize();
-                        e.kite_timer = 0.8;
+                        Some(WeaponMode::Sword)
+                    }
+                    WeaponMode::Sword
+                        if target_dist.is_none_or(|d| d >= sk.melee_exit_distance) =>
+                    {
+                        Some(WeaponMode::Bow)
+                    }
+                    _ => None,
+                };
+                if let Some(mode) = switch_to {
+                    if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                        e.set_weapon(mode);
+                        e.weapon_swap_timer = sk.swap_time;
+                        e.weapon_swap_total = sk.swap_time;
+                    }
+                    store_ref.stats.weapon_swaps += 1;
+                    atk.phase = AttackPhase::Idle;
+                    atk.windup_timer = 0.0;
+                    atk.windup_total = 0.0;
+                    atk.windup_target = u32::MAX;
+                    continue;
+                }
+            }
+            // Skirmisher kite: start retreating when a valid target enters the kite start radius.
+            if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
+                let ext_now = store_ref.units.get(dense_idx).copied().unwrap_or_default();
+                if ext_now.weapon() == WeaponMode::Bow
+                    && ext_now.kite_timer <= 0.0
+                    && atk.has_target
+                    && let Some(t) = info_ref.units.get(atk.target_id as usize).copied()
+                    && t.alive
+                    && t.team != team.0
+                {
+                    let dist = (t.pos - pose.pos).length();
+                    if dist <= sk.kite_start {
+                        let away = pose.pos - t.pos;
+                        if away.length_squared() > 1e-8
+                            && let Some(e) = store_ref.units.get_mut(dense_idx)
+                        {
+                            e.kite_dir = away.normalize();
+                            e.kite_timer = 0.8;
+                        }
                     }
                 }
             }
-        }
-        let weapon = kind.active_weapon(ext.weapon());
-        let stats = kind.default_stats();
-        // Windup hit frame.
-        if atk.phase == AttackPhase::Windup {
-            let tid = atk.windup_target;
-            let target_info = info_ref.units.get(tid as usize).copied();
-            let valid = atk.has_target
-                && atk.target_id == tid
-                && target_info.is_some_and(|t| t.alive && t.team != team.0);
-            if !valid || ext.impact_seq != ext.windup_impact_seq {
+            let weapon = kind.active_weapon(ext.weapon());
+            let stats = kind.default_stats();
+            // Windup hit frame.
+            if atk.phase == AttackPhase::Windup {
+                let tid = atk.windup_target;
+                let target_info = info_ref.units.get(tid as usize).copied();
+                let valid = atk.has_target
+                    && atk.target_id == tid
+                    && target_info.is_some_and(|t| t.alive && t.team != team.0);
+                if !valid || ext.impact_seq != ext.windup_impact_seq {
+                    atk.phase = AttackPhase::Idle;
+                    atk.windup_timer = 0.0;
+                    atk.windup_total = 0.0;
+                    atk.windup_target = u32::MAX;
+                    continue;
+                }
+                let target = target_info.unwrap();
+                let to = target.pos - pose.pos;
+                let dist = to.length();
+                let desired_yaw = if dist > 1e-4 {
+                    to.x.atan2(to.y)
+                } else {
+                    pose.yaw
+                };
+                pose.yaw = smooth_yaw(pose.yaw, desired_yaw, TURN_RATE * dt);
+                atk.windup_timer -= dt;
+                if atk.windup_timer > 0.0 {
+                    continue;
+                }
+                let windup_total = atk.windup_total;
+                atk.phase = AttackPhase::Recovery;
+                atk.windup_timer = 0.0;
+                atk.windup_total = 0.0;
+                atk.windup_target = u32::MAX;
+                let interval = if weapon.interval.is_finite() {
+                    weapon.interval.max(0.0)
+                } else {
+                    0.0
+                };
+                atk.cooldown = (interval - windup_total).max(0.0);
+                let in_range = dist <= weapon.range;
+                let from = terrain.pos3(pose.pos);
+                let to3 = terrain.pos3(target.pos);
+                let los = attack_los_clear(&terrain.world, &stats, weapon, from, to3);
+                if in_range && los {
+                    resolve_melee(
+                        dense_idx,
+                        tid,
+                        pose.pos,
+                        kind,
+                        &ext,
+                        &self_info,
+                        has_heavy,
+                        has_shock,
+                        weapon.damage,
+                        &mut targets,
+                        &index,
+                        info_ref,
+                        store_ref,
+                        terrain.as_ref(),
+                        tick,
+                    );
+                    atk.shots = atk.shots.wrapping_add(1);
+                }
+                let _ = aim;
+                continue;
+            }
+            if !atk.has_target {
+                continue;
+            }
+            let tid = atk.target_id;
+            let Some(target) = info_ref.units.get(tid as usize).copied() else {
+                continue;
+            };
+            if !target.alive || target.team == team.0 {
+                continue;
+            }
+            let to = target.pos - pose.pos;
+            let dist = to.length();
+            if !dist.is_finite() {
+                continue;
+            }
+            let from = terrain.pos3(pose.pos);
+            let to3 = terrain.pos3(target.pos);
+            // Spin ability triggers before normal range check (capability component gated).
+            if let Some(spin) = has_spin
+                .then(|| kind.def().special.and_then(|s| s.spin))
+                .flatten()
+                && ext.spin_cooldown <= 0.0
+                && dist <= spin.radius
+                && attack_line_clear(&terrain.world, false, from, to3)
+            {
+                let desired_yaw = if dist > 1e-4 {
+                    to.x.atan2(to.y)
+                } else {
+                    pose.yaw
+                };
+                pose.yaw = smooth_yaw(pose.yaw, desired_yaw, TURN_RATE * dt);
+                perform_spin(
+                    dense_idx,
+                    team.0,
+                    pose.pos,
+                    kind,
+                    stats.attack_damage,
+                    spin,
+                    &mut targets,
+                    &index,
+                    info_ref,
+                    store_ref,
+                    terrain.as_ref(),
+                    tick,
+                );
+                store_ref.stats.spin_casts += 1;
+                if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                    e.spin_timer = spin.duration;
+                    e.spin_cooldown = spin.cooldown;
+                }
                 atk.phase = AttackPhase::Idle;
                 atk.windup_timer = 0.0;
                 atk.windup_total = 0.0;
                 atk.windup_target = u32::MAX;
                 continue;
             }
-            let target = target_info.unwrap();
-            let to = target.pos - pose.pos;
-            let dist = to.length();
+            if dist > weapon.range {
+                continue;
+            }
             let desired_yaw = if dist > 1e-4 {
                 to.x.atan2(to.y)
             } else {
                 pose.yaw
             };
             pose.yaw = smooth_yaw(pose.yaw, desired_yaw, TURN_RATE * dt);
-            atk.windup_timer -= dt;
-            if atk.windup_timer > 0.0 {
+            aim.dir = if dist > 1e-4 { to / dist } else { aim.dir };
+            aim.lock = (aim.lock + dt).min(1.0);
+            if !attack_los_clear(&terrain.world, &stats, weapon, from, to3) {
                 continue;
             }
-            let windup_total = atk.windup_total;
-            atk.phase = AttackPhase::Recovery;
-            atk.windup_timer = 0.0;
-            atk.windup_total = 0.0;
-            atk.windup_target = u32::MAX;
+            if atk.cooldown > 0.0 {
+                continue;
+            }
             let interval = if weapon.interval.is_finite() {
                 weapon.interval.max(0.0)
             } else {
                 0.0
             };
-            atk.cooldown = (interval - windup_total).max(0.0);
-            let in_range = dist <= weapon.range;
-            let from = terrain.pos3(pose.pos);
-            let to3 = terrain.pos3(target.pos);
-            let los = attack_los_clear(&terrain.world, &stats, weapon, from, to3);
-            if in_range && los {
+            if !weapon.is_ranged {
+                let pressing = self_info.stagger < PRESS_STAGGER_LIMIT
+                    && self_info.impact_cooldown <= 0.0
+                    && !has_skirmisher
+                    && has_shock
+                    && self_info.charge >= PRESS_CHARGE_MIN;
+                let target_radius = target.kind.map_or(0.3, |k| k.default_stats().radius);
+                if pressing && dist > stats.radius + target_radius {
+                    continue;
+                }
+                if weapon.windup > 0.0 {
+                    atk.phase = AttackPhase::Windup;
+                    atk.windup_timer = weapon.windup;
+                    atk.windup_total = weapon.windup;
+                    atk.windup_target = tid;
+                    atk.target_id = tid;
+                    if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                        e.windup_impact_seq = e.impact_seq;
+                    }
+                    continue;
+                }
+                atk.phase = AttackPhase::Recovery;
+                atk.cooldown = interval;
                 resolve_melee(
                     dense_idx,
                     tid,
@@ -1816,194 +1952,72 @@ pub fn full_combat(
                     tick,
                 );
                 atk.shots = atk.shots.wrapping_add(1);
-            }
-            let _ = aim;
-            continue;
-        }
-        if !atk.has_target {
-            continue;
-        }
-        let tid = atk.target_id;
-        let Some(target) = info_ref.units.get(tid as usize).copied() else {
-            continue;
-        };
-        if !target.alive || target.team == team.0 {
-            continue;
-        }
-        let to = target.pos - pose.pos;
-        let dist = to.length();
-        if !dist.is_finite() {
-            continue;
-        }
-        let from = terrain.pos3(pose.pos);
-        let to3 = terrain.pos3(target.pos);
-        // Spin ability triggers before normal range check (capability component gated).
-        if let Some(spin) = has_spin
-            .then(|| kind.def().special.and_then(|s| s.spin))
-            .flatten()
-            && ext.spin_cooldown <= 0.0
-            && dist <= spin.radius
-            && attack_line_clear(&terrain.world, false, from, to3)
-        {
-            let desired_yaw = if dist > 1e-4 {
-                to.x.atan2(to.y)
             } else {
-                pose.yaw
-            };
-            pose.yaw = smooth_yaw(pose.yaw, desired_yaw, TURN_RATE * dt);
-            perform_spin(
-                dense_idx,
-                team.0,
-                pose.pos,
-                kind,
-                stats.attack_damage,
-                spin,
-                &mut targets,
-                &index,
-                info_ref,
-                store_ref,
-                terrain.as_ref(),
-                tick,
-            );
-            store_ref.stats.spin_casts += 1;
-            if let Some(e) = store_ref.units.get_mut(dense_idx) {
-                e.spin_timer = spin.duration;
-                e.spin_cooldown = spin.cooldown;
-            }
-            atk.phase = AttackPhase::Idle;
-            atk.windup_timer = 0.0;
-            atk.windup_total = 0.0;
-            atk.windup_target = u32::MAX;
-            continue;
-        }
-        if dist > weapon.range {
-            continue;
-        }
-        let desired_yaw = if dist > 1e-4 {
-            to.x.atan2(to.y)
-        } else {
-            pose.yaw
-        };
-        pose.yaw = smooth_yaw(pose.yaw, desired_yaw, TURN_RATE * dt);
-        aim.dir = if dist > 1e-4 { to / dist } else { aim.dir };
-        aim.lock = (aim.lock + dt).min(1.0);
-        if !attack_los_clear(&terrain.world, &stats, weapon, from, to3) {
-            continue;
-        }
-        if atk.cooldown > 0.0 {
-            continue;
-        }
-        let interval = if weapon.interval.is_finite() {
-            weapon.interval.max(0.0)
-        } else {
-            0.0
-        };
-        if !weapon.is_ranged {
-            let pressing = self_info.stagger < PRESS_STAGGER_LIMIT
-                && self_info.impact_cooldown <= 0.0
-                && !has_skirmisher
-                && has_shock
-                && self_info.charge >= PRESS_CHARGE_MIN;
-            let target_radius = target.kind.map_or(0.3, |k| k.default_stats().radius);
-            if pressing && dist > stats.radius + target_radius {
-                continue;
-            }
-            if weapon.windup > 0.0 {
-                atk.phase = AttackPhase::Windup;
-                atk.windup_timer = weapon.windup;
-                atk.windup_total = weapon.windup;
-                atk.windup_target = tid;
-                atk.target_id = tid;
-                if let Some(e) = store_ref.units.get_mut(dense_idx) {
-                    e.windup_impact_seq = e.impact_seq;
-                }
-                continue;
-            }
-            atk.phase = AttackPhase::Recovery;
-            atk.cooldown = interval;
-            resolve_melee(
-                dense_idx,
-                tid,
-                pose.pos,
-                kind,
-                &ext,
-                &self_info,
-                has_heavy,
-                has_shock,
-                weapon.damage,
-                &mut targets,
-                &index,
-                info_ref,
-                store_ref,
-                terrain.as_ref(),
-                tick,
-            );
-            atk.shots = atk.shots.wrapping_add(1);
-        } else {
-            let origin = Vec3::new(
-                pose.pos.x,
-                terrain.height_at(pose.pos) + EYE_HEIGHT,
-                pose.pos.y,
-            );
-            let aim_pos = Vec3::new(
-                target.pos.x,
-                terrain.height_at(target.pos) + EYE_HEIGHT,
-                target.pos.y,
-            );
-            let gravity = 9.8 * stats.projectile_gravity;
-            let velocity = if stats.high_arc {
-                let Some(v) = solve_high_arc_velocity(
-                    origin,
-                    aim_pos,
-                    stats.projectile_speed_min,
-                    stats.projectile_speed,
-                    gravity,
-                ) else {
-                    continue;
-                };
-                v
-            } else {
-                solve_launch_velocity(origin, aim_pos, stats.projectile_speed, gravity)
-            };
-            let velocity = {
-                let rng = &mut store_ref.rngs[dense_idx];
-                if stats.high_arc {
-                    apply_spread_with_speed(velocity, stats.spread, stats.speed_spread, rng)
+                let origin = Vec3::new(
+                    pose.pos.x,
+                    terrain.height_at(pose.pos) + EYE_HEIGHT,
+                    pose.pos.y,
+                );
+                let aim_pos = Vec3::new(
+                    target.pos.x,
+                    terrain.height_at(target.pos) + EYE_HEIGHT,
+                    target.pos.y,
+                );
+                let gravity = 9.8 * stats.projectile_gravity;
+                let velocity = if stats.high_arc {
+                    let Some(v) = solve_high_arc_velocity(
+                        origin,
+                        aim_pos,
+                        stats.projectile_speed_min,
+                        stats.projectile_speed,
+                        gravity,
+                    ) else {
+                        continue;
+                    };
+                    v
                 } else {
-                    let spread = stats.spread
-                        + has_skirmisher
-                            .then(|| kind.def().skirmisher)
-                            .flatten()
-                            .map_or(0.0, |sk| sk.move_spread * self_info.speed_ratio);
-                    apply_spread(velocity, spread, rng)
-                }
-            };
-            let shot_pitch = launch_pitch(velocity);
-            let kind_proj = projectile_kind_for(kind, &stats);
-            store_ref.projectiles.push(NtProjectile {
-                kind: kind_proj,
-                owner: dense_idx as u32,
-                attacker: kind,
-                team: team.0,
-                pos: origin,
-                velocity,
-                launch_pitch: shot_pitch,
-                gravity_multiplier: stats.projectile_gravity,
-                damage: weapon.damage,
-                splash_radius: stats.splash_radius,
-                age: 0.0,
-                alive: true,
-            });
-            store_ref.push_event(SimEvent::Shot {
-                owner: UnitId(dense_idx as u32),
-                launch_pitch: shot_pitch,
-            });
-            atk.phase = AttackPhase::Recovery;
-            atk.windup_timer = 0.0;
-            atk.windup_total = 0.0;
-            atk.windup_target = u32::MAX;
-            atk.cooldown = interval;
-            atk.shots = atk.shots.wrapping_add(1);
+                    solve_launch_velocity(origin, aim_pos, stats.projectile_speed, gravity)
+                };
+                let velocity = {
+                    let rng = &mut store_ref.rngs[dense_idx];
+                    if stats.high_arc {
+                        apply_spread_with_speed(velocity, stats.spread, stats.speed_spread, rng)
+                    } else {
+                        let spread = stats.spread
+                            + has_skirmisher
+                                .then(|| kind.def().skirmisher)
+                                .flatten()
+                                .map_or(0.0, |sk| sk.move_spread * self_info.speed_ratio);
+                        apply_spread(velocity, spread, rng)
+                    }
+                };
+                let shot_pitch = launch_pitch(velocity);
+                let kind_proj = projectile_kind_for(kind, &stats);
+                store_ref.projectiles.push(NtProjectile {
+                    kind: kind_proj,
+                    owner: dense_idx as u32,
+                    attacker: kind,
+                    team: team.0,
+                    pos: origin,
+                    velocity,
+                    launch_pitch: shot_pitch,
+                    gravity_multiplier: stats.projectile_gravity,
+                    damage: weapon.damage,
+                    splash_radius: stats.splash_radius,
+                    age: 0.0,
+                    alive: true,
+                });
+                store_ref.push_event(SimEvent::Shot {
+                    owner: UnitId(dense_idx as u32),
+                    launch_pitch: shot_pitch,
+                });
+                atk.phase = AttackPhase::Recovery;
+                atk.windup_timer = 0.0;
+                atk.windup_total = 0.0;
+                atk.windup_target = u32::MAX;
+                atk.cooldown = interval;
+                atk.shots = atk.shots.wrapping_add(1);
+            }
         }
     }
     let _ = store_ref;

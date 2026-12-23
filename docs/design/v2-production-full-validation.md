@@ -56,6 +56,12 @@
 - 物理 worker 仅决定分片执行线程；1/4 worker/shared/dedicated 产生相同 digest；prod-full 哈希值因 digest 算法升级而变化（100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`），旧模式哈希逐位不变；
 - snapshot 阶段 300k 6.8→3.0ms、100k 2.2→1.0ms；总 tick 100k ~9.0ms、300k ~28.5ms。
 
+### 2.2.4 `full_combat` 连续 Table 列遍历
+
+- `FullCombatQuery` 只包含 Table 组件（`NtDenseIndex/NtSimId/NtTeam/NtBlueprintTag/NtPose/NtProdAttack/NtProdAim`），`full_combat` 改为 `Query::contiguous_iter_mut()` 直接拿列切片按表行顺序处理，避免 300k 次 `get_mut(entity)` 的实体定位/组件查找；
+- 保持单位处理顺序与写入语义不变，prod-full 哈希/事件计数逐位不变（100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`）；6 配置跨模式/worker/pool 测试全部通过；
+- combat 300k 10.1→9.2ms（100k 3.0→2.7ms）；完整 tick 约 100k 9.0ms / 300k 28.8ms；下一步可继续对成功目标分支/技能分支做稀疏筛选，以及把战斗决策/事件结算拆分为确定性队列并行化。
+
 ### 2.3 战斗、LOS、技能
 
 - `full_combat` 使用生产 `UnitKind::active_weapon(mode)` 的射程/伤害/间隔/前摇，冷却/前摇/收招阶段、命中帧校验目标存活/距离/LOS、`effective_damage` 护甲与克制；
@@ -117,7 +123,8 @@
 | alpha_300k Dataflow multi | 29.17 / 31.21 | 1.00 | 4.55 / 10.24 / 3.86 / 0.48 / 6.93 / 3.06 | 同上 |
 
 - 全链路 100k 200 tick 哈希 `0xe50df748bcc8da31`，300k `0x5106cab0811be4a6`，Direct/Dataflow × single/multi 全一致；`parallelism_ratio` 接近 1.0 因为全链路新增系统（战斗/快照）大多串行，只有 movement/separation 分片并行；
-- 本轮固定 4 分片 store state_hash digest：300k snapshot 6.8→3.0ms、100k 2.2→1.0ms，tick 100k 10.2→9.0ms、300k 32.8→28.5ms；`state_hash` 字段内容不变，但 store digest 改为固定分片并行归约，因此 prod-full 哈希值相对上一版更新（旧模式哈希逐位不变）；
+- 本轮 `full_combat` 改为 contiguous Table 列切片遍历：combat 300k 10.1→9.2ms、100k 3.0→2.7ms，哈希/事件不变；
+- 固定 4 分片 store state_hash digest：300k snapshot 6.8→3.0ms、100k 2.2→1.0ms，tick 100k 10.2→9.0ms、300k 32.8→28.5ms；`state_hash` 字段内容不变，但 store digest 改为固定分片并行归约，因此 prod-full 哈希值相对上一版更新（旧模式哈希逐位不变）；
 - 之前 Squad 共享目标刷新 + 能力组件化：acquire 2.9→1.5ms（100k）、9.5→4.9ms（300k）；combat 从 2.7→3.2ms（100k）因 SimId 稳定排序遍历成本（需同时保证多 archetype 下确定性）；
 - 下一步优化重点：combat 的列式/稳定顺序批处理、snapshot 的 store 哈希与状态合并、分离/战斗 Store 数据进一步列式化。
 

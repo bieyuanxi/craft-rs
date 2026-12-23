@@ -402,6 +402,13 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 新 prod-full 哈希（Direct/Dataflow × single/multi 与 worker/pool 一致；digest 算法变更导致哈希值更新）：100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`；场景 fire_pot_demo `0x8b3c461f5f010125`、horse_archer_demo `0xb206162b23ab989b`、rose_knight_spin_demo `0xd1925e5c24124ab6`、rose_knight_breakthrough_demo `0xf81a7c8bdbdc3bce`、rose_knight_artillery_demo `0xc1ee57f8d9d8ce3f`；旧模式哈希仍逐位不变（off/acquire/combat/sep/both = `0x04e7dffd1d5752b0`/`0x652495e72cf1675b`/`0x4d2662a77bb3ee77`/`0xf7a7ca47c3b4e15d`/`0x0a0ac51be309a7cd`）；
 - `craft-sim-bevy` 15 tests、clippy、native-cap-table、perf_records 通过；300k GUI p95 仍有 63.4ms（§3.16），下阶段继续优化 `SnapshotProjector`/worker 主阶段。
 
+### 3.18 `full_combat` contiguous Table 列切片
+
+- `FullCombatQuery` 全为 Table 组件后，`full_combat` 改为 `Query::contiguous_iter_mut()` 列切片遍历，去掉 300k 次 `get_mut(entity)` 实体定位/组件元组查找；
+- 保持顺序与事件结算语义不变：prod-full 哈希/事件逐位不变（100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`），6 配置跨模式/worker/pool 测试通过；
+- combat 300k 约 10.1→9.2ms（100k 3.0→2.7ms）；完整 tick 约 100k 9.0ms / 300k 28.8ms；其余主瓶颈 separation ~6.8-7.4ms、acquire ~4.6ms、snapshot ~3.0-3.3ms；
+- `craft-sim-bevy` 15 tests passed，clippy、native-cap-table、perf_records 通过；下一步针对成功交战/能力分支过滤与确定性战斗事件队列并行化。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -414,6 +421,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
 | GUI v2 快照桥优化 | §3.16 地形 dense 高度缓存 + prod-full 跳过宿主高度回填；GUI 300k full p95 101.1→63.4ms（-37.3%），截图复测正常；哈希不变 | ✅ 桥优化有效；⚠️ 300k 仍超 60Hz 预算 |
 | v2/v1 依赖解耦 | §3.15 `craft-sim-bevy` 已移除 `craft-sim` 依赖，只依赖共享 kernel+api（纯 Rust/API）+ Bevy/纯 Rust voxel/spatial；所有哈希/测试不变；🟡 GUI/驱动层仍共享同一 SimSnapshot/Event API | ✅ 依赖边界完成解耦 |
+| full combat contiguous 列切片 | §3.18 `full_combat` 改用 `contiguous_iter_mut()` 直接 Table 列切片，去掉 300k 次 `get_mut(entity)`；combat 300k 10.1→9.2ms（100k 3.0→2.7ms），哈希/事件不变 | ✅ 战斗热循环进一步缓存友好 |
 | 快照 store 哈希并行化 | §3.17 固定 4 分片 store digest；prod-full snapshot 300k 6.8→3.0ms、tick 100k 10.2→9.0ms/300k 32.8→28.5ms；新哈希 0xe50df748bcc8da31/0x5106cab0811be4a6，跨模式一致；旧模式哈希不变 | ✅ 全链路延迟进一步下降 |
 | 共享内核 crate | §3.14 已新增 `craft-sim-kernel` 纯 Rust 单一事实源（无 Bevy/无渲染/仅 craft-core+serde），v1/v2 共用目录/伤害/弹道/常量，哈希不变；尚余 snapshot/event API crate 抽取 | ✅ 内核边界已收敛；⏳ API crate 待抽 |
 | 真实 GUI v2 接入 | §3.12 已贯通真实窗口/渲染循环，100k w4 p95 略优 v1（7.82 vs 8.11ms），300k p95 +11.0%（桥开销+阶段差异），仍 60fps；功能未等价（ignored orders/无 Squad/Projectile/Fire/死亡事件/胜利判定） | ⚠️ 路径已通，功能/300k 性能未验收 |
