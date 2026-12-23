@@ -33,7 +33,7 @@
 | 生产内核接入（Acquire） | 将生产 `AcquireGrid` 算法移植进 clean-slate v2 的 Acquire 阶段，并以错峰 64 tick 目标刷新 + 攻击意图 + 确定性 `resolve_combat` 写回 `NtHealth`：Direct/Dataflow × 单/多 executor × workers 哈希一致（100k `0x652495e72cf1675b`/1.616M events、300k `0xdb4ff8f336cf1c85`/4.709M）；`--acquire off` 旧哈希不变；100k/300k Dataflow multi tick 3.216/10.085ms 比 Direct single -7.7%/-10.0%、比 Direct multi -1.6%/-3.1% | ✅ 生产内核迁移到 v2 路径的首次闭环；⚠️ 仍缺 movement/分离/Combat/Projectile/Fire 生产对照 |
 | 生产内核接入（Combat 武器档案 + windup） | `--combat-prod on` 使用生产 `UnitKind::active_weapon` 射程/伤害/间隔、`vision_range`、`effective_damage` 护甲/克制、冷却与近战 `AttackPhase::Windup`：Direct/Dataflow × single/multi 哈希一致（100k `0x4d2662a77bb3ee77`/28 events、300k `0x5e5a60c9188339f4`/91）；旧 `--acquire on`/off 哈希不变；100k/300k Dataflow multi 2.510/7.543ms 比 Direct single -10.6%/-13.4%、比 Direct multi -2.9%/-4.3% | ✅ 生产武器档案/伤害/冷却/近战前摇接入；⚠️ 仍缺 LOS/弹丸/死亡移除/完整战斗 |
 | 生产内核接入（SepGrid 碰撞/动量） | 移植生产 SepGrid 网格/邻格/配对冲量/质量加权位移/伤害/地形合法移动核心到 `--sep-prod on`（NtMotion 动量/失调/击退/冲撞消耗；固定 4 分片）：Direct/Dataflow × single/multi 哈希与 affected events 一致（100k `0xf7a7ca47c3b4e15d`/1.625M、300k `0xc1f85ee2bd1f7292`/2.882M；与 combat 组合 100k `0x0a0ac51be309a7cd`/28 命中、300k `0x44def48a840d4812`/91 命中）；经列切片收集 + 活跃集合 apply 优化后 300k separation 7.75→5.85ms（接近 v1 生产 5.64ms）、tick 11.86→9.92ms；组合模式 100k 3.240ms/300k 11.697ms Direct single，Dataflow multi 2.909/10.582ms（-10.2%/-9.5%），哈希/事件逐位一致 | ✅ 生产分离物理内核接入并优化；⚠️ 仍缺死亡/士气/技能/事件 |
-| 生产玩法全链路接入（prod-full） | `--prod-full on` 接入真实 VoxelWorld terrain/NavGrid、LOS/高抛豁免、生产 steering+flow 预取、Squad 士气/溃逃/重整/共享目标、RoseKnight 旋转/重斩、HorseArcher 切武器/风筝、弹丸弹道/散布/连续子步/地形/单位命中、LongArrow 速度系数、Cannon 溅射+小队震慑、FirePot 火场/灼烧、死亡/事件；15 tests passed（含 SparseSet 能力组件 marker 校验），6 配置跨模式/worker/pool 哈希一致，5 个生产场景 event 覆盖；旧模式哈希逐位不变；能力组件方向落地 + 小队 13 tick 共享目标刷新优化后 100k prod-full 10.2ms、300k 32.8ms（哈希 0x7ca590095584742c / 0xb2f422c64ff83367）；GUI full 100k 最新 `sim_ms` avg/p95 14.83/15.42ms（60fps 预算内），300k 上一版 p95 101.1ms 超预算；尚未与 v1 字段级哈希对齐 | ✅ 功能类别补齐 + 能力组件/Squad 目标优化；⚠️ 性能/v1 逐字段等价未达 |
+| 生产玩法全链路接入（prod-full） | `--prod-full on` 接入真实 VoxelWorld terrain/NavGrid、LOS/高抛豁免、生产 steering+flow 预取、Squad 士气/溃逃/重整/共享目标、RoseKnight 旋转/重斩、HorseArcher 切武器/风筝、弹丸弹道/散布/连续子步/地形/单位命中、LongArrow 速度系数、Cannon 溅射+小队震慑、FirePot 火场/灼烧、死亡/事件；15 tests passed（含 SparseSet 能力组件 marker 校验），6 配置跨模式/worker/pool 哈希一致，5 个生产场景 event 覆盖；旧模式哈希逐位不变；能力组件方向落地 + 小队 13 tick 共享目标刷新优化后 固定分片 store digest 后 100k prod-full 9.0ms、300k 28.5ms（哈希 0xe50df748bcc8da31 / 0x5106cab0811be4a6）；GUI full 100k 最新 `sim_ms` avg/p95 14.83/15.42ms（60fps 预算内），300k 上一版 p95 101.1ms 超预算；尚未与 v1 字段级哈希对齐 | ✅ 功能类别补齐 + 能力组件/Squad 目标优化；⚠️ 性能/v1 逐字段等价未达 |
 | 共享内核抽取（craft-sim-kernel） | 新增纯 Rust `craft-sim-kernel`（1,647 行，仅 craft-core+serde）：UnitKind/UNIT_DEFS/属性/克制/武器档案/GroupRole/ProjectileKind/弹道纯数学/ROSE 常量；`craft-sim` re-export 保持 API 兼容，`craft-sim-bevy` 直接依赖 kernel 定义/弹道；kernel 9 tests、craft-sim 31+80 tests、craft-sim-bevy 15 tests；prod-full 与旧模式哈希不变 | ✅ 内核单一事实源/依赖收敛；⚠️ 快照/事件契约仍暂借 craft-sim，下一步拆 craft-sim-api |
 | 共享 API 契约 crate（craft-sim-api） | 新增纯 Rust `craft-sim-api`（177 行，仅 craft-core+craft-sim-kernel）：SimSnapshot/ProjectileSnapshot/FirePatchSnapshot/SimEvent/SimConfig/TeamStats/SimSlotCounts/UnitState；`craft-sim` re-export 保持 API 兼容；`craft-sim-bevy` 已移除 `craft-sim` 依赖，只依赖 kernel+api-voxel/spatial/Bevy；kernel 9 tests、sim 31+80、bevy 15 tests、craft-app check；prod-full/旧模式哈希不变 | ✅ v2 与 v1 world 完全解耦（仅依赖共享内核/API/纯 Rust 工具 crate） |
 | 真实 GUI 接入 v2 SimBackend | `CRAFT_V2_BACKEND=1` 在真实 `craft-app` 窗口/渲染管线/`CRAFT_PERF_LOG` 下运行 clean-slate v2（Direct+Dedicated+Acquire/Combat/SepProd，`snapshot_native_sim`→既有 SnapshotProjector→渲染；地形高度由 v1 VoxelWorld 采样）；100k w4 `sim_ms` avg/p95 7.33/7.82ms（v1 7.26/8.11ms，p95 -3.6%）；300k w4 20.03/21.24ms（v1 17.88/19.13ms，p95 +11.0%）；w2 更慢（8.59/24.55ms）；60fps、pack_ms 2.35～3.19ms；截图复测正常（v2 100k 2468×1316/6.0MB/2707 色，蓝红阵列+地形+HUD 可见；v1 100k 与 v2 300k 同轮均正常） | ✅ GUI v2 路径贯通；⚠️ 功能未等价/300k 桥开销待优化 |
@@ -357,6 +357,8 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 
 ### 3.13 生产玩法全链路（`--prod-full on`）
 
+> 历史说明：本节 prod-full 哈希值为 §3.17 固定分片 store digest 优化前数值；最新哈希与性能见 §3.17。
+
 - 新增 `native_full.rs`（2,918 行）与 `--prod-full` 模式，补齐第 2 点全部待实现类别，并落地能力组件方向：
   - 地形/视线：按场景 `MapConfig` 生成真实 `VoxelWorld`/`NavGrid`；近战 0.6m / 远程 1.2m LOS，高抛远程豁免直线遮挡；projectile 地形 raycast；
   - 移动：生产 speed/stagger/charge/rout 修正、flow cache 预取查询、`try_move_xz` 滑步/垂直绕障、stuck 计数、HorseArcher 风筝后撤；Direct contiguous 4 分片并行 + Dataflow par_iter 两路径；
@@ -393,6 +395,13 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 真实 GUI 300k full w4：`sim_ms` avg/p95/p99 **83.28/101.10/111.18 → 58.09/63.42/69.60ms**（p95 **-37.3%**）；100k full 约 14.75～15.59/16.59～18.62ms（噪声内持平）；截图 300k 7.49MB/2972 色、100k 6.08MB/2889 色，复测显示正常；
 - 无状态/哈希变化：prod-full 100k `0x7ca590095584742c`、300k `0xb2f422c64ff83367`；旧模式哈希不变；`craft-sim-bevy` 15 tests passed；300k GUI p95 仍高于 31.25ms 预算，需继续优化快照投影/批量阶段；详见 [v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md)。
 
+### 3.17 全链路快照 store state_hash 固定分片并行归约
+
+- 优化前 300k snapshot 6.8ms 中 5.17ms 来自顺序 `hash_store`（逐单位 15 字段 FNV 写入）；改为固定 4 逻辑分片单位 chunk digest + 固定顺序合并（n<8192 单分片），小队/弹丸/火场/统计仍固定顺序；worker 数只决定执行线程；
+- 效果：snapshot 300k 6.8→3.0ms、100k 2.2→1.0ms；prod-full 200 tick tick avg 100k **10.2→9.0ms**（p95 10.0～10.4ms）、300k **32.8→28.5ms**（Direct dataflow multi 29.2ms，p95 30.2～31.2ms）；
+- 新 prod-full 哈希（Direct/Dataflow × single/multi 与 worker/pool 一致；digest 算法变更导致哈希值更新）：100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`；场景 fire_pot_demo `0x8b3c461f5f010125`、horse_archer_demo `0xb206162b23ab989b`、rose_knight_spin_demo `0xd1925e5c24124ab6`、rose_knight_breakthrough_demo `0xf81a7c8bdbdc3bce`、rose_knight_artillery_demo `0xc1ee57f8d9d8ce3f`；旧模式哈希仍逐位不变（off/acquire/combat/sep/both = `0x04e7dffd1d5752b0`/`0x652495e72cf1675b`/`0x4d2662a77bb3ee77`/`0xf7a7ca47c3b4e15d`/`0x0a0ac51be309a7cd`）；
+- `craft-sim-bevy` 15 tests、clippy、native-cap-table、perf_records 通过；300k GUI p95 仍有 63.4ms（§3.16），下阶段继续优化 `SnapshotProjector`/worker 主阶段。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -405,6 +414,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
 | GUI v2 快照桥优化 | §3.16 地形 dense 高度缓存 + prod-full 跳过宿主高度回填；GUI 300k full p95 101.1→63.4ms（-37.3%），截图复测正常；哈希不变 | ✅ 桥优化有效；⚠️ 300k 仍超 60Hz 预算 |
 | v2/v1 依赖解耦 | §3.15 `craft-sim-bevy` 已移除 `craft-sim` 依赖，只依赖共享 kernel+api（纯 Rust/API）+ Bevy/纯 Rust voxel/spatial；所有哈希/测试不变；🟡 GUI/驱动层仍共享同一 SimSnapshot/Event API | ✅ 依赖边界完成解耦 |
+| 快照 store 哈希并行化 | §3.17 固定 4 分片 store digest；prod-full snapshot 300k 6.8→3.0ms、tick 100k 10.2→9.0ms/300k 32.8→28.5ms；新哈希 0xe50df748bcc8da31/0x5106cab0811be4a6，跨模式一致；旧模式哈希不变 | ✅ 全链路延迟进一步下降 |
 | 共享内核 crate | §3.14 已新增 `craft-sim-kernel` 纯 Rust 单一事实源（无 Bevy/无渲染/仅 craft-core+serde），v1/v2 共用目录/伤害/弹道/常量，哈希不变；尚余 snapshot/event API crate 抽取 | ✅ 内核边界已收敛；⏳ API crate 待抽 |
 | 真实 GUI v2 接入 | §3.12 已贯通真实窗口/渲染循环，100k w4 p95 略优 v1（7.82 vs 8.11ms），300k p95 +11.0%（桥开销+阶段差异），仍 60fps；功能未等价（ignored orders/无 Squad/Projectile/Fire/死亡事件/胜利判定） | ⚠️ 路径已通，功能/300k 性能未验收 |
 | 生产玩法全链路（第 2 点） | §3.13 已补齐地形/LOS、steering/flow 预取、Squad 士气/溃逃/共享目标、旋转大剑/重斩/切武器/风筝、弹道/溅射/火场、死亡/事件；能力 marker 组件化 + Squad 13tick 共享目标优化；15 tests、6 配置哈希一致、旧模式哈希不变；100k 10.2ms/300k 32.8ms；未与 v1 字段级哈希对齐 | ✅ 功能类别补齐 + 首轮性能优化；⚠️ 性能/v1 逐字段等价未达 |

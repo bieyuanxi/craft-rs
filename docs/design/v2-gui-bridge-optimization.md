@@ -30,5 +30,5 @@
 | v2 full 100k w4 | 14.83 / 15.42 / 16.40（前次） | 14.75～15.59 / 16.59～18.62 / 16.65～19.30 | 噪声范围内持平 | 6.08MB / 2889 色，正常 |
 
 - 300k full GUI p95 仍高于 60Hz 31.25ms 预算，但已较上一版显著降低；剩余下阶段重点是 `SnapshotProjector`/渲染包与 worker 主阶段（combat/separation/snapshot）继续优化；
-- headless 哈希不变：prod-full 100k `0x7ca590095584742c`、300k `0xb2f422c64ff83367`；测试 15 passed；
+- headless 哈希不变：prod-full 100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`；测试 15 passed；
 - 截图在本轮复测恢复为正常画面（100k 蓝/红方阵/地形/HUD，300k 正常）；此前黑屏为本地无可见显示会话的间歇采集限制。

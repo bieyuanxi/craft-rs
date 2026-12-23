@@ -2769,81 +2769,130 @@ pub fn full_fire(
 
 // ------------------------- Snapshot/hash helpers -------------------------
 
-pub fn hash_store(store: &NtProdStore, info: &NtProdInfo, h: &mut u64) {
-    fn u32h(h: &mut u64, v: u32) {
-        *h ^= u64::from(v);
-        *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+#[inline]
+fn hash_u32(h: &mut u64, v: u32) {
+    *h ^= u64::from(v);
+    *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+#[inline]
+fn hash_f32(h: &mut u64, v: f32) {
+    hash_u32(h, v.to_bits());
+}
+
+#[inline]
+fn hash_unit_ext(e: &NtProdUnitExt, h: &mut u64) {
+    hash_u32(h, e.squad);
+    hash_u32(h, u32::from(e.weapon_mode));
+    hash_f32(h, e.weapon_swap_timer);
+    hash_f32(h, e.weapon_swap_total);
+    hash_f32(h, e.spin_timer);
+    hash_f32(h, e.spin_cooldown);
+    hash_f32(h, e.heavy_cooldown);
+    hash_u32(h, e.burn_remaining_ticks);
+    hash_u32(h, e.burn_tick_timer);
+    hash_u32(h, u32::from(e.burn_attacker));
+    hash_u32(h, e.impact_seq);
+    hash_u32(h, e.windup_impact_seq);
+    hash_f32(h, e.kite_dir.x);
+    hash_f32(h, e.kite_dir.y);
+    hash_f32(h, e.kite_timer);
+}
+
+fn hash_unit_chunk(units: &[NtProdUnitExt], start: usize, end: usize) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for e in &units[start..end] {
+        hash_unit_ext(e, &mut h);
     }
-    fn f32h(h: &mut u64, v: f32) {
-        u32h(h, v.to_bits());
+    h
+}
+
+/// Deterministic fixed-shard store digest. Four logical chunks are reduced in fixed order;
+/// physical workers only schedule chunks, so worker counts produce identical hashes.
+pub fn hash_store_digest(
+    store: &NtProdStore,
+    info: &NtProdInfo,
+    options: &NativeOptions,
+    dedicated: Option<&crate::native::NativeDedicatedPool>,
+) -> u64 {
+    let n = store.units.len();
+    let shards = if n >= 8192 { 4usize.min(n) } else { 1 };
+    let mut parts = vec![0u64; shards];
+    let chunk_len = n.div_ceil(shards).max(1);
+    if shards > 1 && options.intra_parallel && options.workers > 1 {
+        let units_ref = &store.units;
+        let parts_slice = &mut parts;
+        crate::native::run_pool_scope(options, dedicated, |scope| {
+            for (shard, slot) in parts_slice.iter_mut().enumerate() {
+                let start = (shard * chunk_len).min(n);
+                let end = ((shard + 1) * chunk_len).min(n);
+                scope.spawn(async move {
+                    *slot = hash_unit_chunk(units_ref, start, end);
+                });
+            }
+        });
+    } else {
+        for (shard, slot) in parts.iter_mut().enumerate() {
+            let start = (shard * chunk_len).min(n);
+            let end = ((shard + 1) * chunk_len).min(n);
+            *slot = hash_unit_chunk(&store.units, start, end);
+        }
     }
-    u32h(h, store.units.len() as u32);
-    for e in &store.units {
-        u32h(h, e.squad);
-        u32h(h, u32::from(e.weapon_mode));
-        f32h(h, e.weapon_swap_timer);
-        f32h(h, e.weapon_swap_total);
-        f32h(h, e.spin_timer);
-        f32h(h, e.spin_cooldown);
-        f32h(h, e.heavy_cooldown);
-        u32h(h, e.burn_remaining_ticks);
-        u32h(h, e.burn_tick_timer);
-        u32h(h, u32::from(e.burn_attacker));
-        u32h(h, e.impact_seq);
-        u32h(h, e.windup_impact_seq);
-        f32h(h, e.kite_dir.x);
-        f32h(h, e.kite_dir.y);
-        f32h(h, e.kite_timer);
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    hash_u32(&mut h, n as u32);
+    for p in parts {
+        hash_u32(&mut h, (p & 0xFFFF_FFFF) as u32);
+        hash_u32(&mut h, (p >> 32) as u32);
     }
-    u32h(h, store.squads.len() as u32);
+    hash_u32(&mut h, store.squads.len() as u32);
     for sq in &store.squads {
-        u32h(h, u32::from(sq.team));
-        u32h(h, sq.initial_members);
-        u32h(h, sq.alive);
-        f32h(h, sq.morale);
-        u32h(h, (sq.last_damage_tick & 0xFFFF_FFFF) as u32);
-        u32h(h, (sq.last_damage_tick >> 32) as u32);
-        u32h(h, u32::from(sq.routing));
-        f32h(h, sq.rout_target.x);
-        f32h(h, sq.rout_target.y);
-        u32h(h, sq.calm_ticks);
-        u32h(h, sq.target_id);
-        u32h(h, (sq.next_target_refresh & 0xFFFF_FFFF) as u32);
-        u32h(h, (sq.next_target_refresh >> 32) as u32);
+        hash_u32(&mut h, u32::from(sq.team));
+        hash_u32(&mut h, sq.initial_members);
+        hash_u32(&mut h, sq.alive);
+        hash_f32(&mut h, sq.morale);
+        hash_u32(&mut h, (sq.last_damage_tick & 0xFFFF_FFFF) as u32);
+        hash_u32(&mut h, (sq.last_damage_tick >> 32) as u32);
+        hash_u32(&mut h, u32::from(sq.routing));
+        hash_f32(&mut h, sq.rout_target.x);
+        hash_f32(&mut h, sq.rout_target.y);
+        hash_u32(&mut h, sq.calm_ticks);
+        hash_u32(&mut h, sq.target_id);
+        hash_u32(&mut h, (sq.next_target_refresh & 0xFFFF_FFFF) as u32);
+        hash_u32(&mut h, (sq.next_target_refresh >> 32) as u32);
     }
-    u32h(h, store.projectiles.len() as u32);
+    hash_u32(&mut h, store.projectiles.len() as u32);
     for p in &store.projectiles {
-        u32h(h, u32::from(p.kind.tag()));
-        u32h(h, p.owner);
-        u32h(h, p.attacker.tag() as u32);
-        u32h(h, u32::from(p.team));
-        f32h(h, p.pos.x);
-        f32h(h, p.pos.y);
-        f32h(h, p.pos.z);
-        f32h(h, p.velocity.x);
-        f32h(h, p.velocity.y);
-        f32h(h, p.velocity.z);
-        f32h(h, p.launch_pitch);
-        f32h(h, p.damage);
-        f32h(h, p.splash_radius);
-        f32h(h, p.age);
-        u32h(h, u32::from(p.alive));
+        hash_u32(&mut h, u32::from(p.kind.tag()));
+        hash_u32(&mut h, p.owner);
+        hash_u32(&mut h, p.attacker.tag() as u32);
+        hash_u32(&mut h, u32::from(p.team));
+        hash_f32(&mut h, p.pos.x);
+        hash_f32(&mut h, p.pos.y);
+        hash_f32(&mut h, p.pos.z);
+        hash_f32(&mut h, p.velocity.x);
+        hash_f32(&mut h, p.velocity.y);
+        hash_f32(&mut h, p.velocity.z);
+        hash_f32(&mut h, p.launch_pitch);
+        hash_f32(&mut h, p.damage);
+        hash_f32(&mut h, p.splash_radius);
+        hash_f32(&mut h, p.age);
+        hash_u32(&mut h, u32::from(p.alive));
     }
-    u32h(h, store.fires.len() as u32);
+    hash_u32(&mut h, store.fires.len() as u32);
     for f in &store.fires {
-        f32h(h, f.pos.x);
-        f32h(h, f.pos.y);
-        f32h(h, f.pos.z);
-        f32h(h, f.radius);
-        u32h(h, f.remaining_ticks);
-        u32h(h, f.refresh_countdown);
-        u32h(h, u32::from(f.owner_team));
-        u32h(h, f.attacker.tag() as u32);
-        u32h(h, f.seed);
+        hash_f32(&mut h, f.pos.x);
+        hash_f32(&mut h, f.pos.y);
+        hash_f32(&mut h, f.pos.z);
+        hash_f32(&mut h, f.radius);
+        hash_u32(&mut h, f.remaining_ticks);
+        hash_u32(&mut h, f.refresh_countdown);
+        hash_u32(&mut h, u32::from(f.owner_team));
+        hash_u32(&mut h, f.attacker.tag() as u32);
+        hash_u32(&mut h, f.seed);
     }
-    u32h(h, store.fire_seq);
-    u32h(h, store.burn_units.len() as u32);
-    u32h(h, store.events.len() as u32);
+    hash_u32(&mut h, store.fire_seq);
+    hash_u32(&mut h, store.burn_units.len() as u32);
+    hash_u32(&mut h, store.events.len() as u32);
     let s = &store.stats;
     for v in [
         s.shots,
@@ -2857,10 +2906,11 @@ pub fn hash_store(store: &NtProdStore, info: &NtProdInfo, h: &mut u64) {
         s.heavy_hits,
         s.weapon_swaps,
     ] {
-        u32h(h, (v & 0xFFFF_FFFF) as u32);
-        u32h(h, (v >> 32) as u32);
+        hash_u32(&mut h, (v & 0xFFFF_FFFF) as u32);
+        hash_u32(&mut h, (v >> 32) as u32);
     }
     let _ = info;
+    h
 }
 
 // ------------------------- Schedule registration -------------------------

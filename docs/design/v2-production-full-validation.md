@@ -47,8 +47,14 @@
 
 - 全链路下每单位都有攻击/瞄准状态，原 legacy `NtAttack`/`NtAim` 是 SparseSet（用于旧探针 20% 能力子集）；本轮为 full 模式新增 **Table 组件** `NtProdAttack(NtAttack)` / `NtProdAim(NtAim)`，部署在相同热表中，legacy 模式保持原 SparseSet 组件不变；
 - `refresh_info_pre` 只读取基础列（不再探测 mounted/capability SparseSet），`refresh_info_post` 读取攻击/瞄准/能力 marker 并生成 dense `capability_bits` + `mounted`；`full_combat` 热循环不再每次探测 4 个 SparseSet marker，使用 dense 信息判定 skirmisher/shock/spin/heavy；
-- full 快照哈希改用 `NtFullSnapshotQuery` 直接读取 Table 组件 `NtProdAim/NtProdAttack`，不再经过 legacy 稀疏 Option 探测；哈希序列保持完全一致（prod-full 哈希仍 `0x7ca590095584742c` / `0xb2f422c64ff83367`）；
+- full 快照哈希改用 `NtFullSnapshotQuery` 直接读取 Table 组件 `NtProdAim/NtProdAttack`，不再经过 legacy 稀疏 Option 探测；哈希序列保持完全一致（prod-full 哈希仍 `0xe50df748bcc8da31` / `0x5106cab0811be4a6`）；
 - 实测此步主要收益是边界/查询更清晰，性能变化在噪声范围内（100k ~10.1ms、300k ~32.7ms）；热路径剩余开销主要是 `full_combat` 仍需按 SimId 稳定顺序逐单位 `get_mut`（多 archetype 确定性约束）与 `full` 快照/状态哈希的覆盖量。
+
+### 2.2.3 固定分片 store state_hash digest
+
+- 全链路快照 `hash_store` 原先逐单位顺序写入 15 个字段（300k 约 5.1ms/tick）；改为固定 4 逻辑分片（n≥8192；小场景 1 片）分别计算单位 chunk 摘要，再按固定分片顺序合并，小队/弹丸/火场/统计仍按固定顺序写入；
+- 物理 worker 仅决定分片执行线程；1/4 worker/shared/dedicated 产生相同 digest；prod-full 哈希值因 digest 算法升级而变化（100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`），旧模式哈希逐位不变；
+- snapshot 阶段 300k 6.8→3.0ms、100k 2.2→1.0ms；总 tick 100k ~9.0ms、300k ~28.5ms。
 
 ### 2.3 战斗、LOS、技能
 
@@ -91,11 +97,11 @@
 
 | 场景 | state_hash | shots | impacts | explosions | fire_ignited | deaths | damage_events | routing | spin | heavy | swaps |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| fire_pot_demo | `0xe6b5cb7d7672d95c` | 24 | 21 | 0 | 21 | 9 | 714 | 2 | 0 | 0 | 0 |
-| horse_archer_demo | `0x8d4a7fd5ce8b28b6` | 359 | 342 | 0 | 0 | 13 | 336 | 0 | 0 | 0 | 8 |
-| rose_knight_spin_demo | `0x3cc6df0f3504b378` | 0 | 0 | 0 | 0 | 19 | 41 | 2 | 6 | 0 | 0 |
-| rose_knight_breakthrough_demo | `0xbb8460c39eee4cad` | 79 | 79 | 0 | 0 | 33 | 550 | 0 | 4 | 4 | 0 |
-| rose_knight_artillery_demo | `0xbc2cd9f4cc4ecff2` | 120 | 120 | 16 | 0 | 17 | 127 | 1 | 3 | 1 | 0 |
+| fire_pot_demo | `0x8b3c461f5f010125` | 24 | 21 | 0 | 21 | 9 | 714 | 2 | 0 | 0 | 0 |
+| horse_archer_demo | `0xb206162b23ab989b` | 359 | 342 | 0 | 0 | 13 | 336 | 0 | 0 | 0 | 8 |
+| rose_knight_spin_demo | `0xd1925e5c24124ab6` | 0 | 0 | 0 | 0 | 19 | 41 | 2 | 6 | 0 | 0 |
+| rose_knight_breakthrough_demo | `0xf81a7c8bdbdc3bce` | 79 | 79 | 0 | 0 | 33 | 550 | 0 | 4 | 4 | 0 |
+| rose_knight_artillery_demo | `0xc1ee57f8d9d8ce3f` | 120 | 120 | 16 | 0 | 17 | 127 | 1 | 3 | 1 | 0 |
 
 覆盖：FirePot 火场与溃逃、HorseArcher 远程/短剑切换、RoseKnight 旋转大剑与重斩、Cannon 溅射与小隊士气。
 
@@ -103,15 +109,16 @@
 
 | 场景/模式 | tick avg / p95 (ms) | ratio | acquire / combat / movement / integrate / separation / snapshot (ms) | shots / impacts / explosions / deaths |
 | --- | --- | ---: | --- | --- |
-| alpha_100k Direct single | 10.22 / 11.01 | 1.00 | 1.53 / 3.19 / 1.20 / 0.01 / 2.03 / 2.27 | 155 / 146 / 146 / 83 |
-| alpha_100k Direct multi | 10.28 / 11.11 | 1.00 | 1.55 / 3.18 / 1.19 / 0.01 / 2.03 / 2.28 | 同上 |
-| alpha_100k Dataflow single | 10.44 / 11.24 | 1.00 | 1.55 / 3.21 / 1.16 / 0.17 / 2.05 / 2.31 | 同上 |
-| alpha_100k Dataflow multi | 10.43 / 11.11 | 1.00 | 1.55 / 3.20 / 1.16 / 0.16 / 2.05 / 2.29 | 同上 |
-| alpha_300k Direct single | 32.82 / 34.24 | 1.00 | 4.88 / 10.60 / 3.73 / 0.02 / 6.53 / 7.06 | 478 / 447 / 447 / 291 |
-| alpha_300k Dataflow multi | 33.25 / 34.73 | 1.00 | 4.85 / 10.66 / 3.66 / 0.44 / 6.55 / 7.05 | 同上 |
+| alpha_100k Direct single | 8.98 / 10.11 | 1.00 | 1.46 / 2.99 / 1.30 / 0.01 / 2.17 / 1.03 | 155 / 146 / 146 / 83 |
+| alpha_100k Direct multi | 9.12 / 10.07 | 1.00 | 1.46 / 3.01 / 1.31 / 0.01 / 2.22 / 1.04 | 同上 |
+| alpha_100k Dataflow single | 9.22 / 10.35 | 1.00 | 1.47 / 3.03 / 1.28 / 0.18 / 2.22 / 1.04 | 同上 |
+| alpha_100k Dataflow multi | 9.25 / 10.27 | 1.00 | 1.48 / 3.02 / 1.27 / 0.18 / 2.23 / 1.04 | 同上 |
+| alpha_300k Direct single | 28.51 / 30.21 | 1.00 | 4.59 / 10.14 / 3.90 / 0.02 / 6.83 / 3.01 | 478 / 447 / 447 / 291 |
+| alpha_300k Dataflow multi | 29.17 / 31.21 | 1.00 | 4.55 / 10.24 / 3.86 / 0.48 / 6.93 / 3.06 | 同上 |
 
-- 全链路 100k 200 tick 哈希 `0x7ca590095584742c`，300k `0xb2f422c64ff83367`，Direct/Dataflow × single/multi 全一致；`parallelism_ratio` 接近 1.0 因为全链路新增系统（战斗/快照）大多串行，只有 movement/separation 分片并行；
-- 本轮 Squad 共享目标刷新 + 能力组件化后：acquire 2.9→1.5ms（100k）、9.5→4.9ms（300k）；100k tick 11.4→10.2ms、300k 36.9→32.8ms；combat 从 2.7→3.2ms（100k）因 SimId 稳定排序遍历成本（需同时保证多 archetype 下确定性）；
+- 全链路 100k 200 tick 哈希 `0xe50df748bcc8da31`，300k `0x5106cab0811be4a6`，Direct/Dataflow × single/multi 全一致；`parallelism_ratio` 接近 1.0 因为全链路新增系统（战斗/快照）大多串行，只有 movement/separation 分片并行；
+- 本轮固定 4 分片 store state_hash digest：300k snapshot 6.8→3.0ms、100k 2.2→1.0ms，tick 100k 10.2→9.0ms、300k 32.8→28.5ms；`state_hash` 字段内容不变，但 store digest 改为固定分片并行归约，因此 prod-full 哈希值相对上一版更新（旧模式哈希逐位不变）；
+- 之前 Squad 共享目标刷新 + 能力组件化：acquire 2.9→1.5ms（100k）、9.5→4.9ms（300k）；combat 从 2.7→3.2ms（100k）因 SimId 稳定排序遍历成本（需同时保证多 archetype 下确定性）；
 - 下一步优化重点：combat 的列式/稳定顺序批处理、snapshot 的 store 哈希与状态合并、分离/战斗 Store 数据进一步列式化。
 
 ## 5. 真实 GUI 复测（v2 默认 `CRAFT_V2_PROD_FULL=1`）

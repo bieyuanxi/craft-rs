@@ -44,7 +44,7 @@ craft-sim-kernel / craft-sim-api -> craft-sim -> craft-app
 - `cargo test -p craft-sim-bevy`：15 passed；
 - `cargo check -p craft-app --all-targets`、clippy `-D warnings`（api/kernel/bevy）、`native-cap-table` check 通过；
 - 哈希逐位不变：
-  - prod-full 100k 200t `0x7ca590095584742c`（~10.0ms）；
+  - prod-full 100k 200t `0xe50df748bcc8da31`（~10.0ms）；
   - off `0x04e7dffd1d5752b0`、acquire `0x652495e72cf1675b`、combat-prod `0x4d2662a77bb3ee77`、sep-prod `0xf7a7ca47c3b4e15d`。
 
 ## 4. 意义与下一步

@@ -2191,7 +2191,14 @@ fn snapshot_native(
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
     if prod_full {
-        crate::native_full::hash_store(&prod_store, &prod_info, &mut hash);
+        let store_digest = crate::native_full::hash_store_digest(
+            &prod_store,
+            &prod_info,
+            &options,
+            dedicated.as_deref(),
+        );
+        hash ^= store_digest;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
     out.units = count;
     out.hash = hash;
