@@ -10,6 +10,7 @@ use crate::presentation::UnitSnapshot;
 use crate::snapshot_projection::SnapshotProjector;
 use craft_core::{TeamId, UnitId};
 use craft_game::VictoryConfig;
+use craft_game::resolve_winner;
 use craft_game::step::step_world;
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch};
 use craft_sim::{
@@ -152,6 +153,7 @@ impl SimWorker {
         heightfield: Arc<Vec<f32>>,
         map_size_x: usize,
         map_size_z: usize,
+        victory: VictoryConfig,
         teams: Vec<TeamId>,
     ) -> Self {
         let (tx, cmd_rx) = channel::<WorkerCommand>();
@@ -165,6 +167,7 @@ impl SimWorker {
                     heightfield,
                     map_size_x,
                     map_size_z,
+                    victory,
                     teams,
                     cmd_rx,
                     res_tx,
@@ -336,11 +339,28 @@ fn v2_env_bool(name: &str, default: bool) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Resolve the configured victory rule from the worker's per-team counts using the
+/// same shared `craft_game::resolve_winner` implementation as the v1 GUI worker/session.
+fn resolve_v2_winner(
+    victory: &VictoryConfig,
+    teams: &[TeamId],
+    team_stats: &[(TeamId, TeamStats)],
+) -> Option<TeamId> {
+    resolve_winner(victory, teams, |team| {
+        team_stats
+            .iter()
+            .find_map(|(t, stats)| (*t == team).then_some(*stats))
+            .unwrap_or_default()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker_main_v2(
     scene_ron: String,
     heightfield: Arc<Vec<f32>>,
     map_size_x: usize,
     map_size_z: usize,
+    victory: VictoryConfig,
     teams: Vec<TeamId>,
     cmd_rx: Receiver<WorkerCommand>,
     res_tx: Sender<StepOutput>,
@@ -463,6 +483,7 @@ fn worker_main_v2(
                         },
                     ));
                 }
+                let winner = resolve_v2_winner(&victory, &teams, &team_stats);
                 projector.project(
                     tick_count,
                     &sim_snapshots,
@@ -481,7 +502,7 @@ fn worker_main_v2(
                     team_stats,
                     ai_stats: AiStats::default(),
                     battle_groups: 0,
-                    winner: None,
+                    winner,
                     elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
                 };
                 if let Err(err) = res_tx.send(out) {
@@ -504,6 +525,103 @@ mod tests {
     use super::*;
     use craft_core::Vec3;
     use craft_sim::{UnitKind, UnitState};
+
+    #[test]
+    fn resolve_v2_winner_uses_shared_victory_rules() {
+        let teams = [TeamId(0), TeamId(1)];
+        let stats = vec![
+            (
+                TeamId(0),
+                TeamStats {
+                    initial: 100,
+                    alive: 80,
+                    casualties: 20,
+                },
+            ),
+            (
+                TeamId(1),
+                TeamStats {
+                    initial: 100,
+                    alive: 5,
+                    casualties: 95,
+                },
+            ),
+        ];
+        assert_eq!(
+            resolve_v2_winner(&VictoryConfig::Annihilation, &teams, &stats),
+            None
+        );
+        assert_eq!(
+            resolve_v2_winner(&VictoryConfig::MoraleCollapse, &teams, &stats),
+            Some(TeamId(0))
+        );
+    }
+
+    #[test]
+    fn v2_worker_resolves_same_winner_as_v1_session() {
+        use craft_game::{GameSession, parse_scene};
+
+        let ron = r#"SceneConfig(
+            name: "v2胜负回归",
+            seed: 31,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 0.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            lod: LodConfig(l0_quota: 100, l1_quota: 100),
+            victory: Annihilation,
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 6, squads_x: 1, squads_z: 1, origin: (28.0, 32.0), stride: (6.0, 6.0), order: AttackMove(36.0, 32.0)),
+                DeploymentConfig(team: 1, kind: Archer, formation: Line, count: 2, squads_x: 1, squads_z: 1, origin: (36.0, 32.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = parse_scene(ron).expect("scene parse");
+        let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
+        let max_ticks = 1_500u64;
+        let mut v1 = GameSession::from_scene(&scene).expect("v1 session");
+        let mut v1_winner = None;
+        let mut v1_tick = 0u64;
+        for tick in 1..=max_ticks {
+            v1.step();
+            if let Some(winner) = v1.winner() {
+                v1_winner = Some(winner);
+                v1_tick = tick;
+                break;
+            }
+        }
+        let scene_ron = ron.to_string();
+        let worker = SimWorker::spawn_v2(
+            scene_ron,
+            Arc::new(vec![8.0; 64 * 64]),
+            64,
+            64,
+            scene.victory.clone(),
+            teams,
+        );
+        let mut v2_winner = None;
+        let mut v2_tick = 0u64;
+        for tick in 1..=max_ticks {
+            assert!(worker.send_step(Vec::new()));
+            let out = worker.recv().expect("v2 step output");
+            if let Some(winner) = out.winner {
+                v2_winner = Some(winner);
+                v2_tick = tick;
+                break;
+            }
+        }
+        eprintln!(
+            "victory compare: v1 winner={v1_winner:?} tick={v1_tick}, v2 winner={v2_winner:?} tick={v2_tick}"
+        );
+        assert!(v1_winner.is_some(), "v1 did not resolve");
+        assert_eq!(v2_winner, v1_winner, "v2 winner must match v1");
+        let tick_diff = v1_tick.abs_diff(v2_tick);
+        assert!(
+            tick_diff <= 96,
+            "v1/v2 victory tick diverged by {tick_diff} ticks (v1={v1_tick}, v2={v2_tick})"
+        );
+    }
 
     #[test]
     fn buffer_pool_reuses_recycled_snapshot_capacities() {

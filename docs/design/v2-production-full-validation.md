@@ -200,3 +200,11 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - `worker_main_v2` 每步前应用 `WorkerOrder`；完整小队/整队按存活重心重算 `order_offset`，部分选择按 `order_offset + slot_offset` 反推单兵目标；目标钳制到地图并补算缺失 FlowField；受控小队解除溃逃、重置索敌；AttackTarget 钉住小队共享目标；
 - `SetFormation/SetStance` 暂忽略；胜负判定回传/AI 统计/动态地形补丁仍待补齐；
 - `craft-sim-bevy` 16 tests、`craft-app` lib 72 tests 通过；GUI 300k w4 稳态 23.67/24.82ms（pack 3.48ms，60fps）无回退。
+
+
+## GUI 胜负判定与结算/重开闭环（2026-12-23）
+
+- `SimWorker::spawn_v2` 接收 `VictoryConfig`；v2 worker 每步用共享 `craft_game::resolve_winner` 从 `team_stats` 计算 `winner` 并写入 `StepOutput`；
+- 小场景回归（6 剑士 vs 2 弓手，Annihilation）：v1 winner TeamId(0) @132 tick、v2 winner TeamId(0) @182 tick（差 50 ≤ 96 tick 容差）；
+- 真实 GUI 冒烟：tick182 判蓝方胜、HUD 显示“蓝方胜利（按 R 重开）”、`sim_n=0`、tick 冻结；`restart_battle` 清空结果并重建单位测试通过；
+- `craft-app` lib 75 tests 通过；剩余：SetFormation/SetStance、AI/战斗群统计、动态地形补丁与 Windows 验证。

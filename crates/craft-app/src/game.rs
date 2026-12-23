@@ -328,6 +328,7 @@ impl GameState {
                         std::sync::Arc::new(heightfield),
                         map_size_x,
                         map_size_z,
+                        victory.clone(),
                         teams.clone(),
                     )
                 }

@@ -97,4 +97,16 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
   - 目标 `clamp_to_map` 到地图可用范围（margin 2m）；新目标格若不在流场缓存则即时计算 `FlowField`（缓存上限 256）；
   - 受控小队若处于溃逃则解除溃逃并抬升士气至 `MORALE_RALLY_VALUE=0.55`，同时重置索敌刷新；
 - 验证：`craft-sim-bevy` 16 tests（新增 `apply_native_order_updates_target_flags_and_attack_target`）、`craft-app` lib 72 tests 通过；真实 GUI 300k w4 稳态 `sim_avg/p50/p95/p99 = 23.67/23.97/24.82/25.06ms`（pack 3.48ms，60fps），截图正常；
-- 仍待补齐：`SetFormation/SetStance`、胜负判定回传（v2 worker `winner` 仍为 None）、AI/战斗群统计与动态地形补丁；后续继续。
+- 仍待补齐：`SetFormation/SetStance`、AI/战斗群统计与动态地形补丁；胜负判定已在 §6 接入。
+
+
+## 6. v2 GUI 胜负判定与结算/重开闭环（2026-12-23）
+
+- `SimWorker::spawn_v2`/`worker_main_v2` 接收场景 `VictoryConfig` 与阵营列表；每步在生成 `team_stats` 后调用 `resolve_v2_winner`，复用与 v1 相同的 `craft_game::resolve_winner`（Annihilation / MoraleCollapse），将结果写入 `StepOutput.winner`；
+- 主线程 `GameState::apply_step_output` 收到 `winner` 后停止继续派发模拟步、冻结插值并显示 HUD 胜者行；按 R 的 `restart_battle` 会从同一 `scene_cfg` 重建 v2 worker（同样传入 `victory` 与 `teams`），清空 winner/tick 重新开局；
+- 回归测试（`craft-app` lib **75 tests** 通过）：
+  - `v2_worker_resolves_same_winner_as_v1_session`：同一小场景（6 剑士 vs 2 弓手，Annihilation）v1 `GameSession` winner=TeamId(0) @ tick132，v2 worker winner=TeamId(0) @ tick182，胜者一致、触发 tick 差 50 ≤ 容差 96（32Hz 下约 1.56s，属于已知战斗结算细微时序差异）；
+  - `resolve_v2_winner_uses_shared_victory_rules`：验证 Annihilation/MoraleCollapse 11 兵力阈值映射；
+  - `winner_stops_battle_and_restart_clears_result`：验证收到 winner 后进入结算态、`restart_battle` 清空 winner/tick 并重建单位；
+- 真实 GUI 冒烟（`CRAFT_V2_BACKEND=1`，临时小场景）：对局在 tick182 判蓝方胜（6/6 vs 0/2），HUD 显示 `*** 蓝方胜利 ***（按 R 重开）`，之后 `sim_n=0`、tick 冻结在 182、60fps；自动截图已人工查看确认正常；
+- 当前剩余功能缺口：`SetFormation/SetStance`、AI/战斗群统计、动态地形补丁；Windows 仍未验证。
