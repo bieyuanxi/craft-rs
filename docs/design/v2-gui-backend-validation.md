@@ -176,3 +176,29 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
   - 既有 `main_world_only_mutates_from_worker_terrain_patch` 继续覆盖主线程只按补丁应用；
 - **哈希/性能**：terrain_version 纳入 prod-full store digest，prod-full 哈希更新为 100k `0x030d9e20ee6f9507`、300k `0x4b599a3683e33783`；旧模式四项哈希不变；headless 100k 约 5.07/5.51ms、300k 约 18.63/21.02ms；真实 GUI 300k w4 稳态 sim_avg/p50/p95/p99 = 23.59/23.87/24.62/25.30ms（pack 3.43ms，60fps，截图正常）；
 - **局限**：仅 `Explosion` 事件开坑（火油罐不破坏地形，与 v1 一致）；拓扑变化时直接清空流场缓存，尚未做局部失效/重算；未实现地形搭建/恢复。
+
+
+## 10. 第一轮 Windows 验证报告与缺陷修复（2026-12-24）
+
+Windows 桌面环境（Win10 19045 / Ryzen 7 6800H / RTX 3060 Laptop / rustc 1.100.1，`bafd448` tarball）首轮验证结论：
+
+- ✅ 编译、`cargo test`（craft-sim-bevy 20 / craft-app 78 / craft-game 28 等）、clippy `-D warnings`、release 构建全部通过；
+- ✅ 真实 GUI 100k/300k 可启动、60fps 相关渲染无崩溃、截图成功、无地形补丁告警；
+- ❌ **阻塞 1：prod-full `state_hash` 跨进程不稳定**：同一命令 100k 连续 7 次 7 个哈希、300k 连续 4 次 4 个哈希；即使 `w1/single/serial` 仍不同；事件计数一致（shots/impacts/explosions/deaths/damage 跨运行一致）。
+  - **根因**：`hash_store_digest` 把 `ai_stats.last_us / max_us` 墙钟微秒计时纳入了状态哈希；AI 逻辑计数一致但耗时每次不同；
+  - **修复**：仅哈希逻辑 AI 计数 `decisions / orders_issued`，墙钟遥测不进入状态哈希；
+- ⚠️ **问题 2：GUI 爆炸/阵亡统计异常放大 + 中部白色方块簇**：HUD 300k tick45 显示爆炸 3019 / 阵亡 2662，实际伤亡 187；100k tick91 爆炸 4949 / 阵亡 4253，实际伤亡 71；
+  - **根因**：v2 worker 复用 `RecycledBuffers.events` 时 `snapshot_native_events` 只 `extend` 不清空，旧事件逐 tick 累积重复，主线程把重复 Explosion/UnitDied 当新事件累计并生成大量特效；
+  - **修复**：`snapshot_native_events` 入口先 `out.clear()` 再追加当前 tick 事件；
+- ⚠️ Windows 性能（仅记录，待复测/定基线）：100k prod-full headless avg 14.9～16.8ms、300k 49.7～51.8ms（约为 macOS 3 倍）；GUI 300k avg 98～116ms、p95 120～283ms（未进 31.25ms 预算）；100k GUI avg 26～31ms；旧模式 Windows 同平台重复稳定但哈希与 macOS 不同（跨平台浮点差异）。
+
+### 修复后验证（macOS）
+
+- 新增回归：
+  - `ai_timing_telemetry_is_excluded_from_state_hash`：修改 `last_us/max_us` 哈希不变、逻辑计数变化哈希变化；
+  - `snapshot_native_events_clears_recycled_buffer_before_appending`：复用事件缓冲先清空，旧事件不残留；
+- 跨进程重复（3 次）：100k 均 `0xd8a21b33de39a03a`、300k 均 `0x6c429d30a50b9924`；
+- 确定性矩阵（100k）：w1/w4/w8、single/multi、direct/dataflow 均 `0xd8a21b33de39a03a`；
+- 真实 GUI 300k 截图：HUD `爆炸:242 阵亡:210`，蓝方伤亡110 + 红方伤亡100 = 210 吻合；中部白色方块簇消失；稳态 `sim_avg/p95 = 23.31/24.54ms`（60fps，pack 3.56ms）；
+- 测试：`craft-sim-bevy` **22 tests**、`craft-app` lib **78 tests** 通过；clippy 通过；旧模式四项哈希仍不变；
+- 待 Windows 重新验证：新 commit 上重复运行/矩阵哈希一致性与 GUI 事件 HUD/画面复测；Windows 300k GUI 性能是否作为独立平台基线/后续优化目标需确认。

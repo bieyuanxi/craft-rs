@@ -3882,8 +3882,8 @@ pub fn hash_store_digest(
     hash_u32(&mut h, (store.terrain_version >> 32) as u32);
     hash_u32(&mut h, store.ai_stats.decisions);
     hash_u32(&mut h, store.ai_stats.orders_issued);
-    hash_u32(&mut h, store.ai_stats.last_us);
-    hash_u32(&mut h, store.ai_stats.max_us);
+    // Wall-clock telemetry (last_us/max_us) is intentionally excluded from the
+    // deterministic state digest; only logical AI state/counters affect hash.
     let s = &store.stats;
     for v in [
         s.shots,
@@ -4279,6 +4279,85 @@ mod tests {
             auto_acquire_radius(stats, STANCE_HOLDFIRE, stats.vision_range),
             0.0
         );
+    }
+
+    #[test]
+    fn ai_timing_telemetry_is_excluded_from_state_hash() {
+        let options = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: crate::native::NativeArch::Direct,
+            intra_parallel: false,
+            caps: false,
+            aim_work: 1,
+            pool_mode: crate::native::PoolMode::Shared,
+            acquire: false,
+            combat_prod: false,
+            sep_prod: false,
+            prod_full: true,
+        };
+        let info = NtProdInfo::default();
+        let mut store = NtProdStore::default();
+        store.ai_stats.decisions = 3;
+        store.ai_stats.orders_issued = 5;
+        store.ai_stats.last_us = 10;
+        store.ai_stats.max_us = 20;
+        let h1 = hash_store_digest(&store, &info, &options, None);
+        store.ai_stats.last_us = 999_999;
+        store.ai_stats.max_us = 2_000_000;
+        let h2 = hash_store_digest(&store, &info, &options, None);
+        assert_eq!(h1, h2, "wall-clock AI timings must not affect state hash");
+        store.ai_stats.decisions = 4;
+        let h3 = hash_store_digest(&store, &info, &options, None);
+        assert_ne!(h1, h3, "logical AI counters still affect state hash");
+    }
+
+    #[test]
+    fn snapshot_native_events_clears_recycled_buffer_before_appending() {
+        use crate::native::{
+            NativeArch, NativeOptions, PoolMode, build_native_app, snapshot_native_events,
+        };
+        use crate::resources::ScenarioSpec;
+
+        let spec = ScenarioSpec {
+            units: 1,
+            map_size_x: 32,
+            map_size_z: 32,
+            seed: 5,
+            scene_path: None,
+            scene_ron: None,
+        };
+        let options = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: false,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: false,
+            combat_prod: false,
+            sep_prod: false,
+            prod_full: true,
+        };
+        let mut app = build_native_app(spec, options);
+        let current = SimEvent::Impact {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            kind: ProjectileKind::Arrow,
+        };
+        app.world_mut()
+            .resource_mut::<NtProdStore>()
+            .push_event(current.clone());
+        let mut out = vec![SimEvent::Explosion {
+            pos: Vec3::ZERO,
+            radius: 9.0,
+        }];
+        snapshot_native_events(&mut app, &mut out);
+        assert_eq!(out, vec![current.clone()]);
+        // Reusing the buffer after the store has no events must clear stale data.
+        app.world_mut().resource_mut::<NtProdStore>().events.clear();
+        snapshot_native_events(&mut app, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

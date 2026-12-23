@@ -239,3 +239,14 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - 测试：craft-sim-bevy 20 tests、craft-app lib 78 tests、craft-game 28 tests 通过；
 - 哈希：prod-full 100k `0x030d9e20ee6f9507`、300k `0x4b599a3683e33783`；旧模式哈希不变；headless 100k ~5.07/5.51ms、300k ~18.63/21.02ms；GUI 300k w4 稳态 23.59/23.87/24.62/25.30ms（avg/p50/p95/p99，60fps，截图正常）；
 - 局限：仅 Explosion 开坑；拓扑变化清空流场缓存无局部重算；不支持搭建/恢复。
+
+
+## Windows 首轮验证缺陷修复（2026-12-24）
+
+- Windows 验证（`bafd448`）编译/单测/clippy/GUI 启动通过，但暴露两个阻塞：
+  1. prod-full 跨进程 state_hash 不稳定：`ai_stats.last_us/max_us` 墙钟计时进入 store digest；
+  2. GUI 爆炸/阵亡事件统计异常放大与白色特效簇：`snapshot_native_events` 复用缓冲未 clear 导致事件逐 tick 重复累积；
+- 修复：移除 AI 墙钟计时哈希（保留 decisions/orders_issued 逻辑计数）；snapshot_native_events 入口先 clear；
+- 回归：新增 timing-not-hashed 与 recycled events buffer 测试；`craft-sim-bevy` 22 tests、`craft-app` 78 tests 通过；
+- 结果：macOS 跨进程 3× 与 w1/w4/w8/single/multi/direct/dataflow 矩阵哈希统一 100k `0xd8a21b33de39a03a`、300k `0x6c429d30a50b9924`；GUI 300k 截图 HUD 爆炸242/阵亡210 与实际伤亡 210 一致、白块消失、稳态 p95 24.54ms（60fps）；旧模式哈希不变；
+- 待 Windows 新 commit 复测；Windows 300k GUI ~98～116ms 性能显著慢于 macOS，需决定平台预算/基线或继续优化；旧模式跨平台哈希不同（macOS vs Windows 浮点差异）需确认是否按平台记录。

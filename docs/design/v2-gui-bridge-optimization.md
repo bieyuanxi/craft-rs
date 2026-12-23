@@ -115,3 +115,6 @@ Headless prod-full（200 tick，4 worker，prod-full 哈希不变）：
 
 
 > 注（2026-12-24）：动态地形补丁接入后，`terrain_version` 纳入 store digest，prod-full 哈希更新为 100k `0x030d9e20ee6f9507`、300k `0x4b599a3683e33783`；旧模式哈希不变。
+
+
+> 注（2026-12-24）：修复 Windows 报告的非确定性/事件缓冲累积后，prod-full 哈希更新为 100k `0xd8a21b33de39a03a`、300k `0x6c429d30a50b9924`；旧模式哈希不变。

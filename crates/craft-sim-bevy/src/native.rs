@@ -3106,6 +3106,7 @@ pub fn snapshot_native_fire_patches(
 
 /// Append this tick's production events to the GUI event buffer.
 pub fn snapshot_native_events(app: &mut App, out: &mut Vec<craft_sim_api::SimEvent>) {
+    out.clear();
     let Some(store) = app
         .world()
         .get_resource::<crate::native_full::NtProdStore>()
