@@ -116,6 +116,12 @@ pub struct SimWorld {
     sep_buffers: Vec<SepSparseAccum>,
     /// 复用缓冲：上一 tick 写入过 sep_accum 的稠密下标（下一 tick 仅重置这些槽位）。
     sep_accum_dirty: Vec<u32>,
+    /// 本 tick 需要进入分离 apply 的活跃稠密下标位图（含累积槽位与击退非零单位）。
+    sep_active_bits: Vec<u64>,
+    /// 活跃稠密下标（升序）复用缓冲。
+    sep_active_dense: Vec<u32>,
+    /// 快照构建阶段记录击退非零的稠密下标（apply 活跃集合的一部分）。
+    sep_knockback_dense: Vec<u32>,
     /// 阶段并行固定工作池（局部线程池 + 确定性分片原语，首次并行时惰性初始化）。
     stage_pool: StagePool,
     /// 复用缓冲：移动阶段各逻辑分片的输出与工作状态（与物理 worker 数无关）。

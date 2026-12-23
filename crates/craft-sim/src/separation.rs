@@ -92,26 +92,24 @@ impl SepAccumSink for SepSparseAccum {
 ///
 /// 单元边长 ≥ 2×最大单位半径，因此可能发生重叠的两个单位必位于同格或相邻（8 邻域）格；
 /// 采用同格无序对 + 4 个正向邻格的组合，使每个无序对恰好计算一次。
-/// 内部使用扁平 CSR 存储（计数 → 前缀和 → 按稠密顺序写入），避免逐格 `Vec` 小分配与缓存不友好。
+/// 存储采用每格链表头 + 每稠密单位 next 下标（逆序插入保持 bucket 内稠密下标升序），
+/// 相比 CSR 省掉计数前缀/回填两趟与 start/end 双数组，内存和随机写更少。
+pub(crate) const SEP_CELL_EMPTY: u32 = u32::MAX;
+const SEP_CELL_SEEN: u32 = u32::MAX - 1;
+
 pub(crate) struct SepGrid {
     pub(crate) cell_size: f32,
     pub(crate) origin: Vec2,
     pub(crate) cols: usize,
     pub(crate) rows: usize,
-    /// 每格 bucket 区间；合并存放便于邻格查询单次取到起止下标（未占用格 end 恒为 0）。
-    spans: Vec<SepCellSpan>,
-    /// 每个稠密单位所属单元下标（`u32::MAX` 表示位置非有限，不进入任何 bucket）。
+    /// 每格 bucket 链表头（`SEP_CELL_EMPTY` 为空；构建中间态用 `SEP_CELL_SEEN` 标记占用）。
+    heads: Vec<u32>,
+    /// 每稠密单位在同格 bucket 链表中的下一个稠密下标（升序链）。
+    next: Vec<u32>,
+    /// 每个稠密单位所属单元下标（`SEP_CELL_EMPTY` 表示位置非有限，不进入任何 bucket）。
     pub(crate) dense_cells: Vec<u32>,
-    /// 扁平 bucket 数据：按单元顺序存放稠密单位下标。
-    pub(crate) ids: Vec<u32>,
-    /// 按插入顺序记录本步占用过的单元下标（确定性，受单位 id 升序驱动）。
+    /// 按首次出现（单位 id 升序）记录本步占用过的单元下标（确定性）。
     pub(crate) touched: Vec<u32>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct SepCellSpan {
-    start: u32,
-    end: u32,
 }
 
 impl SepGrid {
@@ -121,9 +119,9 @@ impl SepGrid {
             origin: Vec2::ZERO,
             cols: 0,
             rows: 0,
-            spans: Vec::new(),
+            heads: Vec::new(),
+            next: Vec::new(),
             dense_cells: Vec::new(),
-            ids: Vec::new(),
             touched: Vec::new(),
         }
     }
@@ -167,86 +165,99 @@ impl SepGrid {
             self.cols = cols;
             self.rows = rows;
             let cell_count = cols.saturating_mul(rows);
-            self.spans = vec![SepCellSpan::default(); cell_count];
+            self.heads = vec![SEP_CELL_EMPTY; cell_count];
             self.touched.clear();
         } else {
-            // 仅清理计数；start 对未占用格不读取，占用格在 build 前缀和阶段覆盖写入。
             for &idx in &self.touched {
-                self.spans[idx as usize].end = 0;
+                self.heads[idx as usize] = SEP_CELL_EMPTY;
             }
             self.touched.clear();
         }
         self.dense_cells.clear();
-        self.ids.clear();
+        self.next.clear();
     }
 
     /// 按 `sep_units` 顺序重建网格：同格 bucket 内保持稠密下标升序（与逐格 push 顺序一致）。
     pub(crate) fn build(&mut self, nav: &NavGrid, max_radius: f32, sep_units: &[SepUnit]) {
         self.reset_geometry(nav, max_radius);
         let dense = sep_units.len();
-        self.dense_cells.reserve(dense);
-        self.ids.resize(dense, 0);
-        if self.cols == 0 || self.rows == 0 {
-            self.dense_cells.resize(dense, u32::MAX);
+        let Self {
+            cols,
+            rows,
+            cell_size,
+            origin,
+            heads,
+            next,
+            dense_cells,
+            touched,
+        } = self;
+        dense_cells.clear();
+        dense_cells.resize(dense, SEP_CELL_EMPTY);
+        next.clear();
+        next.resize(dense, SEP_CELL_EMPTY);
+        if *cols == 0 || *rows == 0 {
             return;
         }
-        let inv = 1.0 / self.cell_size;
-        let ox = self.origin.x;
-        let oz = self.origin.y;
-        let max_cx = (self.cols - 1) as f32;
-        let max_cz = (self.rows - 1) as f32;
-        for su in sep_units.iter() {
+        let inv = 1.0 / *cell_size;
+        let ox = origin.x;
+        let oz = origin.y;
+        let cols_val = *cols;
+        let max_cx = (cols_val - 1) as f32;
+        let max_cz = (*rows - 1) as f32;
+        // 第一遍按稠密顺序计算 cell，并保持 touched 的首次出现顺序。
+        for (dense_idx, su) in sep_units.iter().enumerate() {
             let pos = su.pos;
             if !pos.is_finite() {
-                self.dense_cells.push(u32::MAX);
                 continue;
             }
             let fx = ((pos.x - ox) * inv).floor();
             let fz = ((pos.y - oz) * inv).floor();
             if !fx.is_finite() || !fz.is_finite() {
-                self.dense_cells.push(u32::MAX);
                 continue;
             }
             let cx = fx.clamp(0.0, max_cx) as usize;
             let cz = fz.clamp(0.0, max_cz) as usize;
-            let cell_idx = cz * self.cols + cx;
-            if self.spans[cell_idx].end == 0 {
-                self.touched.push(cell_idx as u32);
+            let cell_idx = cz * cols_val + cx;
+            dense_cells[dense_idx] = cell_idx as u32;
+            if heads[cell_idx] == SEP_CELL_EMPTY {
+                heads[cell_idx] = SEP_CELL_SEEN;
+                touched.push(cell_idx as u32);
             }
-            self.spans[cell_idx].end += 1;
-            self.dense_cells.push(cell_idx as u32);
         }
-        // 前缀和分配各占用单元的 bucket 起始位置；ends 转为写入游标。
-        let mut offset = 0u32;
-        for &cell in &self.touched {
-            let span = &mut self.spans[cell as usize];
-            let count = span.end;
-            span.start = offset;
-            span.end = offset;
-            offset += count;
-        }
-        for (dense_idx, &cell) in self.dense_cells.iter().enumerate() {
-            if cell == u32::MAX {
+        // 第二遍逆序插入链表头：最终链表从最小稠密下标开始按升序链接。
+        for dense_idx in (0..dense).rev() {
+            let cell = dense_cells[dense_idx];
+            if cell == SEP_CELL_EMPTY {
                 continue;
             }
-            let span = &mut self.spans[cell as usize];
-            let slot = span.end as usize;
-            self.ids[slot] = dense_idx as u32;
-            span.end = (slot + 1) as u32;
+            let cell_usize = cell as usize;
+            let old = heads[cell_usize];
+            next[dense_idx] = if old == SEP_CELL_SEEN {
+                SEP_CELL_EMPTY
+            } else {
+                old
+            };
+            heads[cell_usize] = dense_idx as u32;
         }
     }
 
     #[inline]
-    pub(crate) fn bucket(&self, cx: i32, cz: i32) -> Option<&[u32]> {
+    pub(crate) fn bucket_head(&self, cx: i32, cz: i32) -> Option<u32> {
         if cx < 0 || cz < 0 || cx as usize >= self.cols || cz as usize >= self.rows {
             return None;
         }
         let idx = cz as usize * self.cols + cx as usize;
-        let span = self.spans[idx];
-        if span.start >= span.end {
-            return None;
+        let head = self.heads[idx];
+        if head == SEP_CELL_EMPTY {
+            None
+        } else {
+            Some(head)
         }
-        Some(&self.ids[span.start as usize..span.end as usize])
+    }
+
+    #[inline]
+    pub(crate) fn next_in_bucket(&self, dense_idx: u32) -> u32 {
+        self.next[dense_idx as usize]
     }
 }
 
@@ -269,7 +280,7 @@ const SEP_NEIGHBOR_DIRS: [(i32, i32); 12] = [
 ];
 
 /// 在指定 touched 单元分片上累积单位分离位移与动量碰撞结果（同时服务于单线程与并行分片路径）。
-/// `sep_units` 为按存活单位构造的紧凑快照，`cells` 中的 bucket 存放稠密下标。
+/// `sep_units` 为按存活单位构造的紧凑快照，`cells` 中的 bucket 为稠密下标升序链表。
 pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
     sep_units: &[SepUnit],
     sep_grid: &SepGrid,
@@ -283,8 +294,8 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
         return;
     }
     let cols_usize = cols as usize;
-    let spans = &sep_grid.spans;
-    let ids = &sep_grid.ids;
+    let heads = &sep_grid.heads;
+    let next = &sep_grid.next;
     // 与 SEP_NEIGHBOR_DIRS 顺序一一对应的线性下标偏移 (dz * cols + dx)。
     let neighbor_offsets = [
         cols as isize,
@@ -302,44 +313,77 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
     ];
     for &cell_idx in cells {
         let cell_usize = cell_idx as usize;
-        let cell_span = spans[cell_usize];
-        let start = cell_span.start as usize;
-        let end = cell_span.end as usize;
-        if start >= end {
+        let head = heads[cell_usize];
+        if head == SEP_CELL_EMPTY {
             continue;
         }
-        let bucket = &ids[start..end];
         let cx = (cell_idx as i32) % cols;
         let cz = (cell_idx as i32) / cols;
-        for a in 0..bucket.len() {
-            let i = bucket[a] as usize;
-            let ui = &sep_units[i];
-            for &j_raw in &bucket[a + 1..] {
-                let j = j_raw as usize;
-                let uj = &sep_units[j];
-                accumulate_sep_pair(out, i, j, ui, uj, strength);
-            }
-        }
         // 内部单元（距边界 ≥2 格）直接使用线性偏移，跳过逐邻格边界判断。
         let interior = cx >= 2 && cx + 2 < cols && cz >= 2 && cz + 2 < rows;
+        // 大多数占用格仅 1 个单位：单格快路径预取 i/ui，避免每个邻格重复解引用/循环。
+        if next[head as usize] == SEP_CELL_EMPTY {
+            let i = head as usize;
+            let ui = &sep_units[i];
+            if interior {
+                for &off in &neighbor_offsets {
+                    let nidx = (cell_idx as isize + off) as usize;
+                    let mut j_raw = heads[nidx];
+                    while j_raw != SEP_CELL_EMPTY {
+                        let j = j_raw as usize;
+                        accumulate_sep_pair(out, i, j, ui, &sep_units[j], strength);
+                        j_raw = next[j];
+                    }
+                }
+            } else {
+                for &(dx, dz) in &SEP_NEIGHBOR_DIRS {
+                    let nx = cx + dx;
+                    let nz = cz + dz;
+                    if nx < 0 || nz < 0 || nx >= cols || nz >= rows {
+                        continue;
+                    }
+                    let nidx = nz as usize * cols_usize + nx as usize;
+                    let mut j_raw = heads[nidx];
+                    while j_raw != SEP_CELL_EMPTY {
+                        let j = j_raw as usize;
+                        accumulate_sep_pair(out, i, j, ui, &sep_units[j], strength);
+                        j_raw = next[j];
+                    }
+                }
+            }
+            continue;
+        }
+        // 同格无序对：i 升序、j 为后续升序链，保持与扁平 bucket[a+1..] 完全一致。
+        let mut i_raw = head;
+        while i_raw != SEP_CELL_EMPTY {
+            let i = i_raw as usize;
+            let ui = &sep_units[i];
+            let mut j_raw = next[i];
+            while j_raw != SEP_CELL_EMPTY {
+                let j = j_raw as usize;
+                accumulate_sep_pair(out, i, j, ui, &sep_units[j], strength);
+                j_raw = next[j];
+            }
+            i_raw = next[i];
+        }
         if interior {
             for &off in &neighbor_offsets {
                 let nidx = (cell_idx as isize + off) as usize;
-                let nspan = spans[nidx];
-                let ns = nspan.start as usize;
-                let ne = nspan.end as usize;
-                if ns >= ne {
+                let nhead = heads[nidx];
+                if nhead == SEP_CELL_EMPTY {
                     continue;
                 }
-                let other = &ids[ns..ne];
-                for &i_raw in bucket {
+                let mut i_raw = head;
+                while i_raw != SEP_CELL_EMPTY {
                     let i = i_raw as usize;
                     let ui = &sep_units[i];
-                    for &j_raw in other {
+                    let mut j_raw = nhead;
+                    while j_raw != SEP_CELL_EMPTY {
                         let j = j_raw as usize;
-                        let uj = &sep_units[j];
-                        accumulate_sep_pair(out, i, j, ui, uj, strength);
+                        accumulate_sep_pair(out, i, j, ui, &sep_units[j], strength);
+                        j_raw = next[j];
                     }
+                    i_raw = next[i];
                 }
             }
         } else {
@@ -350,21 +394,21 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
                     continue;
                 }
                 let nidx = nz as usize * cols_usize + nx as usize;
-                let nspan = spans[nidx];
-                let ns = nspan.start as usize;
-                let ne = nspan.end as usize;
-                if ns >= ne {
+                let nhead = heads[nidx];
+                if nhead == SEP_CELL_EMPTY {
                     continue;
                 }
-                let other = &ids[ns..ne];
-                for &i_raw in bucket {
+                let mut i_raw = head;
+                while i_raw != SEP_CELL_EMPTY {
                     let i = i_raw as usize;
                     let ui = &sep_units[i];
-                    for &j_raw in other {
+                    let mut j_raw = nhead;
+                    while j_raw != SEP_CELL_EMPTY {
                         let j = j_raw as usize;
-                        let uj = &sep_units[j];
-                        accumulate_sep_pair(out, i, j, ui, uj, strength);
+                        accumulate_sep_pair(out, i, j, ui, &sep_units[j], strength);
+                        j_raw = next[j];
                     }
+                    i_raw = next[i];
                 }
             }
         }
@@ -518,10 +562,10 @@ impl SimWorld {
         let (cx1, cz1) = self.sep_query_cell(query_hi);
         for cz in cz0..=cz1 {
             for cx in cx0..=cx1 {
-                let Some(bucket) = self.sep_grid.bucket(cx as i32, cz as i32) else {
+                let Some(mut dense_idx) = self.sep_grid.bucket_head(cx as i32, cz as i32) else {
                     continue;
                 };
-                for &dense_idx in bucket {
+                while dense_idx != SEP_CELL_EMPTY {
                     let su = &self.sep_units[dense_idx as usize];
                     if su.pos.x >= lo.x
                         && su.pos.x <= hi.x
@@ -530,6 +574,7 @@ impl SimWorld {
                     {
                         out.push(su.unit_idx);
                     }
+                    dense_idx = self.sep_grid.next_in_bucket(dense_idx);
                 }
             }
         }
@@ -562,14 +607,15 @@ impl SimWorld {
             let (cx1, cz1) = self.sep_query_cell(hi);
             for cz in cz0..=cz1 {
                 for cx in cx0..=cx1 {
-                    let Some(bucket) = self.sep_grid.bucket(cx as i32, cz as i32) else {
+                    let Some(mut dense_idx) = self.sep_grid.bucket_head(cx as i32, cz as i32) else {
                         continue;
                     };
-                    for &dense_idx in bucket {
+                    while dense_idx != SEP_CELL_EMPTY {
                         let su = &self.sep_units[dense_idx as usize];
                         if (su.pos - center).length_squared() <= r2 {
                             out.push(su.unit_idx);
                         }
+                        dense_idx = self.sep_grid.next_in_bucket(dense_idx);
                     }
                 }
             }
@@ -592,18 +638,31 @@ impl SimWorld {
         sep_units.clear();
         sep_units.reserve(self.alive_unit_count);
         let mut max_radius = 0.0f32;
+        self.sep_knockback_dense.clear();
+        let mut last_kind = None;
+        let mut kind_radius = 0.0f32;
+        let mut kind_mass = 1.0f32;
+        let mut kind_speed = 0.5f32;
         for (idx, u) in self.units.iter().enumerate() {
             if !u.alive {
                 continue;
             }
-            let def = u.kind.def();
-            let radius = def.stats.radius.max(0.0);
-            max_radius = max_radius.max(radius);
+            if u.knockback.length_squared() > 1e-12 {
+                self.sep_knockback_dense.push(sep_units.len() as u32);
+            }
+            if last_kind != Some(u.kind) {
+                let def = u.kind.def();
+                kind_radius = def.stats.radius.max(0.0);
+                kind_mass = def.mass.max(1e-4);
+                kind_speed = def.stats.speed.max(0.5);
+                last_kind = Some(u.kind);
+            }
+            max_radius = max_radius.max(kind_radius);
             sep_units.push(SepUnit {
                 pos: Vec2::new(u.pos.x, u.pos.z),
-                radius,
-                mass: def.mass.max(1e-4),
-                speed: def.stats.speed.max(0.5),
+                radius: kind_radius,
+                mass: kind_mass,
+                speed: kind_speed,
                 team: u.team,
                 kind: u.kind,
                 impact_cooldown: u.impact_cooldown,
@@ -637,7 +696,17 @@ impl SimWorld {
         self.sep_grid.build(&self.nav_grid, max_radius, &sep_units);
         self.sep_grid_valid = true;
         let cells_len = self.sep_grid.touched.len();
-        if dense < SEP_PARALLEL_MIN_ALIVE || cells_len < 2 {
+        let parallel_path = dense >= SEP_PARALLEL_MIN_ALIVE && cells_len >= 2;
+        if parallel_path {
+            let words = (dense + 63) >> 6;
+            self.sep_active_bits.clear();
+            self.sep_active_bits.resize(words, 0);
+            for &idx in &self.sep_knockback_dense {
+                let idx = idx as usize;
+                self.sep_active_bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        if !parallel_path {
             let mut sink = DenseSink {
                 data: self.sep_accum.as_mut_slice(),
             };
@@ -680,6 +749,7 @@ impl SimWorld {
                 sep_buffers,
                 sep_accum,
                 sep_accum_dirty,
+                sep_active_bits,
                 ..
             } = self;
             for buf in sep_buffers.iter() {
@@ -691,14 +761,34 @@ impl SimWorld {
                     dst.impact += src.impact;
                     dst.damage += src.damage;
                     sep_accum_dirty.push(idx);
+                    sep_active_bits[(idx as usize) >> 6] |= 1u64 << (idx & 63);
                 }
             }
         }
 
         // 按 id 升序应用分离位移、击退位移、动量交换与撞击结算（确定性）。
+        // 并行路径只处理活跃集合（稀疏累积 touched + 击退非零），位图扫描保证稠密下标升序。
+        let mut active_dense = std::mem::take(&mut self.sep_active_dense);
+        active_dense.clear();
+        if parallel_path {
+            for (word_idx, &word) in self.sep_active_bits.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    let idx = (word_idx << 6) + bit;
+                    if idx < dense {
+                        active_dense.push(idx as u32);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        } else {
+            active_dense.extend(0..dense as u32);
+        }
         let mut changed = false;
         let knock_decay = (-IMPACT_KNOCKBACK_FRICTION * dt).exp();
-        for dense_idx in 0..dense {
+        for &dense_idx_raw in &active_dense {
+            let dense_idx = dense_idx_raw as usize;
             let su = sep_units[dense_idx];
             let idx = su.unit_idx as usize;
             let acc = self.sep_accum[dense_idx];
@@ -808,6 +898,7 @@ impl SimWorld {
                 self.apply_morale_damage_to_unit(idx as u32, acc.damage * IMPACT_MORALE_COEF);
             }
         }
+        self.sep_active_dense = active_dense;
         self.sep_units = sep_units;
         changed
     }
