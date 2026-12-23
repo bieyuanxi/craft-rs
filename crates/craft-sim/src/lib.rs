@@ -36,7 +36,7 @@ pub use craft_sim_kernel::{
 pub use order::{Formation, Order, Stance};
 pub use craft_sim_api::{
     FirePatchSnapshot, ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot,
-    TeamStats, UnitState,
+    TeamStats, TerrainPatch, UnitState,
 };
 pub use stage_profile::StageDurations;
 

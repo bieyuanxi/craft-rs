@@ -1,7 +1,7 @@
 //! Shared pure simulation API contract: render-facing snapshots, events, config and state enums.
 //! Depends only on craft-core + craft-sim-kernel (no ECS/world/render/winit).
 
-use craft_core::Vec3;
+use craft_core::{IVec3, Vec3};
 pub use craft_core::{SquadId, TeamId, UnitId};
 use craft_sim_kernel::{AttackPhase, ProjectileKind, UnitKind, WeaponMode};
 
@@ -91,6 +91,19 @@ pub struct FirePatchSnapshot {
     pub owner_team: TeamId,
     /// 确定性视觉种子（不参与伤害结算）。
     pub seed: u32,
+}
+
+/// 一步模拟产生的权威地形变更补丁（主线程渲染副本只按补丁移除方块）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainPatch {
+    /// 产生该补丁的模拟 tick。
+    pub tick: u64,
+    /// 应用后的地形版本号（严格递增）。
+    pub version: u64,
+    /// 本步被移除的方块坐标（按 `(x, y, z)` 升序）。
+    pub removed_blocks: Vec<IVec3>,
+    /// 应用补丁后权威世界的实心方块总数（用于检测渲染副本漂移）。
+    pub solid_count: usize,
 }
 
 /// 模拟向玩法/表现层发出的事件。

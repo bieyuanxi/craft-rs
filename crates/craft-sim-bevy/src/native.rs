@@ -110,7 +110,10 @@ pub struct NtOrder {
     pub kite_allowed: bool,
 }
 
-pub use crate::native_full::{apply_native_order, native_ai_stats, native_battle_groups};
+pub use crate::native_full::{
+    apply_native_order, native_ai_stats, native_battle_groups, native_terrain_patch,
+    native_terrain_version,
+};
 
 /// Lightweight HUD/report AI counters exposed by the production native backend.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1131,6 +1134,7 @@ fn tick_begin(
     clock.tick = clock.tick.wrapping_add(1);
     if let Some(prod) = prod.as_deref_mut() {
         prod.events.clear();
+        prod.last_terrain_patch = None;
     }
 }
 
@@ -2689,7 +2693,12 @@ pub fn build_native_app(spec: ScenarioSpec, options: NativeOptions) -> App {
         );
         app.add_systems(
             NativeTick,
-            crate::native_full::full_fire.in_set(NtSet::Fire),
+            (
+                crate::native_full::full_fire,
+                crate::native_full::apply_terrain_full,
+            )
+                .chain()
+                .in_set(NtSet::Fire),
         );
     } else {
         app.add_systems(

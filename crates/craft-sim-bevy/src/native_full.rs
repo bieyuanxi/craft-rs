@@ -14,9 +14,9 @@ use std::time::Instant;
 
 use bevy_app::App;
 use bevy_ecs::prelude::*;
-use craft_core::{Rng, TeamId, TerrainQuery, UnitId, Vec2, Vec3};
+use craft_core::{IVec3, Rng, TeamId, TerrainQuery, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
-use craft_sim_api::SimEvent;
+use craft_sim_api::{SimEvent, TerrainPatch};
 use craft_sim_kernel::{
     ActiveWeapon, AttackPhase, GroupRole, ProjectileKind, SpinAttackDef, UnitKind, UnitStats,
     UnitTraits, WeaponMode, effective_damage,
@@ -87,6 +87,20 @@ const FLANK_OFFSET: f32 = 28.0;
 const FLANK_MIDLINE_BAND: f32 = 8.0;
 const DEFEND_ARRIVE_RADIUS: f32 = 8.0;
 const ORDER_TARGET_EPS: f32 = 2.0;
+
+/// 8-neighborhood offsets used to detect walkability changes after terrain edits.
+type TerrainNavEdge = ((i32, i32), (i32, i32), bool);
+
+const TERRAIN_NAV_NEIGHBORS: [(i32, i32); 8] = [
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+];
 const FIRE_PATCH_CAP_DEFAULT: usize = 256;
 const ACQUIRE_REFRESH_TICKS: u64 = 6;
 const SQUAD_ACQUIRE_STRIDE: u64 = 13;
@@ -369,6 +383,8 @@ pub struct NtProdStore {
     pub(crate) battle_groups: Vec<NtBattleGroup>,
     pub(crate) campaigns: Vec<NtCampaign>,
     pub ai_stats: NativeAiStats,
+    pub terrain_version: u64,
+    pub last_terrain_patch: Option<TerrainPatch>,
 }
 
 impl Default for NtProdStore {
@@ -390,6 +406,8 @@ impl Default for NtProdStore {
             battle_groups: Vec::new(),
             campaigns: Vec::new(),
             ai_stats: NativeAiStats::default(),
+            terrain_version: 0,
+            last_terrain_patch: None,
         }
     }
 }
@@ -499,6 +517,7 @@ pub struct NtTerrain {
     heights: Vec<f32>,
     width: usize,
     depth: usize,
+    max_height: usize,
 }
 
 impl NtTerrain {
@@ -546,6 +565,7 @@ pub fn build_terrain(
                 heights: height_cache,
                 width: map.size_x,
                 depth: map.size_z,
+                max_height: map.max_height,
             },
             true,
         );
@@ -569,6 +589,7 @@ pub fn build_terrain(
             heights: height_cache,
             width: map_x,
             depth: map_z,
+            max_height: 4,
         },
         false,
     )
@@ -1406,6 +1427,122 @@ fn clamp_group_objective_v2(
             .y
             .clamp(origin.y + margin_z, origin.y + depth - margin_z),
     )
+}
+
+fn explosion_carve_radius(splash_radius: f32) -> f32 {
+    (splash_radius * 0.25).clamp(0.6, 1.2)
+}
+
+/// Apply explosion terrain destruction for the current step (authoritative world + nav + height cache).
+/// Returns true when any blocks were removed and a patch was generated.
+fn apply_terrain_events_impl(
+    store: &mut NtProdStore,
+    terrain: &mut NtTerrain,
+    nav: &mut SimNav,
+    flow: &mut NtFlowCache,
+    tick: u64,
+) -> bool {
+    let mut removed_blocks: Vec<IVec3> = Vec::new();
+    for ev in &store.events {
+        if let SimEvent::Explosion { pos, radius } = ev {
+            let carve = explosion_carve_radius(*radius);
+            removed_blocks.extend(terrain.world.explode(*pos, carve));
+        }
+    }
+    if removed_blocks.is_empty() {
+        return false;
+    }
+    removed_blocks.sort_by_key(|p| (p.x, p.y, p.z));
+    let mut removed_columns: Vec<(i32, i32)> = removed_blocks.iter().map(|p| (p.x, p.z)).collect();
+    removed_columns.sort_unstable();
+    removed_columns.dedup();
+    let max_y = terrain.max_height as i32;
+    let mut updates: Vec<(i32, i32, Option<f32>)> = Vec::new();
+    for &(x, z) in &removed_columns {
+        let new_h = terrain.world.surface_top(x, z, max_y);
+        if x >= 0 && z >= 0 && (x as usize) < terrain.width && (z as usize) < terrain.depth {
+            terrain.heights[z as usize * terrain.width + x as usize] = new_h.unwrap_or(0.0);
+        }
+        let Some((cx, cz)) = nav
+            .grid
+            .world_to_cell(Vec2::new(x as f32 + 0.5, z as f32 + 0.5))
+        else {
+            continue;
+        };
+        if nav.grid.height(cx, cz) != new_h {
+            updates.push((cx, cz, new_h));
+        }
+    }
+    if !updates.is_empty() {
+        let mut region: Vec<(i32, i32)> = Vec::with_capacity(updates.len() * 9);
+        for &(cx, cz, _) in &updates {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    region.push((cx + dx, cz + dz));
+                }
+            }
+        }
+        region.sort_unstable();
+        region.dedup();
+        let mut old_edges: Vec<TerrainNavEdge> = Vec::new();
+        for &(ax, az) in &region {
+            for &(dx, dz) in &TERRAIN_NAV_NEIGHBORS {
+                let from = (ax, az);
+                let to = (ax + dx, az + dz);
+                old_edges.push((from, to, nav.grid.can_step(from, to)));
+            }
+        }
+        for &(cx, cz, h) in &updates {
+            nav.grid.set_surface(cx, cz, h);
+        }
+        let mut topology_changed = false;
+        'outer: for &(from, to, old) in &old_edges {
+            if old != nav.grid.can_step(from, to) {
+                topology_changed = true;
+                break 'outer;
+            }
+        }
+        if topology_changed {
+            flow.fields.clear();
+        }
+    }
+    let version = store.terrain_version.wrapping_add(1);
+    store.terrain_version = version;
+    store.last_terrain_patch = Some(TerrainPatch {
+        tick,
+        version,
+        solid_count: terrain.world.solid_count(),
+        removed_blocks,
+    });
+    true
+}
+
+pub fn apply_terrain_full(
+    mut store: ResMut<NtProdStore>,
+    mut terrain: ResMut<NtTerrain>,
+    mut nav: ResMut<SimNav>,
+    mut flow: ResMut<NtFlowCache>,
+    clock: Res<SimClock>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let tick = clock.tick;
+    let _ = apply_terrain_events_impl(&mut store, &mut terrain, &mut nav, &mut flow, tick);
+    timings.finish(T_COMBAT, started);
+}
+
+/// Current step's terrain patch, if any explosion removed blocks this tick.
+pub fn native_terrain_patch(app: &App) -> Option<TerrainPatch> {
+    app.world()
+        .get_resource::<NtProdStore>()
+        .and_then(|s| s.last_terrain_patch.clone())
+}
+
+/// Current authoritative terrain version (increments once per non-empty patch).
+pub fn native_terrain_version(app: &App) -> u64 {
+    app.world()
+        .get_resource::<NtProdStore>()
+        .map_or(0, |s| s.terrain_version)
 }
 
 /// Production hierarchical AI tick entry: stagger-refresh campaigns and battle groups.
@@ -3741,6 +3878,8 @@ pub fn hash_store_digest(
         hash_u32(&mut h, (c.next_decision_tick & 0xFFFF_FFFF) as u32);
         hash_u32(&mut h, (c.next_decision_tick >> 32) as u32);
     }
+    hash_u32(&mut h, (store.terrain_version & 0xFFFF_FFFF) as u32);
+    hash_u32(&mut h, (store.terrain_version >> 32) as u32);
     hash_u32(&mut h, store.ai_stats.decisions);
     hash_u32(&mut h, store.ai_stats.orders_issued);
     hash_u32(&mut h, store.ai_stats.last_us);
@@ -4140,6 +4279,122 @@ mod tests {
             auto_acquire_radius(stats, STANCE_HOLDFIRE, stats.vision_range),
             0.0
         );
+    }
+
+    #[test]
+    fn explosion_terrain_patch_updates_world_heights_nav_and_render_copy() {
+        use crate::native::{
+            NativeArch, NativeOptions, PoolMode, build_native_app, step_native_app,
+        };
+        use crate::resources::ScenarioSpec;
+        use craft_voxel::BlockId;
+
+        let spec = ScenarioSpec {
+            units: 2,
+            map_size_x: 64,
+            map_size_z: 64,
+            seed: 71,
+            scene_path: None,
+            scene_ron: None,
+        };
+        let options = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: false,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: false,
+            combat_prod: false,
+            sep_prod: false,
+            prod_full: true,
+        };
+        let mut app = build_native_app(spec, options);
+        step_native_app(&mut app);
+        let initial_world = app.world().resource::<NtTerrain>().world.clone();
+        let top = initial_world
+            .surface_top(20, 20, 4)
+            .expect("synthetic terrain column has surface");
+        let explosion_pos = Vec3::new(20.5, top - 0.5, 20.5);
+        app.world_mut()
+            .resource_mut::<NtProdStore>()
+            .push_event(SimEvent::Explosion {
+                pos: explosion_pos,
+                radius: 8.0,
+            });
+        let patch_applied = {
+            let world = app.world_mut();
+            world.resource_scope::<NtProdStore, _>(|world, mut store| {
+                world.resource_scope::<NtTerrain, _>(|world, mut terrain| {
+                    world.resource_scope::<SimNav, _>(|world, mut nav| {
+                        world.resource_scope::<NtFlowCache, _>(|_world, mut flow| {
+                            apply_terrain_events_impl(
+                                &mut store,
+                                &mut terrain,
+                                &mut nav,
+                                &mut flow,
+                                7,
+                            )
+                        })
+                    })
+                })
+            })
+        };
+        assert!(patch_applied);
+        let patch = native_terrain_patch(&app).expect("terrain patch generated");
+        assert_eq!(patch.tick, 7);
+        assert_eq!(patch.version, 1);
+        assert!(!patch.removed_blocks.is_empty());
+        assert_eq!(native_terrain_version(&app), 1);
+
+        let mut render_copy = initial_world;
+        for &pos in &patch.removed_blocks {
+            assert!(render_copy.set_block(pos, BlockId::AIR));
+        }
+        let authoritative = &app.world().resource::<NtTerrain>().world;
+        assert_eq!(render_copy.solid_count(), authoritative.solid_count());
+        assert_eq!(patch.solid_count, authoritative.solid_count());
+        assert_eq!(render_copy.content_hash(), authoritative.content_hash());
+
+        let terrain = app.world().resource::<NtTerrain>();
+        let new_top = authoritative.surface_top(20, 20, 4).unwrap_or(0.0);
+        assert!(
+            (terrain.height_at(Vec2::new(20.5, 20.5)) - new_top).abs() < 1e-4,
+            "dense height cache must follow exploded surface"
+        );
+        let nav = app.world().resource::<SimNav>();
+        let cell = nav.grid.world_to_cell(Vec2::new(20.5, 20.5)).unwrap();
+        assert_eq!(
+            nav.grid.height(cell.0, cell.1),
+            authoritative.surface_top(20, 20, 4)
+        );
+
+        // No explosion events -> no further patch/version bump.
+        let applied_again = {
+            let world = app.world_mut();
+            world.resource_scope::<NtProdStore, _>(|world, mut store| {
+                world.resource_scope::<NtTerrain, _>(|world, mut terrain| {
+                    world.resource_scope::<SimNav, _>(|world, mut nav| {
+                        world.resource_scope::<NtFlowCache, _>(|_world, mut flow| {
+                            apply_terrain_events_impl(
+                                &mut store,
+                                &mut terrain,
+                                &mut nav,
+                                &mut flow,
+                                8,
+                            )
+                        })
+                    })
+                })
+            })
+        };
+        assert!(!applied_again);
+        assert_eq!(native_terrain_version(&app), 1);
+        app.world_mut()
+            .resource_mut::<NtProdStore>()
+            .last_terrain_patch = None;
+        assert!(native_terrain_patch(&app).is_none());
     }
 
     #[test]

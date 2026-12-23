@@ -21,8 +21,9 @@ use craft_sim_bevy::ScenarioSpec;
 use craft_sim_bevy::native::{
     NativeArch, NativeFormation, NativeOptions, NativeOrder, NativeStance, PoolMode,
     apply_native_order, build_native_app, native_ai_stats, native_battle_groups,
-    snapshot_native_events, snapshot_native_fire_patches, snapshot_native_projectiles,
-    snapshot_native_sim, step_native_app,
+    native_terrain_patch, native_terrain_version, snapshot_native_events,
+    snapshot_native_fire_patches, snapshot_native_projectiles, snapshot_native_sim,
+    step_native_app,
 };
 use craft_voxel::VoxelWorld;
 use std::sync::Arc;
@@ -512,8 +513,8 @@ fn worker_main_v2(
                     projectiles,
                     fire_patches,
                     events,
-                    terrain_patch: None,
-                    terrain_version: INITIAL_TERRAIN_VERSION,
+                    terrain_patch: native_terrain_patch(&app),
+                    terrain_version: native_terrain_version(&app),
                     team_stats,
                     ai_stats: AiStats {
                         decisions: ai.decisions,

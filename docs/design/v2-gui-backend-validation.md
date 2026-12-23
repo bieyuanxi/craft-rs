@@ -157,3 +157,22 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
 - prod-full 哈希因新增 `manual_control`/AI 状态进入 digest 更新为 100k `0x5568b479fb1eee1f`、300k `0x46d1a0189a54af5b`；旧模式四项哈希仍不变；
 - 性能：headless 100k 约 **5.09/5.52ms**、300k 约 **18.47/20.25ms**（AI 决策错峰 32 tick，开销在 acquire 中）；
 - 局限：当前场景仅使用默认 `CampaignOrders::advance`，未配置 `focus_area / flank_target / reserve_point / defend_point`（Reserve/Defend 分支已按生产规则实现但场景默认不用）；部分选择小队时 v2 将整个受影响小队标记人工接管；动态地形补丁仍待实现。
+
+
+## 9. v2 动态地形补丁与导航/高度缓存同步（MVP）
+
+- **共享契约**：`TerrainPatch` 上移至 `craft-sim-api`（`craft-sim` 与 `craft-game::terrain` 重导出，保持既有调用兼容）；
+- **v2 地形破坏**：
+  - 新增 `apply_terrain_full`（在 `Fire` 集合中接在 `full_fire` 之后），处理本步 `SimEvent::Explosion`：
+    - 开坑半径与生产一致：`clamp(splash_radius * 0.25, 0.6, 1.2)`；
+    - 调用 `VoxelWorld::explode` 移除抗爆强度满足条件的方块，排序生成 `removed_blocks`；
+    - 受影响列重采样 `surface_top`，同步更新 `NtTerrain` dense 高度缓存与 `NavGrid::set_surface`；
+    - 检测 3×3 邻域边 `can_step` 拓扑变化，若变化则清空 `NtFlowCache`；
+    - 递增 `NtProdStore.terrain_version`，记录本步 `last_terrain_patch`；
+- **worker 回传与主线程应用**：新增 `native_terrain_patch/native_terrain_version`，v2 worker 的 `StepOutput` 现在回传真实 `terrain_patch` 与 `terrain_version`（不再固定 `None/0`）；主线程沿用既有 `apply_terrain_patch` 逐方块移除渲染副本并校验版本与 `solid_count`；
+- **测试**：
+  - `craft-sim-bevy` 新增 `explosion_terrain_patch_updates_world_heights_nav_and_render_copy`：验证 patch/version/tick、权威世界与渲染克隆 `content_hash/solid_count` 一致、dense 高度缓存与 NavGrid 高度同步、无爆炸不产生 patch；
+  - `craft-sim-bevy` **20 tests**、`craft-app` lib **78 tests**、`craft-game` **28 tests** 通过；clippy（api/spatial/sim-bevy/compare）`-D warnings` 通过；
+  - 既有 `main_world_only_mutates_from_worker_terrain_patch` 继续覆盖主线程只按补丁应用；
+- **哈希/性能**：terrain_version 纳入 prod-full store digest，prod-full 哈希更新为 100k `0x030d9e20ee6f9507`、300k `0x4b599a3683e33783`；旧模式四项哈希不变；headless 100k 约 5.07/5.51ms、300k 约 18.63/21.02ms；真实 GUI 300k w4 稳态 sim_avg/p50/p95/p99 = 23.59/23.87/24.62/25.30ms（pack 3.43ms，60fps，截图正常）；
+- **局限**：仅 `Explosion` 事件开坑（火油罐不破坏地形，与 v1 一致）；拓扑变化时直接清空流场缓存，尚未做局部失效/重算；未实现地形搭建/恢复。

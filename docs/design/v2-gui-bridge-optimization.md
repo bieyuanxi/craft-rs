@@ -112,3 +112,6 @@ Headless prod-full（200 tick，4 worker，prod-full 哈希不变）：
 
 
 > 注（2026-12-23 追加）：场景姿态 + AI 战斗群/统计接入后，prod-full 哈希更新为 100k `0x5568b479fb1eee1f`、300k `0x46d1a0189a54af5b`；旧模式哈希不变。
+
+
+> 注（2026-12-24）：动态地形补丁接入后，`terrain_version` 纳入 store digest，prod-full 哈希更新为 100k `0x030d9e20ee6f9507`、300k `0x4b599a3683e33783`；旧模式哈希不变。

@@ -229,3 +229,13 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - 哈希更新：prod-full 100k `0x5568b479fb1eee1f`、300k `0x46d1a0189a54af5b`；旧模式哈希不变；
 - headless 100k ~5.09/5.52ms、300k ~18.47/20.25ms；`craft-sim-bevy` 19 tests、`craft-app` lib 78 tests 通过；GUI HUD 冒烟显示决策15/指令1/战斗群1；
 - 局限：仅默认 CampaignOrders::advance；partial selection 保护整个受影响小队；动态地形补丁未做。
+
+
+## 动态地形补丁 MVP（2026-12-24）
+
+- `TerrainPatch` 移至 `craft-sim-api` 并保持 `craft-game::terrain` 重导出；
+- v2 `apply_terrain_full` 在 Fire 阶段末处理 Explosion：`clamp(0.25*r,0.6,1.2)` 开坑、重采样受影响列、更新 `NtTerrain` dense 高度与 `NavGrid`、检测 3x3 邻域拓扑变化并清空流场、递增 `terrain_version`/写出 patch；
+- 新增 `native_terrain_patch/native_terrain_version`，worker StepOutput 回传真实数据，主线程复用 `apply_terrain_patch`；
+- 测试：craft-sim-bevy 20 tests、craft-app lib 78 tests、craft-game 28 tests 通过；
+- 哈希：prod-full 100k `0x030d9e20ee6f9507`、300k `0x4b599a3683e33783`；旧模式哈希不变；headless 100k ~5.07/5.51ms、300k ~18.63/21.02ms；GUI 300k w4 稳态 23.59/23.87/24.62/25.30ms（avg/p50/p95/p99，60fps，截图正常）；
+- 局限：仅 Explosion 开坑；拓扑变化清空流场缓存无局部重算；不支持搭建/恢复。
