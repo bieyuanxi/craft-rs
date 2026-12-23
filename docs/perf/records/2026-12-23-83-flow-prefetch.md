@@ -6,9 +6,9 @@
 | 类型 | 性能优化 |
 | 日期 | 2026-12-23 |
 | 关联 | #83 / PR #86；commit `179321a` |
-| 平台 | macOS / Apple M4（10 核 / 16 GB）/ release（`lto="thin"` + `codegen-units=1`，200 tick 采样） |
-| 基线 | `main@19be895`（含 [路线 A](2026-12-23-79-flowfield-route-a.md)） |
-| 结论 | 流场后台 staging 预取将 100k/300k/500k tick p95 降低 29%～32%、p99 降低 29%～43%，movement p95 降低 56%～58%；staging 命中 95%，`state_hash` 全不变；RSS 约 +1.8% |
+| 平台 | macOS / Apple M4（10 核 / 16 GB）/ release；Windows 10 Home 19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / release（均为 `lto="thin"` + `codegen-units=1`，200 tick 采样） |
+| 基线 | macOS `main@19be895`（含 [路线 A](2026-12-23-79-flowfield-route-a.md)）；Windows `main@1a47dff`（代码与 `19be895` 相同，仅文档更新） |
+| 结论 | 流场后台 staging 预取在 macOS 将 100k/300k/500k tick p95 降低 29%～32%、p99 降低 29%～43%，Windows 将 tick p95 降低 3%～25%、movement p95 降低 50%～53%；staging 命中 95%，双平台 `state_hash` 全不变；RSS 约 +1.8%（10k 小基数 +3.5%） |
 
 ## 背景与改动
 
@@ -59,9 +59,24 @@ target/release/craft-tools --headless --scene scenes/alpha_500k.ron --ticks 200 
 - 额外场景：`alpha_100k_all_kinds` tick avg 4.244→4.092 ms、p95 6.271→4.746 ms；`fire_pot_demo` / `horse_archer_demo` / `rose_knight_spin_demo` 不变；`alpha_100k` 1000 tick 长跑 tick avg 4.570→4.516 ms、p95 5.969→5.919 ms、p99 6.169→6.169 ms（持平）。
 - RSS：100k 195,344→198,928 KB、300k 555,664→565,936 KB、500k 909,040→925,040 KB（约 +1.8%，来自最多 2 张流场 staging + 导航快照，有界无持续增长）。
 
+### Windows 200 tick 复测（PR #86 评论）
+
+Windows 验证环境：Windows 10 Home 10.0.19045，AMD Ryzen 7 6800H（8 核 16 线程），15.2 GiB RAM，NVIDIA RTX 3060 Laptop GPU（驱动 617.42，Vulkan），rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`，200 tick；基线 `main@1a47dff`（代码与 `19be895` 相同），PR 代码 `179321a`。基线与 PR release 二进制同机交替 3 次取中位数（10k 6 次）。
+
+| 场景 | tick avg 基线→后 | tick p95 基线→后 | tick p99 基线→后 | movement avg 基线→后 | movement p95 基线→后 | movement p99 基线→后 | RSS 基线→后 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 10k | 2.164 → 2.028 ms（**-6.3%**） | 2.981 → 2.620 ms（-12.1%） | 3.604 → 2.894 ms（-19.7%） | 1.415 → 1.274 ms（-10.0%） | 2.211 → 1.778 ms（-19.6%） | 2.712 → 2.039 ms（-24.8%） | 33,208 → 34,366 KB（+3.5%） |
+| 100k | 10.717 → 10.335 ms（-3.6%） | 15.734 → **11.867 ms（-24.6%）** | 18.829 → **12.603 ms（-33.1%）** | 3.541 → 3.113 ms（-12.1%） | 8.570 → **3.994 ms（-53.4%）** | 10.678 → **4.330 ms（-59.4%）** | 194,796 → 198,468 KB（+1.9%） |
+| 300k | 40.931 → 40.236 ms（-1.7%） | 49.229 → **44.250 ms（-10.1%）** | 63.099 → **47.480 ms（-24.8%）** | 12.726 → 11.538 ms（-9.3%） | 25.338 → **12.796 ms（-49.5%）** | 33.358 → **16.576 ms（-50.3%）** | 552,572 → 562,900 KB（+1.9%） |
+| 500k | 69.708 → 68.751 ms（-1.4%） | 80.831 → 78.398 ms（-3.0%） | 103.556 → **80.162 ms（-22.6%）** | 21.573 → 20.086 ms（-6.9%） | 42.123 → **21.164 ms（-49.8%）** | 46.010 → **26.456 ms（-42.5%）** | 890,568 → 907,568 KB（+1.9%） |
+
+- 100k 核心验收：movement p95 **-53.4%**、tick p95 **-24.6%**（目标 ≥15%），p99 **-33.1%**；300k movement p95 **-49.5%**、tick p99 **-24.8%**；500k movement p95 **-49.8%**、tick p99 **-22.6%**；10k tick avg -6.3%、movement avg -10.0%，无回退。
+- Windows staging 命中率（独立诊断）：10k `8/9 = 88.9%`、100k `19/20 = 95.0%`、300k `19/20 = 95.0%`、500k `17/18 = 94.4%`，均仅 tick0 回退同步 1 次。
+- 额外场景：`alpha_100k_all_kinds` 400t tick avg 12.734→12.664 ms（-0.6%）、p95 16.002→15.627 ms（-2.3%）；`alpha_100k` 1000 tick 长跑 tick avg 14.051→14.168 ms（+0.8%）、p95 17.611→18.047 ms（+2.5%）、p99 18.908→18.951 ms（+0.2%），基本持平。
+- 观察：100k/300k 单 tick `max` 偶发抖动 +12.6% / +8.6%（21.794→24.547 ms、67.879→73.725 ms，后台线程调度/测量抖动），但 avg/p95/p99 与 movement 全分位均改善，不构成阻塞；RSS 增量 100k/300k/500k 均 +1.9%，10k 小基数 +3.5%，有界。
 ## 对比与结论
 
-- 达到 #83 验收：100k/300k/500k movement/tick p95、p99 明显下降，10k 无回退（≤5%）；staging 命中率 95% ≥ 75%；四档与额外场景/长跑/多 worker `state_hash` 全部不变。
+- 达到 #83 验收：macOS 与 Windows 的 100k/300k/500k movement/tick p95、p99 明显下降，10k 无回退（≤5%）；staging 命中率 95% ≥ 75%；双平台四档与额外场景/长跑/多 worker `state_hash` 全部不变。
 - 剩余同步 miss 仅首个 tick 的初始场景预热；预测器覆盖后续指令改单与战场目标变化。
 
 ## 确定性与注意事项
@@ -69,7 +84,8 @@ target/release/craft-tools --headless --scene scenes/alpha_500k.ron --ticks 200 
 - 四档 macOS `state_hash` 与基线逐位一致：10k `0x30e917f82dc33578`、100k `0x4dafb9161cf16962`、300k `0x21b1c221c5283507`、500k `0x34f5a66f9d2facc3`；
 - 额外场景一致：`alpha_100k_all_kinds` 400t `0xa11cd4058168a32a`、`fire_pot_demo` 400t `0x43bf4d999a228651`、`horse_archer_demo` 400t `0x8a96262553b5d3b4`、`rose_knight_spin_demo` 400t `0x4523dd2fc2efca70`、`alpha_100k` 1000t `0x1027a2b79e1ee9a8`；
 - 1/2/4/8 worker 下 100k/300k 哈希一致；跨平台 hash 不可直接比较；
-- `cargo test --offline --workspace`：280 passed / 0 failed / 1 ignored doc-test；`craft-sim` clippy 无新增告警；
+- Windows 四档 `state_hash` 与基线逐位一致：10k `0xda20d345ebd98766`、100k `0x2e45cc977bdcfc98`、300k `0x0c46b16abd0d11eb`、500k `0xdbd22f3293bfd4f6`；Windows 额外场景 `all_kinds`/`fire_pot`/`horse_archer`/`rose_knight_spin` 与 1000 tick 长跑（`0x6514761da1cf8c84`）均一致，1/2/4/8 worker 一致；`scripts/perf_bench.ps1 -VerifyHash` PASS；
+- `cargo test --offline --workspace`：280 passed / 0 failed / 1 ignored doc-test（macOS 与 Windows 均通过）；`craft-sim` clippy 无新增告警；
 - `predict_battle_group_order_points` 只是性能预测器，若未来 AI 公式调整只会影响命中率，不影响模拟结果；后台线程完成时序不影响哈希（staging 不可见，未就绪回退同步计算）。
 
 ## 相关记录
