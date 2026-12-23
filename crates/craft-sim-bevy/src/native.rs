@@ -470,12 +470,15 @@ pub fn setup_native(world: &mut World) {
     let spec = world.resource::<ScenarioSpec>().clone();
     let catalog = world.resource::<StaticCatalog>().clone();
     let options = *world.resource::<NativeOptions>();
-    let parsed = spec
-        .scene_path
-        .as_deref()
-        .map(scene::load_scene)
-        .transpose()
-        .unwrap_or_else(|err| panic!("{err}"));
+    let parsed = if let Some(raw) = spec.scene_ron.as_deref() {
+        Some(scene::parse_scene(raw).unwrap_or_else(|err| panic!("{err}")))
+    } else {
+        spec.scene_path
+            .as_deref()
+            .map(scene::load_scene)
+            .transpose()
+            .unwrap_or_else(|err| panic!("{err}"))
+    };
     let (map_x, map_z, tick_hz, seed, deployments) = if let Some(scene) = &parsed {
         (
             scene.map.size_x.max(64),
@@ -1976,12 +1979,20 @@ pub struct NativeReport {
     pub sep_prod_affected_events: u64,
 }
 
-pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) -> NativeReport {
+/// Build and initialize the clean-slate native ECS world (runs Startup).
+/// Kept public so a GUI host can step the same deterministic backend without the headless probe loop.
+pub fn build_native_app(spec: ScenarioSpec, options: NativeOptions) -> App {
     use bevy_app::App;
 
     let workers = options.workers.max(1);
     let options = NativeOptions { workers, ..options };
-    if workers > 1 || options.multithreaded_executor {
+    let workers = options.workers.max(1);
+    let options = NativeOptions { workers, ..options };
+    let needs_global_pool = options.workers > 1
+        && (options.pool_mode == PoolMode::Shared
+            || options.multithreaded_executor
+            || options.arch == NativeArch::Dataflow);
+    if needs_global_pool {
         let _ = bevy_tasks::ComputeTaskPool::get_or_init(|| {
             bevy_tasks::TaskPoolBuilder::new()
                 .num_threads(workers)
@@ -1990,7 +2001,6 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         });
     }
 
-    let build_started = Instant::now();
     let mut app = App::new();
     app.insert_resource(SimConfig::default());
     app.insert_resource(spec);
@@ -2101,8 +2111,91 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         }
     }
     app.world_mut().run_schedule(Startup);
-    let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
+    app
+}
 
+/// Advance one fixed native tick.
+pub fn step_native_app(app: &mut App) {
+    app.world_mut().run_schedule(NativeTick);
+}
+
+/// Capture the current ECS state as render-facing `craft_sim::SimSnapshot` records.
+/// This is the narrow bridge for the real `craft-app` GUI v2 backend probe.
+pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim::SimSnapshot>) {
+    use craft_core::Vec3;
+    use craft_sim::{AttackPhase, SimSnapshot, TeamId, UnitId, UnitState, WeaponMode};
+    let world = app.world_mut();
+    let mut query = world.query::<(
+        &NtSimId,
+        &NtTeam,
+        &NtBlueprintTag,
+        &NtPose,
+        &NtHealth,
+        &NtMorale,
+        &NtMotion,
+        Option<&NtAttack>,
+        Option<&NtBurning>,
+    )>();
+    out.clear();
+    for (id, team, tag, pose, health, morale, motion, attack, burning) in query.iter(world) {
+        let kind = unit_kind_from_tag(*tag);
+        let alive = health.hp > 0.0;
+        let attack_phase = attack.map_or(AttackPhase::Idle, |a| a.phase);
+        let state = if !alive {
+            UnitState::Dead
+        } else if attack_phase != AttackPhase::Idle {
+            UnitState::Attacking
+        } else {
+            UnitState::Moving
+        };
+        let (attack_cooldown, windup_progress) = match attack {
+            Some(a) => {
+                let progress = if a.phase == AttackPhase::Windup && a.windup_total > 1e-4 {
+                    (1.0 - a.windup_timer / a.windup_total).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (a.cooldown.max(0.0), progress)
+            }
+            None => (0.0, 0.0),
+        };
+        let burn_ratio = burning
+            .map(|b| (b.remaining / 4.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let hp_ratio = if health.max_hp > 1e-4 {
+            (health.hp / health.max_hp).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out.push(SimSnapshot {
+            id: UnitId(id.0),
+            team: TeamId(team.0),
+            kind,
+            pos: Vec3::new(pose.pos.x, 0.0, pose.pos.y),
+            yaw: pose.yaw,
+            hp_ratio,
+            morale: morale.value,
+            state,
+            attack_cooldown,
+            attack_phase,
+            windup_progress,
+            charge: motion.charge,
+            spin_progress: 0.0,
+            weapon_mode: WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
+            burn_ratio,
+            lod_stride: 1,
+            lod_phase: 0,
+        });
+    }
+}
+
+pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) -> NativeReport {
+    let workers = options.workers.max(1);
+    let options = NativeOptions { workers, ..options };
+    let build_started = Instant::now();
+    let mut app = build_native_app(spec, options);
+    let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     let mut tick_ms = Vec::with_capacity(ticks as usize);
     for _ in 0..ticks {
         let started = Instant::now();
@@ -2153,6 +2246,7 @@ mod tests {
             map_size_z: 128,
             seed: 11,
             scene_path: None,
+            scene_ron: None,
         }
     }
 

@@ -117,6 +117,8 @@ pub struct ScenarioSpec {
     pub seed: u64,
     /// 可选：直接加载现有 `SceneConfig` RON 文件；None 时使用合成编队。
     pub scene_path: Option<String>,
+    /// Optional inline RON scene (e.g. handed from a GUI host that already parsed a `SceneConfig`).
+    pub scene_ron: Option<String>,
 }
 
 impl Default for ScenarioSpec {
@@ -127,6 +129,7 @@ impl Default for ScenarioSpec {
             map_size_z: 512,
             seed: 0,
             scene_path: None,
+            scene_ron: None,
         }
     }
 }

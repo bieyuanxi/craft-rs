@@ -53,7 +53,7 @@ target/release/craft-app --scene scenes/alpha_100k.ron
 
 - 合成 `craft-v2-pool-probe` 中“重帧 4M×4 burn/帧”约 5.4～6.2ms CPU busy/帧，使共享池 p95 +165%～212%、v1 私有 StagePool 重帧 p95 +55.5%；真实 `craft-app` 默认场景 `pack_ms` ~2.2～3.1ms/帧且大部分渲染在 GPU，全局池 CPU 压力显著低于合成重帧，因此实际 GUI 下 v1 worker p95 仍稳定在 7.7/19.8ms，fps 60；
 - 但合成压力模型仍是未来重渲染/大规模特效/高刷/多窗口或资源流式加载的有用上界；本项目已确认：私有池隔离全局队列，但必须把帧 burst/线程预算纳入验收；
-- v2 contiguous 私有池在真实 GUI 未接入（craft-app 仍为 v1）；接入时需要按本报告基线比较同一 GUI 下的 `sim_ms` p95/帧时间，而不是只比 headless tick。
+- v2 contiguous 私有池已在真实 GUI 通过 `CRAFT_V2_BACKEND=1` 接入并完成首轮同 GUI 对照（见 [v2-gui-backend-validation.md](v2-gui-backend-validation.md)）：100k w4 p95 7.82 vs v1 8.11ms、300k 21.24 vs 19.13ms（功能未等价，非替换验收）。
 
 ## 4. 结论与下一步
 

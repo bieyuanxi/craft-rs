@@ -1,0 +1,55 @@
+# 真实 `craft-app` GUI 接入 v2 clean-slate SimBackend 对照
+
+- 关联 issue：#71
+- 分支：`v2/bevy-poc`
+- 代码：`crates/craft-app/src/sim_worker.rs`（`SimWorker::spawn_v2` / `worker_main_v2`）、`crates/craft-app/src/game.rs`（`CRAFT_V2_BACKEND` 开关与地形高度采样）、`crates/craft-sim-bevy/src/native.rs`（`build_native_app` / `step_native_app` / `snapshot_native_sim` 公共运行与快照桥）
+- 相关文档：[真实 GUI v1 基线](craft-app-gui-validation.md)、[验证报告](bevy-v2-validation-report.md)、[RFC](bevy-v2.md)、[生产 SepGrid 接入](v2-production-separation-validation.md)
+- 环境：macOS / Apple M4（10 核 4P+6E）/ 16 GB / Metal；真实 `craft-app` 窗口 1440×900、60fps；`CRAFT_PERF_LOG=1` 输出 `[perf-detail]`；每配置运行约 7 秒、3 条 2 秒采样取中位
+- 结论：**真实 `craft-app` GUI 已在 `CRAFT_V2_BACKEND=1` 下切换到 v2 clean-slate ECS 后端（同一场景、同一渲染/打包管线、同一 `CRAFT_PERF_LOG` 流程）；100k 在 4 worker dedicated contiguous 路径下 `sim_ms` p95 `7.82ms`，略优于同轮 v1 `8.11ms`（avg `7.33` vs `7.26ms`），300k 4 worker p95 `21.24ms` 比 v1 `19.13ms` 慢 `+11.0%`（avg `+12.0%`），仍 60fps、主线程 `pack_ms` ~2.5～3.2ms；v2 当前 300k 的 GUI 桥（SimSnapshot 导出 + 高度场采样 + 既有 SnapshotProjector/渲染）与尚未迁移的完整玩法阶段是主要余量。2 worker 因 kernel 4 分片并行度下降明显更慢（100k p95 `8.59ms`、300k `24.55ms`）。**
+
+> 这是“真实 GUI + v2 clean-slate native 后端”的首次贯通验证，不是生产等价替换：v2 后端当前运行 clean-slate 的合成单位/生产 AcquireGrid+Combat+SepGrid 物理内核（打开 `CRAFT_V2_ACQUIRE/COMBAT_PROD/SEP_PROD`，默认 on），但尚无生产 Squad/士气/技能/Projectile/Fire/死亡事件/动画状态完整对齐；用户指令被忽略、胜利条件不更新、射弹/火场为空；地形高度由宿主 v1 `VoxelWorld` 采样后叠加到快照 `pos.y`（v2 本身仍按平坦 NavGrid 移动）。
+
+## 1. 接线方式
+
+1. **v2 公共运行时（不依赖渲染/winit）**：`craft-sim-bevy::native` 新增：
+   - `build_native_app(spec, options) -> App`：完成 `ComputeTaskPool`/私有 `TaskPool`、调度器、系统注册与 `Startup`；当 `Direct+Dedicated` 时不初始化全局 ComputeTaskPool，避免 GUI 无谓多建线程池；
+   - `step_native_app(&mut App)`：推进一个固定 NativeTick；
+   - `snapshot_native_sim(&mut App, &mut Vec<craft_sim::SimSnapshot>)`：只读查询 ECS 组件导出既有 `SimSnapshot` 契约（id/team/kind/pos/yaw/hp/morale/AttackPhase/windup/charge/burning 比例），作为 v2→GUI 表现层窄桥；
+   - `ScenarioSpec` 新增可选 `scene_ron`，`craft-sim-bevy::scene::parse_scene` 支持内联 RON，GUI 无需落盘临时文件。
+2. **GUI 线程边界**：`GameState::from_setup` 在 `CRAFT_V2_BACKEND` 存在且拿到 `SceneConfig` 时：
+   - 序列化场景为 RON，从宿主 `VoxelWorld` 一次性采样 `(map_x * map_z)` 地表高度场，启动 `SimWorker::spawn_v2(...)` 独立线程持有 v2 `App`；
+   - 保留 v1 `build_scene` 生成的地形/相机/初始渲染副本；第一次 v2 step 输出后由既有 `SnapshotProjector` 投影为 `UnitSnapshot` 覆盖 `game.units`，后续完全沿用既有渲染、LOD、UI、`perf_log`、`dev_screenshot` 管线；
+   - `worker_main_v2` 每 tick：`step_native_app` → `snapshot_native_sim` → 按 (x,z) 查高度场写 `pos.y` → `SnapshotProjector::project(tick, sim_snapshots, [], [], &mut units)` → `StepOutput`（projectiles/fire/events 为空、team_stats 统计存活、terrain_patch=None）；复用既有 `BufferPool`/回收通道；
+   - 环境变量：`CRAFT_V2_BACKEND=1`，`CRAFT_V2_WORKERS`（默认 2）、`CRAFT_V2_ARCH=direct|dataflow`、`CRAFT_V2_POOL=dedicated|shared`、`CRAFT_V2_MULTI_EXECUTOR=1`、`CRAFT_V2_INTRA=0/1`、`CRAFT_V2_ACQUIRE/COMBAT_PROD/SEP_PROD=on|off`。
+
+## 2. 同 GUI 对照结果（3×2 秒采样中位）
+
+| 配置 | sim_avg (ms) | sim_p95 (ms) | sim_p99 (ms) | fps | pack_ms 中位 | 相对同场景 v1 p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v1 100k（4 worker StagePool） | 7.26 | 8.11 | 8.56 | 60.0 | 2.46 | — |
+| v2 100k w2 dedicated/direct | 8.20 | 8.59 | 8.73 | 60.0 | 2.35 | +5.9% |
+| v2 100k w4 dedicated/direct | **7.33** | **7.82** | **7.86** | 60.0 | 2.46 | **-3.6%** |
+| v1 300k（4 worker StagePool） | 17.88 | 19.13 | 19.95 | 60.0 | 2.75 | — |
+| v2 300k w2 dedicated/direct | 23.20 | 24.55 | 24.88 | 60.0 | 2.73 | +28.3% |
+| v2 300k w4 dedicated/direct | 20.03 | 21.24 | 21.85 | 60.0 | 3.19 | +11.0% |
+
+- v2 在 4 worker 下 100k/300k 的充足并行度与私有池受益；w2 仍保留 4 逻辑分片，但物理线程减半导致 kernel 时间上升，300k 更明显；与之前 headless/pool 结论一致：真实 GUI 下 v2 也不应低于 4 worker 或等于放弃尾延迟；
+- v2 300k p95 仍高于 v1：除尚未迁移的完整阶段（production 300k v1 worker 18ms 内包含全部阶段；v2 目前 phases 更少但快照桥/收集导出成本更高）外，`snapshot_native_sim` 300k 条 `SimSnapshot` 每 tick 全量查询构造 + 高度场随机采样 + `SnapshotProjector` 投影产生显著固定开销；下一步可将 v2→GUI 快照改为列切片/稠密缓冲直接写出或复用显示侧 LOD 更新步长（当前 v2 导出 `lod_stride=1`，全部 300k 每 tick 全量构造）；
+- 本机 `CRAFT_SCREENSHOT` 文件均正常写入，但采集环境截图为纯黑（v1 对照同样黑屏，属于本机无可见显示会话的截图采集限制，非 v2 后端差异）；本轮性能证据以真实窗口渲染循环下的 `CRAFT_PERF_LOG`/`[perf-detail]` 为准，视觉截图验收需在有显示会话的验证机上复核。
+
+## 3. 局限与下一步
+
+- **功能未等价**：v2 后端尚未接生产 Squad/士气/技能/弹丸/火场/死亡事件/命令与胜利判定；GUI 仅验证渲染/工作线程/调度/真实 60Hz 帧负载下的 v2 路径，不能作为生产替换验收；
+- **性能桥优化**：优先做 v2→GUI 列切片快照导出、按 LOD/相位只导出需要插值的单位，以及 GUI 侧专用复用缓冲；再对比 v1 `SimWorker` 全阶段；
+- **验证分支边界**：`craft-app` 在 `v2/bevy-poc` 临时依赖 `craft-sim-bevy`；最终应回到共享 kernel crate + 稳定 `SimSnapshot` 契约，`main` 不变；
+- 复现：
+
+```bash
+# v1 基线
+CRAFT_PERF_LOG=1 CRAFT_SCREENSHOT=/tmp/v1.png CRAFT_SCREENSHOT_MIN_SECONDS=6.5 \
+  target/release/craft-app --scene scenes/alpha_300k.ron
+# v2 GUI 后端（默认 direct + dedicated + w2，建议 w4 对照）
+CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
+  CRAFT_SCREENSHOT=/tmp/v2.png CRAFT_SCREENSHOT_MIN_SECONDS=6.5 \
+  target/release/craft-app --scene scenes/alpha_300k.ron
+```

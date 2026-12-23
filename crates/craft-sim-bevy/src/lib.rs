@@ -434,6 +434,7 @@ mod tests {
             map_size_z: 128,
             seed: 7,
             scene_path: None,
+            scene_ron: None,
         };
         let a = run_poc(spec.clone(), 6);
         let b = run_poc(spec.clone(), 6);
@@ -545,6 +546,7 @@ mod parallel_tests {
             map_size_z: 128,
             seed: 9,
             scene_path: None,
+            scene_ron: None,
         };
         let serial = run_poc_with(spec.clone(), 6, 1, false);
         for workers in [2, 4, 8] {

@@ -22,6 +22,7 @@ craft-spatial = { path = "crates/craft-spatial" }
 craft-voxel = { path = "crates/craft-voxel" }
 craft-nav = { path = "crates/craft-nav" }
 craft-sim = { path = "crates/craft-sim" }
+craft-sim-bevy = { path = "crates/craft-sim-bevy" }
 craft-game = { path = "crates/craft-game" }
 
 [profile.dev]

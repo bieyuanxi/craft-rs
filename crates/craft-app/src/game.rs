@@ -53,10 +53,7 @@ pub(crate) fn take_live_sim_ms() -> Vec<f32> {
 /// 前提：`units_snapshot` 按 `UnitId` 严格升序输出（按单位槽位遍历），且 `BTreeSet::retain`
 /// 按 key 升序遍历选区。满足这两个前提时可用双指针线性合并完成过滤，
 /// 避免对每个选中单位线性扫描全部单位（O(N×S)）。
-fn retain_alive_selection(
-    selection: &mut BTreeSet<UnitId>,
-    units: &[UnitSnapshot],
-) {
+fn retain_alive_selection(selection: &mut BTreeSet<UnitId>, units: &[UnitSnapshot]) {
     debug_assert!(
         units.windows(2).all(|w| w[0].id < w[1].id),
         "retain_alive_selection 依赖 units 按 UnitId 严格升序"
@@ -310,13 +307,47 @@ impl GameState {
         let cached_ai_stats = sim.ai_stats();
         let cached_battle_groups = sim.battle_groups().len();
         let cached_team_stats = sim.all_team_stats();
-        let worker = SimWorker::spawn(
-            sim,
-            world.clone(),
-            world_height,
-            victory.clone(),
-            teams.clone(),
-        );
+        let v2_backend = std::env::var_os("CRAFT_V2_BACKEND").is_some();
+        let worker = if v2_backend {
+            match scene_cfg.as_ref() {
+                Some(scene) => {
+                    let scene_ron =
+                        ron::ser::to_string(scene).expect("serialize scene for v2 GUI backend");
+                    use craft_core::TerrainQuery;
+                    let mut heightfield = Vec::with_capacity(map_size_x * map_size_z);
+                    for z in 0..map_size_z {
+                        for x in 0..map_size_x {
+                            heightfield.push(
+                                TerrainQuery::surface_height(&world, x as i32, z as i32)
+                                    .unwrap_or(0.0),
+                            );
+                        }
+                    }
+                    SimWorker::spawn_v2(
+                        scene_ron,
+                        std::sync::Arc::new(heightfield),
+                        map_size_x,
+                        map_size_z,
+                        teams.clone(),
+                    )
+                }
+                None => SimWorker::spawn(
+                    sim,
+                    world.clone(),
+                    world_height,
+                    victory.clone(),
+                    teams.clone(),
+                ),
+            }
+        } else {
+            SimWorker::spawn(
+                sim,
+                world.clone(),
+                world_height,
+                victory.clone(),
+                teams.clone(),
+            )
+        };
         Self {
             world,
             terrain_version: INITIAL_TERRAIN_VERSION,
@@ -370,9 +401,7 @@ impl GameState {
         if self.explosion_fx.len() >= MAX_EXPLOSION_FX {
             self.explosion_fx.pop_front();
         }
-        let seed = self
-            .explosion_count
-            .wrapping_mul(0x9E37_79B9)
+        let seed = self.explosion_count.wrapping_mul(0x9E37_79B9)
             ^ pos.x.to_bits().rotate_left(7)
             ^ pos.z.to_bits().rotate_left(13)
             ^ pos.y.to_bits().rotate_left(19);
@@ -409,7 +438,12 @@ impl GameState {
         });
     }
 
-    pub fn issue_to_selected(&mut self, order: Order, marker_kind: Option<MarkerKind>, pos: Option<Vec2>) {
+    pub fn issue_to_selected(
+        &mut self,
+        order: Order,
+        marker_kind: Option<MarkerKind>,
+        pos: Option<Vec2>,
+    ) {
         if self.selection.is_empty() {
             return;
         }
@@ -604,9 +638,7 @@ impl GameState {
                 order: pending.order,
             });
         }
-        if recorded
-            && let Err(e) = self.flush_recording()
-        {
+        if recorded && let Err(e) = self.flush_recording() {
             eprintln!("错误: {e}");
         }
 
@@ -768,10 +800,8 @@ impl GameState {
         for fx in &mut self.death_fx {
             fx.age += dt;
         }
-        self.death_fx
-            .retain(|fx| fx.age < fx.life && fx.life > 0.0);
+        self.death_fx.retain(|fx| fx.age < fx.life && fx.life > 0.0);
     }
-
 }
 
 pub fn setup_battle(mut commands: Commands, startup: Res<StartupScene>) {

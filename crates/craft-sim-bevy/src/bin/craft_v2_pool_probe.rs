@@ -187,6 +187,7 @@ fn main() {
         map_size_z: 512,
         seed: 0,
         scene_path: Some(scene_path.clone()),
+        scene_ron: None,
     };
     let options = NativeOptions {
         workers,

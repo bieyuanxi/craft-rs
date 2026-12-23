@@ -9,14 +9,19 @@ use std::time::Instant;
 use crate::presentation::UnitSnapshot;
 use crate::snapshot_projection::SnapshotProjector;
 use craft_core::{TeamId, UnitId};
+use craft_game::VictoryConfig;
 use craft_game::step::step_world;
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch};
-use craft_game::VictoryConfig;
 use craft_sim::{
     AiStats, FirePatchSnapshot, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld,
     TeamStats,
 };
+use craft_sim_bevy::ScenarioSpec;
+use craft_sim_bevy::native::{
+    NativeArch, NativeOptions, PoolMode, build_native_app, snapshot_native_sim, step_native_app,
+};
 use craft_voxel::VoxelWorld;
+use std::sync::Arc;
 
 /// 在模拟步开始前应用的指令。
 pub struct WorkerOrder {
@@ -136,6 +141,45 @@ impl SimWorker {
         }
     }
 
+    /// Spawn an isolated v2 clean-slate ECS backend worker (validation branch only).
+    /// The host keeps v1 terrain/setup for rendering; this worker owns the v2 world and emits
+    /// SimSnapshot -> existing SnapshotProjector -> UnitSnapshot, so GUI perf/screenshot flows
+    /// are directly comparable via `CRAFT_PERF_LOG`.
+    pub fn spawn_v2(
+        scene_ron: String,
+        heightfield: Arc<Vec<f32>>,
+        map_size_x: usize,
+        map_size_z: usize,
+        teams: Vec<TeamId>,
+    ) -> Self {
+        let (tx, cmd_rx) = channel::<WorkerCommand>();
+        let (res_tx, rx) = channel::<StepOutput>();
+        let (recycle_tx, recycle_rx) = channel::<RecycledBuffers>();
+        let handle = thread::Builder::new()
+            .name("craft-sim-v2".into())
+            .spawn(move || {
+                worker_main_v2(
+                    scene_ron,
+                    heightfield,
+                    map_size_x,
+                    map_size_z,
+                    teams,
+                    cmd_rx,
+                    res_tx,
+                    recycle_rx,
+                )
+            })
+            .expect("启动 v2 模拟工作线程失败");
+        Self {
+            inner: Mutex::new(WorkerInner {
+                tx,
+                rx,
+                recycle_tx,
+                handle: Some(handle),
+            }),
+        }
+    }
+
     /// 归还主线程不再使用的快照/事件缓冲，供后台下一步复用。
     pub(crate) fn recycle(
         &self,
@@ -243,7 +287,13 @@ fn worker_main(
                 sim.projectiles_snapshot(&mut projectiles);
                 let mut fire_patches = Vec::new();
                 sim.fire_patches_snapshot(&mut fire_patches);
-                projector.project(tick_count, &sim_snapshots, &projectiles, &events, &mut units);
+                projector.project(
+                    tick_count,
+                    &sim_snapshots,
+                    &projectiles,
+                    &events,
+                    &mut units,
+                );
                 sim.all_team_stats_into(&mut team_stats);
                 let out = StepOutput {
                     tick_count,
@@ -261,6 +311,155 @@ fn worker_main(
                 };
                 if let Err(err) = res_tx.send(out) {
                     // 主线程已退出时回收缓冲并结束线程，避免无意义分配。
+                    let out = err.0;
+                    pool.put(RecycledBuffers {
+                        units: out.units,
+                        projectiles: out.projectiles,
+                        events: out.events,
+                        team_stats: out.team_stats,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn v2_env_bool(name: &str, default: bool) -> bool {
+    match std::env::var(name).ok().as_deref() {
+        Some("on" | "true" | "1" | "yes") => true,
+        Some("off" | "false" | "0" | "no") => false,
+        _ => default,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_main_v2(
+    scene_ron: String,
+    heightfield: Arc<Vec<f32>>,
+    map_size_x: usize,
+    map_size_z: usize,
+    teams: Vec<TeamId>,
+    cmd_rx: Receiver<WorkerCommand>,
+    res_tx: Sender<StepOutput>,
+    recycle_rx: Receiver<RecycledBuffers>,
+) {
+    let workers = std::env::var("CRAFT_V2_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1);
+    let arch = match std::env::var("CRAFT_V2_ARCH").ok().as_deref() {
+        Some("dataflow") => NativeArch::Dataflow,
+        _ => NativeArch::Direct,
+    };
+    let pool_mode = match std::env::var("CRAFT_V2_POOL").ok().as_deref() {
+        Some("shared") => PoolMode::Shared,
+        _ => PoolMode::Dedicated,
+    };
+    let options = NativeOptions {
+        workers,
+        multithreaded_executor: v2_env_bool("CRAFT_V2_MULTI_EXECUTOR", false),
+        arch,
+        intra_parallel: v2_env_bool("CRAFT_V2_INTRA", true),
+        caps: true,
+        aim_work: std::env::var("CRAFT_V2_AIM_WORK")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1),
+        pool_mode,
+        acquire: v2_env_bool("CRAFT_V2_ACQUIRE", true),
+        combat_prod: v2_env_bool("CRAFT_V2_COMBAT_PROD", true),
+        sep_prod: v2_env_bool("CRAFT_V2_SEP_PROD", true),
+    };
+    let spec = ScenarioSpec {
+        units: 10_000,
+        map_size_x,
+        map_size_z,
+        seed: 0,
+        scene_path: None,
+        scene_ron: Some(scene_ron),
+    };
+    let mut app = build_native_app(spec, options);
+    let mut sim_snapshots: Vec<SimSnapshot> = Vec::new();
+    let mut projector = SnapshotProjector::new();
+    let mut pool = BufferPool::default();
+    let mut tick_count = 0u64;
+    let mut initial_team_counts: Vec<(TeamId, usize)> = Vec::new();
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCommand::Shutdown => break,
+            WorkerCommand::Step { orders: _ } => {
+                let start = Instant::now();
+                step_native_app(&mut app);
+                tick_count += 1;
+                snapshot_native_sim(&mut app, &mut sim_snapshots);
+                for s in &mut sim_snapshots {
+                    let gx = s.pos.x.floor() as i32;
+                    let gz = s.pos.z.floor() as i32;
+                    if gx >= 0
+                        && gz >= 0
+                        && (gx as usize) < map_size_x
+                        && (gz as usize) < map_size_z
+                    {
+                        let h = heightfield[gz as usize * map_size_x + gx as usize];
+                        if h.is_finite() {
+                            s.pos.y = h;
+                        }
+                    }
+                }
+                if initial_team_counts.is_empty() {
+                    for team in &teams {
+                        let count = sim_snapshots.iter().filter(|s| s.team == *team).count();
+                        initial_team_counts.push((*team, count));
+                    }
+                }
+                let RecycledBuffers {
+                    mut units,
+                    mut projectiles,
+                    mut events,
+                    mut team_stats,
+                } = pool.take(&recycle_rx);
+                projectiles.clear();
+                events.clear();
+                team_stats.clear();
+                for (team, initial) in &initial_team_counts {
+                    let alive = sim_snapshots
+                        .iter()
+                        .filter(|s| s.team == *team && s.state != craft_sim::UnitState::Dead)
+                        .count();
+                    team_stats.push((
+                        *team,
+                        TeamStats {
+                            initial: *initial,
+                            alive,
+                            casualties: initial.saturating_sub(alive),
+                        },
+                    ));
+                }
+                projector.project(
+                    tick_count,
+                    &sim_snapshots,
+                    &projectiles,
+                    &events,
+                    &mut units,
+                );
+                let out = StepOutput {
+                    tick_count,
+                    units,
+                    projectiles,
+                    fire_patches: Vec::new(),
+                    events,
+                    terrain_patch: None,
+                    terrain_version: INITIAL_TERRAIN_VERSION,
+                    team_stats,
+                    ai_stats: AiStats::default(),
+                    battle_groups: 0,
+                    winner: None,
+                    elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
+                };
+                if let Err(err) = res_tx.send(out) {
                     let out = err.0;
                     pool.put(RecycledBuffers {
                         units: out.units,

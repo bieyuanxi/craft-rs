@@ -9,4 +9,6 @@ craft-core.workspace = true
 craft-voxel.workspace = true
 craft-nav.workspace = true
 craft-sim.workspace = true
+craft-sim-bevy.workspace = true
 craft-game.workspace = true
+ron.workspace = true

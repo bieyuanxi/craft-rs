@@ -28,9 +28,15 @@ pub struct MapConfig {
     pub hill_amplitude: f32,
 }
 
-fn default_max_height() -> usize { 48 }
-fn default_base_height() -> f32 { 10.0 }
-fn default_hill_amplitude() -> f32 { 3.0 }
+fn default_max_height() -> usize {
+    48
+}
+fn default_base_height() -> f32 {
+    10.0
+}
+fn default_hill_amplitude() -> f32 {
+    3.0
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum UnitKindLite {
@@ -127,7 +133,11 @@ pub struct DeploymentConfig {
     pub order: OrderLite,
 }
 
+pub fn parse_scene(text: &str) -> Result<SceneConfig, String> {
+    ron::from_str(text).map_err(|e| format!("parse scene: {e}"))
+}
+
 pub fn load_scene(path: &str) -> Result<SceneConfig, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    ron::from_str(&text).map_err(|e| format!("parse {path}: {e}"))
+    parse_scene(&text)
 }

@@ -2365,7 +2365,9 @@ dependencies = [
  "craft-game",
  "craft-nav",
  "craft-sim",
+ "craft-sim-bevy",
  "craft-voxel",
+ "ron",
 ]
 
 [[package]]

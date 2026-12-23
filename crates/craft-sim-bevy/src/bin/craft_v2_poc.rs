@@ -97,6 +97,7 @@ fn main() {
         map_size_z: map_z,
         seed: 0,
         scene_path,
+        scene_ron: None,
     };
     let start = Instant::now();
     let report = run_poc_with(spec, ticks, workers, multithreaded_executor);
