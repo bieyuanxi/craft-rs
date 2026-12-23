@@ -5,9 +5,9 @@
 - 代码：`crates/craft-sim-bevy/src/native.rs`（`--combat-prod on`），依赖 `craft-sim` 的公开 `UnitKind` / `ActiveWeapon` / `effective_damage`
 - 关联文档：[生产 AcquireGrid 接入](v2-production-acquire-validation.md)、[clean-slate 架构复评](bevy-v2-native-rearchitecture.md)、[验证报告](bevy-v2-validation-report.md)、[RFC](bevy-v2.md)
 - 环境：macOS / Apple M4（10 核 4P+6E）/ 16 GB；release `lto="thin"` + `codegen-units=1`；200 tick、3 次中位
-- 结论：**在 AcquireGrid 目标获取基础上，将生产 `UnitKind::active_weapon(WeaponMode::Bow)` 的射程/伤害/攻击间隔、`vision_range` 索敌、`effective_damage`（护甲/兵种克制）与攻击冷却接入 v2 的攻击意图链路；Direct/Dataflow × single/multi executor × 1/2/4/8 worker 哈希/事件一致；真实 alpha 100k/300k 上产生真实射速下的 28/91 次命中事件，旧 `--acquire on` 与默认 off 哈希完全不变。**
+- 结论：**在 AcquireGrid 目标获取基础上，接入生产 `UnitKind::active_weapon` 射程/伤害/间隔、`vision_range`、`effective_damage`（护甲/克制）、冷却与生产近战 `AttackPhase::Windup`（命中帧/收招/打断）语义；Direct/Dataflow × single/multi executor × 1/2/4/8 worker 哈希/事件一致；真实 alpha 100k/300k 200 tick 产生 28/91 次命中，旧 `--acquire on`/off 哈希不变。**
 
-> 仍不是完整生产 Combat：已接入武器档案、射程、间隔、冷却、护甲/克制伤害与确定性命中 resolver；尚未包含前摇 windup/AttackPhase、LOS/地形遮挡、弹丸实体/弹道/溅射、死亡移除、Squad 士气/目标刷新、技能/击退联动。依赖 `craft-sim` 仅用于复用生产兵种目录/伤害函数，后续应拆分为纯共享 kernel crate；依赖树仍无 render/winit/asset/audio。
+> 仍不是完整生产 Combat：已接入武器档案、射程、间隔、冷却、护甲/克制伤害、生产近战 windup/AttackPhase（Idle/Windup/Recovery）与确定性命中 resolver；尚未包含 LOS/地形遮挡、弹丸实体/弹道/溅射（远程目前即时结算）、死亡移除、Squad 士气/目标刷新、旋转大剑/骑射换武器等技能/击退联动。依赖 `craft-sim` 仅用于复用生产兵种目录/伤害函数，后续应拆分为纯共享 kernel crate；依赖树仍无 render/winit/asset/audio。
 
 ## 1. 实现方式
 
@@ -15,12 +15,12 @@
 
 - 目标获取：`AcquireGrid::nearest_enemy_target` 搜索半径使用生产 `vision_range.max(weapon.range)`；按 64 tick 错峰刷新目标；
 - 武器档案：`kind = UnitKind::from_index(BlueprintTag)`；`weapon = kind.active_weapon(WeaponMode::Bow)`；
-- 每 tick 递减 `NtAttack.cooldown`；目标存在且当前实际距离 ≤ `weapon.range` 且冷却 ≤ 0 时开火：
-  - `damage = effective_damage(kind, target_kind, weapon.damage, weapon.is_ranged)`；
-  - 设置 `cooldown = weapon.interval`、`shots += 1`，写 `NtAttack.target_id/has_target/damage` + `NtAim`（按目标当前 Pose 计算朝向/锁定）；
-  - 解析时若目标移动出射程则不开火，目标死亡（hp=0）当前探针仍未移除。
+- 每 tick 递减 `NtAttack.cooldown`（Recovery 且归零时回 Idle）；目标存在且实际距离 ≤ `weapon.range` 且冷却 ≤ 0 时：
+  - 近战且 `weapon.windup > 0`：进入 `AttackPhase::Windup`，记录 `windup_timer/total/target`，期间保持朝向/锁定；命中帧（timer 归零）再次检查目标有效、hp>0 与当前距离 ≤ 射程，进入 `Recovery`，设 `cooldown = (interval - windup_total).max(0)`，命中才写 `damage = effective_damage(..., false)` 并 `shots += 1`；目标中途失效则打断回 Idle（不进入冷却）；
+  - 远程/无前摇：即时写 `damage = effective_damage(kind, target_kind, weapon.damage, weapon.is_ranged)`、`cooldown = interval`、`shots += 1`、进入 Recovery（尚无弹丸飞行延迟）；
+  - `resolve_combat`：按 `(source SimId, target SimId)` 排序事件，经 `NtEntityIndex` 二分写 `NtHealth.hp`；`combat_prod` 下清空 pending damage（避免重复命中），统计 `combat_damage_events`。
 - `resolve_combat`：按 `(source SimId, target SimId)` 排序事件，经 `NtEntityIndex` 二分写 `NtHealth.hp`；`combat_prod` 下应用后清空 `atk.damage`（避免每 tick 重复命中），并统计 `combat_damage_events`；
-- 状态哈希：`combat_prod` 模式在 `NtAttack` 哈希中追加 `cooldown/shots`；`acquire`/off 模式哈希字段保持原顺序不变。
+- 状态哈希：`combat_prod` 额外写入 `cooldown/shots/phase/windup_timer/windup_total/windup_target`；`acquire`/off 模式字段顺序不变，旧哈希不变。
 
 ## 2. 确定性与结果
 
@@ -28,8 +28,8 @@
 
 | 场景 | 模式 | state_hash | combat_damage_events |
 | --- | --- | --- | ---: |
-| alpha_100k 200t | `--combat-prod on` Direct/Dataflow × single/multi | `0x151ad81e9a887373` | 28 |
-| alpha_300k 200t | 同上 | `0x2f2782ef4ceb1890` | 91 |
+| alpha_100k 200t | `--combat-prod on` Direct/Dataflow × single/multi | `0x4d2662a77bb3ee77` | 28 |
+| alpha_300k 200t | 同上 | `0x5e5a60c9188339f4` | 91 |
 | alpha_100k 200t | `--acquire on`（对照，未变） | `0x652495e72cf1675b` | 1,616,223 |
 | alpha_100k 200t | off（对照，未变） | `0x04e7dffd1d5752b0` | 0 |
 | alpha_300k 200t | `--acquire on`（未变） | `0xdb4ff8f336cf1c85` | 4,708,843 |
@@ -43,25 +43,25 @@
 | --- | --- | ---: | --- |
 | 100k off Direct single | 2.313 / 2.504 | 1.00 | 0 / 0.074 / 0.227 / 1.330 / 0 / 0.447 |
 | 100k `acquire on` Direct single | 3.395 / 3.793 | 1.00 | 0.291 / 0.549 / 0.225 / 1.327 / 0.283 / 0.488 |
-| 100k `combat-prod` Direct single | 2.748 / 2.981 | 1.00 | 0.291 / 0.145 / 0.224 / 1.328 / 0.023 / 0.501 |
-| 100k `combat-prod` Direct multi | 2.550 / 2.792 | 1.08 | 0.299 / 0.148 / 0.217 / 1.339 / 0.023 / 0.497 |
-| 100k `combat-prod` Dataflow single | 2.825 / 3.060 | 1.00 | 0.297 / 0.149 / 0.223 / 1.348 / 0.023 / 0.512 |
-| 100k `combat-prod` Dataflow multi | **2.497 / 2.785** | 1.23 | 0.310 / 0.150 / 0.420 / 1.347 / 0.023 / 0.514 |
+| 100k `combat-prod` Direct single | 2.807 / 3.054 | 1.00 | 0.295 / 0.166 / 0.214 / 1.344 / 0.025 / 0.525 |
+| 100k `combat-prod` Direct multi | 2.586 / 2.831 | 1.08 | 0.298 / 0.166 / 0.207 / 1.343 / 0.025 / 0.522 |
+| 100k `combat-prod` Dataflow single | 2.848 / 3.092 | 1.00 | 0.296 / 0.167 / 0.220 / 1.342 / 0.024 / 0.524 |
+| 100k `combat-prod` Dataflow multi | **2.510 / 2.800** | 1.23 | 0.311 / 0.168 / 0.419 / 1.341 / 0.024 / 0.516 |
 | 300k off Direct single | 7.134 / 7.390 | 1.00 | 0 / 0.376 / 0.618 / 3.932 / 0 / 1.327 |
 | 300k `acquire on` Direct single | 11.080 / 12.049 | 1.00 | 0.901 / 2.205 / 0.632 / 3.968 / 0.998 / 1.459 |
-| 300k `combat-prod` Direct single | 8.565 / 9.028 | 1.00 | 0.892 / 0.621 / 0.624 / 3.930 / 0.106 / 1.488 |
-| 300k `combat-prod` Direct multi | 7.847 / 8.865 | 1.13 | 0.918 / 0.633 / 0.628 / 3.946 / 0.108 / 1.517 |
-| 300k `combat-prod` Dataflow single | 8.832 / 9.226 | 1.00 | 0.903 / 0.639 / 0.638 / 3.968 / 0.107 / 1.496 |
-| 300k `combat-prod` Dataflow multi | **7.469 / 8.010** | 1.27 | 0.941 / 0.640 / 1.330 / 3.842 / 0.103 / 1.423 |
+| 300k `combat-prod` Direct single | 8.707 / 9.167 | 1.00 | 0.897 / 0.699 / 0.603 / 3.944 / 0.115 / 1.545 |
+| 300k `combat-prod` Direct multi | 7.878 / 8.326 | 1.13 | 0.924 / 0.699 / 0.590 / 3.932 / 0.112 / 1.544 |
+| 300k `combat-prod` Dataflow single | 8.947 / 9.388 | 1.00 | 0.900 / 0.706 / 0.639 / 3.987 / 0.113 / 1.533 |
+| 300k `combat-prod` Dataflow multi | **7.543 / 8.065** | 1.27 | 0.931 / 0.709 / 1.341 / 3.825 / 0.110 / 1.477 |
 
-- 真实武器档案/冷却比合成 `acquire on` 更轻（100k 2.75 vs 3.40ms；300k 8.57 vs 11.08ms Direct single），因为射程内目标少且攻击按 `weapon.interval` 节流；Acquire rebuild 仍是新增主成本（0.29/0.89ms），aim 扫描+冷却 0.15/0.62ms，combat resolver 0.02/0.10ms；
-- 数据流与 system 级并行在真实模式下仍有效：100k `Dataflow multi` 2.497ms 比 Direct single 2.748ms **-9.1%**、比 Direct multi 2.550ms -2.1%；300k `Dataflow multi` 7.469ms 比 Direct single 8.565ms **-12.8%**、比 Direct multi 7.847ms **-4.8%**（ratio 1.23/1.27）；
-- 数据流模式 movement wall time 因与 Acquire/PoseRead 共用池有所膨胀（300k 1.33 vs 0.62），但 acquire+aim 提前重叠仍获得净收益。
+- 近战 windup/AttackPhase 使 aim 略增（100k 0.145→0.166ms；300k 0.621→0.699ms）、400 tick 命中/冷却状态更接近生产；总成本仍明显低于 §3.9 合成固定伤害路径，主新增成本是 AcquireGrid rebuild 0.30/0.90ms；
+- 数据流+system 级并行保持收益：100k Dataflow multi 比 Direct single -10.6%、比 Direct multi -2.9%；300k 比 Direct single -13.4%、比 Direct multi -4.3%（ratio 1.23/1.27）；
+- `--acquire on`/off 旧路径哈希与计时特征不变（off/acquire 哈希表见上；测试同时回归）。
 
 ## 4. 依赖边界与下一步
 
 - `craft-sim-bevy` 新增 `craft-sim` 依赖（用于 `UnitKind`/`ActiveWeapon`/`effective_damage` 等公开生产定义）；唯一依赖包 88 → 95（+7，其中 `craft-sim`/spatial/voxel/rayon 等纯 Rust），Bevy 包仍 12，render/winit/asset/audio 检查 **NONE**。最终设计应把共享 kernel/类型拆到纯 Rust 共享 crate，避免 v2 依赖整个 v1 sim crate；
-- 下一步继续移植生产 Combat 的 windup/LOS/AttackPhase/Projectile/Fire 或生产 SepGrid 碰撞/动量/伤害，以及真实 GUI v2 SimBackend 接入；当前 `--combat-prod on` 只是武器档案/伤害/冷却闭环。
+- 下一步继续移植生产 Combat 的 LOS/地形遮挡、远程弹丸实体/弹道/溅射、Projectile/Fire 或生产 SepGrid 碰撞/动量/伤害，以及真实 GUI v2 SimBackend 接入；当前 `--combat-prod on` 已含武器档案/伤害/冷却/近战 windup，但仍缺上述完整链路。
 
 ## 5. 复现
 

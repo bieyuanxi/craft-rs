@@ -345,5 +345,5 @@ Go 条件（建议）：
 
 1. ~~先建 PoC crate/基准脚手架，完成 Phase 0 机制与依赖验证~~（已完成）；
 2. ~~实现 Phase 1 的 `craft-sim-bevy` 垂直切片并发布首轮性能/确定性数据~~（已完成，含 1/2/4/8 worker 并行补测）；
-3. 若继续 Phase 2/3：生产 AcquireGrid + Combat 武器档案/射程/冷却/`effective_damage` 已接入 clean-slate（`--acquire on`/`--combat-prod on`，哈希/事件跨模式/线程一致；`--combat-prod` Dataflow multi 100k/300k 2.497/7.469ms，比 Direct single -9.1%/-12.8%），临时依赖 `craft-sim` 的兵种定义/伤害函数（88→95 包，仍需拆共享 kernel crate）；下一步补齐 Combat windup/LOS/弹丸/Fire、生产 movement steering、SepGrid 碰撞/动量/伤害，再在真实 `craft-app` 窗口接入 v2 contiguous 私有池 SimBackend 做同 GUI 对照与 v1 字段/哈希对齐；
+3. 若继续 Phase 2/3：生产 AcquireGrid + Combat 武器档案/射程/冷却/`effective_damage` + 近战 windup/AttackPhase 已接入 clean-slate（`--acquire on`/`--combat-prod on`，哈希/事件跨模式/线程一致；`--combat-prod` Dataflow multi 100k/300k 2.510/7.543ms，比 Direct single -10.6%/-13.4%），临时依赖 `craft-sim` 的兵种定义/伤害函数（88→95 包，仍需拆共享 kernel crate）；下一步补齐 LOS/弹丸/Fire、生产 movement steering、SepGrid 碰撞/动量/伤害，再在真实 `craft-app` 窗口接入 v2 contiguous 私有池 SimBackend 做同 GUI 对照与 v1 字段/哈希对齐；
 4. 对主线 v1：优先回流“能力/蓝图组件化 + 稀疏能力侧表/缓存局部性 + 并行意图/固定分片契约 + SimId 有序快照”，不引入 Bevy 依赖；v1 私有 `StagePool` 已在并发隔离上具备架构优势。

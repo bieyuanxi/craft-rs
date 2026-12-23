@@ -26,7 +26,7 @@ use bevy_ecs::schedule::{
 };
 use craft_core::Vec2;
 use craft_nav::{FlowField, NavGrid};
-use craft_sim::{UnitKind, WeaponMode, effective_damage};
+use craft_sim::{AttackPhase, UnitKind, WeaponMode, effective_damage};
 
 use crate::native_acquire::AcquireGrid;
 use crate::resources::{ScenarioSpec, SimClock, SimConfig, SimNav, StaticCatalog};
@@ -188,6 +188,11 @@ pub struct NtAttack {
     pub cooldown: f32,
     /// Shots fired by this unit (probe deterministic state).
     pub shots: u32,
+    /// Production normal-attack phase (Idle / Windup / Recovery).
+    pub phase: AttackPhase,
+    pub windup_timer: f32,
+    pub windup_total: f32,
+    pub windup_target: u32,
 }
 
 impl Default for NtAttack {
@@ -199,6 +204,10 @@ impl Default for NtAttack {
             next_scan_tick: 1,
             cooldown: 0.0,
             shots: 0,
+            phase: AttackPhase::Idle,
+            windup_timer: 0.0,
+            windup_total: 0.0,
+            windup_target: u32::MAX,
         }
     }
 }
@@ -748,6 +757,7 @@ fn aim_eval(
     mut query: NtAimQuery,
     target_poses: Query<&NtPose>,
     target_tags: Query<&NtBlueprintTag>,
+    target_health: Query<&NtHealth>,
     index: Res<NtEntityIndex>,
     options: Res<NativeOptions>,
     clock: Res<SimClock>,
@@ -767,8 +777,77 @@ fn aim_eval(
             let weapon = kind.active_weapon(WeaponMode::Bow);
             let vision = kind.default_stats().vision_range.max(weapon.range);
             let grid_ref = grid.as_deref().expect("acquire grid resource");
+            let _ = vision;
             atk.cooldown = (atk.cooldown - dt).max(0.0);
+            if atk.phase == AttackPhase::Recovery && atk.cooldown <= 0.0 {
+                atk.phase = AttackPhase::Idle;
+            }
             let mut aimed = false;
+            // Production melee windup phase: resolve at hit frame or interrupt on invalid target.
+            if atk.phase == AttackPhase::Windup {
+                let tid = atk.windup_target;
+                let mut valid = atk.has_target && atk.target_id == tid;
+                let mut target_pos = Vec2::ZERO;
+                let mut target_kind = kind;
+                let mut target_dist = f32::INFINITY;
+                if valid {
+                    match index.ids.binary_search(&tid) {
+                        Ok(pos) => {
+                            let entity = index.entities[pos];
+                            if let (Ok(tpose), Ok(thp), Ok(ttag)) = (
+                                target_poses.get(entity),
+                                target_health.get(entity),
+                                target_tags.get(entity),
+                            ) {
+                                target_pos = tpose.pos;
+                                target_kind = unit_kind_from_tag(*ttag);
+                                target_dist = (target_pos - pose.pos).length();
+                                valid = thp.hp > 0.0 && target_dist.is_finite();
+                            } else {
+                                valid = false;
+                            }
+                        }
+                        Err(_) => valid = false,
+                    }
+                }
+                if !valid {
+                    atk.phase = AttackPhase::Idle;
+                    atk.windup_timer = 0.0;
+                    atk.windup_total = 0.0;
+                    atk.windup_target = u32::MAX;
+                    atk.target_id = u32::MAX;
+                    atk.has_target = false;
+                    atk.damage = 0.0;
+                    aim.lock *= 0.95;
+                    continue;
+                }
+                let remaining = atk.windup_timer - dt;
+                if remaining > 0.0 {
+                    atk.windup_timer = remaining;
+                    let (dir, lock) = compute_aim(pose, target_pos, stats, work, aim.lock);
+                    aim.dir = dir;
+                    aim.lock = lock;
+                    let _ = id;
+                    continue;
+                }
+                // Hit frame (Release): always enters Recovery; damage only if target still in range.
+                let interval = weapon.interval.max(0.0);
+                atk.phase = AttackPhase::Recovery;
+                atk.cooldown = (interval - atk.windup_total).max(0.0);
+                atk.windup_timer = 0.0;
+                atk.windup_total = 0.0;
+                atk.windup_target = u32::MAX;
+                if target_dist <= weapon.range {
+                    atk.damage =
+                        effective_damage(kind, target_kind, weapon.damage, weapon.is_ranged);
+                    atk.shots = atk.shots.wrapping_add(1);
+                }
+                let (dir, lock) = compute_aim(pose, target_pos, stats, work, aim.lock);
+                aim.dir = dir;
+                aim.lock = lock;
+                let _ = id;
+                continue;
+            }
             if clock.tick >= atk.next_scan_tick {
                 if let Some((target_id, target_pos, _dist)) =
                     grid_ref.grid.nearest_enemy_target(team.0, pose.pos, vision)
@@ -798,10 +877,28 @@ fn aim_eval(
                     let dist = to.length();
                     if dist <= weapon.range && atk.cooldown <= 0.0 && dist.is_finite() {
                         let target_kind = unit_kind_from_tag(*target_tag);
-                        atk.damage =
-                            effective_damage(kind, target_kind, weapon.damage, weapon.is_ranged);
-                        atk.cooldown = weapon.interval;
-                        atk.shots = atk.shots.wrapping_add(1);
+                        if !weapon.is_ranged && weapon.windup > 0.0 {
+                            // Production melee windup: hit resolves at Release after windup time.
+                            atk.phase = AttackPhase::Windup;
+                            atk.windup_timer = weapon.windup;
+                            atk.windup_total = weapon.windup;
+                            atk.windup_target = atk.target_id;
+                            atk.damage = 0.0;
+                        } else {
+                            // Ranged (projectile stage not ported yet) / immediate melee fallback.
+                            atk.phase = AttackPhase::Recovery;
+                            atk.damage = effective_damage(
+                                kind,
+                                target_kind,
+                                weapon.damage,
+                                weapon.is_ranged,
+                            );
+                            atk.cooldown = weapon.interval;
+                            atk.windup_timer = 0.0;
+                            atk.windup_total = 0.0;
+                            atk.windup_target = u32::MAX;
+                            atk.shots = atk.shots.wrapping_add(1);
+                        }
                         let (dir, lock) = compute_aim(pose, target_pose.pos, stats, work, aim.lock);
                         aim.dir = dir;
                         aim.lock = lock;
@@ -1369,6 +1466,15 @@ fn nt_record_hash(
             if combat_prod {
                 fnv_write_f32(&mut rh, atk.cooldown);
                 fnv_write_u32(&mut rh, atk.shots);
+                let phase_tag = match atk.phase {
+                    AttackPhase::Idle => 0u32,
+                    AttackPhase::Windup => 1,
+                    AttackPhase::Recovery => 2,
+                };
+                fnv_write_u32(&mut rh, phase_tag);
+                fnv_write_f32(&mut rh, atk.windup_timer);
+                fnv_write_f32(&mut rh, atk.windup_total);
+                fnv_write_u32(&mut rh, atk.windup_target);
             }
         }
     }
