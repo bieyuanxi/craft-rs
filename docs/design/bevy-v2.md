@@ -1,7 +1,7 @@
 # Craft-rs Bevy v2 架构设计 RFC
 
 - 关联 issue：#71（Bevy 原生 v2 架构设计与效果评估 Demo）
-- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§5](bevy-v2-validation-report.md)
+- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§3.5/§5](bevy-v2-validation-report.md) 与 [clean-slate 重新分层探针](bevy-v2-native-rearchitecture.md)
 - 分支：`v2/bevy-poc`（验证分支，不修改 `main` 现有性能路线）
 - 目标：在充分利用 Bevy 机制的前提下，复刻当前模拟/玩法/表现能力，获得更好的性能、可维护性与可扩展性；支持未来飞行单位、火枪手等内容，同时保持固定步长确定性与现有工具链可用。
 
@@ -196,6 +196,14 @@ TickBegin
 4. **线程池/宿主预算**：
    - `ComputeTaskPool` 是进程级全局池；headless 暂可独占，但 GUI 中模拟 worker 与主 App/渲染共享池会竞争/抖动；需预留线程预算、验证 p95，必要时热点回到专用确定性 `StagePool`/复用 SoA，避免在全局池上嵌套等待。
 
+**Clean-slate 分层/组件布局补充（探针实测，见 [native-rearchitecture](bevy-v2-native-rearchitecture.md)）**：
+
+- **system 级并行的边界**：把独立能力/状态域拆成访问集不相交的 system（只读共享状态、各写自身组件/意图/统计）后，`MultiThreadedExecutor` 可让这些原本被阶段链串行的操作与 movement/separation 重叠；探针在阶段内并行基础上额外降低约 5%～9%（轻能力）至 10%～12%（重位置读能力 + dataflow 意图层）；
+- **同组件阶段不能靠拆 system 并行**：Bevy 访问冲突按组件/资源类型判定，`With`/`Without` 不会让同写 `SimPose`/`SimHealth` 的多个查询并行；movement→separation 等同组件因果阶段必须保留阶段内 `par_iter`/固定分片内核（或显式拆成不同组件层，但需承担跨层 join/合并成本）；
+- **dataflow/意图层是条件收益**：读 tick 起始只读 `Pose`、写 `MoveDelta`/目标意图，再统一 `Integrate`，可让依赖位置的能力与 movement 并行；但轻能力时写回/整合开销会吃掉收益，只有读侧工作足够重且规则语义允许（评估基于 tick 起始位置、resolver 延迟提交）才启用；
+- **缓存友好依赖严谨数据布局**：热组件保持稳定 Table archetype；稀有/能力组件默认 SparseSet（或独立侧表），避免高频 add/remove Table 组件。探针中仅把 4 个能力组件从 SparseSet 改为 Table（同逻辑/同哈希），100k/300k tick 退化 **+84%/+92%**、separation **+142%/+166%**；`ResMut<Timing>` 等共享可变统计也会制造隐藏 system 冲突，应使用独立资源或只读原子统计；
+- **快照/哈希**：setup 期建立 `SimId` 升序稠密 Entity 索引，按固定块并行计算 per-record 哈希再按块序折叠；避免并行查询乱序后再排序/大结构体排序。探针中 100k snapshot 约 `1.66→0.42ms`、300k 串行 `3.55ms`/并行 `1.25ms`（探针哈希字段口径与 PoC 不同）。
+
 **禁止依赖**：
 
 - 并行命令/事件队列产生顺序、`HashMap`/`HashSet` 迭代顺序、Entity 分配/复用/查询输出顺序、系统墙钟或渲染帧时间。
@@ -321,7 +329,7 @@ Go 条件（建议）：
 ## 10. 风险与待验证问题
 
 - **ECS 查询/调度开销**：100k 单位下 Bevy 系统/查询可能比手写 dense 循环慢（初版单线程 PoC 100k 慢于完整 v1）；必须用混合内核并基准验证，不能假设自动变快；并行收益需显式用 `par_iter`/TaskPool/固定分片兑现；
-- **Archetype 碎片化**：能力组件频繁 add/remove 会导致 archetype 迁移；优先稳定热组件 + 稀疏/侧表能力状态，PoC 测量 archetype 数与迁移成本；
+- **Archetype 碎片化（已量化风险）**：能力组件频繁 add/remove 会导致 archetype 迁移；clean-slate 探针中把能力组件从 SparseSet 改为普通 Table（同逻辑/同哈希）使 100k/300k tick +84%/+92%、separation +142%/+166%；优先稳定热组件 + SparseSet/侧表能力状态，避免 tick 内 Table 组件增删；
 - **并行调度非确定性/收益边界**：固定逻辑分片 + 固定归约顺序已验证 1/2/4/8 worker 哈希一致；但系统级并行只对无冲突访问有效，快照/哈希/共享组件可能成为 Amdahl 瓶颈；`ComputeTaskPool` 与渲染/模拟 worker 的全局池竞争仍需在 GUI 场景验证；
 - **SubApp/Asset 时机**：SubApps 无序集合/更新方向与 Asset 异步加载不能泄漏到确定性 tick；蓝图加载必须在 tick 外完成；
 - **数学/类型一致性**：`bevy_math` 与 `craft-core` 的 glam 版本/类型布局需核对；跨平台浮点哈希口径沿用现有约定；
@@ -332,5 +340,5 @@ Go 条件（建议）：
 
 1. ~~先建 PoC crate/基准脚手架，完成 Phase 0 机制与依赖验证~~（已完成）；
 2. ~~实现 Phase 1 的 `craft-sim-bevy` 垂直切片并发布首轮性能/确定性数据~~（已完成，含 1/2/4/8 worker 并行补测）；
-3. 若继续 Phase 2/3：先接入生产移动/分离/快照内核与缺失阶段（Acquire/Combat/Projectile/Fire），补上稳定 SimId 有序快照/可并行哈希与能力插件并行契约，再做同功能集/同场景 Go/No-Go；
-4. 对主线 v1：优先回流“能力/蓝图组件化 + 并行意图/固定分片契约”，不引入 Bevy 依赖。
+3. 若继续 Phase 2/3：先接入生产移动/分离/快照内核与缺失阶段（Acquire/Combat/Projectile/Fire），补上稳定 SimId 有序快照/可并行哈希与能力插件并行契约，再做同功能集/同场景 Go/No-Go；clean-slate 探针已证明访问集分层/组件布局的定向收益与边界，但未证明全量替换收益；
+4. 对主线 v1：优先回流“能力/蓝图组件化 + 稀疏能力侧表/缓存局部性 + 并行意图/固定分片契约 + SimId 有序快照”，不引入 Bevy 依赖。

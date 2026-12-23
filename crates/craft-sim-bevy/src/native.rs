@@ -1,0 +1,1257 @@
+//! Clean-slate Bevy-native dataflow probe.
+//!
+//! 这个模块故意不复用 `craft-sim-bevy` 现有 PoC 的阶段式组件/系统组织，用来验证一个
+//! 更激进的架构问题：如果允许完全重写数据模型和调度层级，能否通过“读快照 + 写意图 +
+//! 细粒度独立 system”让 Bevy `MultiThreadedExecutor` 在 system 级别获得并行，而不是只靠
+//! 单个 system 内部的 `par_iter`。
+//!
+//! 对比两种清洁架构（均与 v1 语义不同，只作架构探针）：
+//! - `Direct`：movement 直接写 `NtPose`；依赖 Pose 的瞄准评估必须显式排在 movement 前，
+//!   Bevy 因 `&SimPose` 读/写冲突不会让它与 movement 并发；
+//! - `Dataflow`：movement 只读 `NtPose`、写 `NtMoveDelta`，依赖 Pose 的能力系统也只读 Pose，
+//!   因此可与 movement 并发；随后 `Integrate` 在屏障后统一写回 `NtPose`，再执行 separation。
+//!
+//! 能力组件（`NtFirearm`/`NtBurning`/`NtFlight`/`NtAim`）按固定比例附加在部分单位上，
+//! 用来模拟未来多兵种/能力的独立工作负载；默认用 SparseSet，编译 feature
+//! `native-cap-table` 可改为 Table 以测量 archetype 碎片化/缓存布局影响。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use bevy_app::prelude::*;
+use bevy_ecs::prelude::*;
+use bevy_ecs::schedule::{
+    LogLevel, MultiThreadedExecutor, ScheduleBuildSettings, ScheduleLabel, SingleThreadedExecutor,
+    SystemSet,
+};
+use craft_core::Vec2;
+use craft_nav::{FlowField, NavGrid};
+
+use crate::resources::{ScenarioSpec, SimClock, SimConfig, SimNav, StaticCatalog};
+use crate::scene;
+
+pub const NATIVE_TIMING_SLOTS: usize = 9;
+const T_MORALE: usize = 0;
+const T_FIREARM: usize = 1;
+const T_BURNING: usize = 2;
+const T_FLIGHT: usize = 3;
+const T_AIM: usize = 4;
+const T_MOVE: usize = 5;
+const T_INTEGRATE: usize = 6;
+const T_SEPARATION: usize = 7;
+const T_SNAPSHOT: usize = 8;
+
+pub const NATIVE_TIMING_NAMES: [&str; NATIVE_TIMING_SLOTS] = [
+    "morale",
+    "firearm",
+    "burning",
+    "flight",
+    "aim",
+    "movement",
+    "integrate",
+    "separation",
+    "snapshot",
+];
+
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NativeTick;
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NtSet {
+    TickBegin,
+    Caps,
+    PoseRead,
+    Move,
+    Integrate,
+    Separation,
+    Snapshot,
+}
+
+// ----------------------------- Components -----------------------------
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NtSimId(pub u32);
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct NtTeam(pub u8);
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct NtBlueprintTag(pub u16);
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct NtPose {
+    pub pos: Vec2,
+    pub yaw: f32,
+}
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct NtOrder {
+    pub target: Vec2,
+}
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct NtMoveStats {
+    pub speed: f32,
+    pub radius: f32,
+    pub mass: f32,
+}
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct NtHealth {
+    pub hp: f32,
+    pub max_hp: f32,
+}
+
+/// All-unit independent state updated by a system that never touches `NtPose`.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct NtMorale {
+    pub value: f32,
+    pub stress: f32,
+}
+
+/// Intent buffer used by the dataflow architecture so movement can keep `NtPose` read-only
+/// during the parallel evaluation phase.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct NtMoveDelta {
+    pub delta: Vec2,
+    pub yaw: f32,
+    pub active: bool,
+}
+
+impl Default for NtMoveDelta {
+    fn default() -> Self {
+        Self {
+            delta: Vec2::ZERO,
+            yaw: 0.0,
+            active: false,
+        }
+    }
+}
+
+/// Rare/capability state components. Default SparseSet keeps the hot table archetype compact;
+/// `native-cap-table` additionally stores them as Table columns to measure fragmentation cost.
+#[derive(Component, Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "native-cap-table"), component(storage = "SparseSet"))]
+pub struct NtFirearm {
+    pub ammo: u8,
+    pub reload_timer: f32,
+    pub cooldown: f32,
+    pub fatigue: f32,
+}
+
+#[derive(Component, Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "native-cap-table"), component(storage = "SparseSet"))]
+pub struct NtBurning {
+    pub remaining: f32,
+    pub tick_timer: f32,
+    pub stacks: u8,
+}
+
+#[derive(Component, Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "native-cap-table"), component(storage = "SparseSet"))]
+pub struct NtFlight {
+    pub altitude: f32,
+    pub climb_rate: f32,
+    pub airspeed: f32,
+    pub phase: f32,
+}
+
+#[derive(Component, Clone, Copy, Debug, Default)]
+#[cfg_attr(not(feature = "native-cap-table"), component(storage = "SparseSet"))]
+pub struct NtAim {
+    pub dir: Vec2,
+    pub lock: f32,
+}
+
+// ----------------------------- Resources / options -----------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeArch {
+    /// Conventionally update `NtPose` in place from movement; pose-reading systems must be
+    /// ordered before movement and serialize with it.
+    Direct,
+    /// Movement writes `NtMoveDelta`; pose readings happen while `NtPose` is immutable and
+    /// can run concurrently with movement; `Integrate` applies deltas later.
+    Dataflow,
+}
+
+impl NativeArch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Dataflow => "dataflow",
+        }
+    }
+}
+
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct NativeOptions {
+    pub workers: usize,
+    pub multithreaded_executor: bool,
+    pub arch: NativeArch,
+    pub intra_parallel: bool,
+    pub caps: bool,
+    /// Synthetic workload multiplier for the pose-reading aim/ability evaluation lane.
+    pub aim_work: u32,
+}
+
+#[derive(Resource)]
+pub struct NativeTimings {
+    slots: [AtomicU64; NATIVE_TIMING_SLOTS],
+}
+
+impl Default for NativeTimings {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl NativeTimings {
+    #[inline]
+    fn finish(&self, slot: usize, started: Instant) {
+        let ns = started.elapsed().as_nanos() as u64;
+        self.slots[slot].fetch_add(ns, Ordering::Relaxed);
+    }
+
+    pub fn average_ms_per_tick(&self, ticks: u64) -> Vec<f64> {
+        let denom = ticks.max(1) as f64 * 1_000_000.0;
+        self.slots
+            .iter()
+            .map(|slot| slot.load(Ordering::Relaxed) as f64 / denom)
+            .collect()
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct NativeOutput {
+    pub units: usize,
+    pub hash: u64,
+}
+
+/// Stable SimId-sorted dense Entity index; snapshot chunks read this order directly instead
+/// of sorting per-tick query output.
+#[derive(Resource, Default)]
+struct NtEntityIndex {
+    entities: Vec<Entity>,
+}
+
+const NT_SNAPSHOT_SHARDS: usize = 4;
+
+#[derive(Resource, Default)]
+struct NtSepScratch {
+    cell_size: f32,
+    cols: usize,
+    rows: usize,
+    heads: Vec<u32>,
+    next: Vec<u32>,
+    touched: Vec<u32>,
+    units: Vec<NtSepUnit>,
+}
+
+impl NtSepScratch {
+    fn reset_geometry(&mut self, cols: usize, rows: usize, cell_size: f32) {
+        if self.cols != cols || self.rows != rows || (self.cell_size - cell_size).abs() > 1e-6 {
+            self.cols = cols;
+            self.rows = rows;
+            self.cell_size = cell_size;
+            self.heads = vec![SEP_CELL_EMPTY; cols.saturating_mul(rows)];
+            self.touched.clear();
+        } else {
+            for &cell in &self.touched {
+                self.heads[cell as usize] = SEP_CELL_EMPTY;
+            }
+            self.touched.clear();
+        }
+    }
+}
+
+const SEP_CELL_EMPTY: u32 = u32::MAX;
+const SEP_CELL_SEEN: u32 = u32::MAX - 1;
+const SEPARATION_FACTOR: f32 = 0.5;
+const SEP_MAX_SPEED: f32 = 4.0;
+const NT_SEPARATION_SHARDS: usize = 4;
+
+const NEIGHBOR_DIRS: [(i32, i32); 12] = [
+    (0, 1),
+    (0, 2),
+    (1, -2),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (1, 2),
+    (2, -2),
+    (2, -1),
+    (2, 0),
+    (2, 1),
+    (2, 2),
+];
+
+#[derive(Clone, Copy)]
+struct NtSepUnit {
+    entity: Entity,
+    id: u32,
+    pos: Vec2,
+    radius: f32,
+    mass: f32,
+}
+
+// ----------------------------- Setup -----------------------------
+
+type NtUnitBundle = (
+    NtSimId,
+    NtTeam,
+    NtBlueprintTag,
+    NtPose,
+    NtOrder,
+    NtMoveStats,
+    NtHealth,
+    NtMorale,
+    NtMoveDelta,
+);
+
+pub fn setup_native(world: &mut World) {
+    let spec = world.resource::<ScenarioSpec>().clone();
+    let catalog = world.resource::<StaticCatalog>().clone();
+    let options = *world.resource::<NativeOptions>();
+    let parsed = spec
+        .scene_path
+        .as_deref()
+        .map(scene::load_scene)
+        .transpose()
+        .unwrap_or_else(|err| panic!("{err}"));
+    let (map_x, map_z, tick_hz, seed, deployments) = if let Some(scene) = &parsed {
+        (
+            scene.map.size_x.max(64),
+            scene.map.size_z.max(64),
+            scene.tick_hz.max(1),
+            scene.seed,
+            Some(scene.deployments.as_slice()),
+        )
+    } else {
+        (
+            spec.map_size_x.max(64),
+            spec.map_size_z.max(64),
+            32,
+            spec.seed,
+            None,
+        )
+    };
+    world.resource_mut::<SimConfig>().tick_hz = tick_hz;
+    world.resource_mut::<SimConfig>().seed = seed;
+
+    let grid = NavGrid::from_surface_heights(
+        map_x,
+        map_z,
+        1.0,
+        Vec2::ZERO,
+        3.0,
+        vec![Some(0.0); map_x * map_z],
+    );
+    let target_cell = (map_x as i32 / 2, map_z as i32 / 2);
+    let flow = FlowField::compute(&grid, target_cell);
+    let center = Vec2::new(map_x as f32 * 0.5, map_z as f32 * 0.5);
+    world.insert_resource(SimNav { grid, flow });
+
+    let templates = &catalog.templates;
+    let mut batch: Vec<NtUnitBundle> = Vec::new();
+    let mut next_id = 0u32;
+
+    let push_unit = |batch: &mut Vec<NtUnitBundle>,
+                     id: u32,
+                     kind_idx: usize,
+                     team: u8,
+                     pos: Vec2,
+                     target: Vec2| {
+        let template = templates[kind_idx % templates.len()];
+        batch.push((
+            NtSimId(id),
+            NtTeam(team),
+            NtBlueprintTag(kind_idx as u16),
+            NtPose { pos, yaw: 0.0 },
+            NtOrder { target },
+            NtMoveStats {
+                speed: template.speed,
+                radius: template.radius,
+                mass: template.mass,
+            },
+            NtHealth {
+                hp: template.max_hp,
+                max_hp: template.max_hp,
+            },
+            NtMorale {
+                value: 0.75 + (id % 17) as f32 * 0.001,
+                stress: 0.1 + (id % 13) as f32 * 0.005,
+            },
+            NtMoveDelta::default(),
+        ));
+    };
+
+    if let Some(deployments) = deployments {
+        for dep in deployments {
+            let total = dep.squads_x * dep.squads_z * dep.count;
+            batch.reserve(total);
+            let order_target = Vec2::new(
+                dep.order.target().map_or(center.x, |p| p.0),
+                dep.order.target().map_or(center.y, |p| p.1),
+            );
+            let side = (dep.count as f64).sqrt().ceil().max(1.0) as usize;
+            let template = templates[dep.kind.index() % templates.len()];
+            let spacing = template.radius * 2.0 + 0.4;
+            for iz in 0..dep.squads_z {
+                for ix in 0..dep.squads_x {
+                    let center_squad = Vec2::new(
+                        dep.origin.0 + ix as f32 * dep.stride.0,
+                        dep.origin.1 + iz as f32 * dep.stride.1,
+                    );
+                    for member in 0..dep.count {
+                        let col = member % side;
+                        let row = member / side;
+                        let x = (col as f32 - (side as f32 - 1.0) * 0.5) * spacing;
+                        let z = (row as f32 - (side as f32 - 1.0) * 0.5) * spacing;
+                        let pos = center_squad + Vec2::new(x, z);
+                        push_unit(
+                            &mut batch,
+                            next_id,
+                            dep.kind.index(),
+                            dep.team,
+                            pos,
+                            order_target,
+                        );
+                        next_id += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        let count = spec.units;
+        let half_span = map_x.min(map_z) as f32 * 0.375;
+        let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
+        let rows = count.div_ceil(cols).max(1);
+        let sx = half_span * 2.0 / cols as f32;
+        let sz = half_span * 2.0 / rows as f32;
+        let origin_x = map_x as f32 * 0.5 - half_span;
+        let origin_z = map_z as f32 * 0.5 - half_span;
+        batch.reserve(count);
+        for idx in 0..count {
+            let template = templates[idx % templates.len()];
+            let col = idx % cols;
+            let row = idx / cols;
+            let pos = Vec2::new(origin_x + col as f32 * sx, origin_z + row as f32 * sz);
+            push_unit(
+                &mut batch,
+                idx as u32,
+                idx % templates.len(),
+                (idx % 2) as u8,
+                pos,
+                center,
+            );
+            let _ = template;
+        }
+    }
+
+    let entities: Vec<Entity> = world.spawn_batch(batch).collect();
+    if options.caps {
+        // Deterministic mixed capability subsets (future all-kinds / ability lane model).
+        for (idx, &entity) in entities.iter().enumerate() {
+            let mut entity_mut = world.entity_mut(entity);
+            if idx % 5 == 0 {
+                entity_mut.insert((
+                    NtFirearm {
+                        ammo: 6,
+                        reload_timer: 0.25 + (idx % 16) as f32 * 0.05,
+                        cooldown: 0.0,
+                        fatigue: 0.0,
+                    },
+                    NtAim::default(),
+                ));
+            }
+            if idx % 7 == 0 {
+                entity_mut.insert(NtBurning {
+                    remaining: 4.0 + (idx % 9) as f32 * 0.1,
+                    tick_timer: 0.125,
+                    stacks: 1 + (idx % 3) as u8,
+                });
+            }
+            if idx % 11 == 0 {
+                entity_mut.insert(NtFlight {
+                    altitude: 2.0 + (idx % 5) as f32 * 0.25,
+                    climb_rate: 0.0,
+                    airspeed: 0.0,
+                    phase: (idx % 32) as f32,
+                });
+            }
+        }
+    }
+    let mut indexed: Vec<(u32, Entity)> = entities
+        .iter()
+        .map(|&entity| (world.get::<NtSimId>(entity).expect("NtSimId").0, entity))
+        .collect();
+    indexed.sort_unstable_by_key(|pair| pair.0);
+    world.resource_mut::<NtEntityIndex>().entities =
+        indexed.into_iter().map(|pair| pair.1).collect();
+}
+
+// ----------------------------- Systems -----------------------------
+
+fn tick_begin(mut clock: ResMut<SimClock>) {
+    clock.tick = clock.tick.wrapping_add(1);
+}
+
+fn update_morale(
+    mut query: Query<(&NtOrder, &NtMoveStats, &mut NtMorale)>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    for (order, stats, mut morale) in &mut query {
+        let d = order.target.length();
+        morale.stress = (morale.stress * 0.99 + 0.01 * (d * 0.01 + stats.speed)).min(100.0);
+        morale.value = (morale.value + (1.0 - morale.stress.min(1.0)) * 0.0005).clamp(0.0, 1.0);
+    }
+    timings.finish(T_MORALE, started);
+}
+
+fn update_firearm(
+    mut query: Query<&mut NtFirearm>,
+    cfg: Res<SimConfig>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    for mut gun in &mut query {
+        if gun.reload_timer > 0.0 {
+            gun.reload_timer = (gun.reload_timer - dt).max(0.0);
+            if gun.reload_timer == 0.0 && gun.ammo < 12 {
+                gun.ammo += 1;
+                gun.reload_timer = 0.35;
+            }
+        }
+        gun.cooldown = (gun.cooldown - dt).max(0.0);
+        gun.fatigue = (gun.fatigue * 0.98 + gun.ammo as f32 * 0.0005).min(1.0);
+    }
+    timings.finish(T_FIREARM, started);
+}
+
+fn update_burning(
+    mut query: Query<&mut NtBurning>,
+    cfg: Res<SimConfig>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    for mut burn in &mut query {
+        burn.remaining = (burn.remaining - dt).max(0.0);
+        if burn.remaining == 0.0 {
+            burn.remaining = 4.0;
+            burn.stacks = (burn.stacks % 3) + 1;
+        }
+        burn.tick_timer -= dt;
+        if burn.tick_timer <= 0.0 {
+            burn.tick_timer += 0.125;
+        }
+    }
+    timings.finish(T_BURNING, started);
+}
+
+fn update_flight(
+    mut query: Query<(&NtMoveStats, &mut NtFlight)>,
+    cfg: Res<SimConfig>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    for (stats, mut flight) in &mut query {
+        flight.airspeed = (flight.airspeed * 0.95 + stats.speed * 0.05).max(0.0);
+        flight.climb_rate = (flight.climb_rate * 0.9 + 0.01).min(1.0);
+        flight.altitude = (flight.altitude + flight.climb_rate * dt).clamp(0.0, 64.0);
+        flight.phase += dt * (1.0 + flight.airspeed * 0.1);
+    }
+    timings.finish(T_FLIGHT, started);
+}
+
+/// Reads `NtPose` (start-of-tick position) and writes only `NtAim`/`NtFirearm`-filtered state.
+fn aim_eval(
+    mut query: Query<(&NtPose, &NtOrder, &NtMoveStats, &mut NtAim), With<NtFirearm>>,
+    options: Res<NativeOptions>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let work = options.aim_work.max(1);
+    for (pose, order, stats, mut aim) in &mut query {
+        let mut dir = Vec2::ZERO;
+        let mut lock = aim.lock;
+        for step in 0..work {
+            let s = step as f32;
+            let to = order.target + Vec2::new(s * 0.125, -s * 0.0625) - pose.pos;
+            let dist = to.length();
+            let inv = if dist > 1.0e-4 { 1.0 / dist } else { 0.0 };
+            dir = to * inv;
+            lock = (lock * 0.95 + inv * stats.speed * (1.0 - s * 0.001)).min(1.0);
+        }
+        aim.dir = dir;
+        aim.lock = lock;
+    }
+    timings.finish(T_AIM, started);
+}
+
+#[inline]
+fn planned_move(
+    pose: &NtPose,
+    order: &NtOrder,
+    stats: &NtMoveStats,
+    nav: &SimNav,
+    dt: f32,
+) -> Option<(Vec2, f32)> {
+    let to_target = order.target - pose.pos;
+    let dist = to_target.length();
+    if !dist.is_finite() || dist <= 0.001 {
+        return None;
+    }
+    let direct = to_target / dist;
+    let dir = if dist > 8.0 {
+        let flow_dir = nav.flow.sample_world(pose.pos);
+        if flow_dir.length_squared() > 1e-8 {
+            flow_dir.normalize()
+        } else {
+            direct
+        }
+    } else {
+        direct
+    };
+    let step = (stats.speed.max(0.0) * dt).min(dist);
+    if step > 0.0 {
+        Some((dir * step, dir.x.atan2(dir.y)))
+    } else {
+        None
+    }
+}
+
+fn move_direct(
+    mut query: Query<(&mut NtPose, &NtOrder, &NtMoveStats)>,
+    nav: Res<SimNav>,
+    cfg: Res<SimConfig>,
+    options: Res<NativeOptions>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    if options.intra_parallel && options.workers > 1 {
+        let nav_ref = &*nav;
+        query
+            .par_iter_mut()
+            .for_each(move |(mut pose, order, stats)| {
+                if let Some((delta, yaw)) = planned_move(&pose, order, stats, nav_ref, dt) {
+                    pose.pos += delta;
+                    pose.yaw = yaw;
+                }
+            });
+    } else {
+        for (mut pose, order, stats) in &mut query {
+            if let Some((delta, yaw)) = planned_move(&pose, order, stats, &nav, dt) {
+                pose.pos += delta;
+                pose.yaw = yaw;
+            }
+        }
+    }
+    timings.finish(T_MOVE, started);
+}
+
+fn move_delta(
+    mut query: Query<(&NtPose, &NtOrder, &NtMoveStats, &mut NtMoveDelta)>,
+    nav: Res<SimNav>,
+    cfg: Res<SimConfig>,
+    options: Res<NativeOptions>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    if options.intra_parallel && options.workers > 1 {
+        let nav_ref = &*nav;
+        query
+            .par_iter_mut()
+            .for_each(move |(pose, order, stats, mut delta)| {
+                if let Some((move_delta, yaw)) = planned_move(pose, order, stats, nav_ref, dt) {
+                    delta.delta = move_delta;
+                    delta.yaw = yaw;
+                    delta.active = true;
+                } else {
+                    delta.active = false;
+                }
+            });
+    } else {
+        for (pose, order, stats, mut delta) in &mut query {
+            if let Some((move_delta, yaw)) = planned_move(pose, order, stats, &nav, dt) {
+                delta.delta = move_delta;
+                delta.yaw = yaw;
+                delta.active = true;
+            } else {
+                delta.active = false;
+            }
+        }
+    }
+    timings.finish(T_MOVE, started);
+}
+
+fn integrate_pose(
+    mut query: Query<(&mut NtPose, &NtMoveDelta)>,
+    options: Res<NativeOptions>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    if options.intra_parallel && options.workers > 1 {
+        query.par_iter_mut().for_each(|(mut pose, delta)| {
+            if delta.active {
+                pose.pos += delta.delta;
+                pose.yaw = delta.yaw;
+            }
+        });
+    } else {
+        for (mut pose, delta) in &mut query {
+            if delta.active {
+                pose.pos += delta.delta;
+                pose.yaw = delta.yaw;
+            }
+        }
+    }
+    timings.finish(T_INTEGRATE, started);
+}
+
+#[inline]
+fn accumulate_pair(disp: &mut [Vec2], units: &[NtSepUnit], i: usize, j: usize, strength: f32) {
+    let ui = &units[i];
+    let uj = &units[j];
+    let min_dist = ui.radius + uj.radius;
+    if min_dist <= 0.0 {
+        return;
+    }
+    let offset = ui.pos - uj.pos;
+    let d2 = offset.length_squared();
+    if !d2.is_finite() || d2 >= min_dist * min_dist {
+        return;
+    }
+    let (dir, dist) = if d2 > 1e-12 {
+        let d = d2.sqrt();
+        (offset / d, d)
+    } else {
+        (Vec2::new(1.0, 0.0), 0.0)
+    };
+    let overlap = min_dist - dist;
+    let inv = 1.0 / (ui.mass + uj.mass);
+    let factor = overlap * SEPARATION_FACTOR * strength;
+    disp[i] += dir * (factor * uj.mass * inv);
+    disp[j] -= dir * (factor * ui.mass * inv);
+}
+
+fn accumulate_shard(
+    cells: &[u32],
+    units: &[NtSepUnit],
+    heads: &[u32],
+    next: &[u32],
+    cols: usize,
+    rows: usize,
+    strength: f32,
+) -> Vec<Vec2> {
+    let dense = units.len();
+    let mut disp = vec![Vec2::ZERO; dense];
+    let cols_i = cols as i32;
+    let rows_i = rows as i32;
+    for &cell_raw in cells {
+        let cell = cell_raw as usize;
+        let head = heads[cell];
+        if head == SEP_CELL_EMPTY {
+            continue;
+        }
+        let cx = (cell_raw as i32) % cols_i;
+        let cz = (cell_raw as i32) / cols_i;
+        let mut i_raw = head;
+        while i_raw != SEP_CELL_EMPTY {
+            let i = i_raw as usize;
+            let mut j_raw = next[i];
+            while j_raw != SEP_CELL_EMPTY {
+                let j = j_raw as usize;
+                accumulate_pair(&mut disp, units, i, j, strength);
+                j_raw = next[j];
+            }
+            i_raw = next[i];
+        }
+        for &(dx, dz) in &NEIGHBOR_DIRS {
+            let nx = cx + dx;
+            let nz = cz + dz;
+            if nx < 0 || nz < 0 || nx >= cols_i || nz >= rows_i {
+                continue;
+            }
+            let nhead = heads[(nz as usize) * cols + nx as usize];
+            if nhead == SEP_CELL_EMPTY {
+                continue;
+            }
+            let mut i_raw = head;
+            while i_raw != SEP_CELL_EMPTY {
+                let i = i_raw as usize;
+                let mut j_raw = nhead;
+                while j_raw != SEP_CELL_EMPTY {
+                    let j = j_raw as usize;
+                    accumulate_pair(&mut disp, units, i, j, strength);
+                    j_raw = next[j];
+                }
+                i_raw = next[i];
+            }
+        }
+    }
+    disp
+}
+
+fn separate_native(
+    mut units_query: Query<(Entity, &NtSimId, &mut NtPose, &NtMoveStats)>,
+    mut scratch: ResMut<NtSepScratch>,
+    nav: Res<SimNav>,
+    cfg: Res<SimConfig>,
+    options: Res<NativeOptions>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let scratch = &mut *scratch;
+    scratch.units.clear();
+    scratch.units.reserve(units_query.iter().len());
+    for (entity, id, pose, stats) in units_query.iter_mut() {
+        scratch.units.push(NtSepUnit {
+            entity,
+            id: id.0,
+            pos: pose.pos,
+            radius: stats.radius.max(0.0),
+            mass: stats.mass.max(1e-4),
+        });
+    }
+    let dense = scratch.units.len();
+    if dense == 0 {
+        timings.finish(T_SEPARATION, started);
+        return;
+    }
+    scratch.units.sort_unstable_by_key(|u| u.id);
+
+    let mut max_radius = 0.0f32;
+    for u in &scratch.units {
+        max_radius = max_radius.max(u.radius);
+    }
+    let cell_size = (max_radius + 0.05).max(0.5);
+    let cols = ((nav.grid.width() as f32) / cell_size).ceil().max(1.0) as usize;
+    let rows = ((nav.grid.depth() as f32) / cell_size).ceil().max(1.0) as usize;
+    scratch.reset_geometry(cols, rows, cell_size);
+    scratch.next.clear();
+    scratch.next.resize(dense, SEP_CELL_EMPTY);
+
+    let inv = 1.0 / cell_size;
+    let max_cx = (cols - 1) as f32;
+    let max_cz = (rows - 1) as f32;
+    for (dense_idx, u) in scratch.units.iter().enumerate() {
+        let fx = (u.pos.x * inv).floor();
+        let fz = (u.pos.y * inv).floor();
+        let cx = fx.clamp(0.0, max_cx) as usize;
+        let cz = fz.clamp(0.0, max_cz) as usize;
+        let cell = cz * cols + cx;
+        if scratch.heads[cell] == SEP_CELL_EMPTY {
+            scratch.heads[cell] = SEP_CELL_SEEN;
+            scratch.touched.push(cell as u32);
+        }
+        scratch.next[dense_idx] = cell as u32;
+    }
+    for dense_idx in (0..dense).rev() {
+        let cell = scratch.next[dense_idx] as usize;
+        let old = scratch.heads[cell];
+        scratch.next[dense_idx] = if old == SEP_CELL_SEEN {
+            SEP_CELL_EMPTY
+        } else {
+            old
+        };
+        scratch.heads[cell] = dense_idx as u32;
+    }
+
+    let strength = 1.0;
+    let touched_len = scratch.touched.len();
+    let units_ref = &scratch.units;
+    let heads_ref = &scratch.heads;
+    let next_ref = &scratch.next;
+    let touched_ref = &scratch.touched;
+    let shard_bounds = |shard: usize| -> (usize, usize) {
+        let start = touched_len * shard / NT_SEPARATION_SHARDS;
+        let end = touched_len * (shard + 1) / NT_SEPARATION_SHARDS;
+        (start, end)
+    };
+    let local_disps: Vec<(usize, Vec<Vec2>)> = if options.intra_parallel && options.workers > 1 {
+        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+            for shard in 0..NT_SEPARATION_SHARDS {
+                let (start, end) = shard_bounds(shard);
+                let cells = &touched_ref[start..end];
+                scope.spawn(async move {
+                    (
+                        shard,
+                        accumulate_shard(
+                            cells, units_ref, heads_ref, next_ref, cols, rows, strength,
+                        ),
+                    )
+                });
+            }
+        })
+    } else {
+        let mut out = Vec::with_capacity(NT_SEPARATION_SHARDS);
+        for shard in 0..NT_SEPARATION_SHARDS {
+            let (start, end) = shard_bounds(shard);
+            out.push((
+                shard,
+                accumulate_shard(
+                    &touched_ref[start..end],
+                    units_ref,
+                    heads_ref,
+                    next_ref,
+                    cols,
+                    rows,
+                    strength,
+                ),
+            ));
+        }
+        out
+    };
+    let mut disp = vec![Vec2::ZERO; dense];
+    for (_, local) in local_disps {
+        for (dst, src) in disp.iter_mut().zip(local) {
+            *dst += src;
+        }
+    }
+
+    let max_disp = SEP_MAX_SPEED / cfg.tick_hz.max(1) as f32;
+    for (dense_idx, u) in scratch.units.iter().enumerate() {
+        let mut d = disp[dense_idx];
+        let len = d.length();
+        if len.is_finite() && len > max_disp && len > 0.0 {
+            d = d / len * max_disp;
+        }
+        if d.length_squared() <= 1e-12 {
+            continue;
+        }
+        if let Ok((_, _, mut pose, _)) = units_query.get_mut(u.entity) {
+            pose.pos = u.pos + d;
+        }
+    }
+    timings.finish(T_SEPARATION, started);
+}
+
+#[inline]
+fn fnv_write_u32(h: &mut u64, value: u32) {
+    *h ^= u64::from(value);
+    *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+#[inline]
+fn fnv_write_f32(h: &mut u64, value: f32) {
+    fnv_write_u32(h, value.to_bits());
+}
+
+type NtSnapshotQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NtSimId,
+        &'static NtTeam,
+        &'static NtBlueprintTag,
+        &'static NtPose,
+        &'static NtHealth,
+        &'static NtMorale,
+        Option<&'static NtFirearm>,
+        Option<&'static NtBurning>,
+        Option<&'static NtFlight>,
+        Option<&'static NtAim>,
+    ),
+>;
+
+#[inline]
+fn nt_record_hash(query: &NtSnapshotQuery, entity: Entity) -> u64 {
+    let (id, team, tag, pose, health, morale, firearm, burning, flight, aim) =
+        query.get(entity).expect("indexed entity remains alive");
+    let mut rh = 0xCBF2_9CE4_8422_2325u64;
+    fnv_write_u32(&mut rh, id.0);
+    fnv_write_u32(&mut rh, u32::from(team.0));
+    fnv_write_u32(&mut rh, u32::from(tag.0));
+    fnv_write_f32(&mut rh, pose.pos.x);
+    fnv_write_f32(&mut rh, pose.pos.y);
+    fnv_write_f32(&mut rh, pose.yaw);
+    fnv_write_f32(&mut rh, health.hp);
+    fnv_write_f32(&mut rh, health.max_hp);
+    fnv_write_f32(&mut rh, morale.value);
+    fnv_write_f32(&mut rh, morale.stress);
+    fnv_write_u32(&mut rh, u32::from(firearm.is_some()));
+    if let Some(g) = firearm {
+        fnv_write_u32(&mut rh, u32::from(g.ammo));
+        fnv_write_f32(&mut rh, g.reload_timer);
+        fnv_write_f32(&mut rh, g.cooldown);
+        fnv_write_f32(&mut rh, g.fatigue);
+    }
+    fnv_write_u32(&mut rh, u32::from(burning.is_some()));
+    if let Some(b) = burning {
+        fnv_write_f32(&mut rh, b.remaining);
+        fnv_write_f32(&mut rh, b.tick_timer);
+        fnv_write_u32(&mut rh, u32::from(b.stacks));
+    }
+    fnv_write_u32(&mut rh, u32::from(flight.is_some()));
+    if let Some(f) = flight {
+        fnv_write_f32(&mut rh, f.altitude);
+        fnv_write_f32(&mut rh, f.climb_rate);
+        fnv_write_f32(&mut rh, f.airspeed);
+        fnv_write_f32(&mut rh, f.phase);
+    }
+    fnv_write_u32(&mut rh, u32::from(aim.is_some()));
+    if let Some(a) = aim {
+        fnv_write_f32(&mut rh, a.dir.x);
+        fnv_write_f32(&mut rh, a.dir.y);
+        fnv_write_f32(&mut rh, a.lock);
+    }
+    rh
+}
+
+fn snapshot_native(
+    query: NtSnapshotQuery,
+    index: Res<NtEntityIndex>,
+    options: Res<NativeOptions>,
+    mut out: ResMut<NativeOutput>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let entities = &index.entities;
+    let count = entities.len();
+    let mut record_hashes = vec![0u64; count];
+    if options.intra_parallel && options.workers > 1 && count > 0 {
+        let chunk_len = count.div_ceil(NT_SNAPSHOT_SHARDS).max(1);
+        let query_ref = &query;
+        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+            for (entity_chunk, hash_chunk) in entities
+                .chunks(chunk_len)
+                .zip(record_hashes.chunks_mut(chunk_len))
+            {
+                scope.spawn(async move {
+                    for (slot, &entity) in hash_chunk.iter_mut().zip(entity_chunk) {
+                        *slot = nt_record_hash(query_ref, entity);
+                    }
+                });
+            }
+        });
+    } else {
+        for (slot, &entity) in record_hashes.iter_mut().zip(entities) {
+            *slot = nt_record_hash(&query, entity);
+        }
+    }
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for record_hash in record_hashes {
+        hash ^= record_hash;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    out.units = count;
+    out.hash = hash;
+    timings.finish(T_SNAPSHOT, started);
+}
+
+// ----------------------------- Runner -----------------------------
+
+pub struct NativeReport {
+    pub units: usize,
+    pub ticks: u64,
+    pub build_ms: f64,
+    pub tick_ms: Vec<f64>,
+    pub system_ms: Vec<f64>,
+    pub state_hash: u64,
+    pub entity_count: usize,
+    pub rss_kb: Option<u64>,
+    pub workers: usize,
+    pub executor: &'static str,
+    pub arch: &'static str,
+    pub intra_parallel: bool,
+    pub caps: bool,
+    /// Synthetic workload multiplier for the pose-reading aim/ability evaluation lane.
+    pub aim_work: u32,
+}
+
+pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) -> NativeReport {
+    use bevy_app::App;
+
+    let workers = options.workers.max(1);
+    let options = NativeOptions { workers, ..options };
+    if workers > 1 || options.multithreaded_executor {
+        let _ = bevy_tasks::ComputeTaskPool::get_or_init(|| {
+            bevy_tasks::TaskPoolBuilder::new()
+                .num_threads(workers)
+                .thread_name("bevy-native-compute".to_string())
+                .build()
+        });
+    }
+
+    let build_started = Instant::now();
+    let mut app = App::new();
+    app.insert_resource(SimConfig::default());
+    app.insert_resource(spec);
+    app.insert_resource(options);
+    app.init_resource::<SimClock>();
+    app.init_resource::<StaticCatalog>();
+    app.init_resource::<NativeTimings>();
+    app.init_resource::<NativeOutput>();
+    app.init_resource::<NtEntityIndex>();
+    app.init_resource::<NtSepScratch>();
+    app.init_schedule(NativeTick);
+    app.init_schedule(Startup);
+    app.add_systems(Startup, setup_native);
+    app.add_systems(NativeTick, tick_begin.in_set(NtSet::TickBegin));
+    app.add_systems(
+        NativeTick,
+        (update_morale, update_firearm, update_burning, update_flight).in_set(NtSet::Caps),
+    );
+    app.add_systems(NativeTick, aim_eval.in_set(NtSet::PoseRead));
+    match options.arch {
+        NativeArch::Direct => {
+            app.add_systems(NativeTick, move_direct.in_set(NtSet::Move));
+        }
+        NativeArch::Dataflow => {
+            app.add_systems(NativeTick, move_delta.in_set(NtSet::Move));
+            app.add_systems(NativeTick, integrate_pose.in_set(NtSet::Integrate));
+        }
+    }
+    app.add_systems(NativeTick, separate_native.in_set(NtSet::Separation));
+    app.add_systems(NativeTick, snapshot_native.in_set(NtSet::Snapshot));
+
+    app.configure_sets(
+        NativeTick,
+        (
+            NtSet::TickBegin.before(NtSet::Caps),
+            NtSet::TickBegin.before(NtSet::PoseRead),
+            NtSet::TickBegin.before(NtSet::Move),
+            NtSet::TickBegin.before(NtSet::Separation),
+            NtSet::TickBegin.before(NtSet::Snapshot),
+            NtSet::Snapshot.after(NtSet::Separation),
+            NtSet::Snapshot.after(NtSet::Caps),
+            NtSet::Snapshot.after(NtSet::PoseRead),
+        ),
+    );
+    match options.arch {
+        NativeArch::Direct => {
+            app.configure_sets(
+                NativeTick,
+                (
+                    NtSet::PoseRead.before(NtSet::Move),
+                    NtSet::Separation.after(NtSet::Move),
+                ),
+            );
+        }
+        NativeArch::Dataflow => {
+            app.configure_sets(
+                NativeTick,
+                (
+                    NtSet::Integrate.after(NtSet::Move),
+                    NtSet::Integrate.after(NtSet::PoseRead),
+                    NtSet::Separation.after(NtSet::Integrate),
+                ),
+            );
+        }
+    }
+    if let Some(schedule) = app.get_schedule_mut(NativeTick) {
+        schedule.set_build_settings(ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            hierarchy_detection: LogLevel::Error,
+            ..Default::default()
+        });
+    }
+
+    app.finish();
+    app.cleanup();
+    if let Some(schedule) = app.get_schedule_mut(NativeTick) {
+        if options.multithreaded_executor {
+            schedule.set_executor(MultiThreadedExecutor::new());
+        } else {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        }
+    }
+    app.world_mut().run_schedule(Startup);
+    let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
+
+    let mut tick_ms = Vec::with_capacity(ticks as usize);
+    for _ in 0..ticks {
+        let started = Instant::now();
+        app.world_mut().run_schedule(NativeTick);
+        tick_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let out = app.world().resource::<NativeOutput>();
+    let timings = app.world().resource::<NativeTimings>();
+    let system_ms = timings.average_ms_per_tick(ticks);
+    NativeReport {
+        units: out.units,
+        ticks,
+        build_ms,
+        tick_ms,
+        system_ms,
+        state_hash: out.hash,
+        entity_count: app.world().entities().len() as usize,
+        rss_kb: crate::read_rss_kb(),
+        workers,
+        executor: if options.multithreaded_executor {
+            "bevy-multi-threaded"
+        } else {
+            "single-threaded"
+        },
+        arch: options.arch.as_str(),
+        intra_parallel: options.intra_parallel,
+        caps: options.caps,
+        aim_work: options.aim_work.max(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::ScenarioSpec;
+
+    fn spec() -> ScenarioSpec {
+        ScenarioSpec {
+            units: 3_000,
+            map_size_x: 128,
+            map_size_z: 128,
+            seed: 11,
+            scene_path: None,
+        }
+    }
+
+    #[test]
+    fn direct_and_dataflow_match_across_executors_and_workers() {
+        let base = run_native_probe(
+            spec(),
+            4,
+            NativeOptions {
+                workers: 1,
+                multithreaded_executor: false,
+                arch: NativeArch::Direct,
+                intra_parallel: false,
+                caps: true,
+                aim_work: 1,
+            },
+        );
+        for (arch, multi, workers, intra) in [
+            (NativeArch::Direct, false, 4, true),
+            (NativeArch::Direct, true, 4, true),
+            (NativeArch::Dataflow, false, 1, false),
+            (NativeArch::Dataflow, false, 4, true),
+            (NativeArch::Dataflow, true, 4, true),
+        ] {
+            let out = run_native_probe(
+                spec(),
+                4,
+                NativeOptions {
+                    workers,
+                    multithreaded_executor: multi,
+                    arch,
+                    intra_parallel: intra,
+                    caps: true,
+                    aim_work: 1,
+                },
+            );
+            assert_eq!(
+                base.state_hash, out.state_hash,
+                "arch={arch:?} multi={multi} workers={workers} intra={intra} units={} hash={:016x}/{:016x}",
+                base.units, base.state_hash, out.state_hash,
+            );
+        }
+    }
+}

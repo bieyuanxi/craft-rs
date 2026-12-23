@@ -4,6 +4,7 @@
 - 分支：`v2/bevy-poc`（验证分支，`main` 未改动）
 - 设计文档：[bevy-v2.md](bevy-v2.md)
 - Phase 0 报告：[bevy-v2-phase0.md](bevy-v2-phase0.md)
+- Clean-slate 重新分层复评：[bevy-v2-native-rearchitecture.md](bevy-v2-native-rearchitecture.md)
 - 验证日期：2026-12-23（并行架构复评补测同日）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
@@ -16,16 +17,17 @@
 | 插件 / 组件 / 固定 tick 调度 | 自定义 `SimTick`、显式 `SimSet` 链、ambiguity detection=Error、`core/registry/scenario/movement/separation/snapshot` 插件全部可运行 | ✅ 机制验证通过 |
 | SubApp / 显式提取 | 显式 `update_sub_app_by_label` 主→子 extract/update 顺序测试通过；确认 `SubApps::update` 使用 HashMap 遍历，不应用作确定性模拟隐式驱动 | ✅ 边界清晰 |
 | 确定性（重复 + 线程扩展） | 真实 `alpha_10k/100k/300k` 场景重复运行哈希一致；1/2/4/8 worker 及 `MultiThreadedExecutor` 哈希一致；PoC 哈希与 v1 不具可比性（内核/阶段不同） | ✅ 线程数无关验证通过；未达到 v1 全阶段哈希对齐 |
-| 并行架构（补测） | 初始 PoC 为单线程、未初始化 TaskPool；补测启用模块化 `bevy_ecs/bevy_tasks` `multi_threaded`、`Query::par_iter_mut`（movement）与 `ComputeTaskPool::scope` 固定 4 逻辑分片（separation）：100k tick avg 3.691→2.097 ms（**-43.2%**），300k 10.989→6.155 ms（**-44.0%**），movement 约 **3.1x/3.5x**、separation **2.1x**；纯 `MultiThreadedExecutor` 无额外收益 | ✅ 证明机制可行；但需显式并行契约，非 ECS 自动获得 |
-| 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.097 ms / 300k 6.155 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
+| 并行架构（补测） | 初始 PoC 为单线程、未初始化 TaskPool；补测启用 `multi_threaded`、`Query::par_iter_mut`（movement）与 `ComputeTaskPool::scope` 固定 4 逻辑分片（separation）：100k tick avg 3.899→2.170 ms（**-44.3%**），300k 11.233→6.290 ms（**-44.0%**），movement **3.56x/3.99x**、separation **2.12x/2.09x**；纯 `MultiThreadedExecutor` 对阶段链无额外收益 | ✅ 证明机制可行；但需显式并行契约，非 ECS 自动获得 |
+| Clean-slate 重新分层 + 组件缓存 | 独立探针（合成能力负载）把独立能力拆成访问集不相交 system：阶段内并行仍贡献约 -44%～-52% tick；叠加 system 级并行再降约 **5%～9%**（轻能力）/可达 **10%～12%**（重位置读能力 + dataflow 意图层，但语义/写回成本需权衡）；同逻辑下能力组件 SparseSet→Table 因 archetype 碎片导致 100k/300k tick **+84%/+92%**、separation **+142%/+166%** | ✅ 缓存布局/分层价值明确；⚠️ system 级并行受共享组件/关键路径限制，不是无限扩展 |
+| 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
 | 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
-| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 1,518 行仅覆盖垂直切片，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
+| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 2,922 行（含约 1.4k 行 clean-slate 探针）仍只是垂直切片/探针，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
 
 **决定（并行复评后修订）**：
 
 1. **暂不启动全量 Bevy v2 重写**：未达到 issue #71 的“性能不退化 + 完整行为对齐 + 迁移成本可接受”门槛；但此前用于否定的“v2 单线程 PoC 性能不如 v1”不能用于否定 Bevy 并行架构本身；
 2. 保留当前 `main` 的确定性纯 Rust 模拟核心作为权威实现与性能基线；
-3. **选择性借鉴 v2 已验证的局部模式**（组件化能力/蓝图、插件边界、显式调度契约、并行优先契约、快照桥边界），优先服务未来飞行单位/火枪手扩展；
+3. **选择性借鉴 v2/clean-slate 已验证的局部模式**（组件化能力/蓝图、SparseSet 稀有能力 + 稳定热 archetype、插件边界、显式访问集/并行优先契约、意图 resolver、SimId 稠密索引/快照桥边界），优先服务未来飞行单位/火枪手扩展；
 4. `v2/bevy-poc` 分支保留为研究与实验分支，并按本文 §5/§5.1 的并行契约继续验证：先复用生产内核并实现同功能集/字段级对照，再评估是否升级为增量或全量迁移。
 
 ## 2. PoC 范围与未覆盖项
@@ -58,9 +60,9 @@
 | 唯一依赖包（`cargo tree -e normal --prefix none --format '{p}'` 去重；初版口径 36/106） | 29 | 88 |
 | Bevy 相关包（同上口径；初版 18） | 0（工具不依赖 Bevy） | 12（仅 ECS/App/Tasks/Reflect/Platform/Macro 等） |
 | `bevy_render` / `bevy_winit` / `bevy_asset` / `bevy_audio` / `wgpu` / `winit` | 无 | 无（验证通过） |
-| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | **1,518**（仅垂直切片，含并行补测） |
+| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | **2,922**（垂直切片 1,518 + clean-slate 探针约 1.4k） |
 
-- 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 4 passed（含 1/2/4/8 worker 与 MultiThreadedExecutor 哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets` 无告警；
+- 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 5 passed（含 1/2/4/8 worker、MultiThreadedExecutor 与 native Direct/Dataflow 哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets -- -D warnings` 无告警；`--features native-cap-table` check 通过；
 - 依赖边界目标“工具不编译渲染栈”可实现，但即使仅 ECS/App/Tasks，无头 PoC 依赖规模约为 v1 工具的 3.0 倍（初版口径约 2.9 倍）；并行补测新增直接依赖 `bevy_tasks`（原先已经间接存在）并启用 `multi_threaded` feature，未引入 render/winit/asset/audio。
 
 ### 3.2 初始验证的真实 alpha 场景对比（单线程基线，200 tick，3 次中位）
@@ -95,7 +97,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 
 - 并行补测后的 v2 PoC，`alpha_10k/100k/300k` 在 1/2/4/8 worker 与 `--executor multi` 下各 3 次运行 `state_hash` 全部一致（10k `0xf1a1d02a0d69745e`、100k `0x16261a4ba2800054`、300k `0x64f41cbb3fb99b51`）；
 - 说明：本轮为并行确定性分片把 separation 切换为固定 4 逻辑分片（与 v1 `SEP_DETERMINISTIC_SHARDS` 同思路），浮点累加分组与初始单分片 PoC 不同，因此 PoC 哈希相对初版报告（`0x71a71e...` 等）发生变化；这是 PoC 口径调整，不是 v1 哈希变化，v2 哈希仍不能与 v1 直接比较；
-- `fixed_tick_poc_is_deterministic_on_repeat`、`subapp_explicit_update_extracts_main_to_sub_in_order`、`capability_plugins_only_affect_entities_with_components`、`parallel_workers_and_executor_match_single_worker_hash` 单测全部通过；
+- `fixed_tick_poc_is_deterministic_on_repeat`、`subapp_explicit_update_extracts_main_to_sub_in_order`、`capability_plugins_only_affect_entities_with_components`、`parallel_workers_and_executor_match_single_worker_hash`、`direct_and_dataflow_match_across_executors_and_workers` 单测全部通过（5 passed）；
 - `Flying`/`Firearm` 能力组件与对应插件仅通过 Query 过滤生效，验证了未来飞行/火枪手扩展无需修改核心兵种分支的方向；其系统级并行收益需在后续真实能力阶段中进一步测量。
 
 ### 3.4 并行架构复评实测（2026-12-23 补测）
@@ -113,22 +115,22 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 
 | 场景 | workers | tick avg (ms) | tick p95 (ms) | movement avg (ms) | separation avg (ms) | snapshot avg (ms) | state_hash |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `alpha_10k` | 1 | 0.474 | 0.620 | 0.070 | 0.307 | 0.088 | `0xf1a1d02a0d69745e` |
-| `alpha_10k` | 4 | **0.295** | **0.341** | 0.033 | 0.163 | 0.089 | 同左 |
-| `alpha_100k` | 1 | 3.691 | 4.099 | 0.558 | 2.319 | 0.806 | `0x16261a4ba2800054` |
-| `alpha_100k` | 2 | 2.636 | 2.922 | 0.275 | 1.541 | 0.802 | 同左 |
-| `alpha_100k` | **4** | **2.097** | **2.286** | **0.180** | **1.105** | 0.804 | 同左 |
-| `alpha_100k` | 8 | 2.095 | 2.271 | 0.170 | 1.109 | 0.805 | 同左 |
-| `alpha_300k` | 1 | 10.989 | 11.557 | 1.720 | 6.783 | 2.475 | `0x64f41cbb3fb99b51` |
-| `alpha_300k` | 2 | 7.782 | 8.202 | 0.848 | 4.469 | 2.462 | 同左 |
-| `alpha_300k` | **4** | **6.155** | **6.408** | **0.497** | **3.213** | 2.429 | 同左 |
-| `alpha_300k` | 8 | 6.186 | 6.447 | 0.425 | 3.257 | 2.460 | 同左 |
+| `alpha_10k` | 1 | 0.475 | 0.628 | 0.072 | 0.317 | 0.086 | `0xf1a1d02a0d69745e` |
+| `alpha_10k` | 4 | **0.288** | **0.330** | 0.040 | 0.163 | 0.084 | 同左 |
+| `alpha_100k` | 1 | 3.899 | 4.332 | 0.633 | 2.408 | 0.856 | `0x16261a4ba2800054` |
+| `alpha_100k` | 2 | 2.645 | 2.875 | 0.293 | 1.506 | 0.842 | 同左 |
+| `alpha_100k` | **4** | **2.170** | **2.335** | **0.178** | **1.137** | 0.854 | 同左 |
+| `alpha_100k` | 8 | 2.152 | 2.321 | 0.166 | 1.125 | 0.857 | 同左 |
+| `alpha_300k` | 1 | 11.233 | 11.799 | 1.869 | 6.781 | 2.585 | `0x64f41cbb3fb99b51` |
+| `alpha_300k` | 2 | 7.832 | 8.136 | 0.849 | 4.402 | 2.581 | 同左 |
+| `alpha_300k` | **4** | **6.290** | **6.496** | **0.468** | **3.240** | 2.579 | 同左 |
+| `alpha_300k` | 8 | 6.244 | 6.490 | 0.414 | 3.252 | 2.584 | 同左 |
 
-- 4 worker 相对 1 worker：100k tick avg **-43.2%**（1.76x）、p95 **-44.2%**；300k tick avg **-44.0%**（1.78x）、p95 **-44.6%**；10k tick avg **-37.8%**。
-- 分阶段：100k movement `.558→.180 ms`（3.1x）、separation `2.319→1.105 ms`（2.1x）；300k movement `1.720→.497 ms`（3.46x）、separation `6.783→3.213 ms`（2.11x）；snapshot 基本不变（串行，100k `.806 ms`、300k `2.475 ms`）。
+- 4 worker 相对 1 worker：100k tick avg **-44.3%**（1.80x）、p95 **-46.1%**；300k tick avg **-44.0%**（1.79x）、p95 **-44.9%**；10k tick avg **-39.4%**。
+- 分阶段：100k movement `.633→.178 ms`（3.56x）、separation `2.408→1.137 ms`（2.12x）；300k movement `1.869→.468 ms`（3.99x）、separation `6.781→3.240 ms`（2.09x）；snapshot 基本不变（串行，100k `.854 ms`、300k `2.579 ms`）。
 - 8 worker 相对 4 worker 几乎无额外收益：separation 固定 4 逻辑分片（上限 4 路），movement 已受益但占比小，且剩余串行部分占主导；RSS 基本持平（100k ~54 MB、300k ~147 MB）。
-- 额外 `--workers 4 --executor multi`（`MultiThreadedExecutor`）：100k tick avg `2.120 ms`、300k `6.199 ms`，与单线程 executor 的 `2.097 / 6.155 ms` 持平（略慢，属噪声/调度开销），哈希一致。原因：当前 `SimSet` 阶段链严格串行且系统都写共享资源/组件，没有系统级并行空间。
-- 同机同轮 v1 完整模拟（`craft-tools`，200 tick 3 次中位）：10k `0.687 ms`、100k `3.185 ms`、300k `12.209 ms`；100k/300k stage 中 Acquire/Combat/Projectile/AI 等缺失阶段约 `.93 / 3.03 ms`，且 v2 movement/separation 仍是简化逻辑，因此**不能**据 `2.097 / 6.155` 宣称 v2 已快于等价完整 v1。
+- 额外 `--workers 4 --executor multi`（`MultiThreadedExecutor`）：100k tick avg `2.159 ms`、300k `6.342 ms`，与显式单线程 executor 的 `2.170 / 6.290 ms` 持平（噪声），哈希一致。原因：当前 `SimSet` 阶段链严格串行且系统都写共享资源/组件，没有系统级并行空间。注意：启用 `bevy_ecs` `multi_threaded` 后其默认 executor 会变成 `MultiThreadedExecutor`；本次已显式设置 `SingleThreadedExecutor`，此前 CLI 的“single-threaded”标签名义与实际不符但阶段链结果不变。
+- 同机同轮 v1 完整模拟（`craft-tools`，200 tick 3 次中位）：10k `0.687 ms`、100k `3.185 ms`、300k `12.209 ms`；100k/300k stage 中 Acquire/Combat/Projectile/AI 等缺失阶段约 `.93 / 3.03 ms`，且 v2 movement/separation 仍是简化逻辑，因此**不能**据 `2.170 / 6.290` 宣称 v2 已快于等价完整 v1（clean-slate 探针的 `2.003 / 5.884` 是另一套合成能力负载，见 §3.5）。
 
 **并行快照负结果（重要架构约束）**：
 
@@ -141,13 +143,41 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 但 Bevy 的收益不是由 `MultiThreadedExecutor` 自动产生，而是来自**阶段内数据并行**（`Query::par_iter_mut`/`ComputeTaskPool::scope`）+ 稳定的确定性归约契约；阶段链、共享可变资源与串行快照会成为 Amdahl 上限（当前 parallel 100k 中 snapshot 约 38%、300k 约 40%）；
 - 因此后续 v2 设计（以及回流 v1 的局部设计）必须以“并行优先契约”为前提，而不是仅靠组件化外观；详见 §5/§5.1。
 
+### 3.5 Clean-slate 重新分层与组件缓存探针
+
+为回答“如果完全抛弃现有实现/架构，是否能让原本串行操作在 system 之间并行、组件缓存是否有利”，新增独立探针 `src/native.rs` + `craft-v2-native`，详见 [bevy-v2-native-rearchitecture.md](bevy-v2-native-rearchitecture.md)。探针使用独立组件/调度/数据流（能力组件按 20%/14%/9% 比例合成注入，**不是现有场景等价玩法**），所有模式哈希一致：
+
+| 场景 / 合成负载 | serial | 仅阶段内并行 `intra` | Direct + system 级 `direct+sys` | Dataflow + system 级 `data+sys` |
+| --- | ---: | ---: | ---: | ---: |
+| alpha_10k / `aim_work=1` | 0.529 ms | 0.297 | **0.278** | 0.285 |
+| alpha_100k / `aim_work=1` | 4.396 ms | 2.112 | **2.003** | 2.057 |
+| alpha_300k / `aim_work=1` | 13.125 ms | 6.442 | **5.884** | 6.043 |
+| alpha_10k / `aim_work=16` | 0.567 ms | 0.344 | 0.324 | **0.309** |
+| alpha_100k / `aim_work=16` | 4.809 ms | 2.565 | 2.385 | **2.287** |
+| alpha_300k / `aim_work=16` | 14.634 ms | 8.128 | 7.367 | **7.173** |
+
+- 阶段内并行仍是最大来源（相对 serial 降约 44%～52%）；重新按访问集拆分独立能力 system 后，`MultiThreadedExecutor` 可再带来约 5%～9%（轻能力）乃至 10%～12%（重位置读能力 + dataflow 意图层）的 tick 降低，parallelism ratio 约 1.1～1.28；
+- 轻能力时 Dataflow 的 `MoveDelta` 写回 + integrate 遍历成本超过收益（`data+sys` 比 `direct+sys` 慢约 2.7%）；只有依赖共享 `Pose` 的读侧能力足够重（`aim_work=16`）时才翻盘（100k -4.1%、300k -2.6% 相对 direct+sys），且其语义变为“基于 tick 起始位置评估，再统一 resolver/整合”，不是无代价等价转换；
+- system 级并行只对访问集不相交（不同组件/资源写）的 system 有效；movement/separation 同写 `Pose` 的因果阶段仍必须靠阶段内固定分片/`par_iter`，`With/Without` 实体过滤不会让同组件写查询并行。executor 的 system 任务与 system 内并行共用 `ComputeTaskPool`，嵌套并发使单项 wall time 膨胀，8 worker 无稳定收益；
+- **组件缓存/archetype 实验**（相同逻辑/相同哈希，只把 4 个能力组件从 SparseSet 改为 Table）：
+
+| 场景 | 口径 | tick avg | movement avg | separation avg | RSS | 相对 SparseSet |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| alpha_10k | SparseSet mix → Table mix | 0.298 → 0.418 ms | 0.045 → 0.056 | 0.163 → 0.277 | 15,552 → 16,368 KB | tick **+40.3%** |
+| alpha_100k | SparseSet mix → Table mix | 2.129 → 3.915 ms | 0.227 → 0.397 | 1.193 → 2.890 | 61,136 → 65,856 KB | tick **+83.9%**，sep **+142.2%** |
+| alpha_300k | SparseSet mix → Table mix | 6.432 → 12.347 ms | 0.632 → 1.160 | 3.476 → 9.256 | 165,344 → 176,464 KB | tick **+91.9%**，sep **+166.3%** |
+
+- 结论：Bevy 的列式缓存友好只有在“热组件保持稳定紧凑 archetype、稀有/能力组件 SparseSet 或独立侧表、避免 tick 内频繁 add/remove Table 组件”时才兑现；随意把能力作为普通 Table 组件附加在子集上会造成严重 archetype 碎片，性能可接近腰斩；
+- 探针同时验证了稳定 `SimId` 升序稠密 Entity 索引 + 固定分块并行 record hash 可显著降低快照成本（100k 约 1.66→0.42 ms 并行路径；300k 串行 3.55 ms / 并行 1.25 ms），但探针快照哈希字段/工作量与 v2 PoC 不同，不能混比；
+- 完整探针设计、线程数、嵌套池、负结果与复现命令见 [bevy-v2-native-rearchitecture.md](bevy-v2-native-rearchitecture.md)。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
 | --- | --- | --- |
-| 100k/300k 不退化于当前优化 v1（p95 不退化，最好有可解释收益） | 并行 PoC 100k/300k tick 2.097/6.155 ms 已低于完整 v1 3.185/12.209 ms，但仍缺 Acquire/Combat/Projectile/Fire 与生产内核、快照未优化，无法做同算法/同功能集对照 | ❌ 无法证明等价；并行机制可行 |
+| 100k/300k 不退化于当前优化 v1（p95 不退化，最好有可解释收益） | 并行 PoC 100k/300k tick 2.170/6.290 ms 已低于完整 v1 3.185/12.209 ms，但仍缺 Acquire/Combat/Projectile/Fire 与生产内核、快照未优化，无法做同算法/同功能集对照 | ❌ 无法证明等价；并行机制可行 |
 | 确定性（重复运行、线程扩展） | 重复运行及 1/2/4/8 worker、MultiThreadedExecutor 哈希均一致；仍需生产内核/全阶段 v1 对齐 | ✅ 线程确定性通过 / ⚠️ 哈希对齐未完成 |
-| 并行架构可行性 | 补测 1/4 worker tick 100k -43.2%、300k -44.0%，movement/separation 显著加速；但 `MultiThreadedExecutor` 对当前阶段链无收益，需显式阶段内并行与固定分片契约 | ✅ 机制可行；⚠️ 快照/系统级并行待设计 |
+| 并行架构可行性 | 补测 1/4 worker tick 100k -44.3%、300k -44.0%，movement/separation 显著加速；`MultiThreadedExecutor` 对当前阶段链无收益，但 clean-slate 探针证明按访问集分层后 system 级并行可额外带来约 5%～12% 收益（见 §3.5） | ✅ 机制可行；⚠️ 需显式阶段内并行 + 访问集/组件布局契约 |
 | 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖规模约 29→88（初版口径 36→106）、编译成本增加 | ⚠️ |
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
 | 完整行为/阶段/测试迁移可接受 | 仅约 1.5k 行垂直切片，距完整 14.6k 行 sim + 15k 行 app/game 仍有巨大差距 | ❌ |
@@ -162,7 +192,8 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 2. **并行优先的阶段契约（从 v2 复评回流）**：对新增能力明确区分“独立能力评估（互不冲突组件/意图缓冲）”与“共享状态合并（按 SimId 固定顺序）”；热点逐单位阶段用独立写入的并行迭代/固定逻辑分片，避免把所有新逻辑堆进共享可变资源的单一系统；
 3. **插件边界与确定性调度契约**：把当前隐藏的阶段顺序/资源所有权写清，保留专用内核作为稳定边界；不为单次重构引入 Bevy 依赖；
 4. **快照/表现桥规范化**：继续复用当前快照/投影/worker 通道，并避免并行查询乱序直出；快照按稳定 SimId 稠密索引/固定分块生成；
-5. **保留 v2 PoC**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
+5. **clean-slate 重新分层的取舍**：采用「热组件稳定 Table + 稀有/能力 SparseSet + 阶段内固定分片 + 独立能力域 system 级并行 + 可选意图/快照层」；Dataflow/意图层只在重位置读负载且规则语义允许时启用，不作为默认重写理由；
+6. **保留 v2 PoC/探针**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
 
 ### 5.1 若继续 v2：必须遵守的并行契约
 
@@ -184,6 +215,11 @@ target/release/craft-v2-poc --scene scenes/alpha_100k.ron --ticks 200 --workers 
 target/release/craft-v2-poc --scene scenes/alpha_300k.ron --ticks 200 --workers 4 --executor multi
 # 运行测试（含 1/2/4/8 worker 与 MultiThreadedExecutor 哈希一致）
 cargo test --offline -p craft-sim-bevy
+# clean-slate 分层/组件存储探针
+cargo build --release --offline -p craft-sim-bevy --bin craft-v2-native
+target/release/craft-v2-native --scene scenes/alpha_300k.ron --ticks 200 \\
+  --workers 4 --executor multi --arch dataflow --kernels par --caps mix --aim-work 16
+cargo build --release --offline -p craft-sim-bevy --bin craft-v2-native --features native-cap-table
 # 依赖边界检查
 cargo tree --offline -p craft-sim-bevy -e normal --format '{p}' | rg -i 'bevy_render|bevy_winit|bevy_asset|bevy_audio|wgpu|winit'
 ```

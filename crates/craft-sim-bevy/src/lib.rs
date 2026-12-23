@@ -7,6 +7,7 @@
 pub mod components;
 pub mod extension;
 pub mod movement;
+pub mod native;
 pub mod resources;
 pub mod scene;
 pub mod schedule;
@@ -281,7 +282,7 @@ pub fn run_poc_with(
     multithreaded_executor: bool,
 ) -> PocReport {
     use bevy_app::App;
-    use bevy_ecs::schedule::MultiThreadedExecutor;
+    use bevy_ecs::schedule::{MultiThreadedExecutor, SingleThreadedExecutor};
     let workers = workers.max(1);
     if workers > 1 || multithreaded_executor {
         let _ = bevy_tasks::ComputeTaskPool::get_or_init(|| {
@@ -305,10 +306,14 @@ pub fn run_poc_with(
     ));
     app.finish();
     app.cleanup();
-    if multithreaded_executor
-        && let Some(schedule) = app.get_schedule_mut(SimTick)
-    {
-        schedule.set_executor(MultiThreadedExecutor::new());
+    if let Some(schedule) = app.get_schedule_mut(SimTick) {
+        if multithreaded_executor {
+            schedule.set_executor(MultiThreadedExecutor::new());
+        } else {
+            // `bevy_ecs` 启用 `multi_threaded` 后默认 executor 变为 MultiThreaded；
+            // 需要显式设置单线程 executor，才能让串行基线/CLI 语义名实相符。
+            schedule.set_executor(SingleThreadedExecutor::new());
+        }
     }
     app.world_mut().run_schedule(Startup);
     let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
