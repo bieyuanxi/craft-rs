@@ -11,6 +11,7 @@ use std::time::Instant;
 use craft_core::{SquadId, TeamId, Vec2};
 
 use super::{Order, SimWorld};
+use crate::GroupRole;
 
 /// 分层 AI 决策周期（tick，32Hz 下 1 秒）；各战斗群/阵营按 id 错峰到期。
 pub(crate) const AI_DECISION_INTERVAL: u64 = 32;
@@ -30,21 +31,6 @@ const FLANK_MIDLINE_BAND: f32 = 8.0;
 const DEFEND_ARRIVE_RADIUS: f32 = 8.0;
 /// 指令目标变化判定阈值（m），避免每轮决策重复下发相同指令。
 const ORDER_TARGET_EPS: f32 = 2.0;
-
-/// 战斗群角色（对应战役目标类别）。
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum GroupRole {
-    /// 主攻推进。
-    Assault,
-    /// 侧翼包抄。
-    Flank,
-    /// 远程火力支援（跟随主攻群后方）。
-    RangedSupport,
-    /// 预备队（先集结待命，择机投入）。
-    Reserve,
-    /// 防守据点。
-    Defend,
-}
 
 /// 战斗群编号。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -155,7 +141,8 @@ impl SimWorld {
     /// 创建/更新阵营的战役目标；立即计算一次主攻/支援/包抄目标用于首批战斗群决策。
     pub fn set_campaign_orders(&mut self, team: TeamId, orders: CampaignOrders) {
         let (centroid, axis_dir, axis_perp) = self.campaign_frame(team, orders.advance_to);
-        let stagger = AI_DECISION_INTERVAL + (u64::from(team.0) * (AI_DECISION_INTERVAL / 2)) % AI_DECISION_INTERVAL;
+        let stagger = AI_DECISION_INTERVAL
+            + (u64::from(team.0) * (AI_DECISION_INTERVAL / 2)) % AI_DECISION_INTERVAL;
         let runtime = CampaignRuntime {
             assault_objective: orders.advance_to,
             support_objective: orders.advance_to - axis_dir * SUPPORT_STANDOFF,
@@ -240,7 +227,9 @@ impl SimWorld {
 
     /// 小队当前指令（调试/测试用）。
     pub fn squad_order(&self, squad: SquadId) -> Option<&Order> {
-        self.squads.get(squad.0 as usize).and_then(|sq| sq.order.as_ref())
+        self.squads
+            .get(squad.0 as usize)
+            .and_then(|sq| sq.order.as_ref())
     }
 
     pub fn battle_groups(&self) -> &[BattleGroup] {
@@ -695,18 +684,20 @@ impl SimWorld {
         margin_x = margin_x.min(width * 0.5);
         margin_z = margin_z.min(depth * 0.5);
         Vec2::new(
-            point.x.clamp(origin.x + margin_x, origin.x + width - margin_x),
-            point.y.clamp(origin.y + margin_z, origin.y + depth - margin_z),
+            point
+                .x
+                .clamp(origin.x + margin_x, origin.x + width - margin_x),
+            point
+                .y
+                .clamp(origin.y + margin_z, origin.y + depth - margin_z),
         )
     }
 
     fn squad_has_alive(&self, sid: SquadId) -> bool {
         self.squads.get(sid.0 as usize).is_some_and(|sq| {
-            sq.members.iter().any(|id| {
-                self.units
-                    .get(id.0 as usize)
-                    .is_some_and(|u| u.alive)
-            })
+            sq.members
+                .iter()
+                .any(|id| self.units.get(id.0 as usize).is_some_and(|u| u.alive))
         })
     }
 

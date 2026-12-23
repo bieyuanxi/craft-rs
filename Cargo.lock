@@ -2400,8 +2400,26 @@ version = "0.1.0"
 dependencies = [
  "craft-core",
  "craft-nav",
+ "craft-sim-api",
+ "craft-sim-kernel",
  "craft-spatial",
  "rayon",
+ "serde",
+]
+
+[[package]]
+name = "craft-sim-api"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
+ "craft-sim-kernel",
+]
+
+[[package]]
+name = "craft-sim-kernel"
+version = "0.1.0"
+dependencies = [
+ "craft-core",
  "serde",
 ]
 

@@ -5,6 +5,7 @@
 Craft-rs 使用 Rust 2024 + Bevy 0.20（当前锁定 0.20.1）+ wgpu，采用“**单一权威模拟 + 固定步长 + 渲染只读快照**”的分层架构：核心模拟不依赖 Bevy，可在无窗口环境下运行、回放与做机器可读的性能验收。当前处于 **M2 Alpha（十万级）** 阶段，已内置 1 万 / 10 万 / 30 万 / 50 万规模基准场景。
 
 - 需求与设计约束：[docs/requirements.md](docs/requirements.md)
+- 模拟内核与共享契约边界：[docs/architecture.md](docs/architecture.md)
 - 性能验证方法：[docs/performance.md](docs/performance.md)
 - 性能基线记录规范与目录：[docs/perf/README.md](docs/perf/README.md)
 
@@ -25,6 +26,8 @@ Craft-rs 使用 Rust 2024 + Bevy 0.20（当前锁定 0.20.1）+ wgpu，采用“
 | Crate | 职责 |
 | --- | --- |
 | `craft-core` | `UnitId` / `SquadId` / `TeamId`、数学库重导出（glam）、确定性 RNG（SplitMix64）、固定步长与 `TerrainQuery` 接口 |
+| `craft-sim-kernel` | 纯 Rust 兵种目录/属性/克制/动作参数、伤害/弹道/散布与共享常量（不依赖 Bevy/渲染） |
+| `craft-sim-api` | 模拟/表现共享契约：`SimSnapshot`/`SimEvent`/`TerrainPatch`/`SimConfig`/`UnitState` 等（不依赖 Bevy/渲染） |
 | `craft-voxel` | 方块注册表、Chunk 存储、地形生成、网格化、DDA 射线与爆炸破坏 |
 | `craft-spatial` | 动态单位空间哈希与统计信息 |
 | `craft-nav` | `NavGrid` 导航网格、共享流场（Dial 算法）、A* 与区域分层规划器 |
@@ -43,13 +46,17 @@ flowchart TB
     game --> voxel["craft-voxel"]
     sim --> nav["craft-nav"]
     sim --> spatial["craft-spatial"]
-    sim --> core["craft-core"]
+    sim --> kernel["craft-sim-kernel"]
+    sim --> api["craft-sim-api"]
+    api --> kernel
+    kernel --> core["craft-core"]
+    api --> core
     voxel --> core
     nav --> core
     spatial --> core
 ```
 
-依赖边界：`craft-sim` 不依赖 Bevy/渲染；`craft-tools` 不依赖 Bevy；`craft-game` / `craft-tools` 与 GUI 共用同一套场景、规则和步进内核。
+依赖边界：`craft-sim-kernel` / `craft-sim-api` 为纯 Rust 共享边界，不依赖 Bevy/渲染/winit；`craft-sim` 不依赖 Bevy/渲染；`craft-tools` 不依赖 Bevy；`craft-game` / `craft-tools` 与 GUI 共用同一套场景、规则和步进内核。
 
 ## 快速开始
 
