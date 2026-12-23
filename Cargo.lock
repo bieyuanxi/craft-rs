@@ -2413,6 +2413,7 @@ dependencies = [
  "bevy_ecs",
  "craft-core",
  "craft-nav",
+ "libc",
  "ron",
  "serde",
  "serde_json",

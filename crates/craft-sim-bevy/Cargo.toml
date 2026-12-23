@@ -12,6 +12,9 @@ serde.workspace = true
 serde_json.workspace = true
 ron.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [[bin]]
 name = "craft-v2-poc"
 path = "src/bin/craft_v2_poc.rs"

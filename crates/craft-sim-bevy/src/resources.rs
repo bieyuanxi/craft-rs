@@ -90,9 +90,12 @@ pub struct SimEntityIndex {
 
 #[derive(Resource, Default, Clone, Copy, Debug)]
 pub struct StageDurations {
+    pub ai_ms: f32,
     pub acquire_ms: f32,
     pub movement_ms: f32,
     pub separation_ms: f32,
+    pub combat_ms: f32,
+    pub projectile_ms: f32,
     pub snapshot_ms: f32,
 }
 

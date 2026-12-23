@@ -16,6 +16,7 @@ fn summarize(mut values: Vec<f64>) -> serde_json::Value {
     let avg = values.iter().sum::<f64>() / values.len().max(1) as f64;
     json!({
         "avg": avg,
+        "min": values.first().copied().unwrap_or(0.0),
         "p50": percentile(&values, 50.0),
         "p95": percentile(&values, 95.0),
         "p99": percentile(&values, 99.0),
@@ -65,6 +66,7 @@ fn main() {
         }
         i += 1;
     }
+    let scene_label = scene_path.clone().unwrap_or_else(|| "synthetic".to_string());
     let spec = ScenarioSpec {
         units,
         map_size_x: map_x,
@@ -75,19 +77,36 @@ fn main() {
     let start = Instant::now();
     let report = run_poc(spec, ticks);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let movement_summary = summarize(report.movement_ms);
+    let separation_summary = summarize(report.separation_ms);
+    let snapshot_summary = summarize(report.snapshot_ms);
     let out = json!({
         "poc": "craft-sim-bevy-phase0",
+        "scene": scene_label,
         "units": report.units,
-        "ticks": report.ticks,
+        "alive_units": report.units,
+        "ticks_requested": report.ticks,
+        "ticks_run": report.ticks,
         "build_ms": report.build_ms,
         "wall_ms": wall_ms,
+        "rss_kb": report.rss_kb,
         "entity_count": report.entity_count,
         "state_hash": format!("0x{:016x}", report.state_hash),
         "executor": report.need_executor,
         "tick_ms": summarize(report.tick_ms),
-        "movement_ms": summarize(report.movement_ms),
-        "separation_ms": summarize(report.separation_ms),
-        "snapshot_ms": summarize(report.snapshot_ms),
+        "stage_ms": {
+            "ai": summarize(report.ai_ms),
+            "acquire": summarize(report.acquire_ms),
+            "movement": movement_summary.clone(),
+            "separation": separation_summary.clone(),
+            "combat": summarize(report.combat_ms),
+            "projectile": summarize(report.projectile_ms),
+            "snapshot": snapshot_summary.clone(),
+        },
+        // Backwards-compatible flat fields for Phase 0 artifacts.
+        "movement_ms": movement_summary,
+        "separation_ms": separation_summary,
+        "snapshot_ms": snapshot_summary,
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
 }

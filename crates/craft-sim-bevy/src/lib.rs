@@ -5,6 +5,7 @@
 //! 稳定 SimId 与 ECS 交互。
 
 pub mod components;
+pub mod extension;
 pub mod movement;
 pub mod separation;
 pub mod snapshot;
@@ -49,6 +50,8 @@ impl Plugin for CoreSimPlugin {
                 SimSet::Acquire,
                 SimSet::Movement,
                 SimSet::Separation,
+                SimSet::Combat,
+                SimSet::Projectile,
                 SimSet::Snapshot,
             )
                 .chain(),
@@ -98,9 +101,12 @@ impl Plugin for SnapshotPlugin {
 
 pub fn tick_begin(mut clock: ResMut<SimClock>, mut stages: ResMut<StageDurations>) {
     clock.tick = clock.tick.wrapping_add(1);
+    stages.ai_ms = 0.0;
     stages.acquire_ms = 0.0;
     stages.movement_ms = 0.0;
     stages.separation_ms = 0.0;
+    stages.combat_ms = 0.0;
+    stages.projectile_ms = 0.0;
     stages.snapshot_ms = 0.0;
 }
 
@@ -267,17 +273,26 @@ pub fn run_poc(spec: ScenarioSpec, ticks: u64) -> PocReport {
     app.cleanup();
     app.world_mut().run_schedule(Startup);
     let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
-    let mut tick_ms = Vec::with_capacity(ticks as usize);
-    let mut movement_ms = Vec::with_capacity(ticks as usize);
-    let mut separation_ms = Vec::with_capacity(ticks as usize);
-    let mut snapshot_ms = Vec::with_capacity(ticks as usize);
+    let cap = ticks as usize;
+    let mut tick_ms = Vec::with_capacity(cap);
+    let mut ai_ms = Vec::with_capacity(cap);
+    let mut acquire_ms = Vec::with_capacity(cap);
+    let mut movement_ms = Vec::with_capacity(cap);
+    let mut separation_ms = Vec::with_capacity(cap);
+    let mut combat_ms = Vec::with_capacity(cap);
+    let mut projectile_ms = Vec::with_capacity(cap);
+    let mut snapshot_ms = Vec::with_capacity(cap);
     for _ in 0..ticks {
         let start = Instant::now();
         app.world_mut().run_schedule(SimTick);
         tick_ms.push(start.elapsed().as_secs_f64() * 1000.0);
         let stages = *app.world().resource::<StageDurations>();
+        ai_ms.push(stages.ai_ms as f64);
+        acquire_ms.push(stages.acquire_ms as f64);
         movement_ms.push(stages.movement_ms as f64);
         separation_ms.push(stages.separation_ms as f64);
+        combat_ms.push(stages.combat_ms as f64);
+        projectile_ms.push(stages.projectile_ms as f64);
         snapshot_ms.push(stages.snapshot_ms as f64);
     }
     let out = app.world().resource::<SnapshotBuffer>();
@@ -286,11 +301,16 @@ pub fn run_poc(spec: ScenarioSpec, ticks: u64) -> PocReport {
         ticks,
         build_ms,
         tick_ms,
+        ai_ms,
+        acquire_ms,
         movement_ms,
         separation_ms,
+        combat_ms,
+        projectile_ms,
         snapshot_ms,
         state_hash: out.hash,
         entity_count: app.world().entities().len() as usize,
+        rss_kb: read_rss_kb(),
         need_executor: "single-thread schedule (SimTick) / manual fixed tick",
     }
 }
@@ -300,12 +320,52 @@ pub struct PocReport {
     pub ticks: u64,
     pub build_ms: f64,
     pub tick_ms: Vec<f64>,
+    pub ai_ms: Vec<f64>,
+    pub acquire_ms: Vec<f64>,
     pub movement_ms: Vec<f64>,
     pub separation_ms: Vec<f64>,
+    pub combat_ms: Vec<f64>,
+    pub projectile_ms: Vec<f64>,
     pub snapshot_ms: Vec<f64>,
     pub state_hash: u64,
     pub entity_count: usize,
+    pub rss_kb: Option<u64>,
     pub need_executor: &'static str,
+}
+
+/// Cross-platform resident set size in KiB for PoC reports (None if unavailable).
+pub fn read_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_pidinfo writes proc_taskinfo into our stack buffer with exact size.
+        unsafe {
+            let mut info: libc::proc_taskinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+            let ret = libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            );
+            if ret == size {
+                return Some(info.pti_resident_size / 1024);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok())
+                {
+                    return Some(kb);
+                }
+            }
+        }
+    }
+    None
 }
 
 
@@ -383,5 +443,33 @@ mod tests {
             .resource::<SubObserved>();
         assert_eq!(seen.counter, 1);
         assert_eq!(seen.updates, 1);
+    }
+}
+
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use bevy_app::App;
+    use crate::components::{Firearm, Flying};
+    use crate::extension::{FirearmPlugin, FlightPlugin};
+
+    #[test]
+    fn capability_plugins_only_affect_entities_with_components() {
+        let mut app = App::new();
+        app.add_plugins((
+            CoreSimPlugin,
+            FlightPlugin,
+            FirearmPlugin,
+        ));
+        app.finish();
+        app.cleanup();
+        let normal = app.world_mut().spawn_empty().id();
+        let flyer = app.world_mut().spawn(Flying { altitude: 2.0 }).id();
+        let gunner = app.world_mut().spawn(Firearm { ammo: 1, reload_timer: 1.0 }).id();
+        app.world_mut().run_schedule(SimTick);
+        assert!(app.world().entity(normal).get::<Flying>().is_none());
+        assert!(app.world().entity(flyer).get::<Flying>().unwrap().altitude > 2.0);
+        assert!(app.world().entity(gunner).get::<Firearm>().unwrap().reload_timer < 1.0);
     }
 }

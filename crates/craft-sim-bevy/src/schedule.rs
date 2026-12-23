@@ -9,5 +9,7 @@ pub enum SimSet {
     Acquire,
     Movement,
     Separation,
+    Combat,
+    Projectile,
     Snapshot,
 }
