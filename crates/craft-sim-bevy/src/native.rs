@@ -27,31 +27,40 @@ use bevy_ecs::schedule::{
 use craft_core::Vec2;
 use craft_nav::{FlowField, NavGrid};
 
+use crate::native_acquire::AcquireGrid;
 use crate::resources::{ScenarioSpec, SimClock, SimConfig, SimNav, StaticCatalog};
 use crate::scene;
 
-pub const NATIVE_TIMING_SLOTS: usize = 9;
+pub const NATIVE_TIMING_SLOTS: usize = 11;
 const T_MORALE: usize = 0;
 const T_FIREARM: usize = 1;
 const T_BURNING: usize = 2;
 const T_FLIGHT: usize = 3;
-const T_AIM: usize = 4;
-const T_MOVE: usize = 5;
-const T_INTEGRATE: usize = 6;
-const T_SEPARATION: usize = 7;
-const T_SNAPSHOT: usize = 8;
+const T_ACQUIRE: usize = 4;
+const T_AIM: usize = 5;
+const T_MOVE: usize = 6;
+const T_INTEGRATE: usize = 7;
+const T_SEPARATION: usize = 8;
+const T_COMBAT: usize = 9;
+const T_SNAPSHOT: usize = 10;
 
 pub const NATIVE_TIMING_NAMES: [&str; NATIVE_TIMING_SLOTS] = [
     "morale",
     "firearm",
     "burning",
     "flight",
+    "acquire",
     "aim",
     "movement",
     "integrate",
     "separation",
+    "combat",
     "snapshot",
 ];
+
+const ACQUIRE_RADIUS: f32 = 128.0;
+const ACQUIRE_DAMAGE: f32 = 0.05;
+const ACQUIRE_REFRESH_TICKS: u64 = 64;
 
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NativeTick;
@@ -60,10 +69,12 @@ pub struct NativeTick;
 enum NtSet {
     TickBegin,
     Caps,
+    Acquire,
     PoseRead,
     Move,
     Integrate,
     Separation,
+    Combat,
     Snapshot,
 }
 
@@ -163,6 +174,27 @@ pub struct NtAim {
     pub lock: f32,
 }
 
+#[derive(Component, Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "native-cap-table"), component(storage = "SparseSet"))]
+pub struct NtAttack {
+    pub target_id: u32,
+    pub has_target: bool,
+    pub damage: f32,
+    /// Next tick at which production-like staggered target acquisition refreshes.
+    pub next_scan_tick: u64,
+}
+
+impl Default for NtAttack {
+    fn default() -> Self {
+        Self {
+            target_id: u32::MAX,
+            has_target: false,
+            damage: 0.0,
+            next_scan_tick: 1,
+        }
+    }
+}
+
 // ----------------------------- Resources / options -----------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,11 +244,23 @@ pub struct NativeOptions {
     /// Synthetic workload multiplier for the pose-reading aim/ability evaluation lane.
     pub aim_work: u32,
     pub pool_mode: PoolMode,
+    /// Production AcquireGrid + nearest-enemy attack/intent resolver mode.
+    pub acquire: bool,
 }
 
 #[derive(Resource)]
 pub struct NativeDedicatedPool {
     pool: bevy_tasks::TaskPool,
+}
+
+#[derive(Resource)]
+struct NtAcquireGrid {
+    grid: AcquireGrid,
+}
+
+#[derive(Resource, Default)]
+struct NtCombatStats {
+    damage_events: u64,
 }
 
 #[derive(Resource)]
@@ -277,6 +321,7 @@ pub struct NativeOutput {
 /// of sorting per-tick query output.
 #[derive(Resource, Default)]
 struct NtEntityIndex {
+    ids: Vec<u32>,
     entities: Vec<Entity>,
 }
 
@@ -395,6 +440,11 @@ pub fn setup_native(world: &mut World) {
     let target_cell = (map_x as i32 / 2, map_z as i32 / 2);
     let flow = FlowField::compute(&grid, target_cell);
     let center = Vec2::new(map_x as f32 * 0.5, map_z as f32 * 0.5);
+    if options.acquire {
+        world.insert_resource(NtAcquireGrid {
+            grid: AcquireGrid::from_nav_grid(&grid),
+        });
+    }
     world.insert_resource(SimNav { grid, flow });
 
     let templates = &catalog.templates;
@@ -509,6 +559,12 @@ pub fn setup_native(world: &mut World) {
                     },
                     NtAim::default(),
                 ));
+                if options.acquire {
+                    entity_mut.insert(NtAttack {
+                        next_scan_tick: 1 + (idx as u64 % ACQUIRE_REFRESH_TICKS),
+                        ..NtAttack::default()
+                    });
+                }
             }
             if idx % 7 == 0 {
                 entity_mut.insert(NtBurning {
@@ -532,8 +588,11 @@ pub fn setup_native(world: &mut World) {
         .map(|&entity| (world.get::<NtSimId>(entity).expect("NtSimId").0, entity))
         .collect();
     indexed.sort_unstable_by_key(|pair| pair.0);
-    world.resource_mut::<NtEntityIndex>().entities =
-        indexed.into_iter().map(|pair| pair.1).collect();
+    let ids: Vec<u32> = indexed.iter().map(|pair| pair.0).collect();
+    let sorted_entities: Vec<Entity> = indexed.into_iter().map(|pair| pair.1).collect();
+    let mut index = world.resource_mut::<NtEntityIndex>();
+    index.ids = ids;
+    index.entities = sorted_entities;
 }
 
 // ----------------------------- Systems -----------------------------
@@ -613,20 +672,95 @@ fn update_flight(
     timings.finish(T_FLIGHT, started);
 }
 
-/// Reads `NtPose` (start-of-tick position) and writes only `NtAim`/`NtFirearm`-filtered state.
+fn acquire_rebuild(
+    query: Query<(&NtSimId, &NtTeam, &NtPose)>,
+    mut grid: ResMut<NtAcquireGrid>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    grid.grid.rebuild(
+        query
+            .iter()
+            .map(|(id, team, pose)| (id.0, team.0, pose.pos)),
+    );
+    timings.finish(T_ACQUIRE, started);
+}
+
+type NtAimQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NtSimId,
+        &'static NtTeam,
+        &'static NtPose,
+        &'static NtOrder,
+        &'static NtMoveStats,
+        &'static mut NtAim,
+        Option<&'static mut NtAttack>,
+    ),
+    With<NtFirearm>,
+>;
+
+/// Reads `NtPose` (start-of-tick position) and writes only `NtAim`/`NtAttack` filtered state.
+/// With `acquire` enabled, uses production AcquireGrid nearest-enemy search on a per-unit
+/// staggered 64-tick refresh cadence (2s at 32Hz) and emits attack intents for a later resolver.
 fn aim_eval(
-    mut query: Query<(&NtPose, &NtOrder, &NtMoveStats, &mut NtAim), With<NtFirearm>>,
+    mut query: NtAimQuery,
     options: Res<NativeOptions>,
+    clock: Res<SimClock>,
+    grid: Option<Res<NtAcquireGrid>>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
     let work = options.aim_work.max(1);
-    for (pose, order, stats, mut aim) in &mut query {
+    for (id, team, pose, order, stats, mut aim, attack) in &mut query {
+        let mut target = order.target;
+        if options.acquire {
+            let Some(mut atk) = attack else {
+                continue;
+            };
+            if clock.tick >= atk.next_scan_tick {
+                let grid_ref = grid.as_deref().expect("acquire grid resource");
+                if let Some((target_id, target_pos, _dist)) =
+                    grid_ref
+                        .grid
+                        .nearest_enemy_target(team.0, pose.pos, ACQUIRE_RADIUS)
+                {
+                    target = target_pos;
+                    atk.target_id = target_id;
+                    atk.has_target = true;
+                    atk.damage = ACQUIRE_DAMAGE;
+                    let mut dir = Vec2::ZERO;
+                    let mut lock = aim.lock;
+                    for step in 0..work {
+                        let s = step as f32;
+                        let to = target + Vec2::new(s * 0.125, -s * 0.0625) - pose.pos;
+                        let dist = to.length();
+                        let inv = if dist > 1.0e-4 { 1.0 / dist } else { 0.0 };
+                        dir = to * inv;
+                        lock = (lock * 0.95 + inv * stats.speed * (1.0 - s * 0.001)).min(1.0);
+                    }
+                    aim.dir = dir;
+                    aim.lock = lock;
+                } else {
+                    atk.target_id = u32::MAX;
+                    atk.has_target = false;
+                    atk.damage = 0.0;
+                    aim.dir = Vec2::ZERO;
+                    aim.lock *= 0.95;
+                }
+                let _ = id;
+                atk.next_scan_tick = clock.tick + ACQUIRE_REFRESH_TICKS;
+            } else {
+                aim.lock *= 0.95;
+            }
+            continue;
+        }
         let mut dir = Vec2::ZERO;
         let mut lock = aim.lock;
         for step in 0..work {
             let s = step as f32;
-            let to = order.target + Vec2::new(s * 0.125, -s * 0.0625) - pose.pos;
+            let to = target + Vec2::new(s * 0.125, -s * 0.0625) - pose.pos;
             let dist = to.length();
             let inv = if dist > 1.0e-4 { 1.0 / dist } else { 0.0 };
             dir = to * inv;
@@ -636,6 +770,33 @@ fn aim_eval(
         aim.lock = lock;
     }
     timings.finish(T_AIM, started);
+}
+
+fn resolve_combat(
+    attackers: Query<(&NtSimId, &NtAttack)>,
+    index: Res<NtEntityIndex>,
+    mut health: Query<&mut NtHealth>,
+    mut combat: ResMut<NtCombatStats>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let mut attacks: Vec<(u32, u32, f32)> = Vec::new();
+    for (id, atk) in &attackers {
+        if atk.has_target && atk.damage > 0.0 {
+            attacks.push((id.0, atk.target_id, atk.damage));
+        }
+    }
+    attacks.sort_unstable_by_key(|event| (event.0, event.1));
+    combat.damage_events += attacks.len() as u64;
+    for (_, target_id, damage) in attacks {
+        if let Ok(pos) = index.ids.binary_search(&target_id) {
+            let entity = index.entities[pos];
+            if let Ok(mut hp) = health.get_mut(entity) {
+                hp.hp = (hp.hp - damage).max(0.0);
+            }
+        }
+    }
+    timings.finish(T_COMBAT, started);
 }
 
 #[inline]
@@ -1062,12 +1223,13 @@ type NtSnapshotQuery<'w, 's> = Query<
         Option<&'static NtBurning>,
         Option<&'static NtFlight>,
         Option<&'static NtAim>,
+        Option<&'static NtAttack>,
     ),
 >;
 
 #[inline]
-fn nt_record_hash(query: &NtSnapshotQuery, entity: Entity) -> u64 {
-    let (id, team, tag, pose, health, morale, firearm, burning, flight, aim) =
+fn nt_record_hash(query: &NtSnapshotQuery, entity: Entity, acquire: bool) -> u64 {
+    let (id, team, tag, pose, health, morale, firearm, burning, flight, aim, attack) =
         query.get(entity).expect("indexed entity remains alive");
     let mut rh = 0xCBF2_9CE4_8422_2325u64;
     fnv_write_u32(&mut rh, id.0);
@@ -1106,6 +1268,16 @@ fn nt_record_hash(query: &NtSnapshotQuery, entity: Entity) -> u64 {
         fnv_write_f32(&mut rh, a.dir.y);
         fnv_write_f32(&mut rh, a.lock);
     }
+    if acquire {
+        fnv_write_u32(&mut rh, u32::from(attack.is_some()));
+        if let Some(atk) = attack {
+            fnv_write_u32(&mut rh, atk.target_id);
+            fnv_write_u32(&mut rh, u32::from(atk.has_target));
+            fnv_write_f32(&mut rh, atk.damage);
+            fnv_write_u32(&mut rh, (atk.next_scan_tick & 0xFFFF_FFFF) as u32);
+            fnv_write_u32(&mut rh, (atk.next_scan_tick >> 32) as u32);
+        }
+    }
     rh
 }
 
@@ -1121,6 +1293,7 @@ fn snapshot_native(
     let entities = &index.entities;
     let count = entities.len();
     let mut record_hashes = vec![0u64; count];
+    let acquire = options.acquire;
     if options.intra_parallel && options.workers > 1 && count > 0 {
         let chunk_len = count.div_ceil(NT_SNAPSHOT_SHARDS).max(1);
         let query_ref = &query;
@@ -1131,14 +1304,14 @@ fn snapshot_native(
             {
                 scope.spawn(async move {
                     for (slot, &entity) in hash_chunk.iter_mut().zip(entity_chunk) {
-                        *slot = nt_record_hash(query_ref, entity);
+                        *slot = nt_record_hash(query_ref, entity, acquire);
                     }
                 });
             }
         });
     } else {
         for (slot, &entity) in record_hashes.iter_mut().zip(entities) {
-            *slot = nt_record_hash(&query, entity);
+            *slot = nt_record_hash(&query, entity, options.acquire);
         }
     }
     let mut hash = 0xCBF2_9CE4_8422_2325u64;
@@ -1170,6 +1343,8 @@ pub struct NativeReport {
     /// Synthetic workload multiplier for the pose-reading aim/ability evaluation lane.
     pub aim_work: u32,
     pub pool_mode: &'static str,
+    pub acquire: bool,
+    pub combat_damage_events: u64,
 }
 
 pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) -> NativeReport {
@@ -1202,6 +1377,7 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
     app.init_resource::<StaticCatalog>();
     app.init_resource::<NativeTimings>();
     app.init_resource::<NativeOutput>();
+    app.init_resource::<NtCombatStats>();
     app.init_resource::<NtEntityIndex>();
     app.init_resource::<NtSepScratch>();
     app.init_schedule(NativeTick);
@@ -1213,6 +1389,10 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         (update_morale, update_firearm, update_burning, update_flight).in_set(NtSet::Caps),
     );
     app.add_systems(NativeTick, aim_eval.in_set(NtSet::PoseRead));
+    if options.acquire {
+        app.add_systems(NativeTick, acquire_rebuild.in_set(NtSet::Acquire));
+        app.add_systems(NativeTick, resolve_combat.in_set(NtSet::Combat));
+    }
     match (options.arch, options.pool_mode) {
         (NativeArch::Direct, PoolMode::Dedicated) => {
             app.add_systems(NativeTick, move_contiguous.in_set(NtSet::Move));
@@ -1232,13 +1412,16 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         NativeTick,
         (
             NtSet::TickBegin.before(NtSet::Caps),
+            NtSet::TickBegin.before(NtSet::Acquire),
             NtSet::TickBegin.before(NtSet::PoseRead),
             NtSet::TickBegin.before(NtSet::Move),
             NtSet::TickBegin.before(NtSet::Separation),
+            NtSet::TickBegin.before(NtSet::Combat),
             NtSet::TickBegin.before(NtSet::Snapshot),
             NtSet::Snapshot.after(NtSet::Separation),
             NtSet::Snapshot.after(NtSet::Caps),
             NtSet::Snapshot.after(NtSet::PoseRead),
+            NtSet::Snapshot.after(NtSet::Combat),
         ),
     );
     match options.arch {
@@ -1246,8 +1429,10 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
             app.configure_sets(
                 NativeTick,
                 (
+                    NtSet::Acquire.before(NtSet::PoseRead),
                     NtSet::PoseRead.before(NtSet::Move),
                     NtSet::Separation.after(NtSet::Move),
+                    NtSet::Combat.after(NtSet::Separation),
                 ),
             );
         }
@@ -1255,9 +1440,11 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
             app.configure_sets(
                 NativeTick,
                 (
+                    NtSet::Acquire.before(NtSet::PoseRead),
                     NtSet::Integrate.after(NtSet::Move),
                     NtSet::Integrate.after(NtSet::PoseRead),
                     NtSet::Separation.after(NtSet::Integrate),
+                    NtSet::Combat.after(NtSet::Separation),
                 ),
             );
         }
@@ -1291,6 +1478,7 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
     let out = app.world().resource::<NativeOutput>();
     let timings = app.world().resource::<NativeTimings>();
     let system_ms = timings.average_ms_per_tick(ticks);
+    let combat_damage_events = app.world().resource::<NtCombatStats>().damage_events;
     NativeReport {
         units: out.units,
         ticks,
@@ -1311,6 +1499,8 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         caps: options.caps,
         aim_work: options.aim_work.max(1),
         pool_mode: options.pool_mode.as_str(),
+        acquire: options.acquire,
+        combat_damage_events,
     }
 }
 
@@ -1339,6 +1529,7 @@ mod tests {
             caps: true,
             aim_work: 1,
             pool_mode: PoolMode::Shared,
+            acquire: false,
         };
         let shared = run_native_probe(spec(), 4, options);
         let dedicated = run_native_probe(
@@ -1354,6 +1545,45 @@ mod tests {
     }
 
     #[test]
+    fn production_acquire_combat_matches_across_modes_and_workers() {
+        let base = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: true,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: true,
+        };
+        let reference = run_native_probe(spec(), 70, base);
+        assert!(reference.combat_damage_events > 0);
+        for (arch, multi, workers, intra) in [
+            (NativeArch::Direct, false, 4, true),
+            (NativeArch::Direct, true, 4, true),
+            (NativeArch::Dataflow, false, 4, true),
+            (NativeArch::Dataflow, true, 4, true),
+        ] {
+            let out = run_native_probe(
+                spec(),
+                70,
+                NativeOptions {
+                    workers,
+                    multithreaded_executor: multi,
+                    arch,
+                    intra_parallel: intra,
+                    ..base
+                },
+            );
+            assert_eq!(
+                reference.state_hash, out.state_hash,
+                "acquire arch={arch:?} multi={multi} workers={workers} intra={intra}"
+            );
+            assert_eq!(reference.combat_damage_events, out.combat_damage_events);
+        }
+    }
+
+    #[test]
     fn direct_and_dataflow_match_across_executors_and_workers() {
         let base = run_native_probe(
             spec(),
@@ -1366,6 +1596,7 @@ mod tests {
                 caps: true,
                 aim_work: 1,
                 pool_mode: PoolMode::Shared,
+                acquire: false,
             },
         );
         for (arch, multi, workers, intra) in [
@@ -1386,6 +1617,7 @@ mod tests {
                     caps: true,
                     aim_work: 1,
                     pool_mode: PoolMode::Shared,
+                    acquire: false,
                 },
             );
             assert_eq!(

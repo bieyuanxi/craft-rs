@@ -8,6 +8,7 @@ pub mod components;
 pub mod extension;
 pub mod movement;
 pub mod native;
+mod native_acquire;
 pub mod resources;
 pub mod scene;
 pub mod schedule;

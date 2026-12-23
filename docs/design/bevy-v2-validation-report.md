@@ -8,6 +8,7 @@
 - 共享 ComputeTaskPool 竞争验证：[bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)
 - v1 生产会话池竞争对照：[v1-pool-contention.md](v1-pool-contention.md)
 - 真实 `craft-app` GUI 负载基线：[craft-app-gui-validation.md](craft-app-gui-validation.md)
+- 生产 AcquireGrid 内核接入验证：[v2-production-acquire-validation.md](v2-production-acquire-validation.md)
 - 验证日期：2026-12-23（并行架构复评补测同日）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
@@ -22,10 +23,11 @@
 | 确定性（重复 + 线程扩展） | 真实 `alpha_10k/100k/300k` 场景重复运行哈希一致；1/2/4/8 worker 及 `MultiThreadedExecutor` 哈希一致；PoC 哈希与 v1 不具可比性（内核/阶段不同） | ✅ 线程数无关验证通过；未达到 v1 全阶段哈希对齐 |
 | 并行架构（补测） | 初始 PoC 为单线程、未初始化 TaskPool；补测启用 `multi_threaded`、`Query::par_iter_mut`（movement）与 `ComputeTaskPool::scope` 固定 4 逻辑分片（separation）：100k tick avg 3.899→2.170 ms（**-44.3%**），300k 11.233→6.290 ms（**-44.0%**），movement **3.56x/3.99x**、separation **2.12x/2.09x**；纯 `MultiThreadedExecutor` 对阶段链无额外收益 | ✅ 证明机制可行；但需显式并行契约，非 ECS 自动获得 |
 | Clean-slate 重新分层 + 组件缓存 | 独立探针（合成能力负载）把独立能力拆成访问集不相交 system：阶段内并行仍贡献约 -44%～-52% tick；叠加 system 级并行再降约 **5%～9%**（轻能力）/可达 **10%～12%**（重位置读能力 + dataflow 意图层，但语义/写回成本需权衡）；同逻辑下能力组件 SparseSet→Table 因 archetype 碎片导致 100k/300k tick **+84%/+92%**、separation **+142%/+166%** | ✅ 缓存布局/分层价值明确；⚠️ system 级并行受共享组件/关键路径限制，不是无限扩展 |
+| 生产内核接入（Acquire） | 将生产 `AcquireGrid` 算法移植进 clean-slate v2 的 Acquire 阶段，并以错峰 64 tick 目标刷新 + 攻击意图 + 确定性 `resolve_combat` 写回 `NtHealth`：Direct/Dataflow × 单/多 executor × workers 哈希一致（100k `0x652495e72cf1675b`/1.616M events、300k `0xdb4ff8f336cf1c85`/4.709M）；`--acquire off` 旧哈希不变；100k/300k Dataflow multi tick 3.216/10.085ms 比 Direct single -7.7%/-10.0%、比 Direct multi -1.6%/-3.1% | ✅ 生产内核迁移到 v2 路径的首次闭环；⚠️ 仍缺 movement/分离/Combat/Projectile/Fire 生产对照 |
 | GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.140→4.585 ms（+114.3%）、p95 2.361→6.271 ms（**+165.6%**）；300k 6.267→10.004 ms（+59.6%）、p95 6.597→12.005 ms（**+82.0%**）；全私有池用 `Query::contiguous_iter_mut()` 直接对 Table 列切片原地计算（无缓冲复制）：4-worker 无竞争与共享持平/略快（100k 2.094 vs 2.140，300k 6.317 vs 6.267），竞争下仍因 4+4 线程过订阅；**2-worker 私有池竞争 p95 仅 +9.3%/+3.3%**，强竞争下 100k p95 3.300 vs 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价无竞争慢 32%～37%；所有哈希不变 | ✅ 风险量化；私有 contiguous 路径恢复吞吐且可按 worker 预算隔离；另用真实 v1 `GameSession` 对照：轻帧 100k p95 +3.3%（私有 Rayon StagePool 隔离全局队列），但重帧/连续拥塞 p95 **+55.5%/+35.9%**（sim_workers=4；=2 时 +42.8%/+27.5%），300k 重帧 +9.1%；全部哈希不变 | ✅ 隔离≠CPU 预算免疫；v1/v2 都需 worker 预算/帧限流；真实 `craft-app` GUI（60fps、pack ~2.2～3.1ms）验证 v1 SimWorker 4 worker：100k sim p95 7.70ms、300k 19.76ms，2/1 worker 更慢且无尾延迟优势；300k worker 已占 tick 周期 ~58%～63% | ✅ 真实 GUI 基线完成；⚠️ 未来扩展余量有限 |
 | 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
 | 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
-| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 3,368 行（含约 1.85k 行 clean-slate/池竞争探针）+ v1 池竞争探针约 319 行仍只是垂直切片/探针，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
+| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 4,003 行（含约 2.48k 行 clean-slate/池竞争探针与生产 Acquire 接入）+ v1 池竞争探针约 319 行仍只是垂直切片/探针，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
 
 **决定（并行复评后修订）**：
 
@@ -47,7 +49,7 @@
 
 尚未覆盖（因此性能数字只能作方向性参考，不能作为生产等价结论）：
 
-- v1 的完整 Squad/Formation/Hierarchy AI/AcquireGrid/流场预取缓存/精确 steering；
+- v1 的完整 Squad/Formation/Hierarchy AI/流场预取缓存/精确 steering；生产 AcquireGrid 已在 `--acquire on` 模式接入（§3.9），但缺生产 squad 目标刷新/避让等；
 - 生产 SepGrid 稀疏分片累积/冲量碰撞/伤害；当前 v2 为固定 4 逻辑分片的简化位移分离（1/2/4/8 worker 确定一致），仍缺生产内核；
 - Combat、Projectile、Fire、TerrainSync、事件系统；
 - 真实体素地形/导航生成、回放、胜负规则、GUI 渲染桥与测试迁移；
@@ -64,9 +66,9 @@
 | 唯一依赖包（`cargo tree -e normal --prefix none --format '{p}'` 去重；初版口径 36/106） | 29 | 88 |
 | Bevy 相关包（同上口径；初版 18） | 0（工具不依赖 Bevy） | 12（仅 ECS/App/Tasks/Reflect/Platform/Macro 等） |
 | `bevy_render` / `bevy_winit` / `bevy_asset` / `bevy_audio` / `wgpu` / `winit` | 无 | 无（验证通过） |
-| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | v2 **3,368**（垂直切片 1,518 + clean-slate/池竞争探针约 1.85k）+ v1 对照探针约 319 行 |
+| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | v2 **4,003**（垂直切片 1,518 + clean-slate/池竞争/生产 Acquire 探针约 2.48k）+ v1 对照探针约 319 行 |
 
-- 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 6 passed（含 1/2/4/8 worker、MultiThreadedExecutor、native Direct/Dataflow 与 dedicated/shared pool 哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets -- -D warnings` 无告警；`--features native-cap-table` check 通过；
+- 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 8 passed（含 1/2/4/8 worker、MultiThreadedExecutor、native Direct/Dataflow、dedicated/shared pool 与生产 Acquire/Combat 模式哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets -- -D warnings` 无告警；`--features native-cap-table` check 通过；
 - 依赖边界目标“工具不编译渲染栈”可实现，但即使仅 ECS/App/Tasks，无头 PoC 依赖规模约为 v1 工具的 3.0 倍（初版口径约 2.9 倍）；并行补测新增直接依赖 `bevy_tasks`（原先已经间接存在）并启用 `multi_threaded` feature，未引入 render/winit/asset/audio。
 
 ### 3.2 初始验证的真实 alpha 场景对比（单线程基线，200 tick，3 次中位）
@@ -101,7 +103,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 
 - 并行补测后的 v2 PoC，`alpha_10k/100k/300k` 在 1/2/4/8 worker 与 `--executor multi` 下各 3 次运行 `state_hash` 全部一致（10k `0xf1a1d02a0d69745e`、100k `0x16261a4ba2800054`、300k `0x64f41cbb3fb99b51`）；
 - 说明：本轮为并行确定性分片把 separation 切换为固定 4 逻辑分片（与 v1 `SEP_DETERMINISTIC_SHARDS` 同思路），浮点累加分组与初始单分片 PoC 不同，因此 PoC 哈希相对初版报告（`0x71a71e...` 等）发生变化；这是 PoC 口径调整，不是 v1 哈希变化，v2 哈希仍不能与 v1 直接比较；
-- `fixed_tick_poc_is_deterministic_on_repeat`、`subapp_explicit_update_extracts_main_to_sub_in_order`、`capability_plugins_only_affect_entities_with_components`、`parallel_workers_and_executor_match_single_worker_hash`、`direct_and_dataflow_match_across_executors_and_workers`、`dedicated_pool_matches_shared_hash` 单测全部通过（6 passed）；
+- `fixed_tick_poc_is_deterministic_on_repeat`、`subapp_explicit_update_extracts_main_to_sub_in_order`、`capability_plugins_only_affect_entities_with_components`、`parallel_workers_and_executor_match_single_worker_hash`、`direct_and_dataflow_match_across_executors_and_workers`、`dedicated_pool_matches_shared_hash` 单测全部通过（8 passed）；
 - `Flying`/`Firearm` 能力组件与对应插件仅通过 Query 过滤生效，验证了未来飞行/火枪手扩展无需修改核心兵种分支的方向；其系统级并行收益需在后续真实能力阶段中进一步测量。
 
 ### 3.4 并行架构复评实测（2026-12-23 补测）
@@ -243,6 +245,36 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 但 300k 稳态 worker 平均 18.2ms 已占 tick 周期 ~58%，p95 ~63%；未来新单位/能力增加计算或渲染资源加载/多窗口等突发会快速侵蚀 real-time 余量——与 v1池竞争重帧 p95 +55.5% 的结论一致；
 - 该验证仍是 **v1 SimWorker 在真实 GUI**（`craft-app` 尚未接 v2 SimBackend）；下一步需在真实 GUI 窗口内对比 v2 contiguous 私有池，并接入生产内核/同功能集语义/哈希。
 
+### 3.9 生产 AcquireGrid 内核接入验证（新增 `--acquire on`）
+
+开始在 clean-slate v2 路径接入真实生产内核（详见 [v2-production-acquire-validation.md](v2-production-acquire-validation.md)）：
+
+- 新增 `crates/craft-sim-bevy/src/native_acquire.rs`：移植生产 `craft-sim/src/acquire.rs` 的 32m 粗格/每阵营桶+2D 前缀和/环形最近敌人与 tie-break 算法；
+- `native.rs` 增加 `--acquire on/off`（默认 off，保持旧基线与哈希）：
+  - `acquire_rebuild` 用生产的 `AcquireGrid::rebuild` 索引当前 Pose/Team；
+  - `aim_eval` 对 20% Firearm 子集按每单位错峰 64 tick（32Hz 下 2s）调用 `nearest_enemy_target(radius 128m)`；命中写 `NtAttack {target,has_target,damage,next_scan_tick}` + `NtAim`；
+  - `resolve_combat` 在 Separation 后按 `(source,target)` SimId 排序、用 `NtEntityIndex` 写回 `NtHealth`；统计 `combat_damage_events`；
+  - `--acquire off` 不注册 acquire/combat 系统，旧哈希不变；
+- 确定性：`cargo test -p craft-sim-bevy` **8 passed**；新增 `production_acquire_combat_matches_across_modes_and_workers`（70 tick 合成场景，Direct/Dataflow × 单/多线程 × worker 1/4 的 hash 与事件数完全一致）及 AcquireGrid 单元测试；真实场景 4 模式哈希一致（100k `0x652495e72cf1675b`/1,616,223 events；300k `0xdb4ff8f336cf1c85`/4,708,843 events），off 基线仍为 `0x04e7dffd1d5752b0` / `0x7ee11c38aaae99fd`；
+- 性能（200 tick，3 次中位，Shared pool，4 worker）：
+
+| 场景/模式 | tick avg / p95 (ms) | ratio | acquire / aim / combat / separation / snapshot (ms) |
+| --- | --- | ---: | --- |
+| 100k off Direct single | 2.307 / 2.491 | 1.00 | 0 / 0.071 / 0 / 1.336 / 0.450 |
+| 100k on Direct single | 3.484 / 3.894 | 1.00 | 0.293 / 0.612 / 0.278 / 1.339 / 0.503 |
+| 100k on Direct multi | 3.267 / 3.711 | 1.07 | 0.299 / 0.619 / 0.280 / 1.341 / 0.489 |
+| 100k on Dataflow single | 3.572 / 3.964 | 1.00 | 0.298 / 0.626 / 0.283 / 1.362 / 0.496 |
+| 100k on Dataflow multi | **3.216 / 3.670** | 1.19 | 0.312 / 0.621 / 0.280 / 1.353 / 0.492 |
+| 300k off Direct single | 7.079 / 7.320 | 1.00 | 0 / 0.362 / 0 / 3.933 / 1.321 |
+| 300k off Direct multi | 6.403 / 6.711 | 1.18 | 0 / 0.487 / 0 / 3.917 / 1.313 |
+| 300k on Direct single | 11.200 / 12.191 | 1.00 | 0.897 / 2.410 / 0.943 / 3.968 / 1.438 |
+| 300k on Direct multi | 10.411 / 11.549 | 1.10 | 0.923 / 2.431 / 0.948 / 3.968 / 1.450 |
+| 300k on Dataflow single | 11.420 / 12.527 | 1.00 | 0.907 / 2.444 / 0.955 / 4.014 / 1.441 |
+| 300k on Dataflow multi | **10.085 / 11.119** | 1.24 | 0.939 / 2.388 / 0.920 / 3.880 / 1.421 |
+
+- 生产 Acquire 已作为真实可量化阶段接入：100k/300k rebuild 约 0.29/0.90ms，aim（错峰查询+意图）约 0.61/2.41ms，resolver 约 0.28/0.95ms；Dataflow multi 比 Direct single 快 7.7%（100k）/10.0%（300k），比 Direct multi 快 1.6%/3.1%；
+- 限制：目标刷新 64 tick 错峰/128m 半径/0.05 固定伤害是探针参数；尚无生产 movement steering/SepGrid 碰撞/Combat/Projectile/Fire，v2 probe 哈希不能与 v1 直接比；下一步继续移植生产分离/战斗/投射/火焰阶段并最终接真实 GUI v2 backend。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -253,7 +285,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 真实 GUI 渲染负载基线 | `craft-app` 真实窗口 60fps：v1 默认 4 worker 100k sim p95 7.70ms / 300k 19.76ms（均 <31.25ms tick），2/1 worker 更慢；300k worker 已占 tick ~58%～63%，未来扩展余量有限；v2 尚未接入真实 GUI | ✅ 真实 GUI 基线校准；⚠️ v2 GUI 集成与生产内核对照待做 |
 | 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖规模约 29→88（初版口径 36→106）、编译成本增加 | ⚠️ |
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
-| 完整行为/阶段/测试迁移可接受 | 仅约 1.5k 行垂直切片，距完整 14.6k 行 sim + 15k 行 app/game 仍有巨大差距 | ❌ |
+| 生产内核迁移进度 | 已移植生产 AcquireGrid + 最小攻击意图/Health resolver 到 v2 clean-slate（`--acquire on`），哈希/事件跨模式/线程一致；仍有生产 movement steering、SepGrid 碰撞、Combat/Projectile/Fire、地形/事件与 v1 全阶段哈希对齐未完成 | ⚠️ Acquire 阶段已闭环，完整迁移仍远未达标 |
 
 ## 5. 最终建议与后续动作
 
@@ -267,8 +299,9 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 4. **快照/表现桥规范化**：继续复用当前快照/投影/worker 通道，并避免并行查询乱序直出；快照按稳定 SimId 稠密索引/固定分块生成；
 5. **clean-slate 重新分层的取舍**：采用「热组件稳定 Table + 稀有/能力 SparseSet + 阶段内固定分片 + 独立能力域 system 级并行 + 可选意图/快照层」；Dataflow/意图层只在重位置读负载且规则语义允许时启用，不作为默认重写理由；
 6. **GUI 共享池隔离/预算**：共享池竞争 p95 可放大 1.7～2.2 倍；全私有池用 `Query::contiguous_iter_mut()` 直写 Table 列切片可保留吞吐（w4 无竞争≈共享），2-worker 私有池在本机 4 渲染并发下近乎隔离且强竞争下 p95 优 23%～47%，但无竞争慢 32%～37%；**真实 v1 轻帧 p95 +3.3% 但重帧 +55.5%/连续 +35.9%**——私有 Rayon StagePool 只隔离全局队列，不免疫 4P 核 CPU 争抢；v1/v2 GUI worker 都必须做线程预算、渲染帧限流/核心隔离，并以 p95 门禁；
-7. **真实 GUI 集成验证**：已用 `craft-app` 真实窗口校准 v1 SimWorker 60fps 基线（100k/300k sim p95 7.7/19.8ms，4 worker 最优，300k 已占 tick ~58%～63%）；下一步需在真实 GUI 窗口中接入/切换 v2 contiguous 私有池 SimBackend，并继续生产内核同功能集/语义/哈希对照；
-8. **保留 v2 PoC/探针**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
+7. **生产内核迁移继续**：已接入生产 AcquireGrid + 攻击意图/resolver（100k/300k 事件 1.62M/4.71M，跨模式哈希一致，Dataflow multi 相对 Direct single -7.7%/-10.0%）；下一步按同一边界移植生产 movement steering、SepGrid（几何+动量/碰撞/伤害）、Combat/Projectile/Fire，并逐步对齐 v1 字段/语义；
+8. **真实 GUI 集成验证**：已用 `craft-app` 真实窗口校准 v1 SimWorker 60fps 基线（100k/300k sim p95 7.7/19.8ms，4 worker 最优，300k 已占 tick ~58%～63%）；下一步需在真实 GUI 窗口中接入/切换 v2 contiguous 私有池 SimBackend，并继续生产内核同功能集/语义/哈希对照；
+9. **保留 v2 PoC/探针**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
 
 ### 5.1 若继续 v2：必须遵守的并行契约
 

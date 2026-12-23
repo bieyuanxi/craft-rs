@@ -46,6 +46,7 @@ fn main() {
     let mut caps = true;
     let mut aim_work = 1u32;
     let mut pool_mode = PoolMode::Shared;
+    let mut acquire = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -94,6 +95,12 @@ fn main() {
                     _ => PoolMode::Shared,
                 };
             }
+            "--acquire" => {
+                i += 1;
+                acquire = args
+                    .get(i)
+                    .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "1" | "yes"));
+            }
             _ => {}
         }
         i += 1;
@@ -114,6 +121,7 @@ fn main() {
         caps,
         aim_work,
         pool_mode,
+        acquire,
     };
     let started = Instant::now();
     let report = run_native_probe(spec, ticks, options);
@@ -140,6 +148,8 @@ fn main() {
         "caps": report.caps,
         "aim_work": report.aim_work,
         "pool_mode": report.pool_mode,
+        "acquire": report.acquire,
+        "combat_damage_events": report.combat_damage_events,
         "build_ms": report.build_ms,
         "wall_ms": wall_ms,
         "rss_kb": report.rss_kb,

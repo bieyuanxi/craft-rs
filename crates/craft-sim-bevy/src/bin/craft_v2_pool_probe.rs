@@ -62,6 +62,7 @@ fn main() {
     let mut caps = true;
     let mut aim_work = 1u32;
     let mut pool_mode = PoolMode::Shared;
+    let mut acquire = false;
     let mut load = true;
     let mut load_mode = "pool".to_string();
     let mut render_tasks = 0usize;
@@ -140,6 +141,12 @@ fn main() {
                 i += 1;
                 frame_ms = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(frame_ms);
             }
+            "--acquire" => {
+                i += 1;
+                acquire = args
+                    .get(i)
+                    .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "1" | "yes"));
+            }
             _ => {}
         }
         i += 1;
@@ -175,6 +182,7 @@ fn main() {
         caps,
         aim_work,
         pool_mode,
+        acquire,
     };
 
     let finished = Arc::new(AtomicBool::new(false));
@@ -266,6 +274,7 @@ fn main() {
         "caps": report.caps,
         "aim_work": report.aim_work,
         "pool_mode": report.pool_mode,
+        "acquire": report.acquire,
         "contention": {
             "enabled": load,
             "mode": contention_mode,

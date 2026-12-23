@@ -3,7 +3,7 @@
 - 关联 issue：#71（Bevy v2 架构设计与效果评估）
 - 分支：`v2/bevy-poc`
 - 探针代码：`crates/craft-sim-bevy/src/native.rs`、`crates/craft-sim-bevy/src/bin/craft_v2_native.rs`（`craft-v2-native`）
-- 关联文档：[Bevy v2 验证报告](bevy-v2-validation-report.md)、[Bevy v2 RFC](bevy-v2.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)
+- 关联文档：[Bevy v2 验证报告](bevy-v2-validation-report.md)、[Bevy v2 RFC](bevy-v2.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)、[生产 AcquireGrid 接入验证](v2-production-acquire-validation.md)
 - 环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - 结论：**clean-slate ECS 分层确实能把可并行的能力/子操作暴露给 Bevy `MultiThreadedExecutor`，并显著受益于缓存友好的组件布局；但它不能自动并行化共享同一组件的核心阶段。探针中阶段内并行的收益远大于 system 级并行，system 级并行在独立能力负载较重时再叠加约 5%～12% 的收益。**
 
