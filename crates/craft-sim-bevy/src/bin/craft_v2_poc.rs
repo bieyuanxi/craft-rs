@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use craft_sim_bevy::{run_poc, ScenarioSpec};
+use craft_sim_bevy::{ScenarioSpec, run_poc_with};
 use serde_json::json;
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -31,6 +31,8 @@ fn main() {
     let mut map_x = 512usize;
     let mut map_z = 512usize;
     let mut scene_path: Option<String> = None;
+    let mut workers = 1usize;
+    let mut multithreaded_executor = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -51,13 +53,33 @@ fn main() {
                 i += 1;
                 scene_path = args.get(i).cloned();
             }
+            "--workers" => {
+                i += 1;
+                workers = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(workers);
+            }
+            "--executor" => {
+                i += 1;
+                multithreaded_executor = args.get(i).is_some_and(|v| v == "multi");
+            }
             "--preset" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     match p.as_str() {
-                        "10k" => { units = 10_000; map_x = 256; map_z = 256; }
-                        "100k" => { units = 100_000; map_x = 512; map_z = 512; }
-                        "300k" => { units = 300_000; map_x = 1536; map_z = 512; }
+                        "10k" => {
+                            units = 10_000;
+                            map_x = 256;
+                            map_z = 256;
+                        }
+                        "100k" => {
+                            units = 100_000;
+                            map_x = 512;
+                            map_z = 512;
+                        }
+                        "300k" => {
+                            units = 300_000;
+                            map_x = 1536;
+                            map_z = 512;
+                        }
                         _ => {}
                     }
                 }
@@ -66,7 +88,9 @@ fn main() {
         }
         i += 1;
     }
-    let scene_label = scene_path.clone().unwrap_or_else(|| "synthetic".to_string());
+    let scene_label = scene_path
+        .clone()
+        .unwrap_or_else(|| "synthetic".to_string());
     let spec = ScenarioSpec {
         units,
         map_size_x: map_x,
@@ -75,7 +99,7 @@ fn main() {
         scene_path,
     };
     let start = Instant::now();
-    let report = run_poc(spec, ticks);
+    let report = run_poc_with(spec, ticks, workers, multithreaded_executor);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     let movement_summary = summarize(report.movement_ms);
     let separation_summary = summarize(report.separation_ms);
@@ -92,7 +116,8 @@ fn main() {
         "rss_kb": report.rss_kb,
         "entity_count": report.entity_count,
         "state_hash": format!("0x{:016x}", report.state_hash),
-        "executor": report.need_executor,
+        "workers": report.workers,
+        "executor": report.executor,
         "tick_ms": summarize(report.tick_ms),
         "stage_ms": {
             "ai": summarize(report.ai_ms),

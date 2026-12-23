@@ -1,7 +1,7 @@
 # Craft-rs Bevy v2 架构设计 RFC
 
 - 关联 issue：#71（Bevy 原生 v2 架构设计与效果评估 Demo）
-- 状态：验证完成 — **No-Go（不全量迁移 v2，仅借鉴局部设计）**；见 [最终验证报告](bevy-v2-validation-report.md)
+- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§5](bevy-v2-validation-report.md)
 - 分支：`v2/bevy-poc`（验证分支，不修改 `main` 现有性能路线）
 - 目标：在充分利用 Bevy 机制的前提下，复刻当前模拟/玩法/表现能力，获得更好的性能、可维护性与可扩展性；支持未来飞行单位、火枪手等内容，同时保持固定步长确定性与现有工具链可用。
 
@@ -31,7 +31,7 @@ v2 必须解决/保留的关键点：
 | D2 | 模拟架构 | **ECS 编排 + 确定性内核混合**：ECS 管理实体/组件/资源/调度；流场、空间索引、分离/弹道等热点内核保留为纯 Rust 函数/资源，按稳定 `SimId` 读写 |
 | D3 | World/线程 | GUI 下模拟仍在独立工作线程拥有的 Bevy `App`（或显式单个 SubApp）中运行；无头 runner 用同一个 SimApp 显式跑固定 tick；不依赖 `FixedUpdate` 虚拟时间 |
 | D4 | 数据模型 | 稳定 `SimId` 与 `Entity` 分离；热组件保持稳定 archetype，稀有/能力组件用 SparseSet/组件；逻辑用组件能力而不是按 `UnitKind` 分支；`UnitKind`/蓝图 id 只作为数据/表现 tag |
-| D5 | 调度契约 | 显式 `SystemSet` 顺序 + `.chain()`；默认模拟调度单线程确定性，或仅对已验证独立阶段并行；禁止依赖并行命令/事件/无序集合迭代顺序；ambiguity detection 进验证 |
+| D5 | 调度契约 | 显式 `SystemSet` 顺序 + `.chain()`；热点阶段采用**阶段内数据并行**（`Query::par_iter_mut`/纯内核 + `ComputeTaskPool::scope`），固定逻辑分片并与物理 worker 数解耦；`MultiThreadedExecutor` 仅用于访问集确实不相交的系统；禁止依赖并行命令/事件/无序集合/查询输出顺序；ambiguity detection 进验证 |
 | D6 | 插件边界 | Spatial/Terrain/Acquire/Movement/Separation/Combat/Projectile/Fire/Ability/Snapshot 各自 Plugin/Module；插件只通过明确 SystemSet 挂载 |
 | D7 | 蓝图/未来单位 | 数据驱动 `UnitBlueprint` 在启动时编译为不可变 `StaticCatalog`；能力由组件 + 插件系统实现；飞行/火枪手作为新增组件和插件接入 |
 | D8 | 表现/工具 | `craft-app` 继续消费快照（独立表现 ECS World）；`craft-tools` 只构建 headless SimApp，不引入渲染/winit |
@@ -176,17 +176,31 @@ TickBegin
 - 在 CI/PoC 验证中开启 Schedule ambiguity detection（Error 或至少严格检查，作为可维护性门禁）；
 - 需要表现/快照提取的步骤放在 `TickEnd` 或显式 `Extract` 函数中，不混入逻辑阶段。
 
-### 6.2 并行策略
+### 6.2 并行策略（2026-12-23 并行复评修订）
 
-- **默认**：`SimTick` 使用确定性单线程 executor，或让 Bevy 系统级并行只作用于已证明互不干扰、无顺序依赖的纯系统；
-- 现有 `StagePool` 式确定性分片/固定归约仍是热点阶段首选；Bevy `par_iter`/ComputeTaskPool 必须验证任务大小阈值、与渲染/worker 线程的池竞争、线程数无关性；
-- 禁止依赖：
-  - 并行命令队列产生顺序；
-  - 并行事件/写资源顺序；
-  - `HashMap`/`HashSet` 迭代；
-  - Entity 分配/复用顺序；
-  - 系统墙钟或渲染帧时间。
-- 所有跨系统输出排序键为 `SimId`；随机数按实体独立流；跨平台哈希仍遵循相同平台确定性口径。
+实测前提（详见验证报告 §3.4）：初版 PoC 未启用 `multi_threaded`/未初始化 `ComputeTaskPool`，因此没有利用 Bevy 并行；补测在 4 worker 下把 100k/300k tick 降低约 44%，movement 约 3.1x/3.5x、固定 4 分片 separation 约 2.1x，1/2/4/8 worker 哈希一致。另一方面，仅打开 Bevy `MultiThreadedExecutor` 对当前 `.chain()` 阶段链几乎零收益；并行不能靠 ECS 自动获得。
+
+**并行分层**：
+
+1. **阶段内数据并行（首选）**：
+   - 逐实体无交叉写的热点系统用 `Query::par_iter_mut`（如移动）或抽取稳定 `SimId` 稠密数组后由纯 Rust 内核使用 `ComputeTaskPool::scope`（如 separation）；不要把跨单位空间算法硬塞进 ECS query；
+   - 逻辑分片数固定（separation=4，与 v1 `SEP_DETERMINISTIC_SHARDS` 对齐），物理 worker 数只决定执行线程；每分片局部缓冲按固定分片索引与 `SimId` 顺序归约，保证算术分组与线程数无关；
+   - 任务池参数/批大小需实测；1/2/4/8 worker 结果与重复运行逐位一致是门禁，不得以 worker 数改变分片数/哈希结果。
+2. **系统级并行（`MultiThreadedExecutor`）**：
+   - 仅用于访问集不相交、无顺序依赖的独立系统（例如互不冲突的能力状态更新）；对共享 `&mut SimPose`/`&mut SimHealth` 的因果阶段无效，反而增加调度开销；
+   - 新增能力插件应只读共享状态、写**各自能力组件/意图缓冲**；需要改共享热门组件时，由后续确定性 resolver 按固定 `SimId`/插件顺序合并，而不是并行直写；
+   - 避免隐藏冲突：不要让所有系统都写同一个 `ResMut<StageDurations>`/统计资源；并行统计改为独立资源或仅诊断模式收集，不进入权威状态；
+3. **快照/哈希**：
+   - 并行查询输出顺序不保证与 `SimId` 一致（实测 300k 并行收集后排序 `0.10→4.8 ms`、总快照 `2.4→7.1 ms`）；必须维护稳定 `SimId` 稠密索引/固定有序分块并按块顺序拼接，不能用并行查询乱序后再全量排序；
+   - 串行 FNV 会成为 Amdahl 瓶颈（300k 约 1.9 ms）；若要并行哈希，采用记录级哈希并行计算 + 固定顺序折叠，并显式升级哈希口径/测试；
+4. **线程池/宿主预算**：
+   - `ComputeTaskPool` 是进程级全局池；headless 暂可独占，但 GUI 中模拟 worker 与主 App/渲染共享池会竞争/抖动；需预留线程预算、验证 p95，必要时热点回到专用确定性 `StagePool`/复用 SoA，避免在全局池上嵌套等待。
+
+**禁止依赖**：
+
+- 并行命令/事件队列产生顺序、`HashMap`/`HashSet` 迭代顺序、Entity 分配/复用/查询输出顺序、系统墙钟或渲染帧时间。
+
+所有跨系统输出排序键为 `SimId`；随机数按实体独立流；跨平台哈希仍遵循相同平台确定性口径。
 
 ### 6.3 快照/哈希/回放
 
@@ -240,7 +254,8 @@ struct UnitBlueprint {
 
 - Spawner 根据 `capabilities` 添加组件（`Flying`/`Firearm`/`Skirmisher`/...）；
 - `StaticCatalog` 是不可变 Resource，可在场景构建期验证/预热（流场预取等），tick 内无 I/O/资产异步等待；
-- 蓝图 tags 稳定编码到回放/快照/哈希；未来单位新增无需修改核心 `match UnitKind`。
+- 蓝图 tags 稳定编码到回放/快照/哈希；未来单位新增无需修改核心 `match UnitKind`；
+- **扩展并行契约**：能力系统默认只读共享状态、写自身能力组件/意图缓冲；需要修改 `SimPose`/`SimHealth` 等共享热门状态时，由后续确定性 resolver 按固定 `SimId`/插件顺序合并，避免新能力将原本可并行的阶段重新串行化。
 
 ### 8.2 飞行单位
 
@@ -305,16 +320,17 @@ Go 条件（建议）：
 
 ## 10. 风险与待验证问题
 
-- **ECS 查询/调度开销**：100k 单位下 Bevy 系统/查询可能比手写 dense 循环慢；必须用混合内核并基准验证，不能假设自动变快；
+- **ECS 查询/调度开销**：100k 单位下 Bevy 系统/查询可能比手写 dense 循环慢（初版单线程 PoC 100k 慢于完整 v1）；必须用混合内核并基准验证，不能假设自动变快；并行收益需显式用 `par_iter`/TaskPool/固定分片兑现；
 - **Archetype 碎片化**：能力组件频繁 add/remove 会导致 archetype 迁移；优先稳定热组件 + 稀疏/侧表能力状态，PoC 测量 archetype 数与迁移成本；
-- **并行调度非确定性**：默认单线程/显式阶段并行；`ComputeTaskPool` 与渲染/模拟 worker 的线程竞争需配置并测量；
+- **并行调度非确定性/收益边界**：固定逻辑分片 + 固定归约顺序已验证 1/2/4/8 worker 哈希一致；但系统级并行只对无冲突访问有效，快照/哈希/共享组件可能成为 Amdahl 瓶颈；`ComputeTaskPool` 与渲染/模拟 worker 的全局池竞争仍需在 GUI 场景验证；
 - **SubApp/Asset 时机**：SubApps 无序集合/更新方向与 Asset 异步加载不能泄漏到确定性 tick；蓝图加载必须在 tick 外完成；
 - **数学/类型一致性**：`bevy_math` 与 `craft-core` 的 glam 版本/类型布局需核对；跨平台浮点哈希口径沿用现有约定；
 - **外观/表现边界**：不要因为迁移 Bevy 而让模拟层直接操作渲染组件；继续通过权威快照/事件隔离，便于无头工具、回放和未来帧同步；
 - **迁移范围**：v2 分支先 PoC，不修改 `main` 的性能关键实现；每个阶段保留与 v1 的对照基准和开关。
 
-## 11. 下一步（本分支顺序）
+## 11. 下一步（本分支顺序，并行复评后）
 
-1. 先建 PoC crate/基准脚手架，完成 Phase 0 机制与依赖验证；
-2. 实现 Phase 1 的 `craft-sim-bevy` 垂直切片并发布首轮性能/确定性数据；
-3. 根据数据决定是否继续 Phase 2/3，并在 issue #71 回评 ARC 进展与 Go/No-Go 建议。
+1. ~~先建 PoC crate/基准脚手架，完成 Phase 0 机制与依赖验证~~（已完成）；
+2. ~~实现 Phase 1 的 `craft-sim-bevy` 垂直切片并发布首轮性能/确定性数据~~（已完成，含 1/2/4/8 worker 并行补测）；
+3. 若继续 Phase 2/3：先接入生产移动/分离/快照内核与缺失阶段（Acquire/Combat/Projectile/Fire），补上稳定 SimId 有序快照/可并行哈希与能力插件并行契约，再做同功能集/同场景 Go/No-Go；
+4. 对主线 v1：优先回流“能力/蓝图组件化 + 并行意图/固定分片契约”，不引入 Bevy 依赖。

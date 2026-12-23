@@ -7,11 +7,11 @@
 pub mod components;
 pub mod extension;
 pub mod movement;
+pub mod resources;
+pub mod scene;
+pub mod schedule;
 pub mod separation;
 pub mod snapshot;
-pub mod resources;
-pub mod schedule;
-pub mod scene;
 
 use std::time::Instant;
 
@@ -26,7 +26,8 @@ use crate::components::{
 };
 pub use crate::resources::ScenarioSpec;
 use crate::resources::{
-    SimClock, SimConfig, SimEntityIndex, SimNav, SnapshotBuffer, StageDurations, StaticCatalog,
+    ParallelOptions, SimClock, SimConfig, SimEntityIndex, SimNav, SnapshotBuffer, StageDurations,
+    StaticCatalog,
 };
 use crate::schedule::{SimSet, SimTick};
 
@@ -40,6 +41,7 @@ impl Plugin for CoreSimPlugin {
             .init_resource::<SnapshotBuffer>()
             .init_resource::<StaticCatalog>()
             .init_resource::<SimEntityIndex>()
+            .init_resource::<ParallelOptions>()
             .init_resource::<separation::SepScratch>();
         app.init_schedule(SimTick);
         app.init_schedule(Startup);
@@ -87,7 +89,10 @@ pub struct SeparationPlugin;
 
 impl Plugin for SeparationPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(SimTick, separation::separate_units.in_set(SimSet::Separation));
+        app.add_systems(
+            SimTick,
+            separation::separate_units.in_set(SimSet::Separation),
+        );
     }
 }
 
@@ -203,13 +208,18 @@ pub fn setup_scenario(world: &mut World) {
                                 radius: template.radius,
                                 mass: template.mass,
                             },
-                            SimOrder { target: order_target },
+                            SimOrder {
+                                target: order_target,
+                            },
                             SimHealth {
                                 hp: template.max_hp,
                                 max_hp: template.max_hp,
                             },
                             SimMotion::default(),
-                            SimLod { stride: 1, phase: 0 },
+                            SimLod {
+                                stride: 1,
+                                phase: 0,
+                            },
                         ));
                         next_id += 1;
                     }
@@ -247,7 +257,10 @@ pub fn setup_scenario(world: &mut World) {
                     max_hp: template.max_hp,
                 },
                 SimMotion::default(),
-                SimLod { stride: 1, phase: 0 },
+                SimLod {
+                    stride: 1,
+                    phase: 0,
+                },
             ));
         }
     }
@@ -257,11 +270,32 @@ pub fn setup_scenario(world: &mut World) {
 
 /// Build the minimal Bevy App with the PoC plugins and run one setup + fixed ticks.
 pub fn run_poc(spec: ScenarioSpec, ticks: u64) -> PocReport {
+    run_poc_with(spec, ticks, 1, false)
+}
+
+/// Run the PoC with explicit worker count and optional Bevy MultiThreadedExecutor.
+pub fn run_poc_with(
+    spec: ScenarioSpec,
+    ticks: u64,
+    workers: usize,
+    multithreaded_executor: bool,
+) -> PocReport {
     use bevy_app::App;
+    use bevy_ecs::schedule::MultiThreadedExecutor;
+    let workers = workers.max(1);
+    if workers > 1 || multithreaded_executor {
+        let _ = bevy_tasks::ComputeTaskPool::get_or_init(|| {
+            bevy_tasks::TaskPoolBuilder::new()
+                .num_threads(workers)
+                .thread_name("bevy-v2-compute".to_string())
+                .build()
+        });
+    }
     let build_start = Instant::now();
     let mut app = App::new();
     app.insert_resource(SimConfig::default());
     app.insert_resource(spec);
+    app.insert_resource(ParallelOptions { workers });
     app.add_plugins((
         CoreSimPlugin,
         ScenarioPlugin,
@@ -271,6 +305,11 @@ pub fn run_poc(spec: ScenarioSpec, ticks: u64) -> PocReport {
     ));
     app.finish();
     app.cleanup();
+    if multithreaded_executor
+        && let Some(schedule) = app.get_schedule_mut(SimTick)
+    {
+        schedule.set_executor(MultiThreadedExecutor::new());
+    }
     app.world_mut().run_schedule(Startup);
     let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
     let cap = ticks as usize;
@@ -311,7 +350,12 @@ pub fn run_poc(spec: ScenarioSpec, ticks: u64) -> PocReport {
         state_hash: out.hash,
         entity_count: app.world().entities().len() as usize,
         rss_kb: read_rss_kb(),
-        need_executor: "single-thread schedule (SimTick) / manual fixed tick",
+        workers,
+        executor: if multithreaded_executor {
+            "bevy-multi-threaded"
+        } else {
+            "single-threaded"
+        },
     }
 }
 
@@ -330,7 +374,8 @@ pub struct PocReport {
     pub state_hash: u64,
     pub entity_count: usize,
     pub rss_kb: Option<u64>,
-    pub need_executor: &'static str,
+    pub workers: usize,
+    pub executor: &'static str,
 }
 
 /// Cross-platform resident set size in KiB for PoC reports (None if unavailable).
@@ -367,7 +412,6 @@ pub fn read_rss_kb() -> Option<u64> {
     }
     None
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -420,10 +464,13 @@ mod tests {
             let value = main_world.resource::<MainCounter>().0;
             sub_world.resource_mut::<MainCounter>().0 = value;
         });
-        sub.add_systems(Update, |counter: Res<MainCounter>, mut seen: ResMut<SubObserved>| {
-            seen.counter = counter.0;
-            seen.updates += 1;
-        });
+        sub.add_systems(
+            Update,
+            |counter: Res<MainCounter>, mut seen: ResMut<SubObserved>| {
+                seen.counter = counter.0;
+                seen.updates += 1;
+            },
+        );
         app.insert_sub_app(ProbeSubApp, sub);
 
         app.world_mut().run_schedule(Update);
@@ -437,39 +484,67 @@ mod tests {
             0
         );
         app.update_sub_app_by_label(ProbeSubApp);
-        let seen = app
-            .sub_app(ProbeSubApp)
-            .world()
-            .resource::<SubObserved>();
+        let seen = app.sub_app(ProbeSubApp).world().resource::<SubObserved>();
         assert_eq!(seen.counter, 1);
         assert_eq!(seen.updates, 1);
     }
 }
 
-
 #[cfg(test)]
 mod extension_tests {
     use super::*;
-    use bevy_app::App;
     use crate::components::{Firearm, Flying};
     use crate::extension::{FirearmPlugin, FlightPlugin};
+    use bevy_app::App;
 
     #[test]
     fn capability_plugins_only_affect_entities_with_components() {
         let mut app = App::new();
-        app.add_plugins((
-            CoreSimPlugin,
-            FlightPlugin,
-            FirearmPlugin,
-        ));
+        app.add_plugins((CoreSimPlugin, FlightPlugin, FirearmPlugin));
         app.finish();
         app.cleanup();
         let normal = app.world_mut().spawn_empty().id();
         let flyer = app.world_mut().spawn(Flying { altitude: 2.0 }).id();
-        let gunner = app.world_mut().spawn(Firearm { ammo: 1, reload_timer: 1.0 }).id();
+        let gunner = app
+            .world_mut()
+            .spawn(Firearm {
+                ammo: 1,
+                reload_timer: 1.0,
+            })
+            .id();
         app.world_mut().run_schedule(SimTick);
         assert!(app.world().entity(normal).get::<Flying>().is_none());
         assert!(app.world().entity(flyer).get::<Flying>().unwrap().altitude > 2.0);
-        assert!(app.world().entity(gunner).get::<Firearm>().unwrap().reload_timer < 1.0);
+        assert!(
+            app.world()
+                .entity(gunner)
+                .get::<Firearm>()
+                .unwrap()
+                .reload_timer
+                < 1.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_workers_and_executor_match_single_worker_hash() {
+        let spec = ScenarioSpec {
+            units: 2_000,
+            map_size_x: 128,
+            map_size_z: 128,
+            seed: 9,
+            scene_path: None,
+        };
+        let serial = run_poc_with(spec.clone(), 6, 1, false);
+        for workers in [2, 4, 8] {
+            let parallel = run_poc_with(spec.clone(), 6, workers, false);
+            assert_eq!(serial.state_hash, parallel.state_hash, "workers={workers}");
+        }
+        let multi_executor = run_poc_with(spec, 6, 4, true);
+        assert_eq!(serial.state_hash, multi_executor.state_hash);
     }
 }

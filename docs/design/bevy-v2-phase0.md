@@ -5,6 +5,7 @@
 - 原型 crate：`crates/craft-sim-bevy`（`craft-v2-poc` headless 二进制）
 - 设计依据：[`bevy-v2.md`](bevy-v2.md)
 - 结论：Phase 0 机制/依赖验证通过，Phase 1 已建立可运行 ECS 垂直切片脚手架；当前还不是完整性能对照或 Go/No-Go 结论。
+- 并行架构复评补记（2026-12-23）：本页记录初始单线程脚手架；后续已启用 `multi_threaded` + `ComputeTaskPool` 完成 1/2/4/8 worker movement/separation 并行与哈希一致验证，见 [验证报告 §3.4/§5](bevy-v2-validation-report.md)。
 
 ## 1. 已完成范围
 

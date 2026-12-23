@@ -41,15 +41,69 @@ impl Default for StaticCatalog {
         Self {
             // 顺序与 scene::UnitKindLite::ALL 一致；数值为 PoC 近似目录，后续迁入 craft-sim-api。
             templates: vec![
-                UnitTemplate { tag: 0, speed: 3.2, radius: 0.35, mass: 1.0, max_hp: 100.0 },
-                UnitTemplate { tag: 1, speed: 2.8, radius: 0.30, mass: 0.8, max_hp: 70.0 },
-                UnitTemplate { tag: 2, speed: 6.0, radius: 0.55, mass: 4.5, max_hp: 160.0 },
-                UnitTemplate { tag: 3, speed: 1.5, radius: 0.60, mass: 6.0, max_hp: 200.0 },
-                UnitTemplate { tag: 4, speed: 2.6, radius: 0.35, mass: 0.9, max_hp: 80.0 },
-                UnitTemplate { tag: 5, speed: 3.0, radius: 0.35, mass: 1.1, max_hp: 120.0 },
-                UnitTemplate { tag: 6, speed: 3.4, radius: 0.55, mass: 3.0, max_hp: 1000.0 },
-                UnitTemplate { tag: 7, speed: 5.6, radius: 0.55, mass: 3.2, max_hp: 150.0 },
-                UnitTemplate { tag: 8, speed: 3.0, radius: 0.35, mass: 0.9, max_hp: 90.0 },
+                UnitTemplate {
+                    tag: 0,
+                    speed: 3.2,
+                    radius: 0.35,
+                    mass: 1.0,
+                    max_hp: 100.0,
+                },
+                UnitTemplate {
+                    tag: 1,
+                    speed: 2.8,
+                    radius: 0.30,
+                    mass: 0.8,
+                    max_hp: 70.0,
+                },
+                UnitTemplate {
+                    tag: 2,
+                    speed: 6.0,
+                    radius: 0.55,
+                    mass: 4.5,
+                    max_hp: 160.0,
+                },
+                UnitTemplate {
+                    tag: 3,
+                    speed: 1.5,
+                    radius: 0.60,
+                    mass: 6.0,
+                    max_hp: 200.0,
+                },
+                UnitTemplate {
+                    tag: 4,
+                    speed: 2.6,
+                    radius: 0.35,
+                    mass: 0.9,
+                    max_hp: 80.0,
+                },
+                UnitTemplate {
+                    tag: 5,
+                    speed: 3.0,
+                    radius: 0.35,
+                    mass: 1.1,
+                    max_hp: 120.0,
+                },
+                UnitTemplate {
+                    tag: 6,
+                    speed: 3.4,
+                    radius: 0.55,
+                    mass: 3.0,
+                    max_hp: 1000.0,
+                },
+                UnitTemplate {
+                    tag: 7,
+                    speed: 5.6,
+                    radius: 0.55,
+                    mass: 3.2,
+                    max_hp: 150.0,
+                },
+                UnitTemplate {
+                    tag: 8,
+                    speed: 3.0,
+                    radius: 0.35,
+                    mass: 0.9,
+                    max_hp: 90.0,
+                },
             ],
         }
     }
@@ -113,4 +167,17 @@ pub struct SimSnapshotLite {
 pub struct SnapshotBuffer {
     pub units: Vec<SimSnapshotLite>,
     pub hash: u64,
+}
+
+/// `workers == 1` 使用串行路径；`workers > 1` 时使用 Bevy `ComputeTaskPool`
+/// 并行执行 per-unit movement 与确定性 4 分片 separation。
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct ParallelOptions {
+    pub workers: usize,
+}
+
+impl Default for ParallelOptions {
+    fn default() -> Self {
+        Self { workers: 1 }
+    }
 }

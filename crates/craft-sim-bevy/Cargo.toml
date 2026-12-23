@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 bevy_app.workspace = true
 bevy_ecs.workspace = true
+bevy_tasks.workspace = true
 craft-core.workspace = true
 craft-nav.workspace = true
 serde.workspace = true

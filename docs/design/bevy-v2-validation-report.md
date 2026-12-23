@@ -4,28 +4,29 @@
 - 分支：`v2/bevy-poc`（验证分支，`main` 未改动）
 - 设计文档：[bevy-v2.md](bevy-v2.md)
 - Phase 0 报告：[bevy-v2-phase0.md](bevy-v2-phase0.md)
-- 验证日期：2026-12-23
+- 验证日期：2026-12-23（并行架构复评补测同日）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
-- **最终结论：No-Go（当前不进行全量 Bevy v2 重写）；建议采用「仅借鉴局部设计」方案。**
+- **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
 
 ## 1. 结论摘要
 
 | 评估项 | 结果 | 判断 |
 | --- | --- | --- |
-| 模块化依赖边界 | 无头 PoC 仅依赖 `bevy_app`/`bevy_ecs` 等模块化 crate，无 `bevy_render`/winit/asset/audio；依赖包 106 个（v1 `craft-tools` 36 个） | 边界可行，但依赖/编译成本更高 |
+| 模块化依赖边界 | 无头 PoC 仅依赖 `bevy_app`/`bevy_ecs`/`bevy_tasks` 等模块化 crate，无 `bevy_render`/winit/asset/audio；唯一依赖包 v2 88 个 / v1 `craft-tools` 29 个（统一去重口径；初版口径 106/36） | 边界可行，但依赖/编译成本更高（约 3x） |
 | 插件 / 组件 / 固定 tick 调度 | 自定义 `SimTick`、显式 `SimSet` 链、ambiguity detection=Error、`core/registry/scenario/movement/separation/snapshot` 插件全部可运行 | ✅ 机制验证通过 |
 | SubApp / 显式提取 | 显式 `update_sub_app_by_label` 主→子 extract/update 顺序测试通过；确认 `SubApps::update` 使用 HashMap 遍历，不应用作确定性模拟隐式驱动 | ✅ 边界清晰 |
-| 确定性 | 真实 `alpha_10k/100k/300k` 场景重复运行哈希一致；PoC 哈希与 v1 不具可比性（内核/阶段不同） | 单线程可重复；未达到 v1 全阶段哈希对齐 |
-| 性能（相同场景规模，200 tick 中位） | 100k PoC tick 3.799 ms，慢于当前完整 v1 的 3.202 ms（尽管 v2 功能/阶段显著更少）；300k PoC 10.780 ms 快于 v1 12.249 ms，但缺少 Acquire/Combat/Projectile/Fire 与生产分离/移动内核 | ❌ 未证明全量迁移的性能收益 |
-| 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支 | ✅ 架构优势明确 |
-| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 1,277 行仅覆盖垂直切片，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
+| 确定性（重复 + 线程扩展） | 真实 `alpha_10k/100k/300k` 场景重复运行哈希一致；1/2/4/8 worker 及 `MultiThreadedExecutor` 哈希一致；PoC 哈希与 v1 不具可比性（内核/阶段不同） | ✅ 线程数无关验证通过；未达到 v1 全阶段哈希对齐 |
+| 并行架构（补测） | 初始 PoC 为单线程、未初始化 TaskPool；补测启用模块化 `bevy_ecs/bevy_tasks` `multi_threaded`、`Query::par_iter_mut`（movement）与 `ComputeTaskPool::scope` 固定 4 逻辑分片（separation）：100k tick avg 3.691→2.097 ms（**-43.2%**），300k 10.989→6.155 ms（**-44.0%**），movement 约 **3.1x/3.5x**、separation **2.1x**；纯 `MultiThreadedExecutor` 无额外收益 | ✅ 证明机制可行；但需显式并行契约，非 ECS 自动获得 |
+| 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.097 ms / 300k 6.155 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
+| 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
+| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 1,518 行仅覆盖垂直切片，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
 
-**决定**：
+**决定（并行复评后修订）**：
 
-1. **不进行全量 Bevy v2 重写**（未达到 issue #71 的性能不退化 + 完整行为对齐门槛）；
+1. **暂不启动全量 Bevy v2 重写**：未达到 issue #71 的“性能不退化 + 完整行为对齐 + 迁移成本可接受”门槛；但此前用于否定的“v2 单线程 PoC 性能不如 v1”不能用于否定 Bevy 并行架构本身；
 2. 保留当前 `main` 的确定性纯 Rust 模拟核心作为权威实现与性能基线；
-3. **选择性借鉴 v2 已验证的局部模式**（组件化能力/蓝图、插件边界、显式调度契约、快照桥边界），优先服务未来飞行单位/火枪手扩展；
-4. `v2/bevy-poc` 分支继续保留为研究与实验分支，后续仅在“能复用生产内核且在同一功能集下证明不劣于 v1”时再评估。
+3. **选择性借鉴 v2 已验证的局部模式**（组件化能力/蓝图、插件边界、显式调度契约、并行优先契约、快照桥边界），优先服务未来飞行单位/火枪手扩展；
+4. `v2/bevy-poc` 分支保留为研究与实验分支，并按本文 §5/§5.1 的并行契约继续验证：先复用生产内核并实现同功能集/字段级对照，再评估是否升级为增量或全量迁移。
 
 ## 2. PoC 范围与未覆盖项
 
@@ -41,10 +42,12 @@
 尚未覆盖（因此性能数字只能作方向性参考，不能作为生产等价结论）：
 
 - v1 的完整 Squad/Formation/Hierarchy AI/AcquireGrid/流场预取缓存/精确 steering；
-- 生产 SepGrid 稀疏分片累积/冲量碰撞/伤害与并行确定性分片；当前 v2 为单线程简化位移分离；
+- 生产 SepGrid 稀疏分片累积/冲量碰撞/伤害；当前 v2 为固定 4 逻辑分片的简化位移分离（1/2/4/8 worker 确定一致），仍缺生产内核；
 - Combat、Projectile、Fire、TerrainSync、事件系统；
 - 真实体素地形/导航生成、回放、胜负规则、GUI 渲染桥与测试迁移；
-- 生产级哈希逐位对齐（v2 快照字段/顺序与 v1 不同）。
+- 生产级哈希逐位对齐（v2 快照字段/顺序与 v1 不同）；
+- 快照阶段并行化：当前仍为串行查询收集 + 排序 + 哈希；naive `par_iter` 收集会使顺序打乱并放大排序耗时（详见 §3.4 负结果）；
+- GUI 渲染主 App 与模拟 worker 共用进程级 `ComputeTaskPool` 时的线程预算/竞争 p95 验证。
 
 ## 3. 测量结果
 
@@ -52,18 +55,20 @@
 
 | 指标 | v1 `craft-tools` | v2 `craft-sim-bevy` PoC |
 | --- | ---: | ---: |
-| 唯一依赖包（`cargo tree --format '{p}'`） | 36 | 106 |
-| Bevy 相关包 | 0（工具不依赖 Bevy） | 18（仅 ECS/App/Reflect/Tasks/Platform 等） |
+| 唯一依赖包（`cargo tree -e normal --prefix none --format '{p}'` 去重；初版口径 36/106） | 29 | 88 |
+| Bevy 相关包（同上口径；初版 18） | 0（工具不依赖 Bevy） | 12（仅 ECS/App/Tasks/Reflect/Platform/Macro 等） |
 | `bevy_render` / `bevy_winit` / `bevy_asset` / `bevy_audio` / `wgpu` / `winit` | 无 | 无（验证通过） |
-| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | **1,277**（仅垂直切片） |
+| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | **1,518**（仅垂直切片，含并行补测） |
 
-- 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 3 passed；`cargo clippy --offline -p craft-sim-bevy --all-targets` 无告警；
-- 依赖边界目标“工具不编译渲染栈”可实现，但即使仅 ECS/App，无头 PoC 依赖规模约为 v1 工具的 2.9 倍。
+- 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 4 passed（含 1/2/4/8 worker 与 MultiThreadedExecutor 哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets` 无告警；
+- 依赖边界目标“工具不编译渲染栈”可实现，但即使仅 ECS/App/Tasks，无头 PoC 依赖规模约为 v1 工具的 3.0 倍（初版口径约 2.9 倍）；并行补测新增直接依赖 `bevy_tasks`（原先已经间接存在）并启用 `multi_threaded` feature，未引入 render/winit/asset/audio。
 
-### 3.2 真实 alpha 场景性能对比（200 tick，3 次中位）
+### 3.2 初始验证的真实 alpha 场景对比（单线程基线，200 tick，3 次中位）
+
+> 本节保留初次验证的历史数据，用于说明“单线程 PoC 不能代表 Bevy 并行架构”；补测结果见 §3.4。
 
 v1 = 当前 `main@2b1f693` 的 `craft-tools` 完整模拟（包含全部阶段、生产内核、并行调度）；
-v2 = 本分支 `craft-v2-poc` 单线程简化垂直切片（无 Acquire/Combat/Projectile/Fire，简化移动/分离）。
+v2 = 本分支初次 `craft-v2-poc` 单线程简化垂直切片（无 Acquire/Combat/Projectile/Fire，简化移动/分离）。
 
 | 场景 | 指标 | v1 完整模拟 | v2 PoC（简化切片） | v2/v1 比例 |
 | --- | --- | ---: | ---: | ---: |
@@ -88,40 +93,96 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 
 ### 3.3 确定性与扩展验证
 
-- `alpha_10k/100k/300k` v2 PoC 各 3 次重复运行 `state_hash` 一致（10k `0x71a71ebfdaf4c703`、100k `0xef09766e25b2d4e5`、300k `0xf9e15f9055e6139b`）；
-- v2 哈希使用独立的快照字段/排序口径，不能与 v1 `state_hash` 直接比较（尚未做字段级 v1 对齐）；
-- `fixed_tick_poc_is_deterministic_on_repeat`、`subapp_explicit_update_extracts_main_to_sub_in_order`、`capability_plugins_only_affect_entities_with_components` 单测通过；
-- `Flying`/`Firearm` 能力组件与对应插件仅通过 Query 过滤生效，验证了未来飞行/火枪手扩展无需修改核心兵种分支的方向。
+- 并行补测后的 v2 PoC，`alpha_10k/100k/300k` 在 1/2/4/8 worker 与 `--executor multi` 下各 3 次运行 `state_hash` 全部一致（10k `0xf1a1d02a0d69745e`、100k `0x16261a4ba2800054`、300k `0x64f41cbb3fb99b51`）；
+- 说明：本轮为并行确定性分片把 separation 切换为固定 4 逻辑分片（与 v1 `SEP_DETERMINISTIC_SHARDS` 同思路），浮点累加分组与初始单分片 PoC 不同，因此 PoC 哈希相对初版报告（`0x71a71e...` 等）发生变化；这是 PoC 口径调整，不是 v1 哈希变化，v2 哈希仍不能与 v1 直接比较；
+- `fixed_tick_poc_is_deterministic_on_repeat`、`subapp_explicit_update_extracts_main_to_sub_in_order`、`capability_plugins_only_affect_entities_with_components`、`parallel_workers_and_executor_match_single_worker_hash` 单测全部通过；
+- `Flying`/`Firearm` 能力组件与对应插件仅通过 Query 过滤生效，验证了未来飞行/火枪手扩展无需修改核心兵种分支的方向；其系统级并行收益需在后续真实能力阶段中进一步测量。
+
+### 3.4 并行架构复评实测（2026-12-23 补测）
+
+**初始 PoC 确实没有利用 Bevy 并行机制**：此前 `craft-sim-bevy` 未启用 `bevy_ecs/bevy_tasks` 的 `multi_threaded` feature，未初始化 `ComputeTaskPool`，Schedule 仅用单线程 executor，movement/separation 都是串行查询循环。因此用初版 3.8/10.8 ms 的 PoC 得出“Bevy 并行无优势”是不充分的。
+
+本次补测在 `v2/bevy-poc` 上做的最小并行改造：
+
+- 启用 `bevy_ecs`/`bevy_tasks` 的 `multi_threaded`；CLI 新增 `--workers N`（`ComputeTaskPool` 线程数）与 `--executor multi`；
+- movement：独立逐单位的 `Query::par_iter_mut()`，不改变每实体更新公式；
+- separation：保持网格构建/写回骨架，将累积按**固定 4 逻辑分片**切分，使用 `ComputeTaskPool::scope` 并行执行分片，最后按固定分片顺序合并；逻辑分片数与 worker 数无关，因此 1/2/4/8 worker 算术顺序一致；
+- snapshot：仍保持串行查询收集 + 排序 + FNV 哈希（用于观察 Amdahl 瓶颈，见下方负结果）。
+
+环境同 §1；200 tick、每配置 3 次取中位；数据为本机 macOS 结果：
+
+| 场景 | workers | tick avg (ms) | tick p95 (ms) | movement avg (ms) | separation avg (ms) | snapshot avg (ms) | state_hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `alpha_10k` | 1 | 0.474 | 0.620 | 0.070 | 0.307 | 0.088 | `0xf1a1d02a0d69745e` |
+| `alpha_10k` | 4 | **0.295** | **0.341** | 0.033 | 0.163 | 0.089 | 同左 |
+| `alpha_100k` | 1 | 3.691 | 4.099 | 0.558 | 2.319 | 0.806 | `0x16261a4ba2800054` |
+| `alpha_100k` | 2 | 2.636 | 2.922 | 0.275 | 1.541 | 0.802 | 同左 |
+| `alpha_100k` | **4** | **2.097** | **2.286** | **0.180** | **1.105** | 0.804 | 同左 |
+| `alpha_100k` | 8 | 2.095 | 2.271 | 0.170 | 1.109 | 0.805 | 同左 |
+| `alpha_300k` | 1 | 10.989 | 11.557 | 1.720 | 6.783 | 2.475 | `0x64f41cbb3fb99b51` |
+| `alpha_300k` | 2 | 7.782 | 8.202 | 0.848 | 4.469 | 2.462 | 同左 |
+| `alpha_300k` | **4** | **6.155** | **6.408** | **0.497** | **3.213** | 2.429 | 同左 |
+| `alpha_300k` | 8 | 6.186 | 6.447 | 0.425 | 3.257 | 2.460 | 同左 |
+
+- 4 worker 相对 1 worker：100k tick avg **-43.2%**（1.76x）、p95 **-44.2%**；300k tick avg **-44.0%**（1.78x）、p95 **-44.6%**；10k tick avg **-37.8%**。
+- 分阶段：100k movement `.558→.180 ms`（3.1x）、separation `2.319→1.105 ms`（2.1x）；300k movement `1.720→.497 ms`（3.46x）、separation `6.783→3.213 ms`（2.11x）；snapshot 基本不变（串行，100k `.806 ms`、300k `2.475 ms`）。
+- 8 worker 相对 4 worker 几乎无额外收益：separation 固定 4 逻辑分片（上限 4 路），movement 已受益但占比小，且剩余串行部分占主导；RSS 基本持平（100k ~54 MB、300k ~147 MB）。
+- 额外 `--workers 4 --executor multi`（`MultiThreadedExecutor`）：100k tick avg `2.120 ms`、300k `6.199 ms`，与单线程 executor 的 `2.097 / 6.155 ms` 持平（略慢，属噪声/调度开销），哈希一致。原因：当前 `SimSet` 阶段链严格串行且系统都写共享资源/组件，没有系统级并行空间。
+- 同机同轮 v1 完整模拟（`craft-tools`，200 tick 3 次中位）：10k `0.687 ms`、100k `3.185 ms`、300k `12.209 ms`；100k/300k stage 中 Acquire/Combat/Projectile/AI 等缺失阶段约 `.93 / 3.03 ms`，且 v2 movement/separation 仍是简化逻辑，因此**不能**据 `2.097 / 6.155` 宣称 v2 已快于等价完整 v1。
+
+**并行快照负结果（重要架构约束）**：
+
+- 尝试用 `Query::par_iter()` + 每 worker `Parallel<Vec<SimSnapshotLite>>` 并行收集快照（复用缓冲避免每 tick 扩容）：300k 的收集阶段 `0.390→0.373 ms`，但随后 `sort_unstable_by_key(SimId)` 从 **0.097 ms 暴涨到 4.8 ms**，snapshot 总计 `2.42→7.1 ms`，整体 tick 反而变慢；已回退该实现。
+- 原因：串行查询顺序与实体/SimId 顺序接近，排序近乎线性；并行收集按任务块输出会打乱顺序，排序失去近有序快速路径。这说明**并行查询的输出顺序不保证与 SimId 一致**；正确方案应维护按 SimId 排序的稠密索引/固定有序分块，再按块收集并顺序拼接（或由生产快照桥直接读稳定 SoA），同时解决 FNV 串行哈希瓶颈（当前 300k 哈希耗时约 1.9 ms）。
+
+**并行复评结论**：
+
+- 初版 No-Go 中“v2 没有利用 Bevy 并行优势”的批评成立：接入 TaskPool 后，隐式最大的两个热点阶段获得约 3.1x/2.1x 单阶段加速，总 tick 下降约 44%，且固定逻辑分片保持字节级确定性；
+- 但 Bevy 的收益不是由 `MultiThreadedExecutor` 自动产生，而是来自**阶段内数据并行**（`Query::par_iter_mut`/`ComputeTaskPool::scope`）+ 稳定的确定性归约契约；阶段链、共享可变资源与串行快照会成为 Amdahl 上限（当前 parallel 100k 中 snapshot 约 38%、300k 约 40%）；
+- 因此后续 v2 设计（以及回流 v1 的局部设计）必须以“并行优先契约”为前提，而不是仅靠组件化外观；详见 §5/§5.1。
 
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
 | --- | --- | --- |
-| 100k/300k 不退化于当前优化 v1（p95 不退化，最好有可解释收益） | 100k 慢 18.6%，300k 因缺失阶段不可直接比较；无同算法/同功能集对照 | ❌ |
-| 确定性（重复运行、线程扩展） | 单线程重复哈希一致；多线程调度/确定性分片未完成 | ❌ 部分 |
-| 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖包 36 → 106、编译成本增加 | ⚠️ |
+| 100k/300k 不退化于当前优化 v1（p95 不退化，最好有可解释收益） | 并行 PoC 100k/300k tick 2.097/6.155 ms 已低于完整 v1 3.185/12.209 ms，但仍缺 Acquire/Combat/Projectile/Fire 与生产内核、快照未优化，无法做同算法/同功能集对照 | ❌ 无法证明等价；并行机制可行 |
+| 确定性（重复运行、线程扩展） | 重复运行及 1/2/4/8 worker、MultiThreadedExecutor 哈希均一致；仍需生产内核/全阶段 v1 对齐 | ✅ 线程确定性通过 / ⚠️ 哈希对齐未完成 |
+| 并行架构可行性 | 补测 1/4 worker tick 100k -43.2%、300k -44.0%，movement/separation 显著加速；但 `MultiThreadedExecutor` 对当前阶段链无收益，需显式阶段内并行与固定分片契约 | ✅ 机制可行；⚠️ 快照/系统级并行待设计 |
+| 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖规模约 29→88（初版口径 36→106）、编译成本增加 | ⚠️ |
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
-| 完整行为/阶段/测试迁移可接受 | 仅约 1.3k 行垂直切片，距完整 14.6k 行 sim + 15k 行 app/game 仍有巨大差距 | ❌ |
+| 完整行为/阶段/测试迁移可接受 | 仅约 1.5k 行垂直切片，距完整 14.6k 行 sim + 15k 行 app/game 仍有巨大差距 | ❌ |
 
 ## 5. 最终建议与后续动作
 
-**决策：仅借鉴局部设计（Partial Adoption），不启动全量 v2 重写。**
+**决策：全量重写暂不启动；采用「主线借鉴局部设计 + v2 按并行优先契约继续预研」的双轨，不因并行补测直接放行全量迁移。**
 
 建议落到主线的方向（按后续独立 issue 推进，不在本验证分支直接改 `main`）：
 
 1. **能力/蓝图组件化**：在现有纯 Rust 模拟中收敛能力扩展接口与蓝图数据，避免未来飞行、火枪手继续扩展 `UnitKind` 分支（可借鉴 v2 的组件+能力插件模式）；
-2. **插件边界与确定性调度契约**：把当前隐藏的阶段顺序/资源所有权写清，保留专用内核作为稳定边界；不为单次重构引入 Bevy 依赖；
-3. **快照/表现桥规范化**：继续复用当前快照/投影/worker 通道；仅在确需 ECS 表达能力的子系统（例如未来独立表现/技能系统或工具化编辑器）局部使用模块化 Bevy；
-4. **保留 v2 PoC**：`v2/bevy-poc` 仅作为研究与实验分支；若未来继续，需先复用生产内核并实现与 v1 同功能集、同场景的字段级/性能对照，再重新申请 Go/No-Go。
+2. **并行优先的阶段契约（从 v2 复评回流）**：对新增能力明确区分“独立能力评估（互不冲突组件/意图缓冲）”与“共享状态合并（按 SimId 固定顺序）”；热点逐单位阶段用独立写入的并行迭代/固定逻辑分片，避免把所有新逻辑堆进共享可变资源的单一系统；
+3. **插件边界与确定性调度契约**：把当前隐藏的阶段顺序/资源所有权写清，保留专用内核作为稳定边界；不为单次重构引入 Bevy 依赖；
+4. **快照/表现桥规范化**：继续复用当前快照/投影/worker 通道，并避免并行查询乱序直出；快照按稳定 SimId 稠密索引/固定分块生成；
+5. **保留 v2 PoC**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
+
+### 5.1 若继续 v2：必须遵守的并行契约
+
+- **阶段内并行优先于系统级并行**：因果链阶段（Acquire→Movement→Separation→Combat→Snapshot）主要靠 `Query::par_iter_mut`/`par_iter` 或纯 Rust 内核 + `ComputeTaskPool::scope`；`MultiThreadedExecutor` 只能重叠访问集确实不相交的系统，不能拆分共享 `SimPose` 的单阶段。
+- **固定逻辑分片/归约顺序**：分片数（如 separation 的 4）与 worker 数解耦；每分片局部结果按固定分片序号与 SimId 顺序合并，确保重复运行与不同线程数逐位一致。
+- **能力插件分离写**：未来 Flying/Firearm/Burning 等系统只读共享状态、写各自能力组件/意图缓冲；若必须修改 `SimPose`/`SimHealth`，通过意图组件或确定顺序的 resolver 合并，避免直接并行写共享热门组件。
+- **消除伪共享资源**：当前 PoC 的系统都写同一个 `ResMut<StageDurations>`；在并行调度下这会制造 ResMut 冲突，后续应为插件使用独立统计资源/关闭统计或显式 scope 内计时，不把调试统计放进权威并行约束。
+- **快照顺序与哈希**：不得依赖 `par_iter` 输出顺序；用稳定 SimId 索引/有序分块；FNV 串行哈希会成为 Amdahl 瓶颈，需设计可并行归约的确定性哈希（如记录级哈希并行 + 固定顺序折叠）并明确哈希口径变更。
+- **全局池预算**：`ComputeTaskPool` 是进程级全局池；headless 独占较简单，GUI 中模拟 worker 与主 App/渲染可能竞争；需固定线程预算并测试 p95，必要时热点内核回退到专用确定性 StagePool 或复用紧凑 SoA，而不是嵌套等待全局池。
 
 ## 6. 复现方式
 
 ```bash
 # 构建 PoC
 cargo build --release --offline -p craft-sim-bevy --bin craft-v2-poc
-# 运行真实场景
-target/release/craft-v2-poc --scene scenes/alpha_100k.ron --ticks 200
-# 运行测试
+# 串行基线（workers=1）与并行（workers=4；可选 --executor multi）
+target/release/craft-v2-poc --scene scenes/alpha_100k.ron --ticks 200 --workers 1
+target/release/craft-v2-poc --scene scenes/alpha_100k.ron --ticks 200 --workers 4
+target/release/craft-v2-poc --scene scenes/alpha_300k.ron --ticks 200 --workers 4 --executor multi
+# 运行测试（含 1/2/4/8 worker 与 MultiThreadedExecutor 哈希一致）
 cargo test --offline -p craft-sim-bevy
 # 依赖边界检查
 cargo tree --offline -p craft-sim-bevy -e normal --format '{p}' | rg -i 'bevy_render|bevy_winit|bevy_asset|bevy_audio|wgpu|winit'
