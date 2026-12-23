@@ -8,7 +8,9 @@ bevy_app.workspace = true
 bevy_ecs.workspace = true
 craft-core.workspace = true
 craft-nav.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+ron.workspace = true
 
 [[bin]]
 name = "craft-v2-poc"

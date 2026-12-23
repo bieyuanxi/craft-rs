@@ -10,6 +10,7 @@ pub mod separation;
 pub mod snapshot;
 pub mod resources;
 pub mod schedule;
+pub mod scene;
 
 use std::time::Instant;
 
@@ -103,46 +104,128 @@ pub fn tick_begin(mut clock: ResMut<SimClock>, mut stages: ResMut<StageDurations
     stages.snapshot_ms = 0.0;
 }
 
+type PocUnitBundle = (
+    SimId,
+    SimTeam,
+    BlueprintTag,
+    SimPose,
+    SimMoveStats,
+    SimOrder,
+    SimHealth,
+    SimMotion,
+    SimLod,
+);
+
 /// Exclusive startup system: builds nav/flow resources and spawns the PoC army from data.
 pub fn setup_scenario(world: &mut World) {
-    let spec = *world.resource::<ScenarioSpec>();
+    let spec = world.resource::<ScenarioSpec>().clone();
     let catalog = world.resource::<StaticCatalog>().clone();
-    let size = spec.map_size.max(64);
+    let parsed = spec
+        .scene_path
+        .as_deref()
+        .map(scene::load_scene)
+        .transpose()
+        .unwrap_or_else(|err| panic!("{err}"));
+    let (map_x, map_z, tick_hz, seed, deployments) = if let Some(scene) = &parsed {
+        (
+            scene.map.size_x.max(64),
+            scene.map.size_z.max(64),
+            scene.tick_hz.max(1),
+            scene.seed,
+            Some(scene.deployments.as_slice()),
+        )
+    } else {
+        (
+            spec.map_size_x.max(64),
+            spec.map_size_z.max(64),
+            32,
+            spec.seed,
+            None,
+        )
+    };
+    world.resource_mut::<SimConfig>().tick_hz = tick_hz;
+    world.resource_mut::<SimConfig>().seed = seed;
     let grid = NavGrid::from_surface_heights(
-        size,
-        size,
+        map_x,
+        map_z,
         1.0,
         Vec2::ZERO,
         3.0,
-        vec![Some(0.0); size * size],
+        vec![Some(0.0); map_x * map_z],
     );
-    let target_cell = (size as i32 / 2, size as i32 / 2);
+    let target_cell = (map_x as i32 / 2, map_z as i32 / 2);
     let flow = FlowField::compute(&grid, target_cell);
-    let center = Vec2::new(size as f32 * 0.5, size as f32 * 0.5);
+    let center = Vec2::new(map_x as f32 * 0.5, map_z as f32 * 0.5);
 
     world.insert_resource(SimEntityIndex::default());
     world.insert_resource(SimNav { grid, flow });
 
     let templates = &catalog.templates;
-    let count = spec.units;
-    let half_span = size as f32 * 0.375;
-    let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
-    let rows = count.div_ceil(cols).max(1);
-    let sx = half_span * 2.0 / cols as f32;
-    let sz = half_span * 2.0 / rows as f32;
-    let origin_x = size as f32 * 0.5 - half_span;
-    let origin_z = size as f32 * 0.5 - half_span;
+    let mut batch: Vec<PocUnitBundle> = Vec::new();
+    let mut next_id = 0u32;
 
-    let entities: Vec<Entity> = world
-        .spawn_batch((0..count).map(move |idx| {
+    if let Some(deployments) = deployments {
+        for dep in deployments {
+            let template = templates[dep.kind.index() % templates.len()];
+            let total = dep.squads_x * dep.squads_z * dep.count;
+            batch.reserve(total);
+            let order_target = Vec2::new(
+                dep.order.target().map_or(center.x, |p| p.0),
+                dep.order.target().map_or(center.y, |p| p.1),
+            );
+            let side = (dep.count as f64).sqrt().ceil().max(1.0) as usize;
+            let spacing = template.radius * 2.0 + 0.4;
+            for iz in 0..dep.squads_z {
+                for ix in 0..dep.squads_x {
+                    let center_squad = Vec2::new(
+                        dep.origin.0 + ix as f32 * dep.stride.0,
+                        dep.origin.1 + iz as f32 * dep.stride.1,
+                    );
+                    for member in 0..dep.count {
+                        let col = member % side;
+                        let row = member / side;
+                        let x = (col as f32 - (side as f32 - 1.0) * 0.5) * spacing;
+                        let z = (row as f32 - (side as f32 - 1.0) * 0.5) * spacing;
+                        let pos = center_squad + Vec2::new(x, z);
+                        batch.push((
+                            SimId(next_id),
+                            SimTeam(dep.team),
+                            BlueprintTag(dep.kind.index() as u16),
+                            SimPose { pos, yaw: 0.0 },
+                            SimMoveStats {
+                                speed: template.speed,
+                                radius: template.radius,
+                                mass: template.mass,
+                            },
+                            SimOrder { target: order_target },
+                            SimHealth {
+                                hp: template.max_hp,
+                                max_hp: template.max_hp,
+                            },
+                            SimMotion::default(),
+                            SimLod { stride: 1, phase: 0 },
+                        ));
+                        next_id += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        let count = spec.units;
+        let half_span = map_x.min(map_z) as f32 * 0.375;
+        let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
+        let rows = count.div_ceil(cols).max(1);
+        let sx = half_span * 2.0 / cols as f32;
+        let sz = half_span * 2.0 / rows as f32;
+        let origin_x = map_x as f32 * 0.5 - half_span;
+        let origin_z = map_z as f32 * 0.5 - half_span;
+        batch.reserve(count);
+        for idx in 0..count {
             let template = templates[idx % templates.len()];
             let col = idx % cols;
             let row = idx / cols;
-            let pos = Vec2::new(
-                origin_x + col as f32 * sx,
-                origin_z + row as f32 * sz,
-            );
-            (
+            let pos = Vec2::new(origin_x + col as f32 * sx, origin_z + row as f32 * sz);
+            batch.push((
                 SimId(idx as u32),
                 SimTeam((idx % 2) as u8),
                 BlueprintTag(template.tag),
@@ -159,9 +242,10 @@ pub fn setup_scenario(world: &mut World) {
                 },
                 SimMotion::default(),
                 SimLod { stride: 1, phase: 0 },
-            )
-        }))
-        .collect();
+            ));
+        }
+    }
+    let entities: Vec<Entity> = world.spawn_batch(batch).collect();
     world.resource_mut::<SimEntityIndex>().entities = entities;
 }
 
@@ -235,11 +319,13 @@ mod tests {
     fn fixed_tick_poc_is_deterministic_on_repeat() {
         let spec = ScenarioSpec {
             units: 2_000,
-            map_size: 128,
+            map_size_x: 128,
+            map_size_z: 128,
             seed: 7,
+            scene_path: None,
         };
-        let a = run_poc(spec, 6);
-        let b = run_poc(spec, 6);
+        let a = run_poc(spec.clone(), 6);
+        let b = run_poc(spec.clone(), 6);
         assert_eq!(a.units, 2_000);
         assert_eq!(a.state_hash, b.state_hash);
         assert_eq!(a.entity_count, b.entity_count);

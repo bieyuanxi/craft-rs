@@ -60,6 +60,25 @@ hash run2 = 0x30a6e9d76aa59827
 
 > 说明：当前 separation 是 PoC 简化内核（仅几何分离位移），场景为合成阵型，未接入 v1 的完整 Acquire/Combat/Projectile/Fire 与精确生产算法，因此这些数字不能与 v1 alpha 场景直接对比，也不构成性能验收结论；它证明 ECS 调度/组件查询/内核边界在当前规模下可运行且顺序合理。
 
+## 3.1 Phase 1 场景接入进展（真实 alpha 场景）
+
+在 Phase 0 基础上新增纯数据场景加载器 `scene.rs`（仅 `serde` + `ron`，不依赖 `craft-game`/v1 `craft-sim`），直接解析现有 `scenes/alpha_*.ron`：
+
+- 读取地图尺寸/频率/部署配置，按部署块/小队/成员展开并生成对应数量单位（与场景配置一致）；
+- `alpha_10k` = 10,000、`alpha_100k` = 100,000、`alpha_300k` = 300,000；地图分别按 256×256、512×512、1536×512 构建 `NavGrid`；
+- 同 `SceneConfig` 的部署 `count/squads_x/squads_z/origin/stride/kind/team/order` 已读取并用于生成初始组件；
+- 当前简化：移动共享中央流场，分离仍为 PoC 简化位移内核；按部署目标的独立流场缓存、完整 steering/冲量碰撞与 Acquire/Combat 将在 Phase 1 正式切片接入。
+
+真实场景 headless 结果（200 tick，单线程）： 
+
+| 场景 | units | build_ms | tick avg | tick p95 | movement avg | separation avg | snapshot avg | state_hash（重复运行一致） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `alpha_10k.ron` | 10,000 | 4.9 | 0.487 ms | 0.599 ms | 0.071 ms | 0.324 ms | 0.091 ms | `0x71a71ebfdaf4c703` |
+| `alpha_100k.ron` | 100,000 | 15.8 | 3.743 ms | 4.170 ms | 0.573 ms | 2.342 ms | 0.828 ms | `0xef09766e25b2d4e5` |
+| `alpha_300k.ron` | 300,000 | 47.6 | 10.756 ms | 11.380 ms | 1.717 ms | 6.587 ms | 2.450 ms | `0xf9e15f9055e6139b` |
+
+> 说明：这些数据仍不是 v1/v2 等价对照（v2 尚无 v1 的 Acquire/Combat/Projectile/Fire、完整移动/碰撞及精确地形），但已用真实场景规模/布阵数据验证 ECS 管线可运行且重复运行哈希一致。`cargo check --offline --workspace --all-targets` 与 `clippy -p craft-sim-bevy --all-targets` 均通过。
+
 ## 4. 下一步（Phase 1 正式垂直切片）
 
 1. 抽取纯数据 crate `craft-sim-api`（或先共享现有纯类型）并明确 v1/v2 共用数据契约；

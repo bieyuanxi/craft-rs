@@ -27,7 +27,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut units = 10_000usize;
     let mut ticks = 200u64;
-    let mut map_size = 512usize;
+    let mut map_x = 512usize;
+    let mut map_z = 512usize;
+    let mut scene_path: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -41,17 +43,22 @@ fn main() {
             }
             "--map" => {
                 i += 1;
-                map_size = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(map_size);
+                map_x = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(map_x);
+                map_z = map_x;
+            }
+            "--scene" => {
+                i += 1;
+                scene_path = args.get(i).cloned();
             }
             "--preset" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
-                    units = match p.as_str() {
-                        "10k" => 10_000,
-                        "100k" => 100_000,
-                        "300k" => 300_000,
-                        _ => units,
-                    };
+                    match p.as_str() {
+                        "10k" => { units = 10_000; map_x = 256; map_z = 256; }
+                        "100k" => { units = 100_000; map_x = 512; map_z = 512; }
+                        "300k" => { units = 300_000; map_x = 1536; map_z = 512; }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -60,8 +67,10 @@ fn main() {
     }
     let spec = ScenarioSpec {
         units,
-        map_size,
+        map_size_x: map_x,
+        map_size_z: map_z,
         seed: 0,
+        scene_path,
     };
     let start = Instant::now();
     let report = run_poc(spec, ticks);
