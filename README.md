@@ -5,7 +5,8 @@
 Craft-rs 使用 Rust 2024 + Bevy 0.20（当前锁定 0.20.1）+ wgpu，采用“**单一权威模拟 + 固定步长 + 渲染只读快照**”的分层架构：核心模拟不依赖 Bevy，可在无窗口环境下运行、回放与做机器可读的性能验收。当前处于 **M2 Alpha（十万级）** 阶段，已内置 1 万 / 10 万 / 30 万 / 50 万规模基准场景。
 
 - 需求与设计约束：[docs/requirements.md](docs/requirements.md)
-- 性能验证与基线记录：[docs/performance.md](docs/performance.md)
+- 性能验证方法：[docs/performance.md](docs/performance.md)
+- 性能基线记录规范与目录：[docs/perf/README.md](docs/perf/README.md)
 
 ## 核心特性
 
@@ -185,7 +186,7 @@ powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1
 powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200 -HighScales -VerifyHash
 ```
 
-脚本输出到 `target/perf-bench/`，汇总在 `summary.json`（含指标阈值与 `passed` / `failures`）；GUI 采样可通过 `CRAFT_PERF_LOG=1` 输出 `[perf] fps=... sim_ms=... pack_ms=... lod=[L0,L1,L2]` 日志。阈值、各平台基线数据与优化记录见 [docs/performance.md](docs/performance.md) 与 [docs/perf_baseline.json](docs/perf_baseline.json)。
+脚本输出到 `target/perf-bench/`，汇总在 `summary.json`（含指标阈值与 `passed` / `failures`）；GUI 采样可通过 `CRAFT_PERF_LOG=1` 输出 `[perf] fps=... sim_ms=... pack_ms=... lod=[L0,L1,L2]` 日志。阈值见 [docs/performance.md](docs/performance.md)，各平台实测基线按 [docs/perf/README.md](docs/perf/README.md) 规范逐条保存在 `docs/perf/records/`，可用 `python3 scripts/perf_records.py check` 校验、`python3 scripts/perf_records.py list` 查看索引。
 
 M2 验收回归（AS-02 十万单位对局、AS-08 确定性、AS-07 浸泡）：
 
@@ -227,5 +228,5 @@ git diff --check
 ## 文档
 
 - [docs/requirements.md](docs/requirements.md)：项目需求文档（PRD），含功能需求、性能预算、架构约束、验收场景与风险
-- [docs/performance.md](docs/performance.md)：性能验证方法、基准脚本、release profile 评估与各平台实测基线
-- [docs/perf_baseline.json](docs/perf_baseline.json)：历史性能基线数据
+- [docs/performance.md](docs/performance.md)：性能验证方法、基准脚本、默认阈值、release profile 评估与 Windows 排查步骤
+- [docs/perf/README.md](docs/perf/README.md)：性能基线记录规范（`docs/perf/records/` 逐条独立记录、`docs/perf/baselines/` 机器可读 JSON 快照、模板 `docs/perf/TEMPLATE.md` 与校验脚本）
