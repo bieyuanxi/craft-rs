@@ -41,6 +41,12 @@ harness 同时构建：
 - 仅在 `prod_full` 下使用新阵型（旧探针模式保留原 Square 布局以维持历史哈希基线）；
 - 结果：fire_pot_demo tick0 `pos mean 2.054→0.085m`、`p95 6.803→0.058m`；horse_archer_demo tick0 `pos mean 0.065m / p95 0.000m`。
 
+### 2.1.1 出生点越界解析与兵种目录数值（已修复）
+
+- 首轮剩余 max≈7.06m 离群定位到创建在地图边缘外的单位：v1 `resolve_spawn_position` 会把越界/不可行走落点吸附到最近可行走格中心，v2 直接保留越界位置并得到 y=0；本轮在 prod-full 下移植该吸附逻辑（复用 `NavGrid`，旧模式保留原行为）；
+- 同时发现 v2 full setup 仍用 `StaticCatalog` 近似数值（如 Archer radius .30/max_hp70 vs 生产 .35/60），现已改为 prod-full 直接取 `UnitKind::default_stats()`/`mass()`，旧模式保留近似目录以维持历史哈希；
+- 修复后 fire_pot_demo 与 horse_archer_demo 的 **tick0 全字段精确对齐**：`pos mean/p95/max=0/0/0`、`hp_abs=0`、`morale_abs=0`、`phase_mismatch=0`、`state_mismatch=0`、`alive` 与阵营/兵种计数一致。
+
 ### 2.2 v2 快照状态契约缺少 Idle/Moving 区分（已修复）
 
 原 `snapshot_native_sim` 对存活且非攻击单位一律输出 `UnitState::Moving`，导致 tick0 `state_mismatch=92`（v1 初始为 Idle）。本轮在 `NtMotion` 增加 `moving`（由 `update_motion_prod` 按实际位移设置，旧模式不哈希），prod-full 快照映射为：
@@ -57,9 +63,9 @@ harness 同时构建：
 
 | tick | alive v1/v2 | common | only v1/v2 | pos mean/p95/max | phase/state mismatch | proj v1/v2 | fire v1/v2 | v1 deaths / v2 deaths |
 | ---: | --- | ---: | --- | --- | --- | --- | --- | --- |
-| 0 | 92/92 | 92 | 0/0 | 0.085 / 0.058 / 7.058 | 0/0 | 0/0 | 0/0 | 0/0 |
-| 15 | 92/92 | 92 | 0/0 | 1.020 / 1.937 / 7.058 | 9/46 | 8/8 | 0/0 | 0/0 |
-| 30 | 92/91 | 91 | 1/0 | 1.831 / 3.497 / 7.058 | 29/53 | 0/0 | 8/8 | 0/1 |
+| 0 | 92/92 | 92 | 0/0 | **0.000 / 0.000 / 0.000** | 0/0 | 0/0 | 0/0 | 0/0 |
+| 15 | 92/92 | 92 | 0/0 | 0.959 / 1.937 / 2.121 | 9/47 | 8/8 | 0/0 | 0/0 |
+| 30 | 92/91 | 91 | 1/0 | 1.786 / 3.489 / 3.996 | 29/54 | 0/0 | 8/8 | 0/1 |
 
 - 初始阵型/状态已对齐；单个 `max=7.058m` 离群单位来自 v1 `resolve_spawn_position`/地形高度与 v2 高度缓存差异，下一步定位；
 - 投射物发射节奏在早期一致（tick15 8/8），但命中/伤害结算与移动轨迹随后分叉，tick30 火场数量一致（8/8）但死亡事件 0/1，说明投影/时序/阈值仍有差异。
@@ -68,17 +74,16 @@ harness 同时构建：
 
 | tick | alive v1/v2 | common | only v1/v2 | pos mean/p95/max | phase/state mismatch | proj v1/v2 | v1 deaths / v2 deaths |
 | ---: | --- | ---: | --- | --- | --- | --- | --- |
-| 0 | 108/108 | 108 | 0/0 | 0.065 / 0.000 / 7.066 | 0/0 | 0/0 | 0/0 |
-| 100 | 107/108 | 107 | 0/1 | 8.887 / 23.363 / 27.324 | 26/74 | 42/49 | 1/0 |
-| 300 | 80/101 | 74 | 6/27 | 18.344 / 42.834 / 45.789 | 21/38 | 11/32 | 28/7 |
+| 0 | 108/108 | 108 | 0/0 | **0.000 / 0.000 / 0.000** | 0/0 | 0/0 | 0/0 |
+| 100 | 107/108 | 107 | 0/1 | 8.813 / 23.363 / 27.324 | 25/74 | 42/50 | 1/0 |
+| 300 | 80/102 | 75 | 5/27 | 18.554 / 42.893 / 46.868 | 25/34 | 11/29 | 28/6 |
 
-- tick0 阵型/状态已完全对齐（p95=0，state mismatch=0，仅同样 7m 离群待查）；
+- tick0 阵型/状态/数值已完全对齐（mean/p95/max=0，state mismatch=0）；
 - 100 tick 后差异快速扩大：v1 有更多近战/冲锋/切武器（v2 0 swaps），v1 死亡 28 vs v2 7；主要来自尚未对齐的 **Squad 阵型槽位/共享目标刷新、AI 战斗群指令、skirmisher 风筝/切武器时序、movement steering/avoid 目标**，以及 v1 在移动阶段按更小的活跃 stride 更新目标，v2 仍简化实现。
 
 ## 4. 下一步（由差分结果驱动）
 
-1. 定位并修复 tick0 7.06m 离群（v1 `resolve_spawn_position` vs v2 高度/NavGrid 出生点解析）；
-2. 对齐移动阶段：Squad formation slot offset/共享目标刷新相位、skirmish 风筝/切武器时序、AI 战斗群/attack-move 行为；
+1. 对齐移动阶段：Squad formation slot offset/共享目标刷新相位、skirmish 风筝/切武器时序、AI 战斗群/attack-move 行为；
 3. 对齐攻击/投射物时序：acquire 刷新相位、冷却/前摇/命中帧、投射物子步与伤害结算顺序；
 4. 每修一项就用 harness 重跑 fire_pot/horse_archer/rose/cavalry 场景，目标先让 tick0 全字段一致，再让 30/100/300 tick 的 alive/HP/位置/事件逐步收敛，最终再做 v1 state_hash 对齐；
 5. 同时保持 headless 优化（combat/separation/acquire）与 GUI 300k 预算推进。

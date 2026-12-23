@@ -469,6 +469,46 @@ struct NtSepUnit {
     mass: f32,
 }
 
+fn native_resolve_spawn_pos(grid: &NavGrid, pos: Vec2) -> Vec2 {
+    let pos = if pos.is_finite() { pos } else { Vec2::ZERO };
+    if let Some(cell) = grid.world_to_cell(pos)
+        && let Some(h) = grid.height(cell.0, cell.1)
+        && h.is_finite()
+    {
+        return pos;
+    }
+    let w = grid.width() as i32;
+    let d = grid.depth() as i32;
+    if w <= 0 || d <= 0 {
+        return pos;
+    }
+    let fx = ((pos.x - grid.origin().x) / grid.cell_size()).floor();
+    let fz = ((pos.y - grid.origin().y) / grid.cell_size()).floor();
+    if !fx.is_finite() || !fz.is_finite() {
+        return pos;
+    }
+    let cx = (fx as i32).clamp(0, w - 1);
+    let cz = (fz as i32).clamp(0, d - 1);
+    if grid.is_walkable(cx, cz) {
+        return grid.cell_center(cx, cz);
+    }
+    for r in 1..=64i32 {
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() != r && dz.abs() != r {
+                    continue;
+                }
+                let x = cx + dx;
+                let z = cz + dz;
+                if x >= 0 && z >= 0 && x < w && z < d && grid.is_walkable(x, z) {
+                    return grid.cell_center(x, z);
+                }
+            }
+        }
+    }
+    pos
+}
+
 fn native_formation_offsets(
     formation: scene::FormationLite,
     count: usize,
@@ -616,6 +656,7 @@ pub fn setup_native(world: &mut World) {
     if let Some(terrain) = terrain_opt {
         world.insert_resource(terrain);
     }
+    let spawn_grid = grid.clone();
     world.insert_resource(SimNav { grid, flow });
 
     let templates = &catalog.templates;
@@ -639,11 +680,22 @@ pub fn setup_native(world: &mut World) {
                      target: Vec2,
                      squad_id: u32| {
         let template = templates[kind_idx % templates.len()];
+        let kind = UnitKind::from_index(kind_idx).unwrap_or(UnitKind::Swordsman);
+        let (speed, radius, mass, max_hp) = if options.prod_full {
+            let stats = kind.default_stats();
+            (stats.speed, stats.radius, kind.mass(), stats.max_hp)
+        } else {
+            (
+                template.speed,
+                template.radius,
+                template.mass,
+                template.max_hp,
+            )
+        };
         squad_of.push(squad_id);
-        unit_kinds.push(UnitKind::from_index(kind_idx).unwrap_or(UnitKind::Swordsman));
+        unit_kinds.push(kind);
         flow_targets.push(target);
         unit_positions.push(pos);
-        let _ = template;
         batch.push((
             NtSimId(id),
             NtTeam(team),
@@ -651,14 +703,11 @@ pub fn setup_native(world: &mut World) {
             NtPose { pos, yaw: 0.0 },
             NtOrder { target },
             NtMoveStats {
-                speed: template.speed,
-                radius: template.radius,
-                mass: template.mass,
+                speed,
+                radius,
+                mass,
             },
-            NtHealth {
-                hp: template.max_hp,
-                max_hp: template.max_hp,
-            },
+            NtHealth { hp: max_hp, max_hp },
             NtMorale {
                 value: 0.75 + (id % 17) as f32 * 0.001,
                 stress: 0.1 + (id % 13) as f32 * 0.005,
@@ -677,7 +726,12 @@ pub fn setup_native(world: &mut World) {
                 dep.order.target().map_or(center.y, |p| p.1),
             );
             let template = templates[dep.kind.index() % templates.len()];
-            let spacing = template.radius * 2.0 + 0.4;
+            let spacing = if options.prod_full {
+                let kind = UnitKind::from_index(dep.kind.index()).unwrap_or(UnitKind::Swordsman);
+                kind.default_stats().radius * 2.0 + 0.4
+            } else {
+                template.radius * 2.0 + 0.4
+            };
             let formation_offsets = native_formation_offsets(dep.formation, dep.count, spacing);
             for iz in 0..dep.squads_z {
                 for ix in 0..dep.squads_x {
@@ -689,7 +743,7 @@ pub fn setup_native(world: &mut World) {
                     squad_meta.push((dep.team, dep.count as u32));
                     if options.prod_full {
                         for offset in &formation_offsets {
-                            let pos = center_squad + *offset;
+                            let pos = native_resolve_spawn_pos(&spawn_grid, center_squad + *offset);
                             push_unit(
                                 &mut batch,
                                 &mut squad_of,

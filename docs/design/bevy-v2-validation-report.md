@@ -430,7 +430,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
   2. v2 快照存活单位恒为 Moving、缺少 Idle → `NtMotion.moving` + prod-full 快照映射 Dead/Attacking/Moving/Idle，tick0 state mismatch 92→0；
   3. HorseArcher 风筝增加 anchor/start-stop/leash(18m) 滞回；
 - 首轮差分：fire_pot_demo tick30 火场 8/8、投射物早期节奏一致，但 phase/state mismatch 29/53、death 0/1；horse_archer_demo tick300 存活 v1/v2 80/101、common74、v1 deaths28/v2 deaths7、pos mean18.34m，差异集中指向移动 Squad 阵型/共享目标/AI/skirmish/切武器与攻击时序（尚未对齐）；
-- 修复后 prod-full 哈希更新为 100k `0xb374dfc756b4ee37`、300k `0x7cf56ca40e020a46`（200 tick avg 8.2ms/26.4ms）；旧模式哈希不变；`craft-sim-bevy` 15 tests、`craft-app` 72 tests、`craft-v2-compare` clippy 通过；
+- 修复/出生点解析与生产兵种数值对齐后 prod-full tick0 全字段零误差，哈希更新为 100k `0x393d0cbab4ff2ad6`、300k `0xf0ae7a117071b900`（200 tick ~8.2ms/26.6ms）；旧模式哈希不变；`craft-sim-bevy` 15 tests、`craft-app` 72 tests、`craft-v2-compare` clippy 通过；
 - 文档：[v2-differential-harness.md](v2-differential-harness.md)。
 
 ## 4. 对照 issue #71 Go 条件
@@ -445,7 +445,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
 | GUI v2 快照桥优化 | §3.16 地形 dense 高度缓存 + prod-full 跳过宿主高度回填；GUI 300k full p95 101.1→63.4ms（-37.3%），截图复测正常；哈希不变 | ✅ 桥优化有效；⚠️ 300k 仍超 60Hz 预算 |
 | v2/v1 依赖解耦 | §3.15 `craft-sim-bevy` 已移除 `craft-sim` 依赖，只依赖共享 kernel+api（纯 Rust/API）+ Bevy/纯 Rust voxel/spatial；所有哈希/测试不变；🟡 GUI/驱动层仍共享同一 SimSnapshot/Event API | ✅ 依赖边界完成解耦 |
-| v1/v2 差分 harness | §3.21 新增 `craft-v2-compare` 同场景字段/事件差分；定位并修复 v2 阵型排布（tick0 pos p95 6.8→0.058m）、快照 Idle/Moving（state mismatch 92→0）与 skirmish leash；暴露后续 Squad/AI/skirmish/时序差异；prod-full 哈希更新为 0xb374dfc756b4ee37/0x7cf56ca40e020a46 | ✅ 差分基线建立 + 首轮对齐；⏳ AI/技能时序待对齐 |
+| v1/v2 差分 harness | §3.21 新增 `craft-v2-compare` 同场景字段/事件差分；定位并修复 v2 阵型排布（tick0 pos p95 6.8→0.058m）、快照 Idle/Moving（state mismatch 92→0）与 skirmish leash；暴露后续 Squad/AI/skirmish/时序差异；prod-full 哈希更新为 0x393d0cbab4ff2ad6/0xf0ae7a117071b900 | ✅ 差分基线建立 + 首轮对齐；⏳ AI/技能时序待对齐 |
 | GUI 快照导出/投影快路径 | §3.20 SnapshotProjector stride=1/Idle 快路径 + snapshot_sim 纯 Table 查询；GUI 300k full p95 63.4→45.0ms（累计较 101.1 -55.5%），截图正常；哈希/测试不变 | ✅ GUI 桥持续优化；⚠️ 300k 仍超 31.25ms 预算 |
 | 战斗 idle fast-path | §3.19 idle 无目标/无计时单位跳过 rest 逻辑；100k tick 8.99→8.56ms、combat 2.7→2.42ms，哈希/事件不变 | ✅ 低风险收益 |
 | full combat contiguous 列切片 | §3.18 `full_combat` 改用 `contiguous_iter_mut()` 直接 Table 列切片，去掉 300k 次 `get_mut(entity)`；combat 300k 10.1→9.2ms（100k 3.0→2.7ms），哈希/事件不变 | ✅ 战斗热循环进一步缓存友好 |

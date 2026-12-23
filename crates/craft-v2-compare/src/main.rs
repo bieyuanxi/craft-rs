@@ -8,9 +8,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use craft_game::{GameSession, load_scene};
-use craft_sim_api::{
-    FirePatchSnapshot, ProjectileSnapshot, SimEvent, SimSnapshot, UnitState,
-};
+use craft_sim_api::{FirePatchSnapshot, ProjectileSnapshot, SimEvent, SimSnapshot, UnitState};
 use craft_sim_bevy::ScenarioSpec;
 use craft_sim_bevy::native::{
     NativeArch, NativeOptions, PoolMode, build_native_app, native_state_hash, native_stats,
@@ -30,6 +28,7 @@ struct DiffReport {
     pos_mean: f64,
     pos_p95: f64,
     pos_max: f64,
+    pos_max_unit: Option<(u32, UnitKind, u8, craft_core::Vec3, craft_core::Vec3)>,
     hp_abs_mean: f64,
     morale_abs_mean: f64,
     attack_phase_mismatch: usize,
@@ -113,7 +112,12 @@ fn compare_snapshots(
                 let dx = (a.pos.x - b.pos.x) as f64;
                 let dy = (a.pos.y - b.pos.y) as f64;
                 let dz = (a.pos.z - b.pos.z) as f64;
-                pos_diffs.push((dx * dx + dy * dy + dz * dz).sqrt());
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                pos_diffs.push(dist);
+                if dist > rep.pos_max {
+                    rep.pos_max = dist;
+                    rep.pos_max_unit = Some((a.id.0, a.kind, a.team.0, a.pos, b.pos));
+                }
                 hp_sum += (a.hp_ratio - b.hp_ratio).abs() as f64;
                 morale_sum += (a.morale - b.morale).abs() as f64;
                 if a.attack_phase != b.attack_phase {
@@ -181,6 +185,14 @@ fn print_report(rep: &DiffReport, final_hashes: Option<(u64, u64)>) {
         rep.v1_fires,
         rep.v2_fires
     );
+    if rep.pos_max > 0.01
+        && let Some((id, kind, team, p1, p2)) = rep.pos_max_unit
+    {
+        println!(
+            "          worst_pos unit={id} kind={:?} team={team} v1=({:.3},{:.3},{:.3}) v2=({:.3},{:.3},{:.3})",
+            kind, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z
+        );
+    }
     if let Some((h1, h2)) = final_hashes {
         println!("final_state_hash v1=0x{h1:016x} v2=0x{h2:016x} (not expected equal yet)");
     }
