@@ -1,7 +1,7 @@
 # Craft-rs Bevy v2 架构设计 RFC
 
 - 关联 issue：#71（Bevy 原生 v2 架构设计与效果评估 Demo）
-- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§3.5/§5](bevy-v2-validation-report.md) 与 [clean-slate 重新分层探针](bevy-v2-native-rearchitecture.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)
+- 状态：验证完成 — **全量重写暂缓（No-Go），但并行架构机制复评通过；按“并行优先契约”继续预研、局部设计回流主线**；见 [验证报告及并行复评 §3.4/§3.5/§5](bevy-v2-validation-report.md) 与 [clean-slate 重新分层探针](bevy-v2-native-rearchitecture.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)、[v1 生产会话池竞争对照](v1-pool-contention.md)
 - 分支：`v2/bevy-poc`（验证分支，不修改 `main` 现有性能路线）
 - 目标：在充分利用 Bevy 机制的前提下，复刻当前模拟/玩法/表现能力，获得更好的性能、可维护性与可扩展性；支持未来飞行单位、火枪手等内容，同时保持固定步长确定性与现有工具链可用。
 
@@ -197,7 +197,8 @@ TickBegin
    - `ComputeTaskPool` 是进程级全局池；且 Bevy 0.20 的 `MultiThreadedExecutor` 与 `Query::par_iter*` 硬编码该池。GUI 渲染类任务共享池时（探针：4×1M burn task），100k `shared-multi` tick p95 `2.361→6.271ms`（**+165.6%**）、300k `6.597→12.005ms`（+82.0%）；全部哈希仍一致但尾延迟不可接受，详见 [bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)；
    - 只把 separation/snapshot 换到局部 `TaskPool` 仍退化（100k p95 +73.6%）：movement 仍走 `Query::par_iter_mut` 全局池，且局部池与全局池并发导致过订阅；
    - 当前全私有池（Direct）改用 **`Query::contiguous_iter_mut()` 直接拿 Table 列切片**（`ContiguousMut<NtPose>` + `&[NtOrder]` + `&[NtMoveStats]`），私有 `TaskPool` 固定 4 分片在切片上原地更新，无 query→buffer→entity 复制/随机写回，配合 `SingleThreadedExecutor` 与私有 separation/snapshot：4-worker 无竞争 tick 100k `2.094` vs 共享 `2.140ms`、300k `6.317` vs `6.267ms`，**已追平共享吞吐**；但 4+4 线程在 4 个渲染任务下仍过订阅（p95 +86%/+50%）；**2-worker 私有池**竞争 p95 仅 +9.3%（100k）/+3.3%（300k），强竞争下 100k p95 `3.300` vs `6.271ms`（-47.4%）、300k `9.226` vs `12.005ms`（-23.1%），代价无竞争基线慢 32%～37%；
-   - 可行决策：A）模拟 worker 采用**单线程 executor + 私有确定性 `TaskPool` + `Query::contiguous_iter_mut()` 列切片原地内核**（不调用 `Query::par_iter*`/共享 `MultiThreadedExecutor`），按宿主剩余性能核与渲染并发做 worker 预算（本机 4P+4 渲染任务下 w2 稳定、w3/w4 过订阅；但在 60Hz 占空比帧负载下 w4 无需连续饱和且 avg/p95 均优于共享池，w2 尾延迟最稳）；热组件稳定 Table + 稀有组件 SparseSet 以保证 contiguous 少 table；B）若坚持共享池/system 级并行，必须显式配置总池线程 `≥ 模拟 worker 槽位 + 渲染并发任务 + margin`，限制渲染并发/任务粒度，以 p95 作为验收门禁；
+   - 真实 v1 生产 `GameSession` 对照（[v1-pool-contention.md](v1-pool-contention.md)）：私有 Rayon `StagePool` 在轻帧下 100k p95 +3.3%（隔离全局队列），但重帧/连续争抢 p95 +55.5%/+35.9%（sim_workers=2 重帧 +42.8%），300k 重帧 +9.1%；**私有池不等于 CPU/线程预算免疫**，v1 未来扩展同样必须治理 GUI 突发与核心隔离；
+   - 可行决策：A）模拟 worker 采用**单线程 executor + 私有确定性 `TaskPool` + `Query::contiguous_iter_mut()` 列切片原地内核**（不调用 `Query::par_iter*`/共享 `MultiThreadedExecutor`），按宿主剩余性能核与渲染并发做 worker 预算（本机 4P+4 渲染任务下 w2 稳定、w3/w4 过订阅；但在 60Hz 占空比帧负载下 w4 avg/p95 优于共享池、w2 尾延迟最稳）；热组件稳定 Table + 稀有组件 SparseSet 以保证 contiguous 少 table；B）若坚持共享池/system 级并行，必须显式配置总池线程 `≥ 模拟 worker 槽位 + 渲染并发任务 + margin`，限制渲染并发/任务粒度，以 p95 作为验收门禁；C）v1 即使不改用 Bevy，也需同样治理私有多 worker 池与渲染突发竞争，不能仅依赖 Rayon 私有池；
    - 60Hz 占空比帧负载（每 16.67ms 提交 4 个 burn 任务）：轻帧 duty ~10% 即便共享池 100k p95 +38.7%；重帧 duty ~35% 共享池 100k p95 2.361→7.371ms（+212%）、300k 6.597→11.730ms（+78%）；私有 contiguous **w4** 重帧 avg/p95 100k 2.554/4.490ms、300k 7.356/9.177ms（优于共享）；**w2** 重帧 100k 2.945/3.347ms、300k 8.915/9.368ms（近隔离，代价无竞争慢 32%～37%）。
 
 **Clean-slate 分层/组件布局补充（探针实测，见 [native-rearchitecture](bevy-v2-native-rearchitecture.md)）**：
@@ -334,7 +335,7 @@ Go 条件（建议）：
 
 - **ECS 查询/调度开销**：100k 单位下 Bevy 系统/查询可能比手写 dense 循环慢（初版单线程 PoC 100k 慢于完整 v1）；必须用混合内核并基准验证，不能假设自动变快；并行收益需显式用 `par_iter`/TaskPool/固定分片兑现；
 - **Archetype 碎片化（已量化风险）**：能力组件频繁 add/remove 会导致 archetype 迁移；clean-slate 探针中把能力组件从 SparseSet 改为普通 Table（同逻辑/同哈希）使 100k/300k tick +84%/+92%、separation +142%/+166%；优先稳定热组件 + SparseSet/侧表能力状态，避免 tick 内 Table 组件增删；
-- **并行调度非确定性/收益边界**：固定逻辑分片 + 固定归约顺序已验证 1/2/4/8 worker 哈希一致；但系统级并行只对无冲突访问有效，快照/哈希/共享组件可能成为 Amdahl 瓶颈；**GUI 共享池竞争已实测**（[bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)）：渲染类 4×1M burn 任务使共享池 100k p95 +166%、300k +82%；局部专用池仍 +74%；全私有池用 `Query::contiguous_iter_mut()` 直写 Table 列切片后 4-worker 无竞争吞吐已追平共享池（100k 2.094 vs 2.140、300k 6.317 vs 6.267），2-worker 竞争 p95 仅 +9.3%/+3.3%，强竞争下 p95 优 23%～47%，代价 w2 无竞争慢 32%～37%；需按 GUI/渲染并发做 worker 预算；
+- **并行调度非确定性/收益边界**：固定逻辑分片 + 固定归约顺序已验证 1/2/4/8 worker 哈希一致；但系统级并行只对无冲突访问有效，快照/哈希/共享组件可能成为 Amdahl 瓶颈；**GUI 共享池竞争已实测**（[bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)）：渲染类 4×1M burn 任务使共享池 100k p95 +166%、300k +82%；局部专用池仍 +74%；全私有池用 `Query::contiguous_iter_mut()` 直写 Table 列切片后 4-worker 无竞争吞吐已追平共享池（100k 2.094 vs 2.140、300k 6.317 vs 6.267），2-worker 竞争 p95 仅 +9.3%/+3.3%，强竞争下 p95 优 23%～47%，代价 w2 无竞争慢 32%～37%；**真实 v1 对照**（[v1-pool-contention.md](v1-pool-contention.md)）轻帧 p95 +3.3%，但重帧 +55.5%/连续 +35.9%（300k 重帧 +9.1%），证明私有 StagePool 同样无法免疫 CPU 争抢，线程预算/帧限流/核心隔离是 v1/v2 共同约束；
 - **SubApp/Asset 时机**：SubApps 无序集合/更新方向与 Asset 异步加载不能泄漏到确定性 tick；蓝图加载必须在 tick 外完成；
 - **数学/类型一致性**：`bevy_math` 与 `craft-core` 的 glam 版本/类型布局需核对；跨平台浮点哈希口径沿用现有约定；
 - **外观/表现边界**：不要因为迁移 Bevy 而让模拟层直接操作渲染组件；继续通过权威快照/事件隔离，便于无头工具、回放和未来帧同步；

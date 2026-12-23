@@ -2441,6 +2441,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-v1-pool-probe"
+version = "0.1.0"
+dependencies = [
+ "bevy_tasks",
+ "craft-game",
+ "craft-sim",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-voxel"
 version = "0.1.0"
 dependencies = [
