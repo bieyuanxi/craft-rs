@@ -48,6 +48,7 @@ fn main() {
     let mut pool_mode = PoolMode::Shared;
     let mut acquire = false;
     let mut combat_prod = false;
+    let mut sep_prod = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -108,6 +109,12 @@ fn main() {
                     .get(i)
                     .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "1" | "yes"));
             }
+            "--sep-prod" => {
+                i += 1;
+                sep_prod = args.get(i).is_some_and(|v| {
+                    matches!(v.as_str(), "on" | "true" | "1" | "yes")
+                });
+            }
             _ => {}
         }
         i += 1;
@@ -130,6 +137,7 @@ fn main() {
         pool_mode,
         acquire,
         combat_prod,
+        sep_prod,
     };
     let started = Instant::now();
     let report = run_native_probe(spec, ticks, options);
@@ -158,7 +166,9 @@ fn main() {
         "pool_mode": report.pool_mode,
         "acquire": report.acquire,
         "combat_prod": report.combat_prod,
+        "sep_prod": report.sep_prod,
         "combat_damage_events": report.combat_damage_events,
+        "sep_prod_affected_events": report.sep_prod_affected_events,
         "build_ms": report.build_ms,
         "wall_ms": wall_ms,
         "rss_kb": report.rss_kb,

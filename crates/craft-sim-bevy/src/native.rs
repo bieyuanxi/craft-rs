@@ -26,9 +26,10 @@ use bevy_ecs::schedule::{
 };
 use craft_core::Vec2;
 use craft_nav::{FlowField, NavGrid};
-use craft_sim::{AttackPhase, UnitKind, WeaponMode, effective_damage};
+use craft_sim::{AttackPhase, UnitKind, UnitTraits, WeaponMode, effective_damage};
 
 use crate::native_acquire::AcquireGrid;
+use crate::native_sep_prod::{self, SepGrid, SepSparseAccum, SepUnit, SepUnitAccum};
 use crate::resources::{ScenarioSpec, SimClock, SimConfig, SimNav, StaticCatalog};
 use crate::scene;
 
@@ -138,6 +139,15 @@ impl Default for NtMoveDelta {
             active: false,
         }
     }
+}
+
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct NtMotion {
+    pub momentum: Vec2,
+    pub knockback: Vec2,
+    pub impact_cooldown: f32,
+    pub stagger: f32,
+    pub charge: f32,
 }
 
 /// Rare/capability state components. Default SparseSet keeps the hot table archetype compact;
@@ -265,6 +275,8 @@ pub struct NativeOptions {
     pub acquire: bool,
     /// Production weapon profiles/effective_damage/cooldown combat mode (implies acquire grid).
     pub combat_prod: bool,
+    /// Production SepGrid collision/momentum/damage separation mode.
+    pub sep_prod: bool,
 }
 
 #[derive(Resource)]
@@ -347,6 +359,18 @@ struct NtEntityIndex {
 const NT_SNAPSHOT_SHARDS: usize = 4;
 
 #[derive(Resource, Default)]
+struct NtProdSepScratch {
+    grid: Option<SepGrid>,
+    units: Vec<SepUnit>,
+    accum: Vec<SepUnitAccum>,
+    dirty: Vec<u32>,
+    buffers: Vec<SepSparseAccum>,
+    active_bits: Vec<u64>,
+    active_dense: Vec<u32>,
+    affected_events: u64,
+}
+
+#[derive(Resource, Default)]
 struct NtSepScratch {
     cell_size: f32,
     cols: usize,
@@ -416,6 +440,7 @@ type NtUnitBundle = (
     NtHealth,
     NtMorale,
     NtMoveDelta,
+    NtMotion,
 );
 
 pub fn setup_native(world: &mut World) {
@@ -497,6 +522,7 @@ pub fn setup_native(world: &mut World) {
                 stress: 0.1 + (id % 13) as f32 * 0.005,
             },
             NtMoveDelta::default(),
+            NtMotion::default(),
         ));
     };
 
@@ -982,6 +1008,39 @@ fn resolve_combat(
 }
 
 #[inline]
+fn update_motion_prod(motion: &mut NtMotion, start: Vec2, cur: Vec2, kind: UnitKind, dt: f32) {
+    let delta = cur - start;
+    if delta.length_squared() <= 1e-12
+        && motion.momentum.length_squared() <= 1e-6
+        && motion.stagger <= 0.0
+        && motion.impact_cooldown <= 0.0
+    {
+        return;
+    }
+    let inv_dt = 1.0 / dt.max(1e-6);
+    let alpha = (dt / (dt + native_sep_prod::MOMENTUM_TRACK_TIME)).min(1.0);
+    let mass = kind.mass();
+    let target = if delta.is_finite() {
+        delta * (mass * inv_dt)
+    } else {
+        Vec2::ZERO
+    };
+    let p = motion.momentum + (target - motion.momentum) * alpha;
+    motion.momentum = if p.is_finite() { p } else { Vec2::ZERO };
+    motion.stagger = (motion.stagger - dt / native_sep_prod::STAGGER_RECOVERY_TIME).max(0.0);
+    motion.impact_cooldown = (motion.impact_cooldown - dt).max(0.0);
+    if kind.def().can_charge {
+        if delta.length_squared() > 1e-12 {
+            motion.charge = (motion.charge + dt / 1.2).min(1.0);
+        } else {
+            motion.charge = (motion.charge - dt / 0.7).max(0.0);
+        }
+    } else {
+        motion.charge = 0.0;
+    }
+}
+
+#[inline]
 fn planned_move(
     pose: &NtPose,
     order: &NtOrder,
@@ -1016,7 +1075,13 @@ fn planned_move(
 /// Dedicated-pool movement directly over Bevy Table column slices exposed by
 /// `Query::contiguous_iter_mut()`: no query->buffer copy or per-Entity random write-back.
 fn move_contiguous(
-    mut query: Query<(&mut NtPose, &NtOrder, &NtMoveStats)>,
+    mut query: Query<(
+        &mut NtPose,
+        &NtOrder,
+        &NtMoveStats,
+        &NtBlueprintTag,
+        &mut NtMotion,
+    )>,
     nav: Res<SimNav>,
     cfg: Res<SimConfig>,
     options: Res<NativeOptions>,
@@ -1027,43 +1092,58 @@ fn move_contiguous(
     let dt = 1.0 / cfg.tick_hz.max(1) as f32;
     let nav_ref = &*nav;
     let parallel = options.intra_parallel && options.workers > 1;
+    let sep_prod = options.sep_prod;
     let Ok(tables) = query.contiguous_iter_mut() else {
         // All movement components are Table components; contiguous iteration should succeed.
         panic!("movement query must be dense");
     };
-    for (mut poses, orders, stats) in tables {
+    for (mut poses, orders, stats, tags, mut motions) in tables {
         let count = poses.len();
         if count == 0 {
             continue;
         }
         let pose_slice = poses.bypass_change_detection();
+        let motion_slice = motions.bypass_change_detection();
         if parallel {
             run_pool_scope(&options, dedicated.as_deref(), |scope| {
                 let shard_len = count.div_ceil(NT_SEPARATION_SHARDS).max(1);
-                for ((pose_chunk, order_chunk), stats_chunk) in pose_slice
-                    .chunks_mut(shard_len)
-                    .zip(orders.chunks(shard_len))
-                    .zip(stats.chunks(shard_len))
+                for ((((pose_chunk, order_chunk), stats_chunk), tag_chunk), motion_chunk) in
+                    pose_slice
+                        .chunks_mut(shard_len)
+                        .zip(orders.chunks(shard_len))
+                        .zip(stats.chunks(shard_len))
+                        .zip(tags.chunks(shard_len))
+                        .zip(motion_slice.chunks_mut(shard_len))
                 {
                     scope.spawn(async move {
-                        for ((pose, order), stats) in
-                            pose_chunk.iter_mut().zip(order_chunk).zip(stats_chunk)
-                        {
+                        for i in 0..pose_chunk.len() {
+                            let pose = &mut pose_chunk[i];
+                            let start = pose.pos;
                             if let Some((delta, yaw)) =
-                                planned_move(pose, order, stats, nav_ref, dt)
+                                planned_move(pose, &order_chunk[i], &stats_chunk[i], nav_ref, dt)
                             {
                                 pose.pos += delta;
                                 pose.yaw = yaw;
+                            }
+                            if sep_prod {
+                                let kind = unit_kind_from_tag(tag_chunk[i]);
+                                update_motion_prod(&mut motion_chunk[i], start, pose.pos, kind, dt);
                             }
                         }
                     });
                 }
             });
         } else {
-            for ((pose, order), stats) in pose_slice.iter_mut().zip(orders).zip(stats) {
-                if let Some((delta, yaw)) = planned_move(pose, order, stats, nav_ref, dt) {
+            for i in 0..pose_slice.len() {
+                let pose = &mut pose_slice[i];
+                let start = pose.pos;
+                if let Some((delta, yaw)) = planned_move(pose, &orders[i], &stats[i], nav_ref, dt) {
                     pose.pos += delta;
                     pose.yaw = yaw;
+                }
+                if sep_prod {
+                    let kind = unit_kind_from_tag(tags[i]);
+                    update_motion_prod(&mut motion_slice[i], start, pose.pos, kind, dt);
                 }
             }
         }
@@ -1072,7 +1152,13 @@ fn move_contiguous(
 }
 
 fn move_direct(
-    mut query: Query<(&mut NtPose, &NtOrder, &NtMoveStats)>,
+    mut query: Query<(
+        &mut NtPose,
+        &NtOrder,
+        &NtMoveStats,
+        &NtBlueprintTag,
+        &mut NtMotion,
+    )>,
     nav: Res<SimNav>,
     cfg: Res<SimConfig>,
     options: Res<NativeOptions>,
@@ -1080,21 +1166,32 @@ fn move_direct(
 ) {
     let started = Instant::now();
     let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    let sep_prod = options.sep_prod;
     if options.intra_parallel && options.workers > 1 {
         let nav_ref = &*nav;
         query
             .par_iter_mut()
-            .for_each(move |(mut pose, order, stats)| {
+            .for_each(move |(mut pose, order, stats, tag, mut motion)| {
+                let start = pose.pos;
                 if let Some((delta, yaw)) = planned_move(&pose, order, stats, nav_ref, dt) {
                     pose.pos += delta;
                     pose.yaw = yaw;
                 }
+                if sep_prod {
+                    let kind = unit_kind_from_tag(*tag);
+                    update_motion_prod(&mut motion, start, pose.pos, kind, dt);
+                }
             });
     } else {
-        for (mut pose, order, stats) in &mut query {
+        for (mut pose, order, stats, tag, mut motion) in &mut query {
+            let start = pose.pos;
             if let Some((delta, yaw)) = planned_move(&pose, order, stats, &nav, dt) {
                 pose.pos += delta;
                 pose.yaw = yaw;
+            }
+            if sep_prod {
+                let kind = unit_kind_from_tag(*tag);
+                update_motion_prod(&mut motion, start, pose.pos, kind, dt);
             }
         }
     }
@@ -1138,23 +1235,38 @@ fn move_delta(
 }
 
 fn integrate_pose(
-    mut query: Query<(&mut NtPose, &NtMoveDelta)>,
+    mut query: Query<(&NtBlueprintTag, &mut NtPose, &NtMoveDelta, &mut NtMotion)>,
+    cfg: Res<SimConfig>,
     options: Res<NativeOptions>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    let sep_prod = options.sep_prod;
     if options.intra_parallel && options.workers > 1 {
-        query.par_iter_mut().for_each(|(mut pose, delta)| {
+        query
+            .par_iter_mut()
+            .for_each(move |(tag, mut pose, delta, mut motion)| {
+                let start = pose.pos;
+                if delta.active {
+                    pose.pos += delta.delta;
+                    pose.yaw = delta.yaw;
+                }
+                if sep_prod {
+                    let kind = unit_kind_from_tag(*tag);
+                    update_motion_prod(&mut motion, start, pose.pos, kind, dt);
+                }
+            });
+    } else {
+        for (tag, mut pose, delta, mut motion) in &mut query {
+            let start = pose.pos;
             if delta.active {
                 pose.pos += delta.delta;
                 pose.yaw = delta.yaw;
             }
-        });
-    } else {
-        for (mut pose, delta) in &mut query {
-            if delta.active {
-                pose.pos += delta.delta;
-                pose.yaw = delta.yaw;
+            if sep_prod {
+                let kind = unit_kind_from_tag(*tag);
+                update_motion_prod(&mut motion, start, pose.pos, kind, dt);
             }
         }
     }
@@ -1380,6 +1492,242 @@ fn separate_native(
     timings.finish(T_SEPARATION, started);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn separate_prod(
+    mut units_query: Query<(
+        Entity,
+        &NtSimId,
+        &NtTeam,
+        &NtBlueprintTag,
+        &mut NtPose,
+        &mut NtMotion,
+        &mut NtHealth,
+    )>,
+    mut scratch: ResMut<NtProdSepScratch>,
+    nav: Res<SimNav>,
+    cfg: Res<SimConfig>,
+    options: Res<NativeOptions>,
+    dedicated: Option<Res<NativeDedicatedPool>>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    let scratch = &mut *scratch;
+
+    scratch.units.clear();
+    scratch.units.reserve(units_query.iter().len());
+    let mut max_radius = 0.0f32;
+    for (entity, id, team, tag, pose, motion, health) in units_query.iter_mut() {
+        if health.hp <= 0.0 {
+            continue;
+        }
+        let kind = unit_kind_from_tag(*tag);
+        let stats = kind.default_stats();
+        let radius = stats.radius.max(0.0);
+        max_radius = max_radius.max(radius);
+        scratch.units.push(SepUnit {
+            entity,
+            pos: pose.pos,
+            radius,
+            mass: kind.mass().max(1e-4),
+            speed: stats.speed.max(0.5),
+            team: team.0,
+            kind,
+            impact_cooldown: motion.impact_cooldown,
+            momentum: motion.momentum,
+            knockback: motion.knockback,
+            unit_idx: id.0,
+        });
+    }
+    let dense = scratch.units.len();
+    if dense == 0 {
+        timings.finish(T_SEPARATION, started);
+        return;
+    }
+    scratch.units.sort_unstable_by_key(|u| u.unit_idx);
+
+    if scratch.accum.len() != dense {
+        scratch.accum.clear();
+        scratch.accum.resize(dense, SepUnitAccum::default());
+        scratch.dirty.clear();
+    } else {
+        for &idx in &scratch.dirty {
+            scratch.accum[idx as usize] = SepUnitAccum::default();
+        }
+        scratch.dirty.clear();
+    }
+
+    scratch
+        .grid
+        .get_or_insert_with(SepGrid::new)
+        .build(&nav.grid, max_radius, &scratch.units);
+    let grid = scratch.grid.as_ref().expect("prod sep grid");
+    let touched_len = grid.touched.len();
+    let parallel_path =
+        dense >= 8192 && touched_len >= 2 && options.intra_parallel && options.workers > 1;
+    let shards = if parallel_path {
+        4usize.min(touched_len)
+    } else {
+        1
+    };
+    scratch.buffers.resize_with(shards, SepSparseAccum::default);
+    for buf in &mut scratch.buffers[..shards] {
+        buf.begin_tick(dense);
+    }
+    let strength = 1.0f32;
+    let units_ref = &scratch.units;
+    let grid_ref = scratch.grid.as_ref().expect("prod sep grid");
+    let buffers = &mut scratch.buffers[..shards];
+    if parallel_path && shards > 1 {
+        let touched = &grid_ref.touched;
+        run_pool_scope(&options, dedicated.as_deref(), |scope| {
+            for (shard, buf) in buffers.iter_mut().enumerate() {
+                let start = touched_len * shard / shards;
+                let end = touched_len * (shard + 1) / shards;
+                let cells = &touched[start..end];
+                scope.spawn(async move {
+                    native_sep_prod::accumulate_separation_chunk(
+                        units_ref, grid_ref, cells, strength, buf,
+                    );
+                });
+            }
+        });
+    } else {
+        native_sep_prod::accumulate_separation_chunk(
+            units_ref,
+            grid_ref,
+            &grid_ref.touched,
+            strength,
+            &mut buffers[0],
+        );
+    }
+
+    let words = dense.div_ceil(64);
+    scratch.active_bits.clear();
+    scratch.active_bits.resize(words, 0);
+    for buf in buffers.iter() {
+        for &idx in &buf.touched {
+            let src = buf.values[idx as usize];
+            let dst = &mut scratch.accum[idx as usize];
+            dst.disp += src.disp;
+            dst.impulse += src.impulse;
+            dst.impact += src.impact;
+            dst.damage += src.damage;
+            scratch.dirty.push(idx);
+            scratch.active_bits[(idx as usize) >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+    for (i, su) in scratch.units.iter().enumerate() {
+        if su.knockback.length_squared() > 1e-12 {
+            scratch.active_bits[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+    let mut active_dense = std::mem::take(&mut scratch.active_dense);
+    active_dense.clear();
+    for (word_idx, &word) in scratch.active_bits.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            let idx = (word_idx << 6) + bit;
+            if idx < dense {
+                active_dense.push(idx as u32);
+            }
+            bits &= bits - 1;
+        }
+    }
+
+    let max_disp = native_sep_prod::SEP_MAX_SPEED * dt;
+    let knock_decay = (-native_sep_prod::IMPACT_KNOCKBACK_FRICTION * dt).exp();
+    let mut affected = 0u64;
+    for &dense_idx_raw in &active_dense {
+        let dense_idx = dense_idx_raw as usize;
+        let su = scratch.units[dense_idx];
+        let acc = scratch.accum[dense_idx];
+        if acc.disp.length_squared() <= 1e-12
+            && acc.impulse.length_squared() <= 1e-12
+            && acc.impact <= 0.0
+            && acc.damage <= 0.0
+            && su.knockback.length_squared() <= 1e-12
+        {
+            continue;
+        }
+        let Ok((_, _, _, _, mut pose, mut motion, mut health)) = units_query.get_mut(su.entity)
+        else {
+            continue;
+        };
+        if health.hp <= 0.0 {
+            continue;
+        }
+        let cur = su.pos;
+        let mut disp = acc.disp;
+        let len = disp.length();
+        if len.is_finite() && len > max_disp && len > 0.0 {
+            disp = disp / len * max_disp;
+        }
+        if !disp.is_finite() {
+            disp = Vec2::ZERO;
+        }
+        let has_impact = acc.impact > 0.0 || acc.damage > 0.0;
+        if acc.impulse.is_finite() && acc.impulse.length_squared() > 0.0 {
+            let mut p = motion.momentum + acc.impulse;
+            if !p.is_finite() {
+                p = Vec2::ZERO;
+            }
+            let max_p = su.mass * su.speed * 3.0;
+            let pl = p.length();
+            if pl > max_p && pl > 0.0 {
+                p = p / pl * max_p;
+            }
+            motion.momentum = p;
+            let mut kb = motion.knockback + acc.impulse / su.mass;
+            if !kb.is_finite() {
+                kb = Vec2::ZERO;
+            }
+            let kbl = kb.length();
+            if kbl > native_sep_prod::IMPACT_MAX_KNOCKBACK_SPEED {
+                kb = kb / kbl * native_sep_prod::IMPACT_MAX_KNOCKBACK_SPEED;
+            }
+            motion.knockback = kb;
+        }
+        if has_impact {
+            motion.stagger = (motion.stagger + acc.impact.clamp(0.0, 1.0)).min(1.0);
+            if su.kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
+                motion.charge =
+                    (motion.charge - acc.impact * native_sep_prod::IMPACT_DISRUPTION_GAIN).max(0.0);
+            }
+            motion.impact_cooldown = native_sep_prod::IMPACT_COOLDOWN;
+        }
+        let knock_disp = motion.knockback * dt;
+        let knock_len = knock_disp.length();
+        let desired = cur + disp + knock_disp;
+        let new_xz = native_sep_prod::try_move_xz(&nav.grid, cur, desired);
+        let moved = new_xz - cur;
+        if !moved.is_finite() {
+            motion.knockback = Vec2::ZERO;
+        } else if moved.length_squared() > 1e-12 {
+            pose.pos = new_xz;
+            if knock_len > 1e-4 && moved.length() < knock_len * 0.25 {
+                motion.knockback *= 0.3;
+            }
+        } else if knock_len > 0.01 {
+            motion.knockback *= 0.3;
+        }
+        let kb = motion.knockback * knock_decay;
+        motion.knockback = if kb.is_finite() && kb.length_squared() > 1e-4 {
+            kb
+        } else {
+            Vec2::ZERO
+        };
+        if acc.damage.is_finite() && acc.damage > 0.0 {
+            health.hp = (health.hp - acc.damage).max(0.0);
+        }
+        affected += 1;
+    }
+    scratch.active_dense = active_dense;
+    scratch.affected_events = scratch.affected_events.saturating_add(affected);
+    timings.finish(T_SEPARATION, started);
+}
+
 #[inline]
 fn fnv_write_u32(h: &mut u64, value: u32) {
     *h ^= u64::from(value);
@@ -1406,6 +1754,7 @@ type NtSnapshotQuery<'w, 's> = Query<
         Option<&'static NtFlight>,
         Option<&'static NtAim>,
         Option<&'static NtAttack>,
+        &'static NtMotion,
     ),
 >;
 
@@ -1415,8 +1764,9 @@ fn nt_record_hash(
     entity: Entity,
     acquire: bool,
     combat_prod: bool,
+    sep_prod: bool,
 ) -> u64 {
-    let (id, team, tag, pose, health, morale, firearm, burning, flight, aim, attack) =
+    let (id, team, tag, pose, health, morale, firearm, burning, flight, aim, attack, motion) =
         query.get(entity).expect("indexed entity remains alive");
     let mut rh = 0xCBF2_9CE4_8422_2325u64;
     fnv_write_u32(&mut rh, id.0);
@@ -1454,6 +1804,15 @@ fn nt_record_hash(
         fnv_write_f32(&mut rh, a.dir.x);
         fnv_write_f32(&mut rh, a.dir.y);
         fnv_write_f32(&mut rh, a.lock);
+    }
+    if sep_prod {
+        fnv_write_f32(&mut rh, motion.momentum.x);
+        fnv_write_f32(&mut rh, motion.momentum.y);
+        fnv_write_f32(&mut rh, motion.knockback.x);
+        fnv_write_f32(&mut rh, motion.knockback.y);
+        fnv_write_f32(&mut rh, motion.impact_cooldown);
+        fnv_write_f32(&mut rh, motion.stagger);
+        fnv_write_f32(&mut rh, motion.charge);
     }
     if acquire || combat_prod {
         fnv_write_u32(&mut rh, u32::from(attack.is_some()));
@@ -1495,6 +1854,7 @@ fn snapshot_native(
     let mut record_hashes = vec![0u64; count];
     let acquire = options.acquire;
     let combat_prod = options.combat_prod;
+    let sep_prod = options.sep_prod;
     if options.intra_parallel && options.workers > 1 && count > 0 {
         let chunk_len = count.div_ceil(NT_SNAPSHOT_SHARDS).max(1);
         let query_ref = &query;
@@ -1505,14 +1865,14 @@ fn snapshot_native(
             {
                 scope.spawn(async move {
                     for (slot, &entity) in hash_chunk.iter_mut().zip(entity_chunk) {
-                        *slot = nt_record_hash(query_ref, entity, acquire, combat_prod);
+                        *slot = nt_record_hash(query_ref, entity, acquire, combat_prod, sep_prod);
                     }
                 });
             }
         });
     } else {
         for (slot, &entity) in record_hashes.iter_mut().zip(entities) {
-            *slot = nt_record_hash(&query, entity, acquire, combat_prod);
+            *slot = nt_record_hash(&query, entity, acquire, combat_prod, sep_prod);
         }
     }
     let mut hash = 0xCBF2_9CE4_8422_2325u64;
@@ -1546,7 +1906,9 @@ pub struct NativeReport {
     pub pool_mode: &'static str,
     pub acquire: bool,
     pub combat_prod: bool,
+    pub sep_prod: bool,
     pub combat_damage_events: u64,
+    pub sep_prod_affected_events: u64,
 }
 
 pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) -> NativeReport {
@@ -1580,6 +1942,7 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
     app.init_resource::<NativeTimings>();
     app.init_resource::<NativeOutput>();
     app.init_resource::<NtCombatStats>();
+    app.init_resource::<NtProdSepScratch>();
     app.init_resource::<NtEntityIndex>();
     app.init_resource::<NtSepScratch>();
     app.init_schedule(NativeTick);
@@ -1607,7 +1970,11 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
             app.add_systems(NativeTick, integrate_pose.in_set(NtSet::Integrate));
         }
     }
-    app.add_systems(NativeTick, separate_native.in_set(NtSet::Separation));
+    if options.sep_prod {
+        app.add_systems(NativeTick, separate_prod.in_set(NtSet::Separation));
+    } else {
+        app.add_systems(NativeTick, separate_native.in_set(NtSet::Separation));
+    }
     app.add_systems(NativeTick, snapshot_native.in_set(NtSet::Snapshot));
 
     app.configure_sets(
@@ -1703,7 +2070,9 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         pool_mode: options.pool_mode.as_str(),
         acquire: options.acquire,
         combat_prod: options.combat_prod,
+        sep_prod: options.sep_prod,
         combat_damage_events,
+        sep_prod_affected_events: app.world().resource::<NtProdSepScratch>().affected_events,
     }
 }
 
@@ -1734,6 +2103,7 @@ mod tests {
             pool_mode: PoolMode::Shared,
             acquire: false,
             combat_prod: false,
+            sep_prod: false,
         };
         let shared = run_native_probe(spec(), 4, options);
         let dedicated = run_native_probe(
@@ -1760,6 +2130,7 @@ mod tests {
             pool_mode: PoolMode::Shared,
             acquire: true,
             combat_prod: false,
+            sep_prod: false,
         };
         let reference = run_native_probe(spec(), 70, base);
         assert!(reference.combat_damage_events > 0);
@@ -1800,6 +2171,7 @@ mod tests {
             pool_mode: PoolMode::Shared,
             acquire: false,
             combat_prod: true,
+            sep_prod: false,
         };
         let reference = run_native_probe(spec(), 70, base);
         assert!(reference.combat_damage_events > 0);
@@ -1829,6 +2201,50 @@ mod tests {
     }
 
     #[test]
+    fn production_separation_matches_across_modes_and_workers() {
+        let base = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: true,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: false,
+            combat_prod: false,
+            sep_prod: true,
+        };
+        let reference = run_native_probe(spec(), 70, base);
+        assert!(reference.sep_prod_affected_events > 0);
+        for (arch, multi, workers, intra) in [
+            (NativeArch::Direct, false, 4, true),
+            (NativeArch::Direct, true, 4, true),
+            (NativeArch::Dataflow, false, 4, true),
+            (NativeArch::Dataflow, true, 4, true),
+        ] {
+            let out = run_native_probe(
+                spec(),
+                70,
+                NativeOptions {
+                    workers,
+                    multithreaded_executor: multi,
+                    arch,
+                    intra_parallel: intra,
+                    ..base
+                },
+            );
+            assert_eq!(
+                reference.state_hash, out.state_hash,
+                "sep_prod arch={arch:?} multi={multi} workers={workers} intra={intra}"
+            );
+            assert_eq!(
+                reference.sep_prod_affected_events,
+                out.sep_prod_affected_events
+            );
+        }
+    }
+
+    #[test]
     fn direct_and_dataflow_match_across_executors_and_workers() {
         let base = run_native_probe(
             spec(),
@@ -1843,6 +2259,7 @@ mod tests {
                 pool_mode: PoolMode::Shared,
                 acquire: false,
                 combat_prod: false,
+                sep_prod: false,
             },
         );
         for (arch, multi, workers, intra) in [
@@ -1865,6 +2282,7 @@ mod tests {
                     pool_mode: PoolMode::Shared,
                     acquire: false,
                     combat_prod: false,
+                    sep_prod: false,
                 },
             );
             assert_eq!(

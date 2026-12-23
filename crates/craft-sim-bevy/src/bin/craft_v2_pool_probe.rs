@@ -64,6 +64,7 @@ fn main() {
     let mut pool_mode = PoolMode::Shared;
     let mut acquire = false;
     let mut combat_prod = false;
+    let mut sep_prod = false;
     let mut load = true;
     let mut load_mode = "pool".to_string();
     let mut render_tasks = 0usize;
@@ -154,6 +155,12 @@ fn main() {
                     .get(i)
                     .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "1" | "yes"));
             }
+            "--sep-prod" => {
+                i += 1;
+                sep_prod = args.get(i).is_some_and(|v| {
+                    matches!(v.as_str(), "on" | "true" | "1" | "yes")
+                });
+            }
             _ => {}
         }
         i += 1;
@@ -191,6 +198,7 @@ fn main() {
         pool_mode,
         acquire,
         combat_prod,
+        sep_prod,
     };
 
     let finished = Arc::new(AtomicBool::new(false));
@@ -284,6 +292,7 @@ fn main() {
         "pool_mode": report.pool_mode,
         "acquire": report.acquire,
         "combat_prod": report.combat_prod,
+        "sep_prod": report.sep_prod,
         "contention": {
             "enabled": load,
             "mode": contention_mode,
