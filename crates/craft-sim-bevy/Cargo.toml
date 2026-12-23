@@ -24,6 +24,10 @@ path = "src/bin/craft_v2_poc.rs"
 name = "craft-v2-native"
 path = "src/bin/craft_v2_native.rs"
 
+[[bin]]
+name = "craft-v2-pool-probe"
+path = "src/bin/craft_v2_pool_probe.rs"
+
 [features]
 # 让 clean-slate native probe 的能力组件同时可选地存入 Table，用于对比 archetype 碎片化。
 native-cap-table = []

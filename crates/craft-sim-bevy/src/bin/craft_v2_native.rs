@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use craft_sim_bevy::ScenarioSpec;
-use craft_sim_bevy::native::{NATIVE_TIMING_NAMES, NativeArch, NativeOptions, run_native_probe};
+use craft_sim_bevy::native::{
+    NATIVE_TIMING_NAMES, NativeArch, NativeOptions, PoolMode, run_native_probe,
+};
 use serde_json::{Map, Value, json};
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -43,6 +45,7 @@ fn main() {
     let mut intra_parallel = true;
     let mut caps = true;
     let mut aim_work = 1u32;
+    let mut pool_mode = PoolMode::Shared;
 
     let mut i = 1;
     while i < args.len() {
@@ -84,6 +87,13 @@ fn main() {
                 i += 1;
                 aim_work = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(aim_work);
             }
+            "--pool" => {
+                i += 1;
+                pool_mode = match args.get(i).map(String::as_str) {
+                    Some("dedicated") => PoolMode::Dedicated,
+                    _ => PoolMode::Shared,
+                };
+            }
             _ => {}
         }
         i += 1;
@@ -103,6 +113,7 @@ fn main() {
         intra_parallel,
         caps,
         aim_work,
+        pool_mode,
     };
     let started = Instant::now();
     let report = run_native_probe(spec, ticks, options);
@@ -128,6 +139,7 @@ fn main() {
         "intra_parallel": report.intra_parallel,
         "caps": report.caps,
         "aim_work": report.aim_work,
+        "pool_mode": report.pool_mode,
         "build_ms": report.build_ms,
         "wall_ms": wall_ms,
         "rss_kb": report.rss_kb,

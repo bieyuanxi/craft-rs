@@ -5,6 +5,7 @@
 - 设计文档：[bevy-v2.md](bevy-v2.md)
 - Phase 0 报告：[bevy-v2-phase0.md](bevy-v2-phase0.md)
 - Clean-slate 重新分层复评：[bevy-v2-native-rearchitecture.md](bevy-v2-native-rearchitecture.md)
+- 共享 ComputeTaskPool 竞争验证：[bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)
 - 验证日期：2026-12-23（并行架构复评补测同日）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
@@ -19,9 +20,10 @@
 | 确定性（重复 + 线程扩展） | 真实 `alpha_10k/100k/300k` 场景重复运行哈希一致；1/2/4/8 worker 及 `MultiThreadedExecutor` 哈希一致；PoC 哈希与 v1 不具可比性（内核/阶段不同） | ✅ 线程数无关验证通过；未达到 v1 全阶段哈希对齐 |
 | 并行架构（补测） | 初始 PoC 为单线程、未初始化 TaskPool；补测启用 `multi_threaded`、`Query::par_iter_mut`（movement）与 `ComputeTaskPool::scope` 固定 4 逻辑分片（separation）：100k tick avg 3.899→2.170 ms（**-44.3%**），300k 11.233→6.290 ms（**-44.0%**），movement **3.56x/3.99x**、separation **2.12x/2.09x**；纯 `MultiThreadedExecutor` 对阶段链无额外收益 | ✅ 证明机制可行；但需显式并行契约，非 ECS 自动获得 |
 | Clean-slate 重新分层 + 组件缓存 | 独立探针（合成能力负载）把独立能力拆成访问集不相交 system：阶段内并行仍贡献约 -44%～-52% tick；叠加 system 级并行再降约 **5%～9%**（轻能力）/可达 **10%～12%**（重位置读能力 + dataflow 意图层，但语义/写回成本需权衡）；同逻辑下能力组件 SparseSet→Table 因 archetype 碎片导致 100k/300k tick **+84%/+92%**、separation **+142%/+166%** | ✅ 缓存布局/分层价值明确；⚠️ system 级并行受共享组件/关键路径限制，不是无限扩展 |
+| GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.130→4.720 ms（+121.6%）、p95 2.328→6.270 ms（**+169.3%**）；300k 6.279→10.030 ms（+59.8%）、p95 6.610→11.989 ms（**+81.4%**）；中间版“仅局部 sep/snapshot 池”仍 p95 +73.6%；当前全私有池（movement 稠密缓冲 + 私有 sep/snapshot + 单线程 executor）w2 竞争仅 +7.8%/+5.0% p95（100k p95 3.864、300k 11.091），但无竞争基线慢 58.7%/63.6%；全部哈希不变 | ✅ 风险量化；⚠️ 隔离需全私有池，当前缓冲内核吞吐未回补 |
 | 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
 | 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
-| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 2,922 行（含约 1.4k 行 clean-slate 探针）仍只是垂直切片/探针，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
+| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 3,418 行（含约 1.95k 行 clean-slate/池竞争探针）仍只是垂直切片/探针，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
 
 **决定（并行复评后修订）**：
 
@@ -60,9 +62,9 @@
 | 唯一依赖包（`cargo tree -e normal --prefix none --format '{p}'` 去重；初版口径 36/106） | 29 | 88 |
 | Bevy 相关包（同上口径；初版 18） | 0（工具不依赖 Bevy） | 12（仅 ECS/App/Tasks/Reflect/Platform/Macro 等） |
 | `bevy_render` / `bevy_winit` / `bevy_asset` / `bevy_audio` / `wgpu` / `winit` | 无 | 无（验证通过） |
-| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | **2,922**（垂直切片 1,518 + clean-slate 探针约 1.4k） |
+| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | **3,418**（垂直切片 1,518 + clean-slate/池竞争探针约 1.9k） |
 
-- 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 5 passed（含 1/2/4/8 worker、MultiThreadedExecutor 与 native Direct/Dataflow 哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets -- -D warnings` 无告警；`--features native-cap-table` check 通过；
+- 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 6 passed（含 1/2/4/8 worker、MultiThreadedExecutor、native Direct/Dataflow 与 dedicated/shared pool 哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets -- -D warnings` 无告警；`--features native-cap-table` check 通过；
 - 依赖边界目标“工具不编译渲染栈”可实现，但即使仅 ECS/App/Tasks，无头 PoC 依赖规模约为 v1 工具的 3.0 倍（初版口径约 2.9 倍）；并行补测新增直接依赖 `bevy_tasks`（原先已经间接存在）并启用 `multi_threaded` feature，未引入 render/winit/asset/audio。
 
 ### 3.2 初始验证的真实 alpha 场景对比（单线程基线，200 tick，3 次中位）
@@ -97,7 +99,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 
 - 并行补测后的 v2 PoC，`alpha_10k/100k/300k` 在 1/2/4/8 worker 与 `--executor multi` 下各 3 次运行 `state_hash` 全部一致（10k `0xf1a1d02a0d69745e`、100k `0x16261a4ba2800054`、300k `0x64f41cbb3fb99b51`）；
 - 说明：本轮为并行确定性分片把 separation 切换为固定 4 逻辑分片（与 v1 `SEP_DETERMINISTIC_SHARDS` 同思路），浮点累加分组与初始单分片 PoC 不同，因此 PoC 哈希相对初版报告（`0x71a71e...` 等）发生变化；这是 PoC 口径调整，不是 v1 哈希变化，v2 哈希仍不能与 v1 直接比较；
-- `fixed_tick_poc_is_deterministic_on_repeat`、`subapp_explicit_update_extracts_main_to_sub_in_order`、`capability_plugins_only_affect_entities_with_components`、`parallel_workers_and_executor_match_single_worker_hash`、`direct_and_dataflow_match_across_executors_and_workers` 单测全部通过（5 passed）；
+- `fixed_tick_poc_is_deterministic_on_repeat`、`subapp_explicit_update_extracts_main_to_sub_in_order`、`capability_plugins_only_affect_entities_with_components`、`parallel_workers_and_executor_match_single_worker_hash`、`direct_and_dataflow_match_across_executors_and_workers`、`dedicated_pool_matches_shared_hash` 单测全部通过（6 passed）；
 - `Flying`/`Firearm` 能力组件与对应插件仅通过 Query 过滤生效，验证了未来飞行/火枪手扩展无需修改核心兵种分支的方向；其系统级并行收益需在后续真实能力阶段中进一步测量。
 
 ### 3.4 并行架构复评实测（2026-12-23 补测）
@@ -171,6 +173,31 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 探针同时验证了稳定 `SimId` 升序稠密 Entity 索引 + 固定分块并行 record hash 可显著降低快照成本（100k 约 1.66→0.42 ms 并行路径；300k 串行 3.55 ms / 并行 1.25 ms），但探针快照哈希字段/工作量与 v2 PoC 不同，不能混比；
 - 完整探针设计、线程数、嵌套池、负结果与复现命令见 [bevy-v2-native-rearchitecture.md](bevy-v2-native-rearchitecture.md)。
 
+### 3.6 GUI/渲染共享 ComputeTaskPool 竞争验证与全私有池原型
+
+新增 `craft-v2-pool-probe`（模拟 worker 线程运行 native App，主线程持续向同一进程级 `ComputeTaskPool` 提交 4×1M burn 任务；200 tick，3 次中位；详见 [bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)）。当前 `--pool dedicated`（Direct）使用**全私有路径**：movement 改成 prepare 稠密输入 → 私有池固定 4 分片纯内核 → apply 写回，separation/snapshot 也用同一私有池，executor 为单线程；能力系统在模拟线程串行。
+
+| 场景/配置 | 无竞争 tick avg / p95 | 竞争 tick avg / p95 | 变化 | state_hash |
+| --- | --- | --- | --- | --- |
+| alpha_100k `shared-multi`（4 worker + MultiThreadedExecutor + 全局 par_iter） | 2.130 / 2.328 ms | **4.720 / 6.270 ms** | **+121.6% / +169.3%** | 一致 `0x04e7dffd1d5752b0` |
+| alpha_100k `shared-single`（单线程 executor，内核用全局池） | 2.308 / 2.499 ms | 3.553 / 4.775 ms | +53.9% / +91.1% | 一致 |
+| alpha_100k `dedicated-single w4`（全私有池 4 worker） | 2.634 / 2.800 ms | 4.240 / 4.543 ms | +61.0% / +62.3% | 一致 |
+| alpha_100k `dedicated-single w2`（全私有池 2 worker） | 3.381 / 3.583 ms | **3.596 / 3.864 ms** | **+6.4% / +7.8%** | 一致 |
+| alpha_100k `serial-isolated`（完全不用池） | 4.489 / 4.881 ms | 4.622 / 5.046 ms | +3.0% / +3.4% | 一致 |
+| alpha_100k `aim_work=16` `shared-multi` | 2.542 / 2.758 ms | 4.786 / 6.026 ms | +88.3% / +118.5% | 一致 `0x10a444ec2004589f` |
+| alpha_100k `aim_work=16` `dedicated-single w2` | 3.789 / 4.000 ms | 3.988 / 4.278 ms | +5.3% / +7.0% | 一致 |
+| alpha_300k `shared-multi w4` | 6.279 / 6.610 ms | **10.030 / 11.989 ms** | **+59.8% / +81.4%** | 一致 `0x7ee11c38aaae99fd` |
+| alpha_300k `shared-multi w8` | 6.171 / 6.453 ms | 8.906 / 10.326 ms | +44.3% / +60.0% | 一致 |
+| alpha_300k `dedicated-single w4` | 7.959 / 8.256 ms | 10.229 / 11.321 ms | +28.5% / +37.1% | 一致 |
+| alpha_300k `dedicated-single w2` | 10.270 / 10.568 ms | **10.558 / 11.091 ms** | **+2.8% / +5.0%** | 一致 |
+| alpha_300k `serial-isolated` | 13.378 / 13.891 ms | 13.722 / 14.284 ms | +2.6% / +2.8% | 一致 |
+
+- 100k 竞争下共享池并发 `render_tasks=1/2/4` 时 p95 为 `2.685 / 3.883 / 6.320 ms`；将 pool workers 从 4 提到 8 后为 `2.623 / 3.495 / 4.442 ms`（缓解但未消除），说明共享池必须显式线程预算/限制渲染并发；
+- 中间版（commit `88a4d37`，仅把 sep/snapshot 换局部池、movement 仍走全局 `Query::par_iter_mut`）100k p95 仍退化 +73.6%、300k +45.0%，且局部池与全局池并发过订阅；**局部专用池不是答案**；
+- 当前全私有池 w2 基本隔离竞争（100k +7.8%、300k +5.0% p95），在强竞争下 100k p95 `3.864` 优于 `shared-multi` `6.270`（-38.4%）、300k `11.091` 优于 `11.989`（-7.5%），哈希不变；但代价明显：无竞争基线 100k 慢 58.7%、300k 慢 63.6%，movement 的 prepare/apply 查询复制与按 Entity 随机写回在 300k 占约 2.49ms（共享直接 par_iter 0.65ms），且 4 线程私有池 + 4 竞争任务会过订阅（w4 竞争 p95 +62.3%），w2 才是隔离甜点；
+- 结论：**要想在 GUI 同时保留并行与稳定 p95，必须全私有确定性池 + 真正的密集 SoA/直写缓冲**（避免 query→dense→entity 往返），并做 worker 预算；否则共享池 p95 风险不可接受。当前原型证明隔离与风险量级，但尚未把缓冲内核吞吐补齐；
+- 复现：`cargo build --release --offline -p craft-sim-bevy --bin craft-v2-pool-probe`；`craft-v2-pool-probe --scene scenes/alpha_100k.ron --ticks 200 --workers 2 --executor single --arch direct --kernels par --pool dedicated --load on --load-mode pool --burn-iters 1000000 --render-tasks 4`。
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -178,6 +205,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 100k/300k 不退化于当前优化 v1（p95 不退化，最好有可解释收益） | 并行 PoC 100k/300k tick 2.170/6.290 ms 已低于完整 v1 3.185/12.209 ms，但仍缺 Acquire/Combat/Projectile/Fire 与生产内核、快照未优化，无法做同算法/同功能集对照 | ❌ 无法证明等价；并行机制可行 |
 | 确定性（重复运行、线程扩展） | 重复运行及 1/2/4/8 worker、MultiThreadedExecutor 哈希均一致；仍需生产内核/全阶段 v1 对齐 | ✅ 线程确定性通过 / ⚠️ 哈希对齐未完成 |
 | 并行架构可行性 | 补测 1/4 worker tick 100k -44.3%、300k -44.0%，movement/separation 显著加速；`MultiThreadedExecutor` 对当前阶段链无收益，但 clean-slate 探针证明按访问集分层后 system 级并行可额外带来约 5%～12% 收益（见 §3.5） | ✅ 机制可行；⚠️ 需显式阶段内并行 + 访问集/组件布局契约 |
+| GUI/共享池并发 p95 | 共享池竞争 100k p95 +169.3%、300k +81.4%；中间版局部池仍 +73.6%；全私有池 w2 竞争 p95 仅 +7.8%/+5.0% 且强竞争下 100k p95 3.864ms（优于共享 6.270ms），但无竞争基线慢 58.7%/63.6%，缓冲 movement 成本未回补 | ⚠️ 风险与隔离路径已量化；需稠密直写内核 + 预算后才达生产门槛 |
 | 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖规模约 29→88（初版口径 36→106）、编译成本增加 | ⚠️ |
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
 | 完整行为/阶段/测试迁移可接受 | 仅约 1.5k 行垂直切片，距完整 14.6k 行 sim + 15k 行 app/game 仍有巨大差距 | ❌ |
@@ -193,7 +221,8 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 3. **插件边界与确定性调度契约**：把当前隐藏的阶段顺序/资源所有权写清，保留专用内核作为稳定边界；不为单次重构引入 Bevy 依赖；
 4. **快照/表现桥规范化**：继续复用当前快照/投影/worker 通道，并避免并行查询乱序直出；快照按稳定 SimId 稠密索引/固定分块生成；
 5. **clean-slate 重新分层的取舍**：采用「热组件稳定 Table + 稀有/能力 SparseSet + 阶段内固定分片 + 独立能力域 system 级并行 + 可选意图/快照层」；Dataflow/意图层只在重位置读负载且规则语义允许时启用，不作为默认重写理由；
-6. **保留 v2 PoC/探针**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
+6. **GUI 共享池隔离/预算**：`shared-multi` 竞争 p95 可放大 1.7～2.2 倍；坚持共享池时需显式线程预算（模拟 worker + 渲染并发 + margin）并限制渲染并发；更稳妥方向是**全私有确定性池**（当前 w2 竞争 p95 仅 +5%～8%，但基线因 movement 查询复制慢 58%～64%），下一步必须把热点权威状态/缓冲改为真正密集 SoA 直写、消除逐 Entity 随机写回，再在竞争下验证吞吐与 p95；推荐主线 v1 的私有 `StagePool` 已具备隔离优势；
+7. **保留 v2 PoC/探针**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
 
 ### 5.1 若继续 v2：必须遵守的并行契约
 
@@ -220,6 +249,11 @@ cargo build --release --offline -p craft-sim-bevy --bin craft-v2-native
 target/release/craft-v2-native --scene scenes/alpha_300k.ron --ticks 200 \\
   --workers 4 --executor multi --arch dataflow --kernels par --caps mix --aim-work 16
 cargo build --release --offline -p craft-sim-bevy --bin craft-v2-native --features native-cap-table
+# GUI/共享 ComputeTaskPool 竞争探针
+cargo build --release --offline -p craft-sim-bevy --bin craft-v2-pool-probe
+target/release/craft-v2-pool-probe --scene scenes/alpha_100k.ron --ticks 200 \\
+  --workers 4 --executor multi --arch direct --kernels par --pool shared \\
+  --load on --load-mode pool --burn-iters 1000000 --render-tasks 4
 # 依赖边界检查
 cargo tree --offline -p craft-sim-bevy -e normal --format '{p}' | rg -i 'bevy_render|bevy_winit|bevy_asset|bevy_audio|wgpu|winit'
 ```

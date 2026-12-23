@@ -3,7 +3,7 @@
 - 关联 issue：#71（Bevy v2 架构设计与效果评估）
 - 分支：`v2/bevy-poc`
 - 探针代码：`crates/craft-sim-bevy/src/native.rs`、`crates/craft-sim-bevy/src/bin/craft_v2_native.rs`（`craft-v2-native`）
-- 关联文档：[Bevy v2 验证报告](bevy-v2-validation-report.md)、[Bevy v2 RFC](bevy-v2.md)
+- 关联文档：[Bevy v2 验证报告](bevy-v2-validation-report.md)、[Bevy v2 RFC](bevy-v2.md)、[共享 ComputeTaskPool 竞争验证](bevy-v2-pool-contention.md)
 - 环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - 结论：**clean-slate ECS 分层确实能把可并行的能力/子操作暴露给 Bevy `MultiThreadedExecutor`，并显著受益于缓存友好的组件布局；但它不能自动并行化共享同一组件的核心阶段。探针中阶段内并行的收益远大于 system 级并行，system 级并行在独立能力负载较重时再叠加约 5%～12% 的收益。**
 
@@ -133,6 +133,7 @@
    - 因果关键路径 `movement → separation → snapshot` 无法被 system 级并行消除；本探针在 300k 的最佳 tick 仍有约 5.68～7.17ms，其中 separation ~3.5ms、snapshot ~1.25ms 是关键组成；
    - Dataflow 的“读起始状态 → 写意图 → 统一整合/resolver”会改变语义（例如瞄准/攻击基于移动/分离前的位置，伤害/位移延迟到固定解决阶段），也会增加写回遍历与内存带宽；必须作为显式规则设计变更评审，不能当成无条件加速；
    - 全局 `ComputeTaskPool` 同时承载 executor 的 system 任务与 system 内并行 scope，嵌套并发会互相抢占，wall time 膨胀；8 worker 也没有稳定线性收益。需要固定逻辑分片、限制 pool 预算、按关键路径选择“系统内并行优先，独立能力 system 级并行补充”。
+   - 进一步池竞争探针（见 [bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)）：GUI 渲染类任务共享全局池会把 100k `shared-multi` p95 从 2.328ms 放大到 6.270ms（+169%），300k 从 6.610→11.989ms（+81%）；只给 sep/snapshot 换局部池仍 +74%；已加入全私有池原型（movement prepare→私有 4 分片内核→apply、sep/snapshot 同私有池、单线程 executor）：2-worker 私有池把竞争 p95 增长压到 +7.8%（100k）/ +5.0%（300k），强竞争下 100k p95 3.864 vs 共享 6.270ms；但缓冲查询复制/按 Entity 写回令无竞争基线慢 58.7%～63.6%，4-worker 私有池过订阅（+62%）。`Query::par_iter*`/`MultiThreadedExecutor` 硬编码全局池，若在 GUI 同时保留并行与稳定 p95，必须迁到私有确定性池并把热状态改为真正稠密 SoA/直写缓冲，或显式做池线程预算。
 
 3. **对 v1/v2 路线的建议**
    - 不需要为了获得上述架构收益立刻抛弃当前 `main` 的纯 Rust 核心；**本地回流**以下设计即可降低未来扩展退化风险：能力/状态侧表或稀疏化、稳定的 SimId 稠密索引与有序快照、并行意图/确定性 resolver 边界、避免把所有新能力写进共享热状态；

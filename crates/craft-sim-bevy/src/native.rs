@@ -62,6 +62,8 @@ enum NtSet {
     Caps,
     PoseRead,
     Move,
+    MoveKernel,
+    MoveApply,
     Integrate,
     Separation,
     Snapshot,
@@ -128,6 +130,28 @@ impl Default for NtMoveDelta {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct NtMoveInput {
+    pos: Vec2,
+    target: Vec2,
+    speed: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct NtMoveOutput {
+    delta: Vec2,
+    yaw: f32,
+    active: bool,
+}
+
+/// Dense staging buffers for the fully private-pool movement kernel (dedicated pool path).
+#[derive(Resource, Default)]
+struct NtMoveScratch {
+    entities: Vec<Entity>,
+    inputs: Vec<NtMoveInput>,
+    outputs: Vec<NtMoveOutput>,
+}
+
 /// Rare/capability state components. Default SparseSet keeps the hot table archetype compact;
 /// `native-cap-table` additionally stores them as Table columns to measure fragmentation cost.
 #[derive(Component, Clone, Copy, Debug)]
@@ -184,6 +208,24 @@ impl NativeArch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolMode {
+    /// Use Bevy's process-global `ComputeTaskPool` for system-internal parallel kernels.
+    Shared,
+    /// Use a private `TaskPool` for system-internal kernels (the executor itself still uses
+    /// ComputeTaskPool when MultiThreadedExecutor is selected).
+    Dedicated,
+}
+
+impl PoolMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Dedicated => "dedicated",
+        }
+    }
+}
+
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct NativeOptions {
     pub workers: usize,
@@ -193,6 +235,12 @@ pub struct NativeOptions {
     pub caps: bool,
     /// Synthetic workload multiplier for the pose-reading aim/ability evaluation lane.
     pub aim_work: u32,
+    pub pool_mode: PoolMode,
+}
+
+#[derive(Resource)]
+pub struct NativeDedicatedPool {
+    pool: bevy_tasks::TaskPool,
 }
 
 #[derive(Resource)]
@@ -221,6 +269,25 @@ impl NativeTimings {
             .iter()
             .map(|slot| slot.load(Ordering::Relaxed) as f64 / denom)
             .collect()
+    }
+}
+
+fn run_pool_scope<'env, T, F>(
+    options: &NativeOptions,
+    dedicated: Option<&'env NativeDedicatedPool>,
+    f: F,
+) -> Vec<T>
+where
+    T: Send + 'static,
+    F: for<'scope> FnOnce(&'scope bevy_tasks::Scope<'scope, 'env, T>),
+{
+    if options.pool_mode == PoolMode::Dedicated {
+        dedicated
+            .expect("dedicated pool resource must exist")
+            .pool
+            .scope(f)
+    } else {
+        bevy_tasks::ComputeTaskPool::get().scope(f)
     }
 }
 
@@ -627,6 +694,110 @@ fn planned_move(
     }
 }
 
+#[inline]
+fn compute_buffered_move(input: &NtMoveInput, nav: &SimNav, dt: f32) -> NtMoveOutput {
+    let to_target = input.target - input.pos;
+    let dist = to_target.length();
+    if !dist.is_finite() || dist <= 0.001 {
+        return NtMoveOutput::default();
+    }
+    let direct = to_target / dist;
+    let dir = if dist > 8.0 {
+        let flow_dir = nav.flow.sample_world(input.pos);
+        if flow_dir.length_squared() > 1e-8 {
+            flow_dir.normalize()
+        } else {
+            direct
+        }
+    } else {
+        direct
+    };
+    let step = (input.speed.max(0.0) * dt).min(dist);
+    if step > 0.0 {
+        NtMoveOutput {
+            delta: dir * step,
+            yaw: dir.x.atan2(dir.y),
+            active: true,
+        }
+    } else {
+        NtMoveOutput::default()
+    }
+}
+
+fn move_prepare(
+    query: Query<(Entity, &NtPose, &NtOrder, &NtMoveStats)>,
+    mut scratch: ResMut<NtMoveScratch>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let count = query.iter().len();
+    scratch.entities.clear();
+    scratch.inputs.clear();
+    scratch.entities.reserve(count);
+    scratch.inputs.reserve(count);
+    for (entity, pose, order, stats) in &query {
+        scratch.entities.push(entity);
+        scratch.inputs.push(NtMoveInput {
+            pos: pose.pos,
+            target: order.target,
+            speed: stats.speed,
+        });
+    }
+    scratch.outputs.clear();
+    scratch.outputs.resize(count, NtMoveOutput::default());
+    timings.finish(T_MOVE, started);
+}
+
+fn move_kernel(
+    mut scratch: ResMut<NtMoveScratch>,
+    nav: Res<SimNav>,
+    cfg: Res<SimConfig>,
+    options: Res<NativeOptions>,
+    dedicated: Option<Res<NativeDedicatedPool>>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    let count = scratch.inputs.len();
+    if count > 0 {
+        let scratch = &mut *scratch;
+        let inputs = &scratch.inputs;
+        let outputs = &mut scratch.outputs;
+        let nav_ref = &*nav;
+        let shard_len = count.div_ceil(NT_SEPARATION_SHARDS).max(1);
+        run_pool_scope(&options, dedicated.as_deref(), |scope| {
+            for (input_chunk, output_chunk) in
+                inputs.chunks(shard_len).zip(outputs.chunks_mut(shard_len))
+            {
+                scope.spawn(async move {
+                    for (input, output) in input_chunk.iter().zip(output_chunk) {
+                        *output = compute_buffered_move(input, nav_ref, dt);
+                    }
+                });
+            }
+        });
+    }
+    timings.finish(T_MOVE, started);
+}
+
+fn move_apply(
+    mut query: Query<&mut NtPose>,
+    scratch: Res<NtMoveScratch>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    for (output, &entity) in scratch.outputs.iter().zip(&scratch.entities) {
+        if !output.active {
+            continue;
+        }
+        if let Ok(mut pose) = query.get_mut(entity) {
+            pose.pos += output.delta;
+            pose.yaw = output.yaw;
+        }
+    }
+    timings.finish(T_MOVE, started);
+}
+
 fn move_direct(
     mut query: Query<(&mut NtPose, &NtOrder, &NtMoveStats)>,
     nav: Res<SimNav>,
@@ -807,6 +978,7 @@ fn separate_native(
     nav: Res<SimNav>,
     cfg: Res<SimConfig>,
     options: Res<NativeOptions>,
+    dedicated: Option<Res<NativeDedicatedPool>>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
@@ -878,7 +1050,7 @@ fn separate_native(
         (start, end)
     };
     let local_disps: Vec<(usize, Vec<Vec2>)> = if options.intra_parallel && options.workers > 1 {
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        run_pool_scope(&options, dedicated.as_deref(), |scope| {
             for shard in 0..NT_SEPARATION_SHARDS {
                 let (start, end) = shard_bounds(shard);
                 let cells = &touched_ref[start..end];
@@ -1011,6 +1183,7 @@ fn snapshot_native(
     query: NtSnapshotQuery,
     index: Res<NtEntityIndex>,
     options: Res<NativeOptions>,
+    dedicated: Option<Res<NativeDedicatedPool>>,
     mut out: ResMut<NativeOutput>,
     timings: Res<NativeTimings>,
 ) {
@@ -1021,7 +1194,7 @@ fn snapshot_native(
     if options.intra_parallel && options.workers > 1 && count > 0 {
         let chunk_len = count.div_ceil(NT_SNAPSHOT_SHARDS).max(1);
         let query_ref = &query;
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        run_pool_scope(&options, dedicated.as_deref(), |scope| {
             for (entity_chunk, hash_chunk) in entities
                 .chunks(chunk_len)
                 .zip(record_hashes.chunks_mut(chunk_len))
@@ -1066,6 +1239,7 @@ pub struct NativeReport {
     pub caps: bool,
     /// Synthetic workload multiplier for the pose-reading aim/ability evaluation lane.
     pub aim_work: u32,
+    pub pool_mode: &'static str,
 }
 
 pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) -> NativeReport {
@@ -1087,12 +1261,20 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
     app.insert_resource(SimConfig::default());
     app.insert_resource(spec);
     app.insert_resource(options);
+    if options.pool_mode == PoolMode::Dedicated {
+        let pool = bevy_tasks::TaskPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name("bevy-native-dedicated".to_string())
+            .build();
+        app.insert_resource(NativeDedicatedPool { pool });
+    }
     app.init_resource::<SimClock>();
     app.init_resource::<StaticCatalog>();
     app.init_resource::<NativeTimings>();
     app.init_resource::<NativeOutput>();
     app.init_resource::<NtEntityIndex>();
     app.init_resource::<NtSepScratch>();
+    app.init_resource::<NtMoveScratch>();
     app.init_schedule(NativeTick);
     app.init_schedule(Startup);
     app.add_systems(Startup, setup_native);
@@ -1102,11 +1284,16 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         (update_morale, update_firearm, update_burning, update_flight).in_set(NtSet::Caps),
     );
     app.add_systems(NativeTick, aim_eval.in_set(NtSet::PoseRead));
-    match options.arch {
-        NativeArch::Direct => {
+    match (options.arch, options.pool_mode) {
+        (NativeArch::Direct, PoolMode::Dedicated) => {
+            app.add_systems(NativeTick, move_prepare.in_set(NtSet::Move));
+            app.add_systems(NativeTick, move_kernel.in_set(NtSet::MoveKernel));
+            app.add_systems(NativeTick, move_apply.in_set(NtSet::MoveApply));
+        }
+        (NativeArch::Direct, PoolMode::Shared) => {
             app.add_systems(NativeTick, move_direct.in_set(NtSet::Move));
         }
-        NativeArch::Dataflow => {
+        (NativeArch::Dataflow, _) => {
             app.add_systems(NativeTick, move_delta.in_set(NtSet::Move));
             app.add_systems(NativeTick, integrate_pose.in_set(NtSet::Integrate));
         }
@@ -1120,6 +1307,8 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
             NtSet::TickBegin.before(NtSet::Caps),
             NtSet::TickBegin.before(NtSet::PoseRead),
             NtSet::TickBegin.before(NtSet::Move),
+            NtSet::TickBegin.before(NtSet::MoveKernel),
+            NtSet::TickBegin.before(NtSet::MoveApply),
             NtSet::TickBegin.before(NtSet::Separation),
             NtSet::TickBegin.before(NtSet::Snapshot),
             NtSet::Snapshot.after(NtSet::Separation),
@@ -1127,8 +1316,8 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
             NtSet::Snapshot.after(NtSet::PoseRead),
         ),
     );
-    match options.arch {
-        NativeArch::Direct => {
+    match (options.arch, options.pool_mode) {
+        (NativeArch::Direct, PoolMode::Shared) => {
             app.configure_sets(
                 NativeTick,
                 (
@@ -1137,7 +1326,18 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
                 ),
             );
         }
-        NativeArch::Dataflow => {
+        (NativeArch::Direct, PoolMode::Dedicated) => {
+            app.configure_sets(
+                NativeTick,
+                (
+                    NtSet::PoseRead.before(NtSet::Move),
+                    NtSet::MoveKernel.after(NtSet::Move),
+                    NtSet::MoveApply.after(NtSet::MoveKernel),
+                    NtSet::Separation.after(NtSet::MoveApply),
+                ),
+            );
+        }
+        (NativeArch::Dataflow, _) => {
             app.configure_sets(
                 NativeTick,
                 (
@@ -1196,6 +1396,7 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         intra_parallel: options.intra_parallel,
         caps: options.caps,
         aim_work: options.aim_work.max(1),
+        pool_mode: options.pool_mode.as_str(),
     }
 }
 
@@ -1215,6 +1416,30 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_pool_matches_shared_hash() {
+        let options = NativeOptions {
+            workers: 4,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: true,
+            caps: true,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+        };
+        let shared = run_native_probe(spec(), 4, options);
+        let dedicated = run_native_probe(
+            spec(),
+            4,
+            NativeOptions {
+                pool_mode: PoolMode::Dedicated,
+                ..options
+            },
+        );
+        assert_eq!(shared.state_hash, dedicated.state_hash);
+        assert_eq!(shared.units, dedicated.units);
+    }
+
+    #[test]
     fn direct_and_dataflow_match_across_executors_and_workers() {
         let base = run_native_probe(
             spec(),
@@ -1226,6 +1451,7 @@ mod tests {
                 intra_parallel: false,
                 caps: true,
                 aim_work: 1,
+                pool_mode: PoolMode::Shared,
             },
         );
         for (arch, multi, workers, intra) in [
@@ -1245,6 +1471,7 @@ mod tests {
                     intra_parallel: intra,
                     caps: true,
                     aim_work: 1,
+                    pool_mode: PoolMode::Shared,
                 },
             );
             assert_eq!(
