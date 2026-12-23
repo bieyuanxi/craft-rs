@@ -73,6 +73,108 @@ const DIRECT_NEAR: f32 = 2.0;
 const HASH_CELL_SIZE: f32 = 4.0;
 const FIRE_PATCH_CAP_DEFAULT: usize = 256;
 const ACQUIRE_REFRESH_TICKS: u64 = 6;
+const SQUAD_ACQUIRE_STRIDE: u64 = 13;
+
+// ------------------------- Capability components (SparseSet) -------------------------
+
+/// Static capability markers derived from `UnitDef` at spawn. They are SparseSet
+/// components (zero-sized data) so entity identity/state tables stay unfragmented while
+/// systems can filter/compose behavior by capability instead of branching on kind tags.
+macro_rules! capability_marker {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Component, Clone, Copy, Debug, Default)]
+        #[component(storage = "SparseSet")]
+        pub struct $name;
+    };
+}
+
+capability_marker!(
+    /// Mounted unit (Cavalry / HorseArcher).
+    NtMounted
+);
+capability_marker!(
+    /// Shock cavalry charge trait.
+    NtShockCavalry
+);
+capability_marker!(
+    /// Unit can build charge (Cavalry / Spearman).
+    NtCanCharge
+);
+capability_marker!(
+    /// Skirmisher weapon swap / kite behavior (HorseArcher).
+    NtSkirmisher
+);
+capability_marker!(
+    /// RoseKnight spin attack capability.
+    NtSpinCaster
+);
+capability_marker!(
+    /// RoseKnight heavy strike capability.
+    NtHeavyStriker
+);
+capability_marker!(
+    /// Foot archer trait.
+    NtFootArcher
+);
+capability_marker!(
+    /// Mounted archer trait.
+    NtMountedArcher
+);
+capability_marker!(
+    /// Spear infantry trait.
+    NtSpearInfantry
+);
+capability_marker!(
+    /// Artillery trait / splash capability.
+    NtArtillery
+);
+capability_marker!(
+    /// FirePotThrower capability.
+    NtFirePotThrower
+);
+
+/// Attach static capability markers to freshly spawned entities. Called once during Startup.
+pub fn attach_capabilities(world: &mut World, entities: &[Entity], kinds: &[UnitKind]) {
+    for (&entity, &kind) in entities.iter().zip(kinds.iter()) {
+        let def = kind.def();
+        let traits = def.traits;
+        let mut em = world.entity_mut(entity);
+        if traits.contains(UnitTraits::MOUNTED) {
+            em.insert(NtMounted);
+        }
+        if traits.contains(UnitTraits::SHOCK_CAVALRY) {
+            em.insert(NtShockCavalry);
+        }
+        if def.can_charge {
+            em.insert(NtCanCharge);
+        }
+        if def.skirmisher.is_some() {
+            em.insert(NtSkirmisher);
+        }
+        if def.special.and_then(|s| s.spin).is_some() {
+            em.insert(NtSpinCaster);
+        }
+        if def.special.and_then(|s| s.heavy).is_some() {
+            em.insert(NtHeavyStriker);
+        }
+        if traits.contains(UnitTraits::FOOT_ARCHER) {
+            em.insert(NtFootArcher);
+        }
+        if traits.contains(UnitTraits::MOUNTED_ARCHER) {
+            em.insert(NtMountedArcher);
+        }
+        if traits.contains(UnitTraits::SPEAR_INFANTRY) {
+            em.insert(NtSpearInfantry);
+        }
+        if traits.contains(UnitTraits::ARTILLERY) {
+            em.insert(NtArtillery);
+        }
+        if kind == UnitKind::FirePotThrower {
+            em.insert(NtFirePotThrower);
+        }
+    }
+}
 
 // ------------------------- State tables -------------------------
 
@@ -121,6 +223,7 @@ pub struct NtSquadState {
     pub calm_ticks: u32,
     pub next_rout_retarget: u64,
     pub target_id: u32,
+    pub next_target_refresh: u64,
     pub members: Vec<u32>,
 }
 
@@ -275,6 +378,7 @@ pub struct NtUnitInfo {
     pub stagger: f32,
     pub impact_cooldown: f32,
     pub speed_ratio: f32,
+    pub mounted: bool,
 }
 
 #[derive(Resource)]
@@ -386,6 +490,7 @@ pub fn init_prod_state(
             calm_ticks: 0,
             next_rout_retarget: 0,
             target_id: u32::MAX,
+            next_target_refresh: 0,
             members: Vec::new(),
         })
         .collect();
@@ -667,10 +772,6 @@ fn seconds_to_ticks(seconds: f32, hz: u32) -> u32 {
     (seconds * hz.max(1) as f32).round().max(1.0) as u32
 }
 
-fn is_mounted_fire_kind(kind: UnitKind) -> bool {
-    matches!(kind, UnitKind::Cavalry | UnitKind::HorseArcher)
-}
-
 fn clamp_to_map(nav: &NavGrid, p: Vec2, margin: f32) -> Vec2 {
     if !p.is_finite() {
         return p;
@@ -703,6 +804,7 @@ type FullInfoQuery<'w, 's> = Query<
         &'static NtPose,
         &'static NtHealth,
         &'static NtMotion,
+        Has<NtMounted>,
     ),
 >;
 
@@ -712,7 +814,7 @@ fn rebuild_info(query: &FullInfoQuery, info: &mut NtProdInfo, rebuild_spatial: b
         info.units.clear();
         info.units.resize_with(total, NtUnitInfo::default);
     }
-    for (dense, id, team, tag, pose, health, motion) in query.iter() {
+    for (dense, id, team, tag, pose, health, motion, has_mounted) in query.iter() {
         let d = dense.0 as usize;
         if d >= info.units.len() {
             continue;
@@ -734,6 +836,7 @@ fn rebuild_info(query: &FullInfoQuery, info: &mut NtProdInfo, rebuild_spatial: b
                 let actual = motion.momentum.length() / kind.mass().max(1e-3);
                 (actual / speed).clamp(0.0, 1.0)
             },
+            mounted: has_mounted,
         };
     }
     if rebuild_spatial {
@@ -770,15 +873,16 @@ pub fn refresh_info_post(
 
 pub fn rebuild_acquire_full(
     query: Query<(&NtSimId, &NtTeam, &NtPose, &NtHealth)>,
+    index: Res<NtEntityIndex>,
     mut grid: ResMut<NtAcquireGrid>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
-    grid.grid.rebuild(
-        query
-            .iter()
-            .filter_map(|(id, team, pose, hp)| (hp.hp > 0.0).then_some((id.0, team.0, pose.pos))),
-    );
+    let entries = index.entities.iter().filter_map(|&entity| {
+        let (id, team, pose, hp) = query.get(entity).ok()?;
+        (hp.hp > 0.0).then_some((id.0, team.0, pose.pos))
+    });
+    grid.grid.rebuild(entries);
     timings.finish(T_ACQUIRE, started);
 }
 
@@ -816,7 +920,10 @@ pub fn update_squads_full(
     let started = Instant::now();
     let tick = clock.tick;
     let mut scratch = Vec::new();
+    // (sid, routing_flag, rout_target, trigger_kind): trigger_kind 0 = route target update,
+    // 1 = entering rout, 2 = rally.
     let mut actions: Vec<(usize, bool, Vec2, u32)> = Vec::new();
+    let mut target_updates: Vec<(usize, u32, u64)> = Vec::new();
     for sid in 0..store.squads.len() {
         let sq = &store.squads[sid];
         if sq.alive == 0 {
@@ -827,17 +934,18 @@ pub fn update_squads_full(
             if let Some(u) = info.units.get(mid as usize)
                 && u.alive
             {
-                leader = Some(u.pos);
+                leader = Some((mid, u));
                 break;
             }
         }
-        let Some(leader_pos) = leader else {
+        let Some((leader_id, leader_unit)) = leader else {
             continue;
         };
+        let leader_pos = leader_unit.pos;
         if sq.routing {
             let since_damage = tick.saturating_sub(sq.last_damage_tick);
             if since_damage >= u64::from(ROUT_CALM_TICKS) {
-                actions.push((sid, false, sq.rout_target, 0));
+                actions.push((sid, false, sq.rout_target, 2));
             } else if tick >= sq.next_rout_retarget {
                 grid.grid
                     .collect_enemies(sq.team, leader_pos, 72.0, &mut scratch);
@@ -874,7 +982,9 @@ pub fn update_squads_full(
                     actions.push((sid, true, leader_pos + dir * ROUT_FLEE_DISTANCE, 0));
                 }
             }
-        } else if sq.initial_members >= MIN_ROUT_SQUAD_SIZE && sq.morale <= MORALE_ROUT_THRESHOLD {
+            continue;
+        }
+        if sq.initial_members >= MIN_ROUT_SQUAD_SIZE && sq.morale <= MORALE_ROUT_THRESHOLD {
             grid.grid
                 .collect_enemies(sq.team, leader_pos, 72.0, &mut scratch);
             let mut nearest: Option<(f32, u32)> = None;
@@ -912,27 +1022,71 @@ pub fn update_squads_full(
                 leader_pos
             };
             actions.push((sid, true, target, 1));
+            continue;
+        }
+        // Shared squad target refresh (production SQUAD_ACQUIRE_STRIDE cadence).
+        let kind = leader_unit.kind.unwrap_or(UnitKind::Swordsman);
+        let ext = store
+            .units
+            .get(leader_id as usize)
+            .copied()
+            .unwrap_or_default();
+        let weapon = kind.active_weapon(ext.weapon());
+        let vision = kind.default_stats().vision_range.max(weapon.range);
+        let cached_valid = sq.target_id != u32::MAX
+            && info.units.get(sq.target_id as usize).is_some_and(|t| {
+                t.alive
+                    && t.team != sq.team
+                    && (t.pos - leader_pos).length_squared() <= vision * vision
+            });
+        if tick >= sq.next_target_refresh || (sq.target_id != u32::MAX && !cached_valid) {
+            let target = if cached_valid {
+                sq.target_id
+            } else {
+                grid.grid
+                    .nearest_enemy_target(sq.team, leader_pos, vision)
+                    .map_or(u32::MAX, |(tid, _, _)| tid)
+            };
+            target_updates.push((sid, target, tick.saturating_add(SQUAD_ACQUIRE_STRIDE)));
         }
     }
-    let _ = &info;
     for (sid, routing, rout_target, trigger_kind) in actions {
         let clamped_target = clamp_to_map(&nav.grid, rout_target, 2.0);
         if trigger_kind == 1 {
             store.stats.routing_events += 1;
         }
         if let Some(sq) = store.squads.get_mut(sid) {
-            if trigger_kind == 1 {
-                sq.routing = true;
-                sq.calm_ticks = 0;
-                sq.next_rout_retarget = tick.saturating_add(ROUT_RETARGET_TICKS);
-            } else if !routing {
-                // Rally.
-                sq.routing = false;
-                sq.calm_ticks = 0;
-                sq.morale = sq.morale.max(MORALE_RALLY_VALUE);
+            match trigger_kind {
+                1 => {
+                    sq.routing = true;
+                    sq.calm_ticks = 0;
+                    sq.rout_target = clamped_target;
+                    sq.next_rout_retarget = tick.saturating_add(ROUT_RETARGET_TICKS);
+                    sq.target_id = u32::MAX;
+                    sq.next_target_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                }
+                2 => {
+                    sq.routing = false;
+                    sq.calm_ticks = 0;
+                    sq.morale = sq.morale.max(MORALE_RALLY_VALUE);
+                    sq.next_target_refresh = 0;
+                }
+                _ => {
+                    if routing {
+                        sq.rout_target = clamped_target;
+                    }
+                }
             }
-            if routing {
-                sq.rout_target = clamped_target;
+        }
+    }
+    for (sid, target, next_refresh) in target_updates {
+        if let Some(sq) = store.squads.get_mut(sid) {
+            if sq.routing {
+                continue;
+            }
+            if sq.target_id != target || sq.next_target_refresh != next_refresh {
+                sq.target_id = target;
+                sq.next_target_refresh = next_refresh;
             }
         }
     }
@@ -941,15 +1095,18 @@ pub fn update_squads_full(
 
 pub fn acquire_targets_full(
     mut query: Query<(&NtDenseIndex, &NtTeam, &mut NtAttack)>,
+    index: Res<NtEntityIndex>,
     info: Res<NtProdInfo>,
-    mut store: ResMut<NtProdStore>,
-    grid: Res<NtAcquireGrid>,
+    store: Res<NtProdStore>,
     clock: Res<SimClock>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
     let tick = clock.tick;
-    for (dense, team, mut atk) in &mut query {
+    for &entity in &index.entities {
+        let Ok((dense, team, mut atk)) = query.get_mut(entity) else {
+            continue;
+        };
         let dense_idx = dense.0 as usize;
         let Some(u) = info.units.get(dense_idx).copied() else {
             continue;
@@ -961,51 +1118,26 @@ pub fn acquire_targets_full(
             continue;
         }
         let ext = store.units.get(dense_idx).copied().unwrap_or_default();
-        let squad_idx = ext.squad as usize;
-        let routing = store.squads.get(squad_idx).is_some_and(|sq| sq.routing);
-        if routing {
-            atk.has_target = false;
-            atk.target_id = u32::MAX;
-            atk.damage = 0.0;
-            continue;
-        }
-        let kind = u.kind.unwrap_or(UnitKind::Swordsman);
-        let weapon = kind.active_weapon(ext.weapon());
-        let vision = kind.default_stats().vision_range.max(weapon.range);
-        let valid_target = |tid: u32| {
-            let t = info.units.get(tid as usize);
-            t.is_some_and(|t| {
-                t.alive && t.team != team.0 && (t.pos - u.pos).length_squared() <= vision * vision
-            })
+        let squad = store.squads.get(ext.squad as usize);
+        let routing = squad.is_some_and(|sq| sq.routing);
+        let raw_target = if routing {
+            u32::MAX
+        } else {
+            squad.map_or(u32::MAX, |sq| sq.target_id)
         };
-        let valid_cached = atk.has_target && valid_target(atk.target_id);
-        let invalidated_target = atk.has_target && !valid_cached;
-        if tick >= atk.next_scan_tick || invalidated_target {
-            if invalidated_target {
-                atk.has_target = false;
-                atk.target_id = u32::MAX;
-            }
-            let squad_target = store
-                .squads
-                .get(squad_idx)
-                .map_or(u32::MAX, |sq| sq.target_id);
-            let target = if valid_target(squad_target) {
-                squad_target
-            } else {
-                let chosen = grid
-                    .grid
-                    .nearest_enemy_target(team.0, u.pos, vision)
-                    .map_or(u32::MAX, |(tid, _, _)| tid);
-                if let Some(sq) = store.squads.get_mut(squad_idx) {
-                    sq.target_id = chosen;
-                }
-                chosen
-            };
+        let valid = raw_target != u32::MAX
+            && info
+                .units
+                .get(raw_target as usize)
+                .is_some_and(|t| t.alive && t.team != team.0);
+        let target = if valid { raw_target } else { u32::MAX };
+        let has_target = target != u32::MAX;
+        if atk.target_id != target || atk.has_target != has_target {
             atk.target_id = target;
-            atk.has_target = target != u32::MAX;
+            atk.has_target = has_target;
             atk.next_scan_tick = tick.saturating_add(ACQUIRE_REFRESH_TICKS);
-            atk.damage = 0.0;
         }
+        atk.damage = 0.0;
     }
     timings.finish(T_ACQUIRE, started);
 }
@@ -1354,17 +1486,27 @@ pub fn apply_damage(
     died
 }
 
+type FullCombatQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NtDenseIndex,
+        &'static NtSimId,
+        &'static NtTeam,
+        &'static NtBlueprintTag,
+        &'static mut NtPose,
+        &'static mut NtAttack,
+        &'static mut NtAim,
+        Has<NtSkirmisher>,
+        Has<NtShockCavalry>,
+        Has<NtSpinCaster>,
+        Has<NtHeavyStriker>,
+    ),
+>;
+
 #[allow(clippy::too_many_arguments)]
 pub fn full_combat(
-    mut units: Query<(
-        &NtDenseIndex,
-        &NtSimId,
-        &NtTeam,
-        &NtBlueprintTag,
-        &mut NtPose,
-        &mut NtAttack,
-        &mut NtAim,
-    )>,
+    mut units: FullCombatQuery,
     mut targets: Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
     index: Res<NtEntityIndex>,
     mut info: ResMut<NtProdInfo>,
@@ -1379,7 +1521,23 @@ pub fn full_combat(
     let tick = clock.tick;
     let info_ref = &mut *info;
     let store_ref = &mut *store;
-    for (dense, _id, team, tag, mut pose, mut atk, mut aim) in &mut units {
+    for &entity in &index.entities {
+        let Ok((
+            dense,
+            _id,
+            team,
+            tag,
+            mut pose,
+            mut atk,
+            mut aim,
+            has_skirmisher,
+            has_shock,
+            has_spin,
+            has_heavy,
+        )) = units.get_mut(entity)
+        else {
+            continue;
+        };
         let dense_idx = dense.0 as usize;
         let Some(self_info) = info_ref.units.get(dense_idx).copied() else {
             continue;
@@ -1405,7 +1563,7 @@ pub fn full_combat(
                     e.weapon_swap_total = 0.0;
                 }
             }
-            if kind == UnitKind::RoseKnight {
+            if has_spin || has_heavy {
                 e.spin_timer = (e.spin_timer - dt).max(0.0);
                 e.spin_cooldown = (e.spin_cooldown - dt).max(0.0);
                 e.heavy_cooldown = (e.heavy_cooldown - dt).max(0.0);
@@ -1432,8 +1590,8 @@ pub fn full_combat(
         if ext.weapon_swap_timer > 0.0 {
             continue;
         }
-        // HorseArcher weapon swap hysteresis.
-        if let Some(sk) = kind.def().skirmisher {
+        // Skirmisher weapon swap hysteresis (capability component gated).
+        if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
             let tid = atk.target_id;
             let target_dist = if atk.has_target
                 && info_ref
@@ -1473,7 +1631,7 @@ pub fn full_combat(
             }
         }
         // Skirmisher kite: start retreating when a valid target enters the kite start radius.
-        if let Some(sk) = kind.def().skirmisher {
+        if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
             let ext_now = store_ref.units.get(dense_idx).copied().unwrap_or_default();
             if ext_now.weapon() == WeaponMode::Bow
                 && ext_now.kite_timer <= 0.0
@@ -1546,6 +1704,8 @@ pub fn full_combat(
                     kind,
                     &ext,
                     &self_info,
+                    has_heavy,
+                    has_shock,
                     weapon.damage,
                     &mut targets,
                     &index,
@@ -1576,8 +1736,10 @@ pub fn full_combat(
         }
         let from = terrain.pos3(pose.pos);
         let to3 = terrain.pos3(target.pos);
-        // RoseKnight spin ability triggers before normal range check.
-        if let Some(spin) = kind.def().special.and_then(|s| s.spin)
+        // Spin ability triggers before normal range check (capability component gated).
+        if let Some(spin) = has_spin
+            .then(|| kind.def().special.and_then(|s| s.spin))
+            .flatten()
             && ext.spin_cooldown <= 0.0
             && dist <= spin.radius
             && attack_line_clear(&terrain.world, false, from, to3)
@@ -1638,10 +1800,9 @@ pub fn full_combat(
         if !weapon.is_ranged {
             let pressing = self_info.stagger < PRESS_STAGGER_LIMIT
                 && self_info.impact_cooldown <= 0.0
-                && kind.def().skirmisher.is_none()
-                && ((kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY)
-                    && self_info.charge >= PRESS_CHARGE_MIN)
-                    || false);
+                && !has_skirmisher
+                && has_shock
+                && self_info.charge >= PRESS_CHARGE_MIN;
             let target_radius = target.kind.map_or(0.3, |k| k.default_stats().radius);
             if pressing && dist > stats.radius + target_radius {
                 continue;
@@ -1666,6 +1827,8 @@ pub fn full_combat(
                 kind,
                 &ext,
                 &self_info,
+                has_heavy,
+                has_shock,
                 weapon.damage,
                 &mut targets,
                 &index,
@@ -1707,9 +1870,9 @@ pub fn full_combat(
                     apply_spread_with_speed(velocity, stats.spread, stats.speed_spread, rng)
                 } else {
                     let spread = stats.spread
-                        + kind
-                            .def()
-                            .skirmisher
+                        + has_skirmisher
+                            .then(|| kind.def().skirmisher)
+                            .flatten()
                             .map_or(0.0, |sk| sk.move_spread * self_info.speed_ratio);
                     apply_spread(velocity, spread, rng)
                 }
@@ -1754,6 +1917,8 @@ fn resolve_melee(
     kind: UnitKind,
     ext: &NtProdUnitExt,
     attacker_info: &NtUnitInfo,
+    has_heavy: bool,
+    has_shock: bool,
     attack_damage: f32,
     targets: &mut Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
     index: &NtEntityIndex,
@@ -1780,13 +1945,12 @@ fn resolve_melee(
         extra_morale += FLANK_MORALE_DAMAGE * scale;
     }
     let mut charge_mult = 1.0;
-    if kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
+    if has_shock {
         charge_mult = 1.0 + CAVALRY_CHARGE_DAMAGE_BONUS * attacker_info.charge.clamp(0.0, 1.0);
     }
-    let heavy = kind
-        .def()
-        .special
-        .and_then(|s| s.heavy)
+    let heavy = has_heavy
+        .then(|| kind.def().special.and_then(|s| s.heavy))
+        .flatten()
         .filter(|_| ext.heavy_cooldown <= 0.0);
     let heavy_mult = heavy.map_or(1.0, |h| h.damage_mult);
     let raw_damage = attack_damage * charge_mult * heavy_mult;
@@ -1800,7 +1964,7 @@ fn resolve_melee(
         }
         store.stats.heavy_hits += 1;
     }
-    if kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
+    if has_shock {
         // charge is in motion component; handled loosely through info refresh
         stagger += 0.0;
     }
@@ -2450,7 +2614,6 @@ pub fn full_fire(
         }
         let should_damage = ext.burn_tick_timer == 0;
         if should_damage {
-            let kind = unit_info.kind.unwrap_or(UnitKind::Swordsman);
             let attacker = UnitKind::from_index(ext.burn_attacker as usize)
                 .unwrap_or(UnitKind::FirePotThrower);
             apply_damage(
@@ -2468,7 +2631,7 @@ pub fn full_fire(
                 store,
             );
             if info_ref.units.get(uid as usize).is_some_and(|u| u.alive) {
-                let mult = if is_mounted_fire_kind(kind) {
+                let mult = if info_ref.units[uid as usize].mounted {
                     MOUNTED_FIRE_MORALE_MULT
                 } else {
                     1.0
@@ -2544,6 +2707,8 @@ pub fn hash_store(store: &NtProdStore, info: &NtProdInfo, h: &mut u64) {
         f32h(h, sq.rout_target.y);
         u32h(h, sq.calm_ticks);
         u32h(h, sq.target_id);
+        u32h(h, (sq.next_target_refresh & 0xFFFF_FFFF) as u32);
+        u32h(h, (sq.next_target_refresh >> 32) as u32);
     }
     u32h(h, store.projectiles.len() as u32);
     for p in &store.projectiles {
@@ -2690,5 +2855,64 @@ mod tests {
         let vb = apply_spread_with_speed(high, 0.055, 0.06, &mut b);
         assert_eq!(va, vb);
         assert_ne!(va, high);
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn capability_markers_match_catalog_and_compose_without_kind_components() {
+        let mut world = World::new();
+        let entities: Vec<Entity> = UnitKind::ALL
+            .iter()
+            .map(|_| world.spawn_empty().id())
+            .collect();
+        let kinds = UnitKind::ALL.to_vec();
+        attach_capabilities(&mut world, &entities, &kinds);
+        for (&entity, &kind) in entities.iter().zip(kinds.iter()) {
+            let def = kind.def();
+            assert_eq!(
+                world.entity(entity).contains::<NtMounted>(),
+                def.traits.contains(UnitTraits::MOUNTED),
+                "{kind:?}"
+            );
+            assert_eq!(
+                world.entity(entity).contains::<NtShockCavalry>(),
+                def.traits.contains(UnitTraits::SHOCK_CAVALRY),
+                "{kind:?}"
+            );
+            assert_eq!(
+                world.entity(entity).contains::<NtCanCharge>(),
+                def.can_charge,
+                "{kind:?}"
+            );
+            assert_eq!(
+                world.entity(entity).contains::<NtSkirmisher>(),
+                def.skirmisher.is_some(),
+                "{kind:?}"
+            );
+            assert_eq!(
+                world.entity(entity).contains::<NtSpinCaster>(),
+                def.special.and_then(|s| s.spin).is_some(),
+                "{kind:?}"
+            );
+            assert_eq!(
+                world.entity(entity).contains::<NtHeavyStriker>(),
+                def.special.and_then(|s| s.heavy).is_some(),
+                "{kind:?}"
+            );
+            assert_eq!(
+                world.entity(entity).contains::<NtArtillery>(),
+                def.traits.contains(UnitTraits::ARTILLERY),
+                "{kind:?}"
+            );
+            assert_eq!(
+                world.entity(entity).contains::<NtFirePotThrower>(),
+                kind == UnitKind::FirePotThrower,
+                "{kind:?}"
+            );
+        }
     }
 }

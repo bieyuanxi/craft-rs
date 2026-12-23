@@ -17,6 +17,7 @@
 - **远程弹丸/溅射/火场**：低伸/高抛弹道解、散布与高抛速度散布、LongArrow 命中速度伤害系数、连续子步、地形 raycast 或单位线段最近命中、Cannon/Shell 溅射范围伤害与小隊震慑、FirePot 1.5m 初始爆燃 + 2.8m/4s 火场 + 0.5s 跳伤/1.5s 余烬 + 骑兵惧火 ×1.5 士气；
 - **死亡/事件**：伤害统一走生产 `effective_damage`（护甲/克制）、hp≤0 逻辑死亡、从索敌/移动/战斗/分离活跃集合排除、Squad 幸存/士气/死亡惩罚，`Shot/Impact/Explosion/FireIgnited/UnitDied` 事件与每 tick 事件清理/导出；
 - **Squad/技能**：按部署小队（合成为 16 人同阵营小队）维护士气、受击/死亡/侧后/重斩/旋转/火焰/火炮士气冲击、≤0.30 溃逃、96 tick 无伤重整、共享目标刷新；RoseKnight 旋转大剑与重斩、HorseArcher 弓/短剑滞回切换与移动散布、FirePotThrower 火场；
+- **能力组件化**：保留 `UnitDef` 单一数据源 + `NtBlueprintTag` 身份，把静态能力拆为 SparseSet marker 组件（`NtMounted/NtShockCavalry/NtCanCharge/NtSkirmisher/NtSpinCaster/NtHeavyStriker/NtFootArcher/NtMountedArcher/NtSpearInfantry/NtArtillery/NtFirePotThrower`）；`full_combat`/`refresh_info` 使用 `Has<...>` 与组件判定能力，旧 tag 仅用于数据查询/表现/哈希；
 - **确定性与兼容**：`--prod-full` 下 Direct/Dataflow × single/multi executor × workers 1/4 × Shared/Dedicated 全一致（含哈希、全部事件计数）；旧 `off`/`--acquire on`/`--combat-prod on`/`--sep-prod on`/组合模式哈希逐位不变；
 - **仍非 v1 字节级等价**：v2 的 ECS 遍历/系统顺序、`Squad` 阵型槽位与共享目标简化、流场缓存为静态预取（无后台增量预取/地形破坏）、弹丸存于确定性 store（不是独立 ECS 实体，避免 spawn/despawn archetype 噪声）、部分冲锋消耗/逐单位 LOD 与 v1 不同；因此尚未达到 v1 字段级哈希一致。
 
@@ -34,7 +35,13 @@
 - 场景部署按 `(squads_x, squads_z, count)` 逐小队分配 `NtSquadId`；合成场景按同阵营每 16 人一队；
 - Squad 状态：`team / initial_members / alive / morale / last_damage_tick / routing / rout_target / calm_ticks / target_id`；
 - 士气：每次伤害 `-0.08 * (damage/max_hp) / max(initial,8)`，阵亡额外 `-0.5/initial`；侧后近战附加 `0.01`、重斩 `0.08`、旋转大剑 `0.05`、火炮冲击圈 `0.03`（每小队一次）、火焰每秒跳伤 `0.008`（骑兵 ×1.5）；与生产一致，小队规模 ≥8 且士气 ≤0.30 溃逃：向附近敌军反方向 80m 撤离，溃逃中不索敌/攻击；距上次受伤满 96 tick 后重整（士气至少 0.55）；
-- 共享目标：`NtProdStore.squads[sid].target_id` 缓存当前小队目标，单位到期刷新时若缓存目标仍存活且在视野内则复用，否则用 `AcquireGrid::nearest_enemy_target` 重新选择并写回小队。
+- 共享目标：`update_squads_full` 以 `SQUAD_ACQUIRE_STRIDE=13` 的小队周期，根据存活队长位置/当前武器视野检查缓存目标（存活、敌方、在视野内），失效或到期时用 `AcquireGrid::nearest_enemy_target` 重新选择并写回 `squad.target_id`；`acquire_targets_full` 只做稳定的 SimId 顺序目标分发，不再对每个单位每 6 tick 独立做最近敌搜索（300k acquire 9.5→4.9ms）。
+
+### 2.2.1 能力组件与跨 archetype 确定性
+
+- SparseSet marker 组件按 `UnitDef` 在 Startup 一次性附加（`attach_capabilities`），不参与哈希也不改变 Unit table 列；`full_combat` 用 `Has<NtSkirmisher/ShockCavalry/SpinCaster/HeavyStriker>` 驱动切武器/风筝/旋转/重斩/冲锋分支，`FullInfoQuery` 用 `Has<NtMounted>` 驱动骑兵惧火士气；
+- **关键确定性约束**：SparseSet 能力组件虽然不改变 Table 列，但会让单位分属多个 archetype；Bevy Query 跨 archetype 的迭代顺序不能作为确定性顺序。修复/约束：`full_combat`、`acquire_targets_full`、`rebuild_acquire_full` 等跨实体有副作用或顺序敏感的 system 一律按 `NtEntityIndex.entities`（SimId 升序）遍历 `get_mut`，`full_move_direct` 用 `contiguous_iter_mut()` Table 列切片并保持单位独立更新；由此 6 配置跨 worker/pool 哈希一致；
+- 能力组件验证：`capability_markers_match_catalog_and_compose_without_kind_components` 对 9 个兵种逐一校验 marker 与 `UnitDef` traits/can_charge/skirmisher/special/artillery/firepot 一致；移动热路径受 contiguous 限制仍直接查 `UnitDef` 目录（不引入 per-kind Table 组件）。
 
 ### 2.3 战斗、LOS、技能
 
@@ -62,11 +69,12 @@
 
 ## 3. 确定性与场景事件验证
 
-`cargo test --offline -p craft-sim-bevy` **14 passed**（新增 2 个集成 + 2 个单元测试）：
+`cargo test --offline -p craft-sim-bevy` **15 passed**（prod-full 集成/单元 + 能力组件校验）：
 
 - `production_full_matches_across_modes_and_workers_and_triggers_full_events`：1800 合成单位 150 tick，Direct/Dataflow × single/multi × workers 1/4 × Shared/Dedicated 共 6 配置，哈希与全部事件计数逐位一致，且 `shots/impacts/damage_events/deaths > 0`；
 - `production_full_scenes_cover_fire_skills_projectiles_and_terrain`：真实场景验证 FirePot 火场/溃逃、HorseArcher 切武器、RoseKnight 旋转大剑/重斩、Cannon 溅射爆炸；
-- `production_los_respects_eye_height_melee_height_and_high_arc_skip`、`production_ballistics_solve_high_arc_and_speed_spread_is_deterministic`。
+- `production_los_respects_eye_height_melee_height_and_high_arc_skip`、`production_ballistics_solve_high_arc_and_speed_spread_is_deterministic`；
+- `capability_markers_match_catalog_and_compose_without_kind_components`：SparseSet 能力 marker 与目录一致。
 
 手工跨模式复核（release，300 tick，Direct/Dataflow × single/multi × 1/4 worker × Shared/Dedicated）`fire_pot_demo`/`horse_archer_demo`/`alpha_10k` 哈希与事件计数全部一致；旧模式 100k 200 tick 哈希未变：
 
@@ -76,11 +84,11 @@
 
 | 场景 | state_hash | shots | impacts | explosions | fire_ignited | deaths | damage_events | routing | spin | heavy | swaps |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| fire_pot_demo | `0x40983f3f08159fa6` | 24 | 24 | 0 | 24 | 8 | 739 | 2 | 0 | 0 | 0 |
-| horse_archer_demo | `0xe4a85e60ca2410fd` | 361 | 328 | 0 | 0 | 12 | 319 | 0 | 0 | 0 | 4 |
-| rose_knight_spin_demo | `0x4e737d7c53bf828e` | 0 | 0 | 0 | 0 | 19 | 41 | 2 | 6 | 0 | 0 |
-| rose_knight_breakthrough_demo | `0x8d48262d14c817b9` | 80 | 80 | 0 | 0 | 33 | 582 | 0 | 4 | 4 | 0 |
-| rose_knight_artillery_demo | `0xa53fa3114a957a78` | 120 | 120 | 16 | 0 | 17 | 130 | 1 | 3 | 1 | 0 |
+| fire_pot_demo | `0xe6b5cb7d7672d95c` | 24 | 21 | 0 | 21 | 9 | 714 | 2 | 0 | 0 | 0 |
+| horse_archer_demo | `0x8d4a7fd5ce8b28b6` | 359 | 342 | 0 | 0 | 13 | 336 | 0 | 0 | 0 | 8 |
+| rose_knight_spin_demo | `0x3cc6df0f3504b378` | 0 | 0 | 0 | 0 | 19 | 41 | 2 | 6 | 0 | 0 |
+| rose_knight_breakthrough_demo | `0xbb8460c39eee4cad` | 79 | 79 | 0 | 0 | 33 | 550 | 0 | 4 | 4 | 0 |
+| rose_knight_artillery_demo | `0xbc2cd9f4cc4ecff2` | 120 | 120 | 16 | 0 | 17 | 127 | 1 | 3 | 1 | 0 |
 
 覆盖：FirePot 火场与溃逃、HorseArcher 远程/短剑切换、RoseKnight 旋转大剑与重斩、Cannon 溅射与小隊士气。
 
@@ -88,16 +96,16 @@
 
 | 场景/模式 | tick avg / p95 (ms) | ratio | acquire / combat / movement / integrate / separation / snapshot (ms) | shots / impacts / explosions / deaths |
 | --- | --- | ---: | --- | --- |
-| alpha_100k Direct single | 11.40 / 14.19 | 1.00 | 2.86 / 2.68 / 1.31 / 0.01 / 2.22 / 2.32 | 155 / 142 / 142 / 85 |
-| alpha_100k Direct multi | 11.61 / 14.92 | 1.00 | 2.92 / 2.74 / 1.31 / 0.01 / 2.24 / 2.35 | 同上 |
-| alpha_100k Dataflow single | 11.71 / 14.35 | 1.00 | 2.91 / 2.71 / 1.31 / 0.19 / 2.23 / 2.36 | 同上 |
-| alpha_100k Dataflow multi | 11.69 / 14.43 | 1.00 | 2.93 / 2.73 / 1.25 / 0.18 / 2.19 / 2.36 | 同上 |
-| alpha_300k Direct single | 36.89 / 45.70 | 1.00 | 9.50 / 9.14 / 3.99 / 0.02 / 6.99 / 7.23 | 474 / 435 / 435 / 237 |
-| alpha_300k Direct multi | 37.03 / 45.62 | 1.00 | 9.52 / 9.20 / 3.94 / 0.02 / 7.06 / 7.23 | 同上 |
-| alpha_300k Dataflow multi | 37.34 / 45.89 | 1.00 | 9.46 / 9.21 / 3.88 / 0.48 / 7.00 / 7.25 | 同上 |
+| alpha_100k Direct single | 10.22 / 11.01 | 1.00 | 1.53 / 3.19 / 1.20 / 0.01 / 2.03 / 2.27 | 155 / 146 / 146 / 83 |
+| alpha_100k Direct multi | 10.28 / 11.11 | 1.00 | 1.55 / 3.18 / 1.19 / 0.01 / 2.03 / 2.28 | 同上 |
+| alpha_100k Dataflow single | 10.44 / 11.24 | 1.00 | 1.55 / 3.21 / 1.16 / 0.17 / 2.05 / 2.31 | 同上 |
+| alpha_100k Dataflow multi | 10.43 / 11.11 | 1.00 | 1.55 / 3.20 / 1.16 / 0.16 / 2.05 / 2.29 | 同上 |
+| alpha_300k Direct single | 32.82 / 34.24 | 1.00 | 4.88 / 10.60 / 3.73 / 0.02 / 6.53 / 7.06 | 478 / 447 / 447 / 291 |
+| alpha_300k Dataflow multi | 33.25 / 34.73 | 1.00 | 4.85 / 10.66 / 3.66 / 0.44 / 6.55 / 7.05 | 同上 |
 
-- 全链路 100k 200 tick 哈希 `0xe9cfbc12f207e2d3`，300k `0xf125d07da2a740be`，Direct/Dataflow × single/multi 全一致；`parallelism_ratio` 接近 1.0 因为全链路新增系统（acquire 全量刷新/战斗/快照）大多串行，只有 movement/separation 分片并行；相比此前简化内核 100k 3~10ms / 300k 11ms 明显更重，符合“补齐真实阶段后必须优化”的预期；
-- 下一步优化重点：acquire 全量遍历与 `nearest_enemy` 缓存、combat 的 ECS 查询列式化、分离/快照的 store 哈希与状态合并、以及把 Store 中可列式数据进一步迁到稳定 Table/SparseSet 边界。
+- 全链路 100k 200 tick 哈希 `0x7ca590095584742c`，300k `0xb2f422c64ff83367`，Direct/Dataflow × single/multi 全一致；`parallelism_ratio` 接近 1.0 因为全链路新增系统（战斗/快照）大多串行，只有 movement/separation 分片并行；
+- 本轮 Squad 共享目标刷新 + 能力组件化后：acquire 2.9→1.5ms（100k）、9.5→4.9ms（300k）；100k tick 11.4→10.2ms、300k 36.9→32.8ms；combat 从 2.7→3.2ms（100k）因 SimId 稳定排序遍历成本（需同时保证多 archetype 下确定性）；
+- 下一步优化重点：combat 的列式/稳定顺序批处理、snapshot 的 store 哈希与状态合并、分离/战斗 Store 数据进一步列式化。
 
 ## 5. 真实 GUI 复测（v2 默认 `CRAFT_V2_PROD_FULL=1`）
 
@@ -105,10 +113,11 @@
 
 | 配置 | sim_avg / p95 / p99 (ms) | fps | pack_ms | 截图 |
 | --- | --- | ---: | ---: | --- |
-| v2 full 100k w4 | 19.30 / 24.16 / 24.58 | 144.0 | 1.96 | 2468×1316 / 6.2MB / 2780 色，正常 |
-| v2 full 300k w4 | 83.28 / 101.10 / 111.18 | 128.1 | 5.06 | 正常 |
+| v2 full 100k w4（能力组件/Squad 目标刷新后） | **14.83 / 15.42 / 16.40** | — | — | 本轮采集会话截图黑屏（v1 同，环境显示会话限制）；前次正常截图 2468×1316/6.2MB/2780 色 |
+| v2 full 300k w4（上一版全链路基线） | 83.28 / 101.10 / 111.18 | 128.1 | 5.06 | 正常 |
 
-- 100k full 在 60Hz 31.25ms 预算内（p95 24.16ms）；300k full 尚超出实时预算，需要后续性能优化或降低单 tick 负载；
+- 100k full 在 60Hz 31.25ms 预算内且 p95 进一步降至约 15.2~15.4ms；300k full 上一版仍超出实时预算，需继续优化；
+- 截图采集在本轮重新运行时出现黑屏，v1 对照同样黑屏，确认是当前本地无可见显示会话的环境限制；此前已验证正常截图。
 - GUI 桥已能导出 v2 项目弹丸/火场/事件/旋转进度/切换武器/灼烧比例；v2 默认仍忽略玩家指令（验证后端）。
 
 ## 6. 边界与后续

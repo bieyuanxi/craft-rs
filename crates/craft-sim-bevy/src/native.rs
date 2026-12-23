@@ -723,6 +723,7 @@ pub fn setup_native(world: &mut World) {
                 },
             ));
         }
+        crate::native_full::attach_capabilities(world, &entities, &unit_kinds);
     }
     let mut indexed: Vec<(u32, Entity)> = entities
         .iter()
