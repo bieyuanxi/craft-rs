@@ -1,0 +1,301 @@
+//! Bevy-native v2 PoC (issue #71, Phase 0/1 scaffold).
+//!
+//! 目标：验证模块化 Bevy ECS/App 插件与显式 Schedule 在固定 tick 下的
+//! 依赖边界、确定性与可扩展结构；性能敏感内核保留为纯 Rust 结构并通过
+//! 稳定 SimId 与 ECS 交互。
+
+pub mod components;
+pub mod movement;
+pub mod separation;
+pub mod snapshot;
+pub mod resources;
+pub mod schedule;
+
+use std::time::Instant;
+
+use bevy_app::prelude::*;
+use bevy_ecs::prelude::*;
+use bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+use craft_core::Vec2;
+use craft_nav::{FlowField, NavGrid};
+
+use crate::components::{
+    BlueprintTag, SimHealth, SimId, SimLod, SimMotion, SimMoveStats, SimOrder, SimPose, SimTeam,
+};
+pub use crate::resources::ScenarioSpec;
+use crate::resources::{
+    SimClock, SimConfig, SimEntityIndex, SimNav, SnapshotBuffer, StageDurations, StaticCatalog,
+};
+use crate::schedule::{SimSet, SimTick};
+
+pub struct CoreSimPlugin;
+
+impl Plugin for CoreSimPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<SimConfig>()
+            .init_resource::<SimClock>()
+            .init_resource::<StageDurations>()
+            .init_resource::<SnapshotBuffer>()
+            .init_resource::<StaticCatalog>()
+            .init_resource::<SimEntityIndex>()
+            .init_resource::<separation::SepScratch>();
+        app.init_schedule(SimTick);
+        app.init_schedule(Startup);
+        app.configure_sets(
+            SimTick,
+            (
+                SimSet::TickBegin,
+                SimSet::Acquire,
+                SimSet::Movement,
+                SimSet::Separation,
+                SimSet::Snapshot,
+            )
+                .chain(),
+        );
+        if let Some(schedule) = app.get_schedule_mut(SimTick) {
+            schedule.set_build_settings(ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                hierarchy_detection: LogLevel::Error,
+                ..Default::default()
+            });
+        }
+        app.add_systems(SimTick, tick_begin.in_set(SimSet::TickBegin));
+    }
+}
+
+pub struct ScenarioPlugin;
+
+impl Plugin for ScenarioPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Startup, setup_scenario);
+    }
+}
+
+pub struct MovementPlugin;
+
+impl Plugin for MovementPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(SimTick, movement::move_units.in_set(SimSet::Movement));
+    }
+}
+
+pub struct SeparationPlugin;
+
+impl Plugin for SeparationPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(SimTick, separation::separate_units.in_set(SimSet::Separation));
+    }
+}
+
+pub struct SnapshotPlugin;
+
+impl Plugin for SnapshotPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(SimTick, snapshot::snapshot_units.in_set(SimSet::Snapshot));
+    }
+}
+
+pub fn tick_begin(mut clock: ResMut<SimClock>, mut stages: ResMut<StageDurations>) {
+    clock.tick = clock.tick.wrapping_add(1);
+    stages.acquire_ms = 0.0;
+    stages.movement_ms = 0.0;
+    stages.separation_ms = 0.0;
+    stages.snapshot_ms = 0.0;
+}
+
+/// Exclusive startup system: builds nav/flow resources and spawns the PoC army from data.
+pub fn setup_scenario(world: &mut World) {
+    let spec = *world.resource::<ScenarioSpec>();
+    let catalog = world.resource::<StaticCatalog>().clone();
+    let size = spec.map_size.max(64);
+    let grid = NavGrid::from_surface_heights(
+        size,
+        size,
+        1.0,
+        Vec2::ZERO,
+        3.0,
+        vec![Some(0.0); size * size],
+    );
+    let target_cell = (size as i32 / 2, size as i32 / 2);
+    let flow = FlowField::compute(&grid, target_cell);
+    let center = Vec2::new(size as f32 * 0.5, size as f32 * 0.5);
+
+    world.insert_resource(SimEntityIndex::default());
+    world.insert_resource(SimNav { grid, flow });
+
+    let templates = &catalog.templates;
+    let count = spec.units;
+    let half_span = size as f32 * 0.375;
+    let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
+    let rows = count.div_ceil(cols).max(1);
+    let sx = half_span * 2.0 / cols as f32;
+    let sz = half_span * 2.0 / rows as f32;
+    let origin_x = size as f32 * 0.5 - half_span;
+    let origin_z = size as f32 * 0.5 - half_span;
+
+    let entities: Vec<Entity> = world
+        .spawn_batch((0..count).map(move |idx| {
+            let template = templates[idx % templates.len()];
+            let col = idx % cols;
+            let row = idx / cols;
+            let pos = Vec2::new(
+                origin_x + col as f32 * sx,
+                origin_z + row as f32 * sz,
+            );
+            (
+                SimId(idx as u32),
+                SimTeam((idx % 2) as u8),
+                BlueprintTag(template.tag),
+                SimPose { pos, yaw: 0.0 },
+                SimMoveStats {
+                    speed: template.speed,
+                    radius: template.radius,
+                    mass: template.mass,
+                },
+                SimOrder { target: center },
+                SimHealth {
+                    hp: template.max_hp,
+                    max_hp: template.max_hp,
+                },
+                SimMotion::default(),
+                SimLod { stride: 1, phase: 0 },
+            )
+        }))
+        .collect();
+    world.resource_mut::<SimEntityIndex>().entities = entities;
+}
+
+/// Build the minimal Bevy App with the PoC plugins and run one setup + fixed ticks.
+pub fn run_poc(spec: ScenarioSpec, ticks: u64) -> PocReport {
+    use bevy_app::App;
+    let build_start = Instant::now();
+    let mut app = App::new();
+    app.insert_resource(SimConfig::default());
+    app.insert_resource(spec);
+    app.add_plugins((
+        CoreSimPlugin,
+        ScenarioPlugin,
+        MovementPlugin,
+        SeparationPlugin,
+        SnapshotPlugin,
+    ));
+    app.finish();
+    app.cleanup();
+    app.world_mut().run_schedule(Startup);
+    let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+    let mut tick_ms = Vec::with_capacity(ticks as usize);
+    let mut movement_ms = Vec::with_capacity(ticks as usize);
+    let mut separation_ms = Vec::with_capacity(ticks as usize);
+    let mut snapshot_ms = Vec::with_capacity(ticks as usize);
+    for _ in 0..ticks {
+        let start = Instant::now();
+        app.world_mut().run_schedule(SimTick);
+        tick_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        let stages = *app.world().resource::<StageDurations>();
+        movement_ms.push(stages.movement_ms as f64);
+        separation_ms.push(stages.separation_ms as f64);
+        snapshot_ms.push(stages.snapshot_ms as f64);
+    }
+    let out = app.world().resource::<SnapshotBuffer>();
+    PocReport {
+        units: out.units.len(),
+        ticks,
+        build_ms,
+        tick_ms,
+        movement_ms,
+        separation_ms,
+        snapshot_ms,
+        state_hash: out.hash,
+        entity_count: app.world().entities().len() as usize,
+        need_executor: "single-thread schedule (SimTick) / manual fixed tick",
+    }
+}
+
+pub struct PocReport {
+    pub units: usize,
+    pub ticks: u64,
+    pub build_ms: f64,
+    pub tick_ms: Vec<f64>,
+    pub movement_ms: Vec<f64>,
+    pub separation_ms: Vec<f64>,
+    pub snapshot_ms: Vec<f64>,
+    pub state_hash: u64,
+    pub entity_count: usize,
+    pub need_executor: &'static str,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::{AppLabel, SubApp, Update};
+    use bevy_ecs::schedule::ScheduleLabel;
+
+    #[test]
+    fn fixed_tick_poc_is_deterministic_on_repeat() {
+        let spec = ScenarioSpec {
+            units: 2_000,
+            map_size: 128,
+            seed: 7,
+        };
+        let a = run_poc(spec, 6);
+        let b = run_poc(spec, 6);
+        assert_eq!(a.units, 2_000);
+        assert_eq!(a.state_hash, b.state_hash);
+        assert_eq!(a.entity_count, b.entity_count);
+    }
+
+    #[derive(AppLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct ProbeSubApp;
+
+    #[derive(Resource, Default)]
+    struct MainCounter(u32);
+
+    #[derive(Resource, Default)]
+    struct SubObserved {
+        counter: u32,
+        updates: u32,
+    }
+
+    #[test]
+    fn subapp_explicit_update_extracts_main_to_sub_in_order() {
+        let mut app = App::new();
+        app.init_schedule(Update);
+        app.insert_resource(MainCounter::default());
+        app.add_systems(Update, |mut counter: ResMut<MainCounter>| {
+            counter.0 += 1;
+        });
+
+        let mut sub = SubApp::new();
+        sub.update_schedule = Some(Update.intern());
+        sub.insert_resource(MainCounter::default());
+        sub.insert_resource(SubObserved::default());
+        sub.set_extract(|main_world: &mut World, sub_world: &mut World| {
+            let value = main_world.resource::<MainCounter>().0;
+            sub_world.resource_mut::<MainCounter>().0 = value;
+        });
+        sub.add_systems(Update, |counter: Res<MainCounter>, mut seen: ResMut<SubObserved>| {
+            seen.counter = counter.0;
+            seen.updates += 1;
+        });
+        app.insert_sub_app(ProbeSubApp, sub);
+
+        app.world_mut().run_schedule(Update);
+        assert_eq!(app.world().resource::<MainCounter>().0, 1);
+        // SubApp only updates via explicit extract/update; before that it saw nothing.
+        assert_eq!(
+            app.sub_app(ProbeSubApp)
+                .world()
+                .resource::<SubObserved>()
+                .updates,
+            0
+        );
+        app.update_sub_app_by_label(ProbeSubApp);
+        let seen = app
+            .sub_app(ProbeSubApp)
+            .world()
+            .resource::<SubObserved>();
+        assert_eq!(seen.counter, 1);
+        assert_eq!(seen.updates, 1);
+    }
+}

@@ -2406,6 +2406,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-sim-bevy"
+version = "0.1.0"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "craft-core",
+ "craft-nav",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-spatial"
 version = "0.1.0"
 dependencies = [

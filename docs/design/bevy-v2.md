@@ -1,7 +1,7 @@
 # Craft-rs Bevy v2 架构设计 RFC
 
 - 关联 issue：#71（Bevy 原生 v2 架构设计与效果评估 Demo）
-- 状态：Draft / PoC 前置设计
+- 状态：Draft / PoC 进行中（Phase 0 已完成，见 [Phase 0 报告](bevy-v2-phase0.md)）
 - 分支：`v2/bevy-poc`（验证分支，不修改 `main` 现有性能路线）
 - 目标：在充分利用 Bevy 机制的前提下，复刻当前模拟/玩法/表现能力，获得更好的性能、可维护性与可扩展性；支持未来飞行单位、火枪手等内容，同时保持固定步长确定性与现有工具链可用。
 

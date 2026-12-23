@@ -1,0 +1,15 @@
+[package]
+name = "craft-sim-bevy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bevy_app.workspace = true
+bevy_ecs.workspace = true
+craft-core.workspace = true
+craft-nav.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "craft-v2-poc"
+path = "src/bin/craft_v2_poc.rs"
