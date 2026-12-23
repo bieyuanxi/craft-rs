@@ -373,3 +373,22 @@ fn parallel_movement_is_deterministic_across_worker_counts() {
     }
     assert_eq!(run(4), baseline, "同 worker 数重复运行必须一致");
 }
+
+#[test]
+fn drain_events_clears_reused_output_buffer() {
+    let mut world = flat_world();
+    let mut out = vec![SimEvent::UnitDied {
+        id: UnitId(999),
+        team: TeamId(1),
+        kind: UnitKind::Swordsman,
+        pos: Vec3::ZERO,
+    }];
+    world.drain_events(&mut out);
+    assert!(
+        out.is_empty(),
+        "drain_events must clear stale events in a recycled output buffer"
+    );
+    // No new events this tick: a second drain must also leave the buffer empty.
+    world.drain_events(&mut out);
+    assert!(out.is_empty());
+}

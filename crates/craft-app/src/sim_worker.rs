@@ -227,6 +227,10 @@ fn worker_main(
                     mut events,
                     mut team_stats,
                 } = pool.take(&recycle_rx);
+                // Recycled buffers may still hold the previous step's events; clear before
+                // ownership is handed to step_world (which also contractually clears via
+                // drain_events) so stale data can never leak into the next StepOutput.
+                events.clear();
                 // 模拟步进、事件分类计数、爆炸地形/导航同步与胜负判定统一走 craft-game 内核；
                 // 主线程只按本步地形补丁更新渲染副本。
                 let outcome = step_world(
