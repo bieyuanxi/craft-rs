@@ -214,7 +214,7 @@ impl FlowField {
 /// - 内部格直接使用预计算线性偏移/方向常量，跳过逐邻格边界判断与坐标乘法。
 #[derive(Default)]
 struct DialScratch {
-    heights: Vec<f32>,
+    edge_masks: Vec<u8>,
     dist_int: Vec<u32>,
     dir_codes: Vec<u8>,
     buckets: Vec<Vec<u32>>,
@@ -222,6 +222,50 @@ struct DialScratch {
 
 std::thread_local! {
     static DIAL_SCRATCH: RefCell<DialScratch> = RefCell::new(DialScratch::default());
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_flow_outputs(
+    width: usize,
+    depth: usize,
+    p_width: usize,
+    dist_int: &[u32],
+    dir_codes: &[u8],
+    dir_values: &[Vec2; 8],
+    dirs: &mut [Vec2],
+    dists: &mut [f32],
+) {
+    for z in 0..depth {
+        let p_row = (z + 1) * p_width + 1;
+        let out_row = z * width;
+        for x in 0..width {
+            let pid = p_row + x;
+            let cost = dist_int[pid];
+            if cost != u32::MAX {
+                dists[out_row + x] = cost as f32 / FLOW_COST_SCALE;
+                let code = dir_codes[pid];
+                if code != 0 {
+                    dirs[out_row + x] = dir_values[(code - 1) as usize];
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn dir_values() -> [Vec2; 8] {
+    let diag_dir = std::f32::consts::FRAC_1_SQRT_2;
+    [
+        Vec2::new(diag_dir, diag_dir),
+        Vec2::new(0.0, 1.0),
+        Vec2::new(-diag_dir, diag_dir),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(-1.0, 0.0),
+        Vec2::new(diag_dir, -diag_dir),
+        Vec2::new(0.0, -1.0),
+        Vec2::new(-diag_dir, -diag_dir),
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -277,31 +321,45 @@ fn compute_dial_fast_with(
     dists: &mut [f32],
     scratch: &mut DialScratch,
 ) {
+    if grid.all_edges_walkable() {
+        compute_dial_fast_flat(scratch, width, depth, tidx, step_orth, step_diag, dirs, dists);
+    } else {
+        compute_dial_fast_masked(
+            scratch,
+            grid.edge_masks_raw(),
+            width,
+            depth,
+            tidx,
+            step_orth,
+            step_diag,
+            dirs,
+            dists,
+        );
+    }
+}
+
+/// 全 8 邻域均可通行地图专用 Dial：无高度表读取、无坡度/拐角检查与高度打包。
+/// 不可通行边界通过 `dist_int` 边界哨兵 0 阻止进入。
+#[allow(clippy::too_many_arguments)]
+fn compute_dial_fast_flat(
+    scratch: &mut DialScratch,
+    width: usize,
+    depth: usize,
+    tidx: usize,
+    step_orth: u32,
+    step_diag: u32,
+    dirs: &mut [Vec2],
+    dists: &mut [f32],
+) {
     let p_width = width + 2;
     let p_depth = depth + 2;
     let ptotal = p_width * p_depth;
-    let raw_heights = grid.heights_raw();
     let DialScratch {
-        heights,
         dist_int,
         dir_codes,
         buckets,
+        ..
     } = scratch;
-    // 1 格不可通行边界（NaN）包裹地图：所有格邻域均可用固定线性偏移访问，
-    // 不再需要逐格取模/除法与逐邻格边界判断；越界方向由边界 NaN 自然拒绝。
-    heights.clear();
-    heights.resize(ptotal, f32::NAN);
-    for z in 0..depth {
-        let src = &raw_heights[z * width..(z + 1) * width];
-        let dst_start = (z + 1) * p_width + 1;
-        for (x, h) in src.iter().enumerate() {
-            if let Some(v) = h {
-                heights[dst_start + x] = *v;
-            }
-        }
-    }
-    let max_step = grid.max_step() + 1e-5;
-    let diag_dir = std::f32::consts::FRAC_1_SQRT_2;
     let steps = [
         step_diag, step_orth, step_diag, step_orth, step_orth, step_diag, step_orth, step_diag,
     ];
@@ -316,19 +374,7 @@ fn compute_dial_fast_with(
         ps,
         ps + 1,
     ];
-    let dxs: [isize; 8] = [-1, 0, 1, -1, 1, -1, 0, 1];
-    let dz_offsets: [isize; 8] = [-ps, -ps, -ps, 0, 0, ps, ps, ps];
-    let diagonals: [bool; 8] = [true, false, true, false, false, true, false, true];
-    let dir_values: [Vec2; 8] = [
-        Vec2::new(diag_dir, diag_dir),
-        Vec2::new(0.0, 1.0),
-        Vec2::new(-diag_dir, diag_dir),
-        Vec2::new(1.0, 0.0),
-        Vec2::new(-1.0, 0.0),
-        Vec2::new(diag_dir, -diag_dir),
-        Vec2::new(0.0, -1.0),
-        Vec2::new(-diag_dir, -diag_dir),
-    ];
+    let dir_values = dir_values();
     let ring_size = step_diag as usize + 1;
     if buckets.len() < ring_size {
         buckets.resize_with(ring_size, Vec::new);
@@ -338,8 +384,16 @@ fn compute_dial_fast_with(
     }
     dist_int.clear();
     dist_int.resize(ptotal, u32::MAX);
-    // dir_codes 仅在 dist_int != MAX 时读取；每次运行会被更新的槽位覆盖，
-    // 目标格显式置 0，因此复用缓冲无需整块清零。
+    // 边界哨兵距离 0：任意松弛代价均不小于 1，无法写入边界格。
+    let last_row = (p_depth - 1) * p_width;
+    for x in 0..p_width {
+        dist_int[x] = 0;
+        dist_int[last_row + x] = 0;
+    }
+    for z in 0..p_depth {
+        dist_int[z * p_width] = 0;
+        dist_int[z * p_width + p_width - 1] = 0;
+    }
     if dir_codes.len() < ptotal {
         dir_codes.resize(ptotal, 0);
     }
@@ -365,27 +419,9 @@ fn compute_dial_fast_with(
         if idx >= ptotal || dist_int[idx] != cur {
             continue;
         }
-        let from_h = heights[idx];
-        if from_h.is_nan() {
-            continue;
-        }
         let idx_i = idx as isize;
         for k in 0..8 {
             let nidx = (idx_i + neighbor_offsets[k]) as usize;
-            let to_h = heights[nidx];
-            if to_h.is_nan() || (to_h - from_h).abs() > max_step {
-                continue;
-            }
-            if diagonals[k] {
-                let h_x = heights[(idx_i + dxs[k]) as usize];
-                if h_x.is_nan() || (h_x - from_h).abs() > max_step {
-                    continue;
-                }
-                let h_z = heights[(idx_i + dz_offsets[k]) as usize];
-                if h_z.is_nan() || (h_z - from_h).abs() > max_step {
-                    continue;
-                }
-            }
             let nd = cur + steps[k];
             if nd < dist_int[nidx] {
                 dist_int[nidx] = nd;
@@ -395,21 +431,113 @@ fn compute_dial_fast_with(
             }
         }
     }
+    write_flow_outputs(
+        width, depth, p_width, dist_int, dir_codes, &dir_values, dirs, dists,
+    );
+}
+
+/// 通用高度/障碍地图 Dial：使用 NavGrid 缓存的 8 邻域可通行位图，避免每格重复读高度与拐角检查。
+#[allow(clippy::too_many_arguments)]
+fn compute_dial_fast_masked(
+    scratch: &mut DialScratch,
+    raw_masks: &[u8],
+    width: usize,
+    depth: usize,
+    tidx: usize,
+    step_orth: u32,
+    step_diag: u32,
+    dirs: &mut [Vec2],
+    dists: &mut [f32],
+) {
+    let p_width = width + 2;
+    let p_depth = depth + 2;
+    let ptotal = p_width * p_depth;
+    let DialScratch {
+        edge_masks,
+        dist_int,
+        dir_codes,
+        buckets,
+    } = scratch;
+    // 1 格不可通行边界（mask=0）包裹地图：所有格邻域均可用固定线性偏移访问，
+    // 越界方向由边界 0 位图自然拒绝。
+    edge_masks.clear();
+    edge_masks.resize(ptotal, 0);
     for z in 0..depth {
-        let p_row = (z + 1) * p_width + 1;
-        let out_row = z * width;
-        for x in 0..width {
-            let pid = p_row + x;
-            let cost = dist_int[pid];
-            if cost != u32::MAX {
-                dists[out_row + x] = cost as f32 / FLOW_COST_SCALE;
-                let code = dir_codes[pid];
-                if code != 0 {
-                    dirs[out_row + x] = dir_values[(code - 1) as usize];
-                }
+        let src = &raw_masks[z * width..(z + 1) * width];
+        let dst_start = (z + 1) * p_width + 1;
+        edge_masks[dst_start..dst_start + width].copy_from_slice(src);
+    }
+    let steps = [
+        step_diag, step_orth, step_diag, step_orth, step_orth, step_diag, step_orth, step_diag,
+    ];
+    let ps = p_width as isize;
+    let neighbor_offsets: [isize; 8] = [
+        -ps - 1,
+        -ps,
+        -ps + 1,
+        -1,
+        1,
+        ps - 1,
+        ps,
+        ps + 1,
+    ];
+    let dir_values = dir_values();
+    let ring_size = step_diag as usize + 1;
+    if buckets.len() < ring_size {
+        buckets.resize_with(ring_size, Vec::new);
+    }
+    for bucket in buckets.iter_mut().take(ring_size) {
+        bucket.clear();
+    }
+    dist_int.clear();
+    dist_int.resize(ptotal, u32::MAX);
+    if dir_codes.len() < ptotal {
+        dir_codes.resize(ptotal, 0);
+    }
+    let tz = tidx / width;
+    let tx = tidx % width;
+    let p_tidx = (tz + 1) * p_width + tx + 1;
+    dist_int[p_tidx] = 0;
+    dir_codes[p_tidx] = 0;
+    buckets[0].push(p_tidx as u32);
+    let mut pending = 1usize;
+    let mut cur: u32 = 0;
+    while pending > 0 {
+        let mut bucket_idx = (cur as usize) % ring_size;
+        while buckets[bucket_idx].is_empty() {
+            cur = cur.wrapping_add(1);
+            bucket_idx = (cur as usize) % ring_size;
+        }
+        let Some(raw_idx) = buckets[bucket_idx].pop() else {
+            continue;
+        };
+        pending -= 1;
+        let idx = raw_idx as usize;
+        if idx >= ptotal || dist_int[idx] != cur {
+            continue;
+        }
+        let mask = edge_masks[idx];
+        if mask == 0 {
+            continue;
+        }
+        let idx_i = idx as isize;
+        for k in 0..8 {
+            if mask & (1u8 << k) == 0 {
+                continue;
+            }
+            let nidx = (idx_i + neighbor_offsets[k]) as usize;
+            let nd = cur + steps[k];
+            if nd < dist_int[nidx] {
+                dist_int[nidx] = nd;
+                dir_codes[nidx] = (k as u8) + 1;
+                buckets[(nd as usize) % ring_size].push(nidx as u32);
+                pending += 1;
             }
         }
     }
+    write_flow_outputs(
+        width, depth, p_width, dist_int, dir_codes, &dir_values, dirs, dists,
+    );
 }
 
 /// 常用尺度：Dial 环桶 Dijkstra（代价定点量化，u64 距离避免溢出）。
@@ -691,6 +819,158 @@ mod tests {
                     dists_legacy[i].to_bits(),
                     "dist mismatch target={target:?} idx={i}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_flat_dial_matches_legacy_and_becomes_general_after_edit() {
+        let width = 19usize;
+        let depth = 13usize;
+        let heights = vec![Some(2.5); width * depth];
+        let mut grid = NavGrid::from_surface_heights(width, depth, 1.0, Vec2::ZERO, 1.0, heights);
+        assert!(grid.all_edges_walkable());
+        for target in [(0, 0), (9, 6), (18, 12)] {
+            let tidx = grid.index_of(target.0, target.1).expect("target index");
+            let total = width * depth;
+            let mut dirs_fast = vec![Vec2::ZERO; total];
+            let mut dists_fast = vec![f32::INFINITY; total];
+            compute_dial_fast(
+                &grid,
+                width,
+                depth,
+                tidx,
+                1000,
+                1414,
+                &mut dirs_fast,
+                &mut dists_fast,
+            );
+            let mut dirs_legacy = vec![Vec2::ZERO; total];
+            let mut dists_legacy = vec![f32::INFINITY; total];
+            compute_dial(
+                &grid,
+                width,
+                depth,
+                tidx,
+                1000,
+                1414,
+                &mut dirs_legacy,
+                &mut dists_legacy,
+            );
+            for i in 0..total {
+                assert_eq!(
+                    dirs_fast[i].to_array().map(f32::to_bits),
+                    dirs_legacy[i].to_array().map(f32::to_bits),
+                    "flat dir mismatch target={target:?} idx={i}"
+                );
+                assert_eq!(
+                    dists_fast[i].to_bits(),
+                    dists_legacy[i].to_bits(),
+                    "flat dist mismatch target={target:?} idx={i}"
+                );
+            }
+        }
+        // 修改任一单元高度后应保守退出 flat 快路径并保持结果一致。
+        grid.set_surface(3, 4, Some(4.0));
+        assert!(!grid.all_edges_walkable());
+        let tidx = grid.index_of(5, 5).unwrap();
+        let total = width * depth;
+        let mut dirs_fast = vec![Vec2::ZERO; total];
+        let mut dists_fast = vec![f32::INFINITY; total];
+        compute_dial_fast(
+            &grid,
+            width,
+            depth,
+            tidx,
+            1000,
+            1414,
+            &mut dirs_fast,
+            &mut dists_fast,
+        );
+        let mut dirs_legacy = vec![Vec2::ZERO; total];
+        let mut dists_legacy = vec![f32::INFINITY; total];
+        compute_dial(
+            &grid,
+            width,
+            depth,
+            tidx,
+            1000,
+            1414,
+            &mut dirs_legacy,
+            &mut dists_legacy,
+        );
+        for i in 0..total {
+            assert_eq!(
+                dirs_fast[i].to_array().map(f32::to_bits),
+                dirs_legacy[i].to_array().map(f32::to_bits)
+            );
+            assert_eq!(dists_fast[i].to_bits(), dists_legacy[i].to_bits());
+        }
+    }
+
+    #[test]
+    fn masked_dial_matches_legacy_after_incremental_nav_edits() {
+        let width = 13usize;
+        let depth = 9usize;
+        let mut heights = Vec::with_capacity(width * depth);
+        for z in 0..depth {
+            for x in 0..width {
+                let h = 1.0 + ((x * 3 + z * 2) % 4) as f32 * 0.75;
+                heights.push(if (x + z) % 11 == 0 { None } else { Some(h) });
+            }
+        }
+        let mut grid = NavGrid::from_surface_heights(width, depth, 1.0, Vec2::ZERO, 1.5, heights);
+        let edits: [(i32, i32, Option<f32>); 8] = [
+            (3, 4, None),
+            (4, 4, Some(3.5)),
+            (2, 3, Some(-2.0)),
+            (0, 0, None),
+            (12, 8, Some(1.0)),
+            (6, 5, Some(7.0)),
+            (10, 2, Some(1.25)),
+            (5, 7, None),
+        ];
+        for (cx, cz, height) in edits {
+            grid.set_surface(cx, cz, height);
+            for target in [(0, 0), (6, 4), (12, 8), (9, 1)] {
+                let Some(tidx) = grid.index_of(target.0, target.1) else { continue; };
+                let total = width * depth;
+                let mut dirs_fast = vec![Vec2::ZERO; total];
+                let mut dists_fast = vec![f32::INFINITY; total];
+                compute_dial_fast(
+                    &grid,
+                    width,
+                    depth,
+                    tidx,
+                    1000,
+                    1414,
+                    &mut dirs_fast,
+                    &mut dists_fast,
+                );
+                let mut dirs_legacy = vec![Vec2::ZERO; total];
+                let mut dists_legacy = vec![f32::INFINITY; total];
+                compute_dial(
+                    &grid,
+                    width,
+                    depth,
+                    tidx,
+                    1000,
+                    1414,
+                    &mut dirs_legacy,
+                    &mut dists_legacy,
+                );
+                for i in 0..total {
+                    assert_eq!(
+                        dirs_fast[i].to_array().map(f32::to_bits),
+                        dirs_legacy[i].to_array().map(f32::to_bits),
+                        "edit=({cx},{cz},{height:?}) target={target:?} idx={i}"
+                    );
+                    assert_eq!(
+                        dists_fast[i].to_bits(),
+                        dists_legacy[i].to_bits(),
+                        "edit=({cx},{cz},{height:?}) target={target:?} idx={i}"
+                    );
+                }
             }
         }
     }
