@@ -28,7 +28,6 @@ pub(crate) const IMPACT_COOLDOWN_PUB: f32 = IMPACT_COOLDOWN;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SepUnit {
-    pub(crate) entity: bevy_ecs::prelude::Entity,
     pub(crate) pos: Vec2,
     pub(crate) radius: f32,
     pub(crate) mass: f32,
@@ -40,6 +39,23 @@ pub(crate) struct SepUnit {
     pub(crate) knockback: Vec2,
     /// 原始单位下标（用于重合单位推开方向的确定性哈希，保持与旧实现一致）。
     pub(crate) unit_idx: u32,
+}
+
+impl SepUnit {
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            pos: Vec2::new(f32::NAN, f32::NAN),
+            radius: 0.0,
+            mass: 1e-4,
+            speed: 0.5,
+            team: 0,
+            kind: UnitKind::Swordsman,
+            impact_cooldown: 0.0,
+            momentum: Vec2::ZERO,
+            knockback: Vec2::ZERO,
+            unit_idx: u32::MAX,
+        }
+    }
 }
 
 /// 分离/碰撞阶段对单个单位的累积结果（用于确定性并行归约）。

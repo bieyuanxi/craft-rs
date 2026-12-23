@@ -27,7 +27,7 @@
 | Clean-slate 重新分层 + 组件缓存 | 独立探针（合成能力负载）把独立能力拆成访问集不相交 system：阶段内并行仍贡献约 -44%～-52% tick；叠加 system 级并行再降约 **5%～9%**（轻能力）/可达 **10%～12%**（重位置读能力 + dataflow 意图层，但语义/写回成本需权衡）；同逻辑下能力组件 SparseSet→Table 因 archetype 碎片导致 100k/300k tick **+84%/+92%**、separation **+142%/+166%** | ✅ 缓存布局/分层价值明确；⚠️ system 级并行受共享组件/关键路径限制，不是无限扩展 |
 | 生产内核接入（Acquire） | 将生产 `AcquireGrid` 算法移植进 clean-slate v2 的 Acquire 阶段，并以错峰 64 tick 目标刷新 + 攻击意图 + 确定性 `resolve_combat` 写回 `NtHealth`：Direct/Dataflow × 单/多 executor × workers 哈希一致（100k `0x652495e72cf1675b`/1.616M events、300k `0xdb4ff8f336cf1c85`/4.709M）；`--acquire off` 旧哈希不变；100k/300k Dataflow multi tick 3.216/10.085ms 比 Direct single -7.7%/-10.0%、比 Direct multi -1.6%/-3.1% | ✅ 生产内核迁移到 v2 路径的首次闭环；⚠️ 仍缺 movement/分离/Combat/Projectile/Fire 生产对照 |
 | 生产内核接入（Combat 武器档案 + windup） | `--combat-prod on` 使用生产 `UnitKind::active_weapon` 射程/伤害/间隔、`vision_range`、`effective_damage` 护甲/克制、冷却与近战 `AttackPhase::Windup`：Direct/Dataflow × single/multi 哈希一致（100k `0x4d2662a77bb3ee77`/28 events、300k `0x5e5a60c9188339f4`/91）；旧 `--acquire on`/off 哈希不变；100k/300k Dataflow multi 2.510/7.543ms 比 Direct single -10.6%/-13.4%、比 Direct multi -2.9%/-4.3% | ✅ 生产武器档案/伤害/冷却/近战前摇接入；⚠️ 仍缺 LOS/弹丸/死亡移除/完整战斗 |
-| 生产内核接入（SepGrid 碰撞/动量） | 移植生产 SepGrid 网格/邻格/配对冲量/质量加权位移/伤害/地形合法移动核心到 `--sep-prod on`（NtMotion 动量/失调/击退/冲撞消耗；固定 4 分片）：Direct/Dataflow × single/multi 哈希与 affected events 一致（100k `0xf7a7ca47c3b4e15d`/1.625M、300k `0xc1f85ee2bd1f7292`/2.882M；与 combat 组合 100k `0x0a0ac51be309a7cd`/28 命中、300k `0x44def48a840d4812`/91 命中）；组合模式 Dataflow multi 比 Direct single -9.5%/-8.2%；separation 因当前逐 Entity apply 需 1.96/7.70ms（优化项） | ✅ 生产分离物理内核接入；⚠️ 仍缺死亡/士气/技能/事件，apply 吞吐待优化 |
+| 生产内核接入（SepGrid 碰撞/动量） | 移植生产 SepGrid 网格/邻格/配对冲量/质量加权位移/伤害/地形合法移动核心到 `--sep-prod on`（NtMotion 动量/失调/击退/冲撞消耗；固定 4 分片）：Direct/Dataflow × single/multi 哈希与 affected events 一致（100k `0xf7a7ca47c3b4e15d`/1.625M、300k `0xc1f85ee2bd1f7292`/2.882M；与 combat 组合 100k `0x0a0ac51be309a7cd`/28 命中、300k `0x44def48a840d4812`/91 命中）；经列切片收集 + 活跃集合 apply 优化后 300k separation 7.75→5.85ms（接近 v1 生产 5.64ms）、tick 11.86→9.92ms；组合模式 100k 3.240ms/300k 11.697ms Direct single，Dataflow multi 2.909/10.582ms（-10.2%/-9.5%），哈希/事件逐位一致 | ✅ 生产分离物理内核接入并优化；⚠️ 仍缺死亡/士气/技能/事件 |
 | GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.140→4.585 ms（+114.3%）、p95 2.361→6.271 ms（**+165.6%**）；300k 6.267→10.004 ms（+59.6%）、p95 6.597→12.005 ms（**+82.0%**）；全私有池用 `Query::contiguous_iter_mut()` 直接对 Table 列切片原地计算（无缓冲复制）：4-worker 无竞争与共享持平/略快（100k 2.094 vs 2.140，300k 6.317 vs 6.267），竞争下仍因 4+4 线程过订阅；**2-worker 私有池竞争 p95 仅 +9.3%/+3.3%**，强竞争下 100k p95 3.300 vs 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价无竞争慢 32%～37%；所有哈希不变 | ✅ 风险量化；私有 contiguous 路径恢复吞吐且可按 worker 预算隔离；另用真实 v1 `GameSession` 对照：轻帧 100k p95 +3.3%（私有 Rayon StagePool 隔离全局队列），但重帧/连续拥塞 p95 **+55.5%/+35.9%**（sim_workers=4；=2 时 +42.8%/+27.5%），300k 重帧 +9.1%；全部哈希不变 | ✅ 隔离≠CPU 预算免疫；v1/v2 都需 worker 预算/帧限流；真实 `craft-app` GUI（60fps、pack ~2.2～3.1ms）验证 v1 SimWorker 4 worker：100k sim p95 7.70ms、300k 19.76ms，2/1 worker 更慢且无尾延迟优势；300k worker 已占 tick 周期 ~58%～63% | ✅ 真实 GUI 基线完成；⚠️ 未来扩展余量有限 |
 | 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
 | 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
@@ -323,6 +323,10 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
   - 组合 sep_prod+combat_prod：100k Direct single 3.714ms、Dataflow multi **3.362ms**（-9.5% vs Direct single，-3.8% vs Direct multi）；300k Direct single 13.333ms、Dataflow multi **12.244ms**（-8.2% vs Direct single，-2.2% vs Direct multi）；acquire/aim/combat 增量与 §3.10 一致；
 - 局限：尚无 hp<=0 死亡移除/事件/Squad 士气/旋转大剑/弓骑切换/生产 movement steer；当前 apply 性能高于生产 v1；下一步先优化分离 apply 的 ECS 批量路径，再补齐死亡/事件/Projectile/Fire。
 
+- **性能优化（ECS 列切片收集 + 活跃集合 apply）**：新增 `NtDenseIndex` 稳定稠密槽位，收集改为 `Query::contiguous_iter_mut()` Table 列切片直接写 compact SepUnit 槽位（不再每 tick 排序/收集临时 Entity 元组）；归约后只对活跃集合 `get_mut` apply；300k breakdown collect 1.00→0.66ms、accumulate 3.76→3.39ms、apply 1.25→0.35ms、总 separation 7.75→**5.85ms**（v1 生产 5.64ms，+3.7%），100k separation 1.96→**1.49ms**；哈希/affected events 不变；
+- **优化后性能（200 tick、3 次中位、workers=4、Shared pool）**：仅 sep_prod 100k Direct single/multi tick 2.757/2.536ms、Dataflow multi 2.643ms；300k Direct single/multi 9.916/9.241ms、Dataflow multi 9.265ms；全部 prod（`--sep-prod on --combat-prod on`）100k Direct single 3.240ms、Dataflow multi **2.909ms**（-10.2%）、300k Direct single 11.697ms、Dataflow multi **10.582ms**（-9.5%）；相对优化前 tick -12.3%～-16.4%；
+- 局限：尚无 hp<=0 死亡移除/事件/Squad 士气/旋转大剑/弓骑切换/生产 movement steer；下一步补死亡/士气/技能/Projectile/Fire/LOS，并接真实 GUI v2 backend；
+
 ## 4. 对照 issue #71 Go 条件
 
 | Go 条件 | 实际结果 | 是否满足 |
@@ -333,7 +337,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | 真实 GUI 渲染负载基线 | `craft-app` 真实窗口 60fps：v1 默认 4 worker 100k sim p95 7.70ms / 300k 19.76ms（均 <31.25ms tick），2/1 worker 更慢；300k worker 已占 tick ~58%～63%，未来扩展余量有限；v2 尚未接入真实 GUI | ✅ 真实 GUI 基线校准；⚠️ v2 GUI 集成与生产内核对照待做 |
 | 依赖/编译成本可接受 | 无渲染依赖验证通过，但无头依赖规模约 29→88（初版口径 36→106）、编译成本增加 | ⚠️ |
 | 工程可维护性/扩展性 | 插件/组件/能力扩展模式验证通过，明显优于单体 `match UnitKind` | ✅ |
-| 生产内核迁移进度 | 已接生产 AcquireGrid（§3.9）、Combat 武器档案/windup（§3.10）、SepGrid 网格/碰撞/动量/伤害内核（§3.11，100k/300k affected 1.63M/2.88M，跨模式哈希一致；组合模式 Dataflow multi 比 Direct single -9.5%/-8.2%）；仍缺死亡移除/事件/士气/技能/Projectile/Fire/生产 movement/地形与 v1 全阶段哈希对齐；separation apply 当前 1.96/7.70ms 需优化 | ⚠️ 三大内核初接，完整迁移/性能等价未达标 |
+| 生产内核迁移进度 | 已接生产 AcquireGrid（§3.9）、Combat 武器档案/windup（§3.10）、SepGrid 网格/碰撞/动量/伤害内核（§3.11，100k/300k affected 1.63M/2.88M，跨模式哈希一致；并完成列切片收集/活跃集合 apply 优化，300k separation 5.85ms≈v1 5.64ms，全部 prod Dataflow multi 比 Direct single -10.2%/-9.5%）；仍缺死亡移除/事件/士气/技能/Projectile/Fire/生产 movement/地形与 v1 全阶段哈希对齐 | ⚠️ 三大内核接入+分离优化，完整迁移/真实 GUI v2 未达标 |
 
 ## 5. 最终建议与后续动作
 
@@ -347,7 +351,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 4. **快照/表现桥规范化**：继续复用当前快照/投影/worker 通道，并避免并行查询乱序直出；快照按稳定 SimId 稠密索引/固定分块生成；
 5. **clean-slate 重新分层的取舍**：采用「热组件稳定 Table + 稀有/能力 SparseSet + 阶段内固定分片 + 独立能力域 system 级并行 + 可选意图/快照层」；Dataflow/意图层只在重位置读负载且规则语义允许时启用，不作为默认重写理由；
 6. **GUI 共享池隔离/预算**：共享池竞争 p95 可放大 1.7～2.2 倍；全私有池用 `Query::contiguous_iter_mut()` 直写 Table 列切片可保留吞吐（w4 无竞争≈共享），2-worker 私有池在本机 4 渲染并发下近乎隔离且强竞争下 p95 优 23%～47%，但无竞争慢 32%～37%；**真实 v1 轻帧 p95 +3.3% 但重帧 +55.5%/连续 +35.9%**——私有 Rayon StagePool 只隔离全局队列，不免疫 4P 核 CPU 争抢；v1/v2 GUI worker 都必须做线程预算、渲染帧限流/核心隔离，并以 p95 门禁；
-7. **生产内核迁移继续**：已接入生产 AcquireGrid（§3.9）、Combat 武器档案/windup/effective_damage（§3.10）、SepGrid 碰撞/动量/伤害（§3.11；100k/300k 分离 affected 1.63M/2.88M，组合模式 Dataflow multi 比 Direct single -9.5%/-8.2%）；下一步先优化生产分离的 ECS 列切片批量收集/apply（当前 1.96/7.70ms 偏高），再补齐死亡/事件/士气、LOS/弹丸/Fire 与生产 movement steering；
+7. **生产内核迁移继续**：已接入生产 AcquireGrid（§3.9）、Combat 武器档案/windup/effective_damage（§3.10）、SepGrid 碰撞/动量/伤害（§3.11；并完成列切片收集/活跃集合 apply 优化，300k separation 5.85ms 接近 v1 5.64ms，组合模式 Dataflow multi 比 Direct single -10.2%/-9.5%）；下一步补齐死亡/事件/士气、LOS/弹丸/Fire 与生产 movement steering，并接真实 GUI v2 backend；
 8. **真实 GUI 集成验证**：已用 `craft-app` 真实窗口校准 v1 SimWorker 60fps 基线（100k/300k sim p95 7.7/19.8ms，4 worker 最优，300k 已占 tick ~58%～63%）；下一步需在真实 GUI 窗口中接入/切换 v2 contiguous 私有池 SimBackend，并继续生产内核同功能集/语义/哈希对照；
 9. **保留 v2 PoC/探针**：`v2/bevy-poc` 仅作为研究与实验分支；后续验证需先复用生产内核并实现同功能集/同场景字段级对照，并补齐快照、Acquire/Combat/Projectile/Fire、GUI worker 池竞争等验证后再申请 Go/No-Go。
 

@@ -85,6 +85,9 @@ enum NtSet {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NtSimId(pub u32);
 
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NtDenseIndex(pub u32);
+
 #[derive(Component, Clone, Copy, Debug)]
 pub struct NtTeam(pub u8);
 
@@ -368,6 +371,26 @@ struct NtProdSepScratch {
     active_bits: Vec<u64>,
     active_dense: Vec<u32>,
     affected_events: u64,
+    timing_collect: f64,
+    timing_build: f64,
+    timing_accum: f64,
+    timing_merge: f64,
+    timing_apply: f64,
+}
+
+impl Drop for NtProdSepScratch {
+    fn drop(&mut self) {
+        if std::env::var_os("CRAFT_SEP_BREAKDOWN").is_some() {
+            eprintln!(
+                "sep_breakdown_ms collect={:.3} build={:.3} accum={:.3} merge={:.3} apply={:.3}",
+                self.timing_collect * 1000.0,
+                self.timing_build * 1000.0,
+                self.timing_accum * 1000.0,
+                self.timing_merge * 1000.0,
+                self.timing_apply * 1000.0
+            );
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -635,6 +658,11 @@ pub fn setup_native(world: &mut World) {
     indexed.sort_unstable_by_key(|pair| pair.0);
     let ids: Vec<u32> = indexed.iter().map(|pair| pair.0).collect();
     let sorted_entities: Vec<Entity> = indexed.into_iter().map(|pair| pair.1).collect();
+    for (dense_idx, &entity) in sorted_entities.iter().enumerate() {
+        world
+            .entity_mut(entity)
+            .insert(NtDenseIndex(dense_idx as u32));
+    }
     let mut index = world.resource_mut::<NtEntityIndex>();
     index.ids = ids;
     index.entities = sorted_entities;
@@ -1495,14 +1523,15 @@ fn separate_native(
 #[allow(clippy::too_many_arguments)]
 fn separate_prod(
     mut units_query: Query<(
-        Entity,
         &NtSimId,
+        &NtDenseIndex,
         &NtTeam,
         &NtBlueprintTag,
         &mut NtPose,
         &mut NtMotion,
         &mut NtHealth,
     )>,
+    index: Res<NtEntityIndex>,
     mut scratch: ResMut<NtProdSepScratch>,
     nav: Res<SimNav>,
     cfg: Res<SimConfig>,
@@ -1513,38 +1542,62 @@ fn separate_prod(
     let started = Instant::now();
     let dt = 1.0 / cfg.tick_hz.max(1) as f32;
     let scratch = &mut *scratch;
+    let mut phase = Instant::now();
 
-    scratch.units.clear();
-    scratch.units.reserve(units_query.iter().len());
+    let total = index.entities.len();
+    if scratch.units.len() != total {
+        scratch.units.clear();
+        scratch.units.resize_with(total, SepUnit::placeholder);
+    }
     let mut max_radius = 0.0f32;
-    for (entity, id, team, tag, pose, motion, health) in units_query.iter_mut() {
-        if health.hp <= 0.0 {
+    // Contiguous table-column gather: all base columns are Table components; avoid per-entity
+    // query tuple overhead while writing dense SimId-ordered SepUnit slots directly.
+    let Ok(tables) = units_query.contiguous_iter_mut() else {
+        panic!("production separation query must be dense");
+    };
+    for (ids, dense_ids, teams, tags, mut poses, mut motions, mut healths) in tables {
+        let count = ids.len();
+        if count == 0 {
             continue;
         }
-        let kind = unit_kind_from_tag(*tag);
-        let stats = kind.default_stats();
-        let radius = stats.radius.max(0.0);
-        max_radius = max_radius.max(radius);
-        scratch.units.push(SepUnit {
-            entity,
-            pos: pose.pos,
-            radius,
-            mass: kind.mass().max(1e-4),
-            speed: stats.speed.max(0.5),
-            team: team.0,
-            kind,
-            impact_cooldown: motion.impact_cooldown,
-            momentum: motion.momentum,
-            knockback: motion.knockback,
-            unit_idx: id.0,
-        });
+        let pose_slice = poses.bypass_change_detection();
+        let motion_slice = motions.bypass_change_detection();
+        let health_slice = healths.bypass_change_detection();
+        for i in 0..count {
+            let dense_idx = dense_ids[i].0 as usize;
+            let tag = tags[i];
+            let kind = unit_kind_from_tag(tag);
+            let stats = kind.default_stats();
+            let radius = stats.radius.max(0.0);
+            if health_slice[i].hp > 0.0 {
+                max_radius = max_radius.max(radius);
+            }
+            let slot = &mut scratch.units[dense_idx];
+            *slot = SepUnit {
+                pos: if health_slice[i].hp > 0.0 {
+                    pose_slice[i].pos
+                } else {
+                    Vec2::new(f32::NAN, f32::NAN)
+                },
+                radius,
+                mass: kind.mass().max(1e-4),
+                speed: stats.speed.max(0.5),
+                team: teams[i].0,
+                kind,
+                impact_cooldown: motion_slice[i].impact_cooldown,
+                momentum: motion_slice[i].momentum,
+                knockback: motion_slice[i].knockback,
+                unit_idx: ids[i].0,
+            };
+        }
     }
     let dense = scratch.units.len();
     if dense == 0 {
         timings.finish(T_SEPARATION, started);
         return;
     }
-    scratch.units.sort_unstable_by_key(|u| u.unit_idx);
+    scratch.timing_collect += phase.elapsed().as_secs_f64();
+    phase = Instant::now();
 
     if scratch.accum.len() != dense {
         scratch.accum.clear();
@@ -1562,6 +1615,8 @@ fn separate_prod(
         .get_or_insert_with(SepGrid::new)
         .build(&nav.grid, max_radius, &scratch.units);
     let grid = scratch.grid.as_ref().expect("prod sep grid");
+    scratch.timing_build += phase.elapsed().as_secs_f64();
+    phase = Instant::now();
     let touched_len = grid.touched.len();
     let parallel_path =
         dense >= 8192 && touched_len >= 2 && options.intra_parallel && options.workers > 1;
@@ -1601,6 +1656,8 @@ fn separate_prod(
             &mut buffers[0],
         );
     }
+    scratch.timing_accum += phase.elapsed().as_secs_f64();
+    phase = Instant::now();
 
     let words = dense.div_ceil(64);
     scratch.active_bits.clear();
@@ -1635,6 +1692,8 @@ fn separate_prod(
             bits &= bits - 1;
         }
     }
+    scratch.timing_merge += phase.elapsed().as_secs_f64();
+    phase = Instant::now();
 
     let max_disp = native_sep_prod::SEP_MAX_SPEED * dt;
     let knock_decay = (-native_sep_prod::IMPACT_KNOCKBACK_FRICTION * dt).exp();
@@ -1651,14 +1710,19 @@ fn separate_prod(
         {
             continue;
         }
-        let Ok((_, _, _, _, mut pose, mut motion, mut health)) = units_query.get_mut(su.entity)
-        else {
+        let Some(entity) = index.entities.get(dense_idx).copied() else {
+            continue;
+        };
+        let Ok((_, _, _, _, mut pose, mut motion, mut health)) = units_query.get_mut(entity) else {
             continue;
         };
         if health.hp <= 0.0 {
             continue;
         }
         let cur = su.pos;
+        if !cur.is_finite() {
+            continue;
+        }
         let mut disp = acc.disp;
         let len = disp.length();
         if len.is_finite() && len > max_disp && len > 0.0 {
@@ -1725,6 +1789,7 @@ fn separate_prod(
     }
     scratch.active_dense = active_dense;
     scratch.affected_events = scratch.affected_events.saturating_add(affected);
+    scratch.timing_apply += phase.elapsed().as_secs_f64();
     timings.finish(T_SEPARATION, started);
 }
 
