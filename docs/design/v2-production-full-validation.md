@@ -182,3 +182,13 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - headless prod-full 300k：24.87/26.45 → **21.36/23.48ms**，100k：7.01/7.64 → **6.06/6.53ms**；prod-full 哈希 100k `0xe93ddfc9ee3d415a`、300k `0xc18f60b7da99fbf0` 不变，旧模式四项哈希不变；
 - 真实 GUI 300k w4 稳态 sim avg/p50/p95 **24.42/24.34/25.81～26.16ms**、pack 3.05～3.48ms、60fps（进入 31.25ms 预算）；100k avg~7.1ms/p95 7.5～7.65ms；
 - `craft-spatial` 10 tests、`craft-sim-bevy` 15 tests、`craft-app` lib 72 tests 通过；Windows 验证仍待做。
+
+
+## 性能优化：ACQUIRE 列式化与 INFO 重建减负（2026-12-23）
+
+- `rebuild_acquire_full` 直接遍历 Query（去掉 300k 次 `get(entity)`）；`acquire_targets_full` 使用 `contiguous_iter_mut()` 直写 Table 列；
+- `refresh_info_pre` 只写 id/team/kind/pos/alive；`refresh_info_post` 只在 skirmisher 时计算 speed_ratio；
+- `SepGrid` 不复位整个 dense_cells/next 数组，仅保证非有限位置写 EMPTY；
+- headless prod-full 300k：21.36/23.48 → **19.0/20.9～21.7ms**，100k：6.06/6.53 → **5.26/5.81ms**；acquire 300k 4.73→2.47ms；
+- 真实 GUI 300k w4 稳态 sim avg/p50/p95/p99 **23.54/23.73/25.18/25.93ms**（pack 3.50ms，60fps）；100k avg6.69/p95 7.09ms；
+- prod-full 100k/300k 哈希与旧模式哈希不变；`craft-sim-bevy` 15 tests 通过。

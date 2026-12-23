@@ -79,3 +79,30 @@ Headless prod-full（200 tick，4 worker）哈希不变：
 - 哈希：prod-full 100k `0xe93ddfc9ee3d415a`、300k `0xc18f60b7da99fbf0` 不变；旧模式 off/acquire/combat/sep 仍为 `0x04e7dffd1d5752b0`/`0x652495e72cf1675b`/`0x4d2662a77bb3ee77`/`0xf7a7ca47c3b4e15d`；
 - `craft-spatial` 10 passed、`craft-sim-bevy` 15 passed、`craft-app` lib 72 passed；clippy（spatial/sim-bevy/compare）`-D warnings` 通过；
 - 边界：本优化仅移除 GUI 不需要的哈希与无效 spatial 重建，未改变玩法规则/事件/快照契约；GUI 仍落后 v1 同功能集以外观设计性能目标（headless 300k 21.36ms vs v1 13.28ms），后续可继续压缩 separation/acquire。
+
+
+## 6. ACQUIRE 热路径列式化与 INFO 重建减负
+
+### 6.1 改动
+
+- `rebuild_acquire_full` 去掉 `index.entities` 逐实体 `query.get(entity)`，改为直接遍历 `Query<(&NtSimId,&NtTeam,&NtPose,&NtHealth)>` 喂给 `AcquireGrid::rebuild`；
+- `acquire_targets_full` 改用 `Query::contiguous_iter_mut()` 直接写 `NtProdAttack` Table 列切片，去掉 300k 次 `query.get_mut(entity)` 与逐实体变更检测开销；
+- `refresh_info_pre` 仅填写 acquire/移动判定使用的轻量字段（id/team/kind/pos/alive），不再每 tick 计算 `speed_ratio`/yaw/charge 等；
+- `refresh_info_post` 仅在 `has_skirmisher` 时计算 `speed_ratio`（唯一消费方为骑射移动散布）；
+- `SepGrid` 复用 `dense_cells/next` 已有长度，避免每 tick 重复整块初始化（非有限位置仍显式写 EMPTY）。
+
+### 6.2 结果（macOS M4 本地数据）
+
+Headless prod-full（200 tick，4 worker，prod-full 哈希不变）：
+
+| 场景 | 优化前 tick avg/p95 | 优化后 tick avg/p95 | 关键阶段（后） |
+| --- | --- | --- | --- |
+| alpha_100k | 6.06 / 6.53ms | **5.26 / 5.81ms** | acquire0.76 combat0.55 move1.11 sep1.22 integrate0.50 snapshot1.12 |
+| alpha_300k | 21.36 / 23.48ms | **19.0 / 20.9～21.7ms** | acquire2.47 combat1.75 move3.44 sep5.38 integrate2.46 snapshot3.49 |
+
+- acquire 阶段 300k 从 4.73ms 降至 **2.47ms**（`rebuild_acquire_full` + `acquire_targets_full` + info_pre/squads）；
+- 真实 GUI 1440×900（v2 默认 prod-full，4 worker，`CRAFT_PERF_LOG=1`，稳态 2s 采样）：
+  - 300k：`sim_avg/p50/p95/p99 = 23.54/23.73/25.18/25.93ms`，pack 3.50ms，60fps（首 2s 启动窗口 p95 34.56ms 为预热瞬态）；
+  - 100k：`sim_avg/p50/p95/p99 = 6.69/6.76/7.09/7.20ms`，pack 2.33～2.44ms；
+  - 截图正常生成；prod-full 哈希 100k `0xe93ddfc9ee3d415a`、300k `0xc18f60b7da99fbf0` 不变；
+- `craft-sim-bevy` 15 tests 通过；`craft-spatial` 10 tests 通过；旧模式哈希不变。

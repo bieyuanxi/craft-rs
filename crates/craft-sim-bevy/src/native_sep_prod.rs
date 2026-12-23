@@ -211,8 +211,6 @@ impl SepGrid {
             }
             self.touched.clear();
         }
-        self.dense_cells.clear();
-        self.next.clear();
     }
 
     /// 按 `sep_units` 顺序重建网格：同格 bucket 内保持稠密下标升序（与逐格 push 顺序一致）。
@@ -229,10 +227,12 @@ impl SepGrid {
             dense_cells,
             touched,
         } = self;
-        dense_cells.clear();
-        dense_cells.resize(dense, SEP_CELL_EMPTY);
-        next.clear();
-        next.resize(dense, SEP_CELL_EMPTY);
+        if dense_cells.len() != dense {
+            dense_cells.resize(dense, SEP_CELL_EMPTY);
+        }
+        if next.len() != dense {
+            next.resize(dense, SEP_CELL_EMPTY);
+        }
         if *cols == 0 || *rows == 0 {
             return;
         }
@@ -245,6 +245,7 @@ impl SepGrid {
         // 第一遍按稠密顺序计算 cell，并保持 touched 的首次出现顺序。
         for (dense_idx, su) in sep_units.iter().enumerate() {
             let pos = su.pos;
+            dense_cells[dense_idx] = SEP_CELL_EMPTY;
             if !pos.is_finite() {
                 continue;
             }

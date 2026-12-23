@@ -872,8 +872,7 @@ type FullInfoQuery<'w, 's> = Query<
     ),
 >;
 
-#[allow(clippy::too_many_arguments)]
-fn fill_info_base(
+fn fill_info_pre(
     info: &mut NtProdInfo,
     d: usize,
     id: u32,
@@ -881,31 +880,16 @@ fn fill_info_base(
     tag: NtBlueprintTag,
     pose: &NtPose,
     health: &NtHealth,
-    motion: &NtMotion,
 ) {
-    if d >= info.units.len() {
+    let Some(slot) = info.units.get_mut(d) else {
         return;
-    }
-    let kind = unit_kind_from_tag(tag);
-    info.units[d] = NtUnitInfo {
-        id,
-        team,
-        kind: Some(kind),
-        pos: pose.pos,
-        yaw: pose.yaw,
-        hp: health.hp,
-        alive: health.hp > 0.0,
-        charge: motion.charge,
-        stagger: motion.stagger,
-        impact_cooldown: motion.impact_cooldown,
-        speed_ratio: {
-            let speed = kind.default_stats().speed.max(1e-3);
-            let actual = motion.momentum.length() / kind.mass().max(1e-3);
-            (actual / speed).clamp(0.0, 1.0)
-        },
-        mounted: false,
-        capability_bits: 0,
     };
+    let kind = unit_kind_from_tag(tag);
+    slot.id = id;
+    slot.team = team;
+    slot.kind = Some(kind);
+    slot.pos = pose.pos;
+    slot.alive = health.hp > 0.0;
 }
 
 fn rebuild_info_pre(query: &FullInfoQueryPre, info: &mut NtProdInfo) {
@@ -914,17 +898,8 @@ fn rebuild_info_pre(query: &FullInfoQueryPre, info: &mut NtProdInfo) {
         info.units.clear();
         info.units.resize_with(total, NtUnitInfo::default);
     }
-    for (dense, id, team, tag, pose, health, motion) in query.iter() {
-        fill_info_base(
-            info,
-            dense.0 as usize,
-            id.0,
-            team.0,
-            *tag,
-            pose,
-            health,
-            motion,
-        );
+    for (dense, id, team, tag, pose, health, _motion) in query.iter() {
+        fill_info_pre(info, dense.0 as usize, id.0, team.0, *tag, pose, health);
     }
 }
 
@@ -951,14 +926,35 @@ fn rebuild_info_post(query: &FullInfoQuery, info: &mut NtProdInfo, rebuild_spati
     ) in query.iter()
     {
         let d = dense.0 as usize;
-        fill_info_base(info, d, id.0, team.0, *tag, pose, health, motion);
-        if d < info.units.len() {
-            info.units[d].mounted = has_mounted;
-            info.units[d].capability_bits = u8::from(has_skirmisher)
+        let Some(slot) = info.units.get_mut(d) else {
+            continue;
+        };
+        let kind = unit_kind_from_tag(*tag);
+        let speed_ratio = if has_skirmisher {
+            let speed = kind.default_stats().speed.max(1e-3);
+            let actual = motion.momentum.length() / kind.mass().max(1e-3);
+            (actual / speed).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        *slot = NtUnitInfo {
+            id: id.0,
+            team: team.0,
+            kind: Some(kind),
+            pos: pose.pos,
+            yaw: pose.yaw,
+            hp: health.hp,
+            alive: health.hp > 0.0,
+            charge: motion.charge,
+            stagger: motion.stagger,
+            impact_cooldown: motion.impact_cooldown,
+            speed_ratio,
+            mounted: has_mounted,
+            capability_bits: u8::from(has_skirmisher)
                 | (u8::from(has_shock) << 1)
                 | (u8::from(has_spin) << 2)
-                | (u8::from(has_heavy) << 3);
-        }
+                | (u8::from(has_heavy) << 3),
+        };
     }
     if rebuild_spatial {
         let mut entries = Vec::with_capacity(info.units.len());
@@ -993,15 +989,13 @@ pub fn refresh_info_post(
 
 pub fn rebuild_acquire_full(
     query: Query<(&NtSimId, &NtTeam, &NtPose, &NtHealth)>,
-    index: Res<NtEntityIndex>,
     mut grid: ResMut<NtAcquireGrid>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
-    let entries = index.entities.iter().filter_map(|&entity| {
-        let (id, team, pose, hp) = query.get(entity).ok()?;
-        (hp.hp > 0.0).then_some((id.0, team.0, pose.pos))
-    });
+    let entries = query
+        .iter()
+        .filter_map(|(id, team, pose, hp)| (hp.hp > 0.0).then_some((id.0, team.0, pose.pos)));
     grid.grid.rebuild(entries);
     timings.finish(T_ACQUIRE, started);
 }
@@ -1215,7 +1209,6 @@ pub fn update_squads_full(
 
 pub fn acquire_targets_full(
     mut query: Query<(&NtDenseIndex, &NtTeam, &mut NtProdAttack)>,
-    index: Res<NtEntityIndex>,
     info: Res<NtProdInfo>,
     store: Res<NtProdStore>,
     clock: Res<SimClock>,
@@ -1223,47 +1216,53 @@ pub fn acquire_targets_full(
 ) {
     let started = Instant::now();
     let tick = clock.tick;
-    for &entity in &index.entities {
-        let Ok((dense, team, mut atk_wrap)) = query.get_mut(entity) else {
+    let Ok(tables) = query.contiguous_iter_mut() else {
+        panic!("full acquire query must be dense");
+    };
+    for (dense_ids, team_ids, mut atk_wraps) in tables {
+        let count = dense_ids.len();
+        if count == 0 {
             continue;
-        };
-        let atk = &mut atk_wrap.0;
-        let dense_idx = dense.0 as usize;
-        let Some(u) = info.units.get(dense_idx).copied() else {
-            continue;
-        };
-        if !u.alive {
-            atk.has_target = false;
-            atk.target_id = u32::MAX;
+        }
+        let atk_slice = atk_wraps.bypass_change_detection();
+        for i in 0..count {
+            let dense_idx = dense_ids[i].0 as usize;
+            let team = team_ids[i];
+            let atk = &mut atk_slice[i].0;
+            let Some(u) = info.units.get(dense_idx).copied() else {
+                continue;
+            };
+            if !u.alive {
+                atk.has_target = false;
+                atk.target_id = u32::MAX;
+                atk.damage = 0.0;
+                continue;
+            }
+            let ext = store.units.get(dense_idx).copied().unwrap_or_default();
+            let squad = store.squads.get(ext.squad as usize);
+            let routing = squad.is_some_and(|sq| sq.routing);
+            let raw_target = if routing {
+                u32::MAX
+            } else {
+                squad.map_or(u32::MAX, |sq| sq.target_id)
+            };
+            let valid = raw_target != u32::MAX
+                && info
+                    .units
+                    .get(raw_target as usize)
+                    .is_some_and(|t| t.alive && t.team != team.0);
+            let target = if valid { raw_target } else { u32::MAX };
+            let has_target = target != u32::MAX;
+            if atk.target_id != target || atk.has_target != has_target {
+                atk.target_id = target;
+                atk.has_target = has_target;
+                atk.next_scan_tick = tick.saturating_add(ACQUIRE_REFRESH_TICKS);
+            }
             atk.damage = 0.0;
-            continue;
         }
-        let default_ext = NtProdUnitExt::default();
-        let ext = store.units.get(dense_idx).unwrap_or(&default_ext);
-        let squad = store.squads.get(ext.squad as usize);
-        let routing = squad.is_some_and(|sq| sq.routing);
-        let raw_target = if routing {
-            u32::MAX
-        } else {
-            squad.map_or(u32::MAX, |sq| sq.target_id)
-        };
-        let valid = raw_target != u32::MAX
-            && info
-                .units
-                .get(raw_target as usize)
-                .is_some_and(|t| t.alive && t.team != team.0);
-        let target = if valid { raw_target } else { u32::MAX };
-        let has_target = target != u32::MAX;
-        if atk.target_id != target || atk.has_target != has_target {
-            atk.target_id = target;
-            atk.has_target = has_target;
-            atk.next_scan_tick = tick.saturating_add(ACQUIRE_REFRESH_TICKS);
-        }
-        atk.damage = 0.0;
     }
     timings.finish(T_ACQUIRE, started);
 }
-
 // ------------------------- Full movement -------------------------
 
 #[allow(clippy::too_many_arguments)]
