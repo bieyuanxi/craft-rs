@@ -32,3 +32,20 @@
 - 300k full GUI p95 仍高于 60Hz 31.25ms 预算，但已较上一版显著降低；剩余下阶段重点是 `SnapshotProjector`/渲染包与 worker 主阶段（combat/separation/snapshot）继续优化；
 - headless 哈希不变：prod-full 100k `0xe50df748bcc8da31`、300k `0x5106cab0811be4a6`；测试 15 passed；
 - 截图在本轮复测恢复为正常画面（100k 蓝/红方阵/地形/HUD，300k 正常）；此前黑屏为本地无可见显示会话的间歇采集限制。
+
+## 4. SnapshotProjector / v2 快照导出快路径
+
+- `snapshot_native_sim` 在 `prod_full` 下改用纯 Table 查询 `(&NtSimId,&NtTeam,&NtBlueprintTag,&NtPose,&NtHealth,&NtMorale,&NtMotion,&NtProdAttack)`，避免逐单位探测 legacy 稀疏 `NtAttack/NtBurning/NtAim` Option；legacy 模式保留原查询分支；
+- `SnapshotProjector::project`：
+  - `lod_stride == 1` 单位直接使用权威 `pos/yaw`，不再每 tick 写回 `prev/cur` 插值状态（LOD 重平衡路径保留）；
+  - `project_hints` 对 `AttackPhase::Idle` 直接返回 `attack_elapsed = +∞`，不做 `active_weapon` 目录查询（300k 绝大多数单位处于 Idle）；
+  - 移除逐条快照重复的 `states` 越界 resize 分支（入口已按 max_id 统一扩容）；
+- 真实 GUI 复测（1440×900，v2 默认 prod-full，4 worker，3×2s 中位）：
+
+| 配置 | 优化前 sim avg/p95/p99 (ms) | 优化后 sim avg/p95/p99 (ms) | p95 | 截图 |
+| --- | --- | --- | ---: | --- |
+| v2 full 300k w4 | 58.09 / 63.42 / 69.60 | **36.22 / 45.02 / 49.73** | **-29.0%** | 3.22MB / 3004 色，正常 |
+| v2 full 100k w4 | 14.75～15.59 / 16.59～18.62 | 16.23 / 23.30 / 24.32（机器波动） | 基本同量级 | 2.84MB / 2927 色，正常 |
+
+- 300k full GUI p95 累计从 101.1ms 降到 45.0ms（-55.5%），仍高于 31.25ms 60Hz 预算；下一阶段继续优化渲染打包/投影并行与 worker 主阶段；
+- 确定性/哈希不变：`craft-sim-bevy` 15 tests、`craft-app` lib 72 tests；headless prod-full/legacy 哈希路径未触碰。

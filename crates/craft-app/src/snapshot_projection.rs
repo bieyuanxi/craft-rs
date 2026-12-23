@@ -120,10 +120,6 @@ impl SnapshotProjector {
         let processed_tick = tick.saturating_sub(1);
         for s in sim {
             let idx = s.id.0 as usize;
-            if idx >= self.states.len() {
-                self.states
-                    .resize_with(idx + 1, ProjectedUnitState::default);
-            }
             let st = &mut self.states[idx];
             let stride = s.lod_stride.max(1);
             let phase = s.lod_phase;
@@ -146,10 +142,7 @@ impl SnapshotProjector {
                 st.lod_phase = phase;
             }
             let (pos, yaw) = if stride <= 1 {
-                st.prev_pos = s.pos;
-                st.cur_pos = s.pos;
-                st.prev_yaw = s.yaw;
-                st.cur_yaw = s.yaw;
+                // stride=1 单位直接使用权威位置，无需每 tick 写回 prev/cur 插值状态。
                 (s.pos, s.yaw)
             } else {
                 // 模拟 LOD 步长恒为 2 的幂（1/2/4），位掩码判断本 tick 是否为该单位的更新边界。
@@ -203,13 +196,11 @@ impl SnapshotProjector {
 
 /// 从权威快照推导表现层提示（攻击计时、冲锋值、瞄准角）。
 fn project_hints(s: &SimSnapshot, aim_pitch: f32) -> RenderHints {
-    // 双武器单位按当前武器档案取动作间隔/前摇（短剑 0.8s/0.16s，弓 1.5s/无前摇）。
-    let active = s.kind.active_weapon(s.weapon_mode);
-    let interval = active.interval;
+    // Idle units never need the active weapon catalog lookup; most 300k units are idle.
     let attack_elapsed = match s.attack_phase {
-        // 前摇进度直接来自模拟快照：进度 1.0 对应前摇结束（命中帧），
-        // 而前摇时长等于动作周期一半，因此动画包络峰值恰好落在命中帧。
+        AttackPhase::Idle => f32::INFINITY,
         AttackPhase::Windup => {
+            let active = s.kind.active_weapon(s.weapon_mode);
             let windup = active.windup;
             if windup > 0.0 && s.windup_progress.is_finite() {
                 (s.windup_progress.clamp(0.0, 1.0) * windup).clamp(0.0, windup)
@@ -217,15 +208,15 @@ fn project_hints(s: &SimSnapshot, aim_pitch: f32) -> RenderHints {
                 f32::INFINITY
             }
         }
-        // 收招/冷却阶段按冷却剩余反推动作经过时间（远程开火当 tick 冷却=攻击间隔，从 0 开始播放）。
         AttackPhase::Recovery => {
+            let active = s.kind.active_weapon(s.weapon_mode);
+            let interval = active.interval;
             if s.attack_cooldown > 0.0 && interval.is_finite() && interval > 0.0 {
                 (interval - s.attack_cooldown).clamp(0.0, interval)
             } else {
                 f32::INFINITY
             }
         }
-        AttackPhase::Idle => f32::INFINITY,
     };
     let charge = if s.kind.def().can_charge {
         s.charge.clamp(0.0, 1.0)
@@ -235,7 +226,11 @@ fn project_hints(s: &SimSnapshot, aim_pitch: f32) -> RenderHints {
     RenderHints {
         attack_elapsed,
         charge,
-        aim_pitch: if aim_pitch.is_finite() { aim_pitch } else { 0.0 },
+        aim_pitch: if aim_pitch.is_finite() {
+            aim_pitch
+        } else {
+            0.0
+        },
         spin_progress: if s.spin_progress.is_finite() {
             s.spin_progress.clamp(0.0, 1.0)
         } else {
@@ -282,7 +277,12 @@ mod tests {
             Some(0.0)
         }
 
-        fn raycast(&self, _origin: Vec3, _dir: Vec3, _max_distance: f32) -> Option<craft_core::RayHit> {
+        fn raycast(
+            &self,
+            _origin: Vec3,
+            _dir: Vec3,
+            _max_distance: f32,
+        ) -> Option<craft_core::RayHit> {
             None
         }
     }
@@ -459,10 +459,7 @@ mod tests {
                     "近距高抛弓手应使用低弧兜底且不超过 45°: {}",
                     s.aim_pitch
                 );
-                assert!(
-                    s.attack_elapsed.is_finite(),
-                    "开火后应生成有限攻击计时提示"
-                );
+                assert!(s.attack_elapsed.is_finite(), "开火后应生成有限攻击计时提示");
                 return;
             }
         }
@@ -737,5 +734,4 @@ mod tests {
         projector.project(2, &[cold], &[], &[], &mut out);
         assert_eq!(out[0].burn_ratio, 0.0);
     }
-
 }

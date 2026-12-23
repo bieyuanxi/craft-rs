@@ -2455,86 +2455,145 @@ pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim_api::SimSnapsh
     use craft_core::Vec3;
     use craft_sim_api::{SimSnapshot, TeamId, UnitId, UnitState};
     use craft_sim_kernel::{AttackPhase, WeaponMode};
+    let prod_full = app
+        .world()
+        .get_resource::<NativeOptions>()
+        .is_some_and(|o| o.prod_full);
     {
         let world = app.world_mut();
-        let mut query = world.query::<(
-            &NtSimId,
-            &NtTeam,
-            &NtBlueprintTag,
-            &NtPose,
-            &NtHealth,
-            &NtMorale,
-            &NtMotion,
-            Option<&NtAttack>,
-            Option<&NtBurning>,
-            Option<&NtProdAttack>,
-            Option<&NtProdAim>,
-        )>();
         out.clear();
-        for (
-            id,
-            team,
-            tag,
-            pose,
-            health,
-            morale,
-            motion,
-            legacy_attack,
-            burning,
-            prod_attack,
-            _prod_aim,
-        ) in query.iter(world)
-        {
-            let attack = prod_attack.map(|a| &a.0).or(legacy_attack);
-            let kind = unit_kind_from_tag(*tag);
-            let alive = health.hp > 0.0;
-            let attack_phase = attack.map_or(AttackPhase::Idle, |a| a.phase);
-            let state = if !alive {
-                UnitState::Dead
-            } else if attack_phase != AttackPhase::Idle {
-                UnitState::Attacking
-            } else {
-                UnitState::Moving
-            };
-            let (attack_cooldown, windup_progress) = match attack {
-                Some(a) => {
-                    let progress = if a.phase == AttackPhase::Windup && a.windup_total > 1e-4 {
-                        (1.0 - a.windup_timer / a.windup_total).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    (a.cooldown.max(0.0), progress)
-                }
-                None => (0.0, 0.0),
-            };
-            let burn_ratio = burning
-                .map(|b| (b.remaining / 4.0).clamp(0.0, 1.0))
-                .unwrap_or(0.0);
-            let hp_ratio = if health.max_hp > 1e-4 {
-                (health.hp / health.max_hp).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            out.push(SimSnapshot {
-                id: UnitId(id.0),
-                team: TeamId(team.0),
-                kind,
-                pos: Vec3::new(pose.pos.x, 0.0, pose.pos.y),
-                yaw: pose.yaw,
-                hp_ratio,
-                morale: morale.value,
-                state,
-                attack_cooldown,
-                attack_phase,
-                windup_progress,
-                charge: motion.charge,
-                spin_progress: 0.0,
-                weapon_mode: WeaponMode::Bow,
-                weapon_swap_progress: 0.0,
-                burn_ratio,
-                lod_stride: 1,
-                lod_phase: 0,
-            });
+        if prod_full {
+            let mut query = world.query::<(
+                &NtSimId,
+                &NtTeam,
+                &NtBlueprintTag,
+                &NtPose,
+                &NtHealth,
+                &NtMorale,
+                &NtMotion,
+                &NtProdAttack,
+            )>();
+            for (id, team, tag, pose, health, morale, motion, attack) in query.iter(world) {
+                let kind = unit_kind_from_tag(*tag);
+                let alive = health.hp > 0.0;
+                let atk = &attack.0;
+                let state = if !alive {
+                    UnitState::Dead
+                } else if atk.phase != AttackPhase::Idle {
+                    UnitState::Attacking
+                } else {
+                    UnitState::Moving
+                };
+                let progress = if atk.phase == AttackPhase::Windup && atk.windup_total > 1e-4 {
+                    (1.0 - atk.windup_timer / atk.windup_total).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let hp_ratio = if health.max_hp > 1e-4 {
+                    (health.hp / health.max_hp).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                out.push(SimSnapshot {
+                    id: UnitId(id.0),
+                    team: TeamId(team.0),
+                    kind,
+                    pos: Vec3::new(pose.pos.x, 0.0, pose.pos.y),
+                    yaw: pose.yaw,
+                    hp_ratio,
+                    morale: morale.value,
+                    state,
+                    attack_cooldown: atk.cooldown.max(0.0),
+                    attack_phase: atk.phase,
+                    windup_progress: progress,
+                    charge: motion.charge,
+                    spin_progress: 0.0,
+                    weapon_mode: WeaponMode::Bow,
+                    weapon_swap_progress: 0.0,
+                    burn_ratio: 0.0,
+                    lod_stride: 1,
+                    lod_phase: 0,
+                });
+            }
+        } else {
+            let mut query = world.query::<(
+                &NtSimId,
+                &NtTeam,
+                &NtBlueprintTag,
+                &NtPose,
+                &NtHealth,
+                &NtMorale,
+                &NtMotion,
+                Option<&NtAttack>,
+                Option<&NtBurning>,
+                Option<&NtProdAttack>,
+                Option<&NtProdAim>,
+            )>();
+            for (
+                id,
+                team,
+                tag,
+                pose,
+                health,
+                morale,
+                motion,
+                legacy_attack,
+                burning,
+                prod_attack,
+                _prod_aim,
+            ) in query.iter(world)
+            {
+                let kind = unit_kind_from_tag(*tag);
+                let alive = health.hp > 0.0;
+                let attack = prod_attack.map(|a| &a.0).or(legacy_attack);
+                let attack_phase = attack.map_or(AttackPhase::Idle, |a| a.phase);
+                let state = if !alive {
+                    UnitState::Dead
+                } else if attack_phase != AttackPhase::Idle {
+                    UnitState::Attacking
+                } else {
+                    UnitState::Moving
+                };
+                let (attack_cooldown, windup_progress) = match attack {
+                    Some(a) => {
+                        let progress = if a.phase == AttackPhase::Windup && a.windup_total > 1e-4 {
+                            (1.0 - a.windup_timer / a.windup_total).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        (a.cooldown.max(0.0), progress)
+                    }
+                    None => (0.0, 0.0),
+                };
+                let burn_ratio = burning
+                    .map(|b| (b.remaining / 4.0).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let hp_ratio = if health.max_hp > 1e-4 {
+                    (health.hp / health.max_hp).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                out.push(SimSnapshot {
+                    id: UnitId(id.0),
+                    team: TeamId(team.0),
+                    kind,
+                    pos: Vec3::new(pose.pos.x, 0.0, pose.pos.y),
+                    yaw: pose.yaw,
+                    hp_ratio,
+                    morale: morale.value,
+                    state,
+                    attack_cooldown,
+                    attack_phase,
+                    windup_progress,
+                    charge: motion.charge,
+                    spin_progress: 0.0,
+                    weapon_mode: WeaponMode::Bow,
+                    weapon_swap_progress: 0.0,
+                    burn_ratio,
+                    lod_stride: 1,
+                    lod_phase: 0,
+                });
+            }
         }
     }
     let store = app

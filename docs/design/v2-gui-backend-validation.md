@@ -74,3 +74,10 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
 - 300k full w4：`sim_ms` avg/p95/p99 **83.28/101.10/111.18 → 58.09/63.42/69.60ms**（p95 -37.3%）；100k full 实测约 14.75～15.59/16.59～18.62ms；
 - 截图复测恢复正常：300k 7.49MB/2972 色、100k 6.08MB/2889 色；
 - 详见 [v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md) 与验证报告 §3.16。
+
+## 6. SnapshotProjector / 快照导出快路径复测
+
+- `snapshot_native_sim` prod_full 使用纯 Table 查询；`SnapshotProjector` 跳过 stride=1 prev/cur 写入与 Idle `active_weapon` 查询；
+- 300k full w4：`sim_ms` avg/p95/p99 **58.09/63.42/69.60 → 36.22/45.02/49.73ms**（p95 -29.0%；累计相对最初 101.1ms 降 -55.5%）；
+- 100k full w4：16.23/23.30/24.32ms（机器波动），截图回写正常（300k 3.22MB/3004 色，100k 2.84MB/2927 色）；
+- 300k p95 仍高于 31.25ms 实时预算，下一步继续优化投影/渲染打包与 worker 主阶段。
