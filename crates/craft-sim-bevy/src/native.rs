@@ -229,6 +229,15 @@ impl Default for NtAttack {
     }
 }
 
+/// Hot full-production attack state stored as a Table component (all units have it in
+/// `--prod-full`; legacy probe keeps rare `NtAttack` as SparseSet).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct NtProdAttack(pub NtAttack);
+
+/// Hot full-production aim state stored as a Table component.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct NtProdAim(pub NtAim);
+
 // ----------------------------- Resources / options -----------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -712,11 +721,11 @@ pub fn setup_native(world: &mut World) {
         for (idx, &entity) in entities.iter().enumerate() {
             let mut entity_mut = world.entity_mut(entity);
             entity_mut.insert((
-                NtAim::default(),
-                NtAttack {
+                NtProdAim(NtAim::default()),
+                NtProdAttack(NtAttack {
                     next_scan_tick: 1 + (idx as u64 % 6),
                     ..NtAttack::default()
-                },
+                }),
                 NtMorale {
                     value: 1.0,
                     stress: 0.0,
@@ -2039,9 +2048,79 @@ fn nt_record_hash(
     rh
 }
 
+type NtFullSnapshotQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NtSimId,
+        &'static NtTeam,
+        &'static NtBlueprintTag,
+        &'static NtPose,
+        &'static NtHealth,
+        &'static NtMorale,
+        &'static NtProdAim,
+        &'static NtProdAttack,
+        &'static NtMotion,
+    ),
+>;
+
+#[inline]
+fn nt_record_hash_full(query: &NtFullSnapshotQuery, entity: Entity, sep_prod: bool) -> u64 {
+    let (id, team, tag, pose, health, morale, aim, attack, motion) =
+        query.get(entity).expect("indexed entity remains alive");
+    let mut rh = 0xCBF2_9CE4_8422_2325u64;
+    fnv_write_u32(&mut rh, id.0);
+    fnv_write_u32(&mut rh, u32::from(team.0));
+    fnv_write_u32(&mut rh, u32::from(tag.0));
+    fnv_write_f32(&mut rh, pose.pos.x);
+    fnv_write_f32(&mut rh, pose.pos.y);
+    fnv_write_f32(&mut rh, pose.yaw);
+    fnv_write_f32(&mut rh, health.hp);
+    fnv_write_f32(&mut rh, health.max_hp);
+    fnv_write_f32(&mut rh, morale.value);
+    fnv_write_f32(&mut rh, morale.stress);
+    fnv_write_u32(&mut rh, 0);
+    fnv_write_u32(&mut rh, 0);
+    fnv_write_u32(&mut rh, 0);
+    fnv_write_u32(&mut rh, 1);
+    fnv_write_f32(&mut rh, aim.0.dir.x);
+    fnv_write_f32(&mut rh, aim.0.dir.y);
+    fnv_write_f32(&mut rh, aim.0.lock);
+    fnv_write_u32(&mut rh, motion.steer_stuck);
+    if sep_prod {
+        fnv_write_f32(&mut rh, motion.momentum.x);
+        fnv_write_f32(&mut rh, motion.momentum.y);
+        fnv_write_f32(&mut rh, motion.knockback.x);
+        fnv_write_f32(&mut rh, motion.knockback.y);
+        fnv_write_f32(&mut rh, motion.impact_cooldown);
+        fnv_write_f32(&mut rh, motion.stagger);
+        fnv_write_f32(&mut rh, motion.charge);
+    }
+    fnv_write_u32(&mut rh, 1);
+    let atk = &attack.0;
+    fnv_write_u32(&mut rh, atk.target_id);
+    fnv_write_u32(&mut rh, u32::from(atk.has_target));
+    fnv_write_f32(&mut rh, atk.damage);
+    fnv_write_u32(&mut rh, (atk.next_scan_tick & 0xFFFF_FFFF) as u32);
+    fnv_write_u32(&mut rh, (atk.next_scan_tick >> 32) as u32);
+    fnv_write_f32(&mut rh, atk.cooldown);
+    fnv_write_u32(&mut rh, atk.shots);
+    let phase_tag = match atk.phase {
+        AttackPhase::Idle => 0u32,
+        AttackPhase::Windup => 1,
+        AttackPhase::Recovery => 2,
+    };
+    fnv_write_u32(&mut rh, phase_tag);
+    fnv_write_f32(&mut rh, atk.windup_timer);
+    fnv_write_f32(&mut rh, atk.windup_total);
+    fnv_write_u32(&mut rh, atk.windup_target);
+    rh
+}
+
 #[allow(clippy::too_many_arguments)]
 fn snapshot_native(
     query: NtSnapshotQuery,
+    full_query: NtFullSnapshotQuery,
     index: Res<NtEntityIndex>,
     options: Res<NativeOptions>,
     dedicated: Option<Res<NativeDedicatedPool>>,
@@ -2058,7 +2137,28 @@ fn snapshot_native(
     let combat_prod = options.combat_prod;
     let sep_prod = options.sep_prod;
     let prod_full = options.prod_full;
-    if options.intra_parallel && options.workers > 1 && count > 0 {
+    if prod_full {
+        if options.intra_parallel && options.workers > 1 && count > 0 {
+            let chunk_len = count.div_ceil(NT_SNAPSHOT_SHARDS).max(1);
+            let query_ref = &full_query;
+            run_pool_scope(&options, dedicated.as_deref(), |scope| {
+                for (entity_chunk, hash_chunk) in entities
+                    .chunks(chunk_len)
+                    .zip(record_hashes.chunks_mut(chunk_len))
+                {
+                    scope.spawn(async move {
+                        for (slot, &entity) in hash_chunk.iter_mut().zip(entity_chunk) {
+                            *slot = nt_record_hash_full(query_ref, entity, sep_prod);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (slot, &entity) in record_hashes.iter_mut().zip(entities) {
+                *slot = nt_record_hash_full(&full_query, entity, sep_prod);
+            }
+        }
+    } else if options.intra_parallel && options.workers > 1 && count > 0 {
         let chunk_len = count.div_ceil(NT_SNAPSHOT_SHARDS).max(1);
         let query_ref = &query;
         run_pool_scope(&options, dedicated.as_deref(), |scope| {
@@ -2359,9 +2459,25 @@ pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim::SimSnapshot>)
             &NtMotion,
             Option<&NtAttack>,
             Option<&NtBurning>,
+            Option<&NtProdAttack>,
+            Option<&NtProdAim>,
         )>();
         out.clear();
-        for (id, team, tag, pose, health, morale, motion, attack, burning) in query.iter(world) {
+        for (
+            id,
+            team,
+            tag,
+            pose,
+            health,
+            morale,
+            motion,
+            legacy_attack,
+            burning,
+            prod_attack,
+            _prod_aim,
+        ) in query.iter(world)
+        {
+            let attack = prod_attack.map(|a| &a.0).or(legacy_attack);
             let kind = unit_kind_from_tag(*tag);
             let alive = health.hp > 0.0;
             let attack_phase = attack.map_or(AttackPhase::Idle, |a| a.phase);

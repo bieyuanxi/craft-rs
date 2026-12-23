@@ -35,7 +35,7 @@
 | GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.140→4.585 ms（+114.3%）、p95 2.361→6.271 ms（**+165.6%**）；300k 6.267→10.004 ms（+59.6%）、p95 6.597→12.005 ms（**+82.0%**）；全私有池用 `Query::contiguous_iter_mut()` 直接对 Table 列切片原地计算（无缓冲复制）：4-worker 无竞争与共享持平/略快（100k 2.094 vs 2.140，300k 6.317 vs 6.267），竞争下仍因 4+4 线程过订阅；**2-worker 私有池竞争 p95 仅 +9.3%/+3.3%**，强竞争下 100k p95 3.300 vs 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价无竞争慢 32%～37%；所有哈希不变 | ✅ 风险量化；私有 contiguous 路径恢复吞吐且可按 worker 预算隔离；另用真实 v1 `GameSession` 对照：轻帧 100k p95 +3.3%（私有 Rayon StagePool 隔离全局队列），但重帧/连续拥塞 p95 **+55.5%/+35.9%**（sim_workers=4；=2 时 +42.8%/+27.5%），300k 重帧 +9.1%；全部哈希不变 | ✅ 隔离≠CPU 预算免疫；v1/v2 都需 worker 预算/帧限流；真实 `craft-app` GUI（60fps、pack ~2.2～3.1ms）验证 v1 SimWorker 4 worker：100k sim p95 7.70ms、300k 19.76ms，2/1 worker 更慢且无尾延迟优势；300k worker 已占 tick 周期 ~58%～63% | ✅ 真实 GUI 基线完成；⚠️ 未来扩展余量有限 |
 | 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
 | 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
-| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 8,954 行（含约 7.2k 行 clean-slate/池竞争/生产全链路探针含 native_full 2,918 行）+ v1 池竞争探针约 319 行；功能类别已补齐至 prod-full，但剩余 Squad 阵型/战斗群 AI/动态流场/地形破坏、v1 字段级哈希对齐及性能优化 | ❌ 全量迁移风险高 |
+| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 9,139 行（含约 7.2k 行 clean-slate/池竞争/生产全链路探针含 native_full 2,918 行）+ v1 池竞争探针约 319 行；功能类别已补齐至 prod-full，但剩余 Squad 阵型/战斗群 AI/动态流场/地形破坏、v1 字段级哈希对齐及性能优化 | ❌ 全量迁移风险高 |
 
 **决定（并行复评后修订）**：
 
@@ -74,7 +74,7 @@
 | 唯一依赖包（`cargo tree -e normal --prefix none --format '{p}'` 去重；初版口径 36/106；接入生产 Combat 前 88） | 29 | 95 |
 | Bevy 相关包（同上口径；初版 18） | 0（工具不依赖 Bevy） | 12（仅 ECS/App/Tasks/Reflect/Platform/Macro 等） |
 | `bevy_render` / `bevy_winit` / `bevy_asset` / `bevy_audio` / `wgpu` / `winit` | 无 | 无（验证通过） |
-| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | v2 **8,954**（垂直切片 1,518 + clean-slate/池竞争/生产全链路探针约 7.2k（含 `native_full.rs` 2,918 行））+ v1 对照探针约 319 行 |
+| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | v2 **9,139**（垂直切片 1,518 + clean-slate/池竞争/生产全链路探针约 7.2k（含 `native_full.rs` 2,987 行））+ v1 对照探针约 319 行 |
 
 - 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 10 passed（含 1/2/4/8 worker、MultiThreadedExecutor、native Direct/Dataflow、dedicated/shared pool 与生产 Acquire/Combat 模式哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets -- -D warnings` 无告警；`--features native-cap-table` check 通过；
 - 依赖边界目标“工具不编译渲染栈”可实现，但即使仅 ECS/App/Tasks，无头 PoC 依赖规模约为 v1 工具的 3.0 倍（初版口径约 2.9 倍）；并行补测新增直接依赖 `bevy_tasks`（原先已经间接存在）并启用 `multi_threaded` feature，未引入 render/winit/asset/audio。
@@ -365,6 +365,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 生产场景事件（300 tick，最新）：fire_pot_demo 24 shots/21 fire_ignited/9 deaths/2 routs；horse_archer_demo 359 shots/8 swaps；rose_knight_spin_demo 6 spins/2 routs；rose_knight_breakthrough_demo 4 spins/4 heavy hits；rose_knight_artillery_demo 16 explosions/3 spins/1 heavy；
 - 性能（200 tick、workers=4、Shared，最新）：alpha_100k prod-full Direct/Dataflow × single/multi 均 `10.2~10.4ms`（p95 11.0~11.2ms），哈希 `0x7ca590095584742c`，155 shots/146 impacts/146 explosions/83 deaths；alpha_300k Direct single 32.82/34.24ms、Dataflow multi 33.25/34.73ms，哈希 `0xb2f422c64ff83367`，478 shots/447 impacts/447 explosions/291 deaths；Squad 共享目标使 acquire 2.9→1.5ms（100k）/9.5→4.9ms（300k）；`parallelism_ratio≈1.0`，剩余主要瓶颈 combat（3.2/10.6ms）、separation（2.0/6.5ms）、snapshot（2.3/7.1ms）；
 - 真实 GUI（v2 默认 `CRAFT_V2_PROD_FULL=1`）：100k full w4 最新 `sim_ms` avg/p95/p99 `14.83/15.42/16.40ms`（60Hz 预算内）；300k full w4 上一版 `83.28/101.10/111.18ms`、pack 5.06ms（超预算，需继续优化）；前次正常截图 2468×1316/6.2MB/2780 色，本轮本地采集会话出现黑屏（v1 对照同黑屏，属显示会话限制）；
+- Full 热状态组件化：全链路攻击/瞄准状态改用 Table 组件 `NtProdAttack/NtProdAim`（legacy `NtAttack/NtAim` SparseSet 保持不变）；`refresh_info_pre` 不探测能力 SparseSet、`refresh_info_post` 生成 dense `capability_bits`，`full_combat` 不再热探测 4 个 marker；prod-full 哈希与事件计数逐位不变（`0x7ca590095584742c` / `0xb2f422c64ff83367`），性能基本持平（100k ≈10.1ms、300k ≈32.7ms），主要收益是查询边界更清晰；
 - 剩余边界：非 v1 字段级哈希等价（Squad 阵型槽位/人工接管/战斗群 AI/动态流场预取/逐单位 LOD 顺序/部分冲锋消耗等仍有差异；弹丸/火场为确定性 Store 而非独立 ECS 实体）；性能需继续优化，GUI 300k full 超预算。详见 [v2-production-full-validation.md](v2-production-full-validation.md)。
 
 ## 4. 对照 issue #71 Go 条件

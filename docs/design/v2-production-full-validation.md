@@ -43,6 +43,13 @@
 - **关键确定性约束**：SparseSet 能力组件虽然不改变 Table 列，但会让单位分属多个 archetype；Bevy Query 跨 archetype 的迭代顺序不能作为确定性顺序。修复/约束：`full_combat`、`acquire_targets_full`、`rebuild_acquire_full` 等跨实体有副作用或顺序敏感的 system 一律按 `NtEntityIndex.entities`（SimId 升序）遍历 `get_mut`，`full_move_direct` 用 `contiguous_iter_mut()` Table 列切片并保持单位独立更新；由此 6 配置跨 worker/pool 哈希一致；
 - 能力组件验证：`capability_markers_match_catalog_and_compose_without_kind_components` 对 9 个兵种逐一校验 marker 与 `UnitDef` traits/can_charge/skirmisher/special/artillery/firepot 一致；移动热路径受 contiguous 限制仍直接查 `UnitDef` 目录（不引入 per-kind Table 组件）。
 
+### 2.2.2 Full 热状态 Table 组件拆分与信息查询分层
+
+- 全链路下每单位都有攻击/瞄准状态，原 legacy `NtAttack`/`NtAim` 是 SparseSet（用于旧探针 20% 能力子集）；本轮为 full 模式新增 **Table 组件** `NtProdAttack(NtAttack)` / `NtProdAim(NtAim)`，部署在相同热表中，legacy 模式保持原 SparseSet 组件不变；
+- `refresh_info_pre` 只读取基础列（不再探测 mounted/capability SparseSet），`refresh_info_post` 读取攻击/瞄准/能力 marker 并生成 dense `capability_bits` + `mounted`；`full_combat` 热循环不再每次探测 4 个 SparseSet marker，使用 dense 信息判定 skirmisher/shock/spin/heavy；
+- full 快照哈希改用 `NtFullSnapshotQuery` 直接读取 Table 组件 `NtProdAim/NtProdAttack`，不再经过 legacy 稀疏 Option 探测；哈希序列保持完全一致（prod-full 哈希仍 `0x7ca590095584742c` / `0xb2f422c64ff83367`）；
+- 实测此步主要收益是边界/查询更清晰，性能变化在噪声范围内（100k ~10.1ms、300k ~32.7ms）；热路径剩余开销主要是 `full_combat` 仍需按 SimId 稳定顺序逐单位 `get_mut`（多 archetype 确定性约束）与 `full` 快照/状态哈希的覆盖量。
+
 ### 2.3 战斗、LOS、技能
 
 - `full_combat` 使用生产 `UnitKind::active_weapon(mode)` 的射程/伤害/间隔/前摇，冷却/前摇/收招阶段、命中帧校验目标存活/距离/LOS、`effective_damage` 护甲与克制；

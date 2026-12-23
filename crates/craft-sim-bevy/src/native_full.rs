@@ -23,9 +23,9 @@ use craft_spatial::SpatialHash;
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 
 use crate::native::{
-    NativeOptions, NativeTimings, NtAcquireGrid, NtAim, NtAttack, NtBlueprintTag, NtDenseIndex,
-    NtEntityIndex, NtHealth, NtMorale, NtMotion, NtMoveDelta, NtOrder, NtPose, NtSimId, NtTeam,
-    T_ACQUIRE, T_COMBAT, T_INTEGRATE, T_MOVE, unit_kind_from_tag,
+    NativeOptions, NativeTimings, NtAcquireGrid, NtBlueprintTag, NtDenseIndex, NtEntityIndex,
+    NtHealth, NtMorale, NtMotion, NtMoveDelta, NtOrder, NtPose, NtProdAim, NtProdAttack, NtSimId,
+    NtTeam, T_ACQUIRE, T_COMBAT, T_INTEGRATE, T_MOVE, unit_kind_from_tag,
 };
 use crate::native_sep_prod;
 use crate::resources::{SimClock, SimConfig, SimNav};
@@ -379,6 +379,8 @@ pub struct NtUnitInfo {
     pub impact_cooldown: f32,
     pub speed_ratio: f32,
     pub mounted: bool,
+    /// Bit 0: skirmisher, bit 1: shock cavalry, bit 2: spin caster, bit 3: heavy striker.
+    pub capability_bits: u8,
 }
 
 #[derive(Resource)]
@@ -793,6 +795,20 @@ fn clamp_to_map(nav: &NavGrid, p: Vec2, margin: f32) -> Vec2 {
 
 // ------------------------- Info / Acquire / Squads -------------------------
 
+type FullInfoQueryPre<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NtDenseIndex,
+        &'static NtSimId,
+        &'static NtTeam,
+        &'static NtBlueprintTag,
+        &'static NtPose,
+        &'static NtHealth,
+        &'static NtMotion,
+    ),
+>;
+
 type FullInfoQuery<'w, 's> = Query<
     'w,
     's,
@@ -805,39 +821,100 @@ type FullInfoQuery<'w, 's> = Query<
         &'static NtHealth,
         &'static NtMotion,
         Has<NtMounted>,
+        Has<NtSkirmisher>,
+        Has<NtShockCavalry>,
+        Has<NtSpinCaster>,
+        Has<NtHeavyStriker>,
     ),
 >;
 
-fn rebuild_info(query: &FullInfoQuery, info: &mut NtProdInfo, rebuild_spatial: bool) {
+#[allow(clippy::too_many_arguments)]
+fn fill_info_base(
+    info: &mut NtProdInfo,
+    d: usize,
+    id: u32,
+    team: u8,
+    tag: NtBlueprintTag,
+    pose: &NtPose,
+    health: &NtHealth,
+    motion: &NtMotion,
+) {
+    if d >= info.units.len() {
+        return;
+    }
+    let kind = unit_kind_from_tag(tag);
+    info.units[d] = NtUnitInfo {
+        id,
+        team,
+        kind: Some(kind),
+        pos: pose.pos,
+        yaw: pose.yaw,
+        hp: health.hp,
+        alive: health.hp > 0.0,
+        charge: motion.charge,
+        stagger: motion.stagger,
+        impact_cooldown: motion.impact_cooldown,
+        speed_ratio: {
+            let speed = kind.default_stats().speed.max(1e-3);
+            let actual = motion.momentum.length() / kind.mass().max(1e-3);
+            (actual / speed).clamp(0.0, 1.0)
+        },
+        mounted: false,
+        capability_bits: 0,
+    };
+}
+
+fn rebuild_info_pre(query: &FullInfoQueryPre, info: &mut NtProdInfo) {
     let total = query.iter().len();
     if info.units.len() != total {
         info.units.clear();
         info.units.resize_with(total, NtUnitInfo::default);
     }
-    for (dense, id, team, tag, pose, health, motion, has_mounted) in query.iter() {
+    for (dense, id, team, tag, pose, health, motion) in query.iter() {
+        fill_info_base(
+            info,
+            dense.0 as usize,
+            id.0,
+            team.0,
+            *tag,
+            pose,
+            health,
+            motion,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_info_post(query: &FullInfoQuery, info: &mut NtProdInfo, rebuild_spatial: bool) {
+    let total = query.iter().len();
+    if info.units.len() != total {
+        info.units.clear();
+        info.units.resize_with(total, NtUnitInfo::default);
+    }
+    for (
+        dense,
+        id,
+        team,
+        tag,
+        pose,
+        health,
+        motion,
+        has_mounted,
+        has_skirmisher,
+        has_shock,
+        has_spin,
+        has_heavy,
+    ) in query.iter()
+    {
         let d = dense.0 as usize;
-        if d >= info.units.len() {
-            continue;
+        fill_info_base(info, d, id.0, team.0, *tag, pose, health, motion);
+        if d < info.units.len() {
+            info.units[d].mounted = has_mounted;
+            info.units[d].capability_bits = u8::from(has_skirmisher)
+                | (u8::from(has_shock) << 1)
+                | (u8::from(has_spin) << 2)
+                | (u8::from(has_heavy) << 3);
         }
-        info.units[d] = NtUnitInfo {
-            id: id.0,
-            team: team.0,
-            kind: Some(unit_kind_from_tag(*tag)),
-            pos: pose.pos,
-            yaw: pose.yaw,
-            hp: health.hp,
-            alive: health.hp > 0.0,
-            charge: motion.charge,
-            stagger: motion.stagger,
-            impact_cooldown: motion.impact_cooldown,
-            speed_ratio: {
-                let kind = unit_kind_from_tag(*tag);
-                let speed = kind.default_stats().speed.max(1e-3);
-                let actual = motion.momentum.length() / kind.mass().max(1e-3);
-                (actual / speed).clamp(0.0, 1.0)
-            },
-            mounted: has_mounted,
-        };
     }
     if rebuild_spatial {
         let mut entries = Vec::with_capacity(info.units.len());
@@ -852,12 +929,12 @@ fn rebuild_info(query: &FullInfoQuery, info: &mut NtProdInfo, rebuild_spatial: b
 }
 
 pub fn refresh_info_pre(
-    query: FullInfoQuery,
+    query: FullInfoQueryPre,
     mut info: ResMut<NtProdInfo>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
-    rebuild_info(&query, &mut info, false);
+    rebuild_info_pre(&query, &mut info);
     timings.finish(T_ACQUIRE, started);
 }
 
@@ -867,7 +944,7 @@ pub fn refresh_info_post(
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
-    rebuild_info(&query, &mut info, true);
+    rebuild_info_post(&query, &mut info, true);
     timings.finish(T_COMBAT, started);
 }
 
@@ -1094,7 +1171,7 @@ pub fn update_squads_full(
 }
 
 pub fn acquire_targets_full(
-    mut query: Query<(&NtDenseIndex, &NtTeam, &mut NtAttack)>,
+    mut query: Query<(&NtDenseIndex, &NtTeam, &mut NtProdAttack)>,
     index: Res<NtEntityIndex>,
     info: Res<NtProdInfo>,
     store: Res<NtProdStore>,
@@ -1104,9 +1181,10 @@ pub fn acquire_targets_full(
     let started = Instant::now();
     let tick = clock.tick;
     for &entity in &index.entities {
-        let Ok((dense, team, mut atk)) = query.get_mut(entity) else {
+        let Ok((dense, team, mut atk_wrap)) = query.get_mut(entity) else {
             continue;
         };
+        let atk = &mut atk_wrap.0;
         let dense_idx = dense.0 as usize;
         let Some(u) = info.units.get(dense_idx).copied() else {
             continue;
@@ -1495,12 +1573,8 @@ type FullCombatQuery<'w, 's> = Query<
         &'static NtTeam,
         &'static NtBlueprintTag,
         &'static mut NtPose,
-        &'static mut NtAttack,
-        &'static mut NtAim,
-        Has<NtSkirmisher>,
-        Has<NtShockCavalry>,
-        Has<NtSpinCaster>,
-        Has<NtHeavyStriker>,
+        &'static mut NtProdAttack,
+        &'static mut NtProdAim,
     ),
 >;
 
@@ -1522,26 +1596,22 @@ pub fn full_combat(
     let info_ref = &mut *info;
     let store_ref = &mut *store;
     for &entity in &index.entities {
-        let Ok((
-            dense,
-            _id,
-            team,
-            tag,
-            mut pose,
-            mut atk,
-            mut aim,
-            has_skirmisher,
-            has_shock,
-            has_spin,
-            has_heavy,
-        )) = units.get_mut(entity)
+        let Ok((dense, _id, team, tag, mut pose, mut atk_wrap, mut aim_wrap)) =
+            units.get_mut(entity)
         else {
             continue;
         };
+        let atk = &mut atk_wrap.0;
+        let aim = &mut aim_wrap.0;
         let dense_idx = dense.0 as usize;
         let Some(self_info) = info_ref.units.get(dense_idx).copied() else {
             continue;
         };
+        let capability_bits = self_info.capability_bits;
+        let has_skirmisher = capability_bits & 1 != 0;
+        let has_shock = capability_bits & 2 != 0;
+        let has_spin = capability_bits & 4 != 0;
+        let has_heavy = capability_bits & 8 != 0;
         if !self_info.alive {
             atk.target_id = u32::MAX;
             atk.has_target = false;
@@ -1716,7 +1786,7 @@ pub fn full_combat(
                 );
                 atk.shots = atk.shots.wrapping_add(1);
             }
-            let _ = &mut aim;
+            let _ = aim;
             continue;
         }
         if !atk.has_target {
