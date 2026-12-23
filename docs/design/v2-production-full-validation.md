@@ -164,3 +164,11 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
   CRAFT_SCREENSHOT=/tmp/v2-full.png CRAFT_SCREENSHOT_MIN_SECONDS=6.5 \
   target/release/craft-app --scene scenes/alpha_100k.ron
 ```
+
+
+## 骑射风筝玩法对齐（2026-12-23）
+
+- 风筝威胁检测改用 AcquireGrid 最近敌人（kite_stop=14m，独立于共享小队目标），并按指令门控（仅 AttackMove/AttackTarget 允许后撤；Hold/Stop/Move 不后撤）+ leash 原地驻留；
+- 修复 horse_archer_demo 中路目标过远导致不风筝、以及 Hold 单位被错误后撤的问题；harness tick300 位置 mean 17.8→8.48m、deaths 28/15→28/19、alive 80/93→80/89、swaps 17；
+- combat idle 快速路径前置减少 idle 单位拷贝；300k 约 24.95ms（combat 8.02、separation 5.37、acquire 4.67、snapshot 3.50），100k/300k prod-full 哈希仍为 `0xe93ddfc9ee3d415a`/`0xc18f60b7da99fbf0`；旧模式哈希不变；
+- 验收口径：不追逐 tick 表现/v1 state_hash，改为玩法不变量 + 内部确定性 + 性能/GUI 预算。

@@ -106,6 +106,8 @@ pub struct NtPose {
 pub struct NtOrder {
     pub target: Vec2,
     pub active: bool,
+    /// AttackMove/AttackTarget/None allows skirmisher kiting; Move/Hold/Stop/Retreat do not.
+    pub kite_allowed: bool,
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -682,6 +684,7 @@ pub fn setup_native(world: &mut World) {
                      pos: Vec2,
                      target: Vec2,
                      order_active: bool,
+                     kite_allowed: bool,
                      slot_offset: Vec2,
                      squad_id: u32| {
         let template = templates[kind_idx % templates.len()];
@@ -710,6 +713,7 @@ pub fn setup_native(world: &mut World) {
             NtOrder {
                 target,
                 active: order_active,
+                kite_allowed,
             },
             NtMoveStats {
                 speed,
@@ -747,6 +751,7 @@ pub fn setup_native(world: &mut World) {
                 .map(|o| o.length())
                 .fold(0.0f32, f32::max);
             let order_active = dep.order.target().is_some();
+            let order_kite_allowed = matches!(dep.order, scene::OrderLite::AttackMove(..));
             let squad_count = dep.squads_x * dep.squads_z;
             let group_center = if squad_count > 1 {
                 let mut sum = Vec2::ZERO;
@@ -796,6 +801,7 @@ pub fn setup_native(world: &mut World) {
                                 pos,
                                 order_target,
                                 order_active,
+                                order_kite_allowed,
                                 *offset,
                                 squad_id,
                             );
@@ -822,6 +828,7 @@ pub fn setup_native(world: &mut World) {
                                 pos,
                                 order_target,
                                 order_active,
+                                order_kite_allowed,
                                 Vec2::ZERO,
                                 squad_id,
                             );
@@ -870,6 +877,7 @@ pub fn setup_native(world: &mut World) {
                 team,
                 pos,
                 center,
+                true,
                 true,
                 Vec2::ZERO,
                 sid,

@@ -1239,7 +1239,8 @@ pub fn acquire_targets_full(
             atk.damage = 0.0;
             continue;
         }
-        let ext = store.units.get(dense_idx).copied().unwrap_or_default();
+        let default_ext = NtProdUnitExt::default();
+        let ext = store.units.get(dense_idx).unwrap_or(&default_ext);
         let squad = store.squads.get(ext.squad as usize);
         let routing = squad.is_some_and(|sq| sq.routing);
         let raw_target = if routing {
@@ -1291,7 +1292,11 @@ fn full_steer_one(
     let kind = unit_kind_from_tag(tag);
     let squad = store.squads.get(ext.squad as usize);
     let routing = squad.is_some_and(|sq| sq.routing);
-    if !routing && !order.active {
+    let kiting = ext.kite_retreating
+        && ext.kite_timer > 0.0
+        && ext.weapon() == WeaponMode::Bow
+        && kind.def().skirmisher.is_some();
+    if !routing && !order.active && !kiting {
         return None;
     }
     let cur = pose.pos;
@@ -1305,7 +1310,7 @@ fn full_steer_one(
     };
     let to_target = target - cur;
     let dist = to_target.length();
-    if !dist.is_finite() || dist <= ARRIVE_EPS {
+    if !kiting && (!dist.is_finite() || dist <= ARRIVE_EPS) {
         return None;
     }
     let mut speed = kind.default_stats().speed.max(0.0);
@@ -1321,22 +1326,25 @@ fn full_steer_one(
     if !speed.is_finite() || speed <= 0.0 {
         return None;
     }
-    let step = (speed * dt).min(dist);
+    let max_step = speed * dt;
+    let step = if kiting { max_step } else { max_step.min(dist) };
     if !step.is_finite() || step <= 0.0 {
         return None;
     }
-    let direct = to_target / dist;
+    let direct = if dist > 1e-6 {
+        to_target / dist
+    } else {
+        Vec2::ZERO
+    };
     let mut dir = direct;
-    if ext.kite_retreating
-        && ext.kite_timer > 0.0
-        && ext.weapon() == WeaponMode::Bow
-        && kind.def().skirmisher.is_some()
-    {
-        dir = if ext.kite_dir.length_squared() > 1e-6 {
-            ext.kite_dir.normalize()
-        } else {
-            direct
-        };
+    if kiting {
+        // Kiting overrides both arrival at the order target and formation
+        // steering; otherwise units that reached their slot stop retreating
+        // when an enemy closes in. A zero kite_dir means leash-hold in place.
+        if ext.kite_dir.length_squared() <= 1e-6 {
+            return None;
+        }
+        dir = ext.kite_dir.normalize();
     } else if !routing
         && (flow_target - formation_anchor).length() > DIRECT_NEAR
         && let Some(cell) = nav.grid.world_to_cell(flow_target)
@@ -1346,6 +1354,9 @@ fn full_steer_one(
         if d.length_squared() > 1e-8 {
             dir = d.normalize();
         }
+    }
+    if !dir.is_finite() || dir.length_squared() <= 1e-8 {
+        return None;
     }
     let desired = cur + dir * step;
     let mut new_xz = native_sep_prod::try_move_xz(&nav.grid, cur, desired);
@@ -1626,6 +1637,7 @@ type FullCombatQuery<'w, 's> = Query<
         &'static NtSimId,
         &'static NtTeam,
         &'static NtBlueprintTag,
+        &'static NtOrder,
         &'static mut NtPose,
         &'static mut NtProdAttack,
         &'static mut NtProdAim,
@@ -1640,6 +1652,7 @@ pub fn full_combat(
     mut info: ResMut<NtProdInfo>,
     mut store: ResMut<NtProdStore>,
     terrain: Res<NtTerrain>,
+    grid: Res<NtAcquireGrid>,
     cfg: Res<SimConfig>,
     clock: Res<SimClock>,
     timings: Res<NativeTimings>,
@@ -1652,7 +1665,9 @@ pub fn full_combat(
     let Ok(tables) = units.contiguous_iter_mut() else {
         panic!("full combat query must be dense");
     };
-    for (dense_ids, _ids, team_ids, tags, mut poses, mut atk_wraps, mut aim_wraps) in tables {
+    let mut scratch: Vec<u32> = Vec::new();
+    for (dense_ids, _ids, team_ids, tags, orders, mut poses, mut atk_wraps, mut aim_wraps) in tables
+    {
         let count = poses.len();
         if count == 0 {
             continue;
@@ -1662,11 +1677,28 @@ pub fn full_combat(
         let aim_slice = aim_wraps.bypass_change_detection();
         for i in 0..count {
             let dense_idx = dense_ids[i].0 as usize;
+            let atk = &mut atk_slice[i].0;
+            // Fast path before copying the dense unit-info/ext records: most 300k
+            // units are idle bow-mode units with no target and no active timers.
+            if !atk.has_target
+                && atk.phase == AttackPhase::Idle
+                && atk.cooldown <= 0.0
+                && info_ref.units.get(dense_idx).is_some_and(|u| u.alive)
+                && let Some(ext) = store_ref.units.get(dense_idx)
+                && ext.weapon_swap_timer <= 0.0
+                && ext.spin_timer <= 0.0
+                && ext.spin_cooldown <= 0.0
+                && ext.heavy_cooldown <= 0.0
+                && ext.kite_timer <= 0.0
+                && !ext.kite_retreating
+                && ext.weapon_mode == 0
+            {
+                continue;
+            }
             let Some(self_info) = info_ref.units.get(dense_idx).copied() else {
                 continue;
             };
             let pose = &mut pose_slice[i];
-            let atk = &mut atk_slice[i].0;
             let aim = &mut aim_slice[i].0;
             let team = team_ids[i];
             let tag = tags[i];
@@ -1683,9 +1715,10 @@ pub fn full_combat(
                 continue;
             }
             let kind = unit_kind_from_tag(tag);
+            // Keep the original fast-path guard for non-bow/skirmisher cases that
+            // were not eligible for the pre-copy skip above (e.g. sword-mode
+            // skirmishers, which must still swap back to bow).
             let ext = store_ref.units.get(dense_idx).copied().unwrap_or_default();
-            // Fast path: idle unit with no target and no active timers cannot change combat
-            // state this tick (bow-mode skirmishers also have nothing to swap back to).
             if !atk.has_target
                 && atk.phase == AttackPhase::Idle
                 && atk.cooldown <= 0.0
@@ -1782,30 +1815,53 @@ pub fn full_combat(
                     continue;
                 }
             }
-            // Skirmisher kite with start/stop hysteresis and leash radius.
+            // Skirmisher kite: production uses nearest threat within kite_stop
+            // (independent of shared squad target), only on AttackMove-like orders.
             if let Some(sk) = has_skirmisher.then(|| kind.def().skirmisher).flatten() {
                 let ext_now = store_ref.units.get(dense_idx).copied().unwrap_or_default();
-                let target = if ext_now.weapon() == WeaponMode::Bow && atk.has_target {
-                    info_ref
-                        .units
-                        .get(atk.target_id as usize)
-                        .copied()
-                        .filter(|t| t.alive && t.team != team.0)
+                let kite_order = orders[i];
+                let threat_pos = if kite_order.kite_allowed && ext_now.weapon() == WeaponMode::Bow {
+                    grid.grid
+                        .collect_enemies(team.0, pose.pos, sk.kite_stop, &mut scratch);
+                    let mut best: Option<(f32, u32, Vec2)> = None;
+                    for &uid in scratch.iter() {
+                        let Some(t) = info_ref.units.get(uid as usize) else {
+                            continue;
+                        };
+                        if !t.alive || t.team == team.0 {
+                            continue;
+                        }
+                        let d2 = (t.pos - pose.pos).length_squared();
+                        if !d2.is_finite() {
+                            continue;
+                        }
+                        if best.is_none_or(|(bd, bid, _)| d2 < bd || (d2 == bd && uid < bid)) {
+                            best = Some((d2, uid, t.pos));
+                        }
+                    }
+                    best.map(|(_, _, p)| p)
                 } else {
                     None
                 };
-                if let Some(t) = target {
-                    let dist = (t.pos - pose.pos).length();
+                if let Some(tpos) = threat_pos {
+                    let dist = (tpos - pose.pos).length();
                     let anchor_dist = (pose.pos - ext_now.kite_anchor).length();
                     if ext_now.kite_retreating {
-                        if dist >= sk.kite_stop || anchor_dist >= sk.leash_radius {
+                        if dist >= sk.kite_stop {
                             if let Some(e) = store_ref.units.get_mut(dense_idx) {
                                 e.kite_retreating = false;
                                 e.kite_timer = 0.0;
+                                e.kite_dir = Vec2::ZERO;
                                 e.kite_anchor = pose.pos;
                             }
+                        } else if anchor_dist >= sk.leash_radius {
+                            // Leash reached: hold position while threat remains nearby.
+                            if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                                e.kite_dir = Vec2::ZERO;
+                                e.kite_timer = 0.8;
+                            }
                         } else {
-                            let away = pose.pos - t.pos;
+                            let away = pose.pos - tpos;
                             if away.length_squared() > 1e-8
                                 && let Some(e) = store_ref.units.get_mut(dense_idx)
                             {
@@ -1814,7 +1870,7 @@ pub fn full_combat(
                             }
                         }
                     } else if dist <= sk.kite_start && anchor_dist < sk.leash_radius {
-                        let away = pose.pos - t.pos;
+                        let away = pose.pos - tpos;
                         if away.length_squared() > 1e-8
                             && let Some(e) = store_ref.units.get_mut(dense_idx)
                         {
@@ -1829,6 +1885,7 @@ pub fn full_combat(
                 {
                     e.kite_retreating = false;
                     e.kite_timer = 0.0;
+                    e.kite_dir = Vec2::ZERO;
                     e.kite_anchor = pose.pos;
                 }
             }

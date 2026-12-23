@@ -75,17 +75,26 @@ harness 同时构建：
 | tick | alive v1/v2 | common | only v1/v2 | pos mean/p95/max | phase/state mismatch | proj v1/v2 | v1 deaths / v2 deaths |
 | ---: | --- | ---: | --- | --- | --- | --- | --- |
 | 0 | 108/108 | 108 | 0/0 | **0.000 / 0.000 / 0.000** | 0/0 | 0/0 | 0/0 |
-| 100 | 107/108 | 107 | 0/1 | 7.552 / 28.167 / 29.300 | 26/69 | 42/31 | 1/2 |
-| 200 | 92/101 | 88 | 4/13 | 11.525 / 32.901 / 34.317 | 35/45 | 29/23 | 16/7 |
-| 300 | 80/93 | 74 | 6/19 | 17.828 / 36.845 / 40.288 | 24/40 | 11/16 | 28/15 |
+| 100 | 107/106 | 105 | 2/1 | **1.848 / 4.188 / 4.475** | 27/69 | 42/35 | 1/2 |
+| 200 | 92/96 | 86 | 6/10 | **3.331 / 7.893 / 11.386** | 19/50 | 29/39 | 16/12 |
+| 300 | 80/89 | 71 | 9/18 | **8.478 / 15.103 / 18.765** | 18/47 | 11/37 | **28/19** |
 
 - tick0 阵型/状态/数值已完全对齐（mean/p95/max=0，state mismatch=0）；
 - 加入 Squad order_offset/formation_radius/unit slot_offset 后，fire_pot tick15/30 位置误差收敛至 mean<0.1m、max<1m、tick30 alive 92/92、fire 8/8、deaths 0/0、phase mismatch tick15 0；
-- horse_archer：v2 已有切武器（tick100/200/300 swaps 5/6/13），tick300 存活 80/93（原80/101）、deaths 28/15（原28/6），剩余差异来自 skirmish/AI 目标选择与风筝细节；
+- horse_archer：新增骑射风筝“最近威胁（AcquireGrid，kite_stop=14m）+ 指令门控（仅 AttackMove/AttackTarget）+ leash 原地驻留”后，tick300 位置 mean/p95/max **17.828/36.845/40.288 → 8.478/15.103/18.765m**、deaths **28/15 → 28/19**、alive **80/93 → 80/89**、swaps 13→17；右翼 Hold 不再被错误风筝覆盖（保留近身切短剑反击）；剩余差异主要是目标选择/攻击时序造成的战斗结果偏差，属于玩法不变量而非表现层逐帧一致问题；
 
-## 4. 下一步（由差分结果驱动）
+## 4. 修正后的验收口径（不再追求逐 tick 表现一致）
 
-1. 对齐移动阶段：Squad formation slot offset/共享目标刷新相位、skirmish 风筝/切武器时序、AI 战斗群/attack-move 行为；
-3. 对齐攻击/投射物时序：acquire 刷新相位、冷却/前摇/命中帧、投射物子步与伤害结算顺序；
-4. 每修一项就用 harness 重跑 fire_pot/horse_archer/rose/cavalry 场景，目标先让 tick0 全字段一致，再让 30/100/300 tick 的 alive/HP/位置/事件逐步收敛，最终再做 v1 state_hash 对齐；
-5. 同时保持 headless 优化（combat/separation/acquire）与 GUI 300k 预算推进。
+v2 不需要做 v1 的“逐帧复制品”，逐 tick 字段/状态完全相等和 v1 `state_hash` 数值不再是验收门禁（除非未来明确要求跨版本回放/存档互通）。harness 保留为问题定位工具，门禁改为：
+
+1. **规则一致**：兵种目录/数值、伤害/护甲/克制、弹道/溅射、火场/灼烧、士气/溃逃/技能阈值等硬规则来自共享 kernel 且有单元/场景不变量测试；
+2. **玩法结果合理**：关键场景的存活/伤亡/事件/控制区结果在约定容差内，只有影响战斗结果的偏差才继续定位；
+3. **v2 内部确定性**：同输入跨 worker 数/executor/arch/pool 哈希一致；
+4. **性能与 GUI 预算**：headless 300k 接近 v1，真实 GUI 60fps 下 sim p95 进入 31.25ms 预算；
+5. **功能与平台**：真实 GUI 指令/AI/胜负/回放可用，Windows 验证补齐。
+
+## 5. 下一步
+
+1. 只修复影响玩法结果的偏差（如弓骑目标选择/伤亡差异、AI 行为），不追 phase mismatch/表现字段；
+2. 推进 headless 性能（combat/acquire/separation/snapshot）与真实 GUI 300k 预算；
+3. 补齐真实 GUI 功能并做 Windows 验证。
