@@ -7,7 +7,7 @@
 - 环境：macOS / Apple M4（10 核 4P+6E）/ 16 GB / Metal；真实 `craft-app` 窗口 1440×900、60fps；`CRAFT_PERF_LOG=1` 输出 `[perf-detail]`；每配置运行约 7 秒、3 条 2 秒采样取中位
 - 结论：**真实 `craft-app` GUI 已在 `CRAFT_V2_BACKEND=1` 下切换到 v2 clean-slate ECS 后端（同一场景、同一渲染/打包管线、同一 `CRAFT_PERF_LOG` 流程）；100k 在 4 worker dedicated contiguous 路径下 `sim_ms` p95 `7.82ms`，略优于同轮 v1 `8.11ms`（avg `7.33` vs `7.26ms`），300k 4 worker p95 `21.24ms` 比 v1 `19.13ms` 慢 `+11.0%`（avg `+12.0%`），仍 60fps、主线程 `pack_ms` ~2.5～3.2ms；v2 当前 300k 的 GUI 桥（SimSnapshot 导出 + 高度场采样 + 既有 SnapshotProjector/渲染）与尚未迁移的完整玩法阶段是主要余量。2 worker 因 kernel 4 分片并行度下降明显更慢（100k p95 `8.59ms`、300k `24.55ms`）。**
 
-> 这是“真实 GUI + v2 clean-slate native 后端”的首次贯通验证，不是生产等价替换：v2 后端当前运行 clean-slate 的合成单位/生产 AcquireGrid+Combat+SepGrid 物理内核（打开 `CRAFT_V2_ACQUIRE/COMBAT_PROD/SEP_PROD`，默认 on），但尚无生产 Squad/士气/技能/Projectile/Fire/死亡事件/动画状态完整对齐；用户指令被忽略、胜利条件不更新、射弹/火场为空；地形高度由宿主 v1 `VoxelWorld` 采样后叠加到快照 `pos.y`（v2 本身仍按平坦 NavGrid 移动）。
+> 这是“真实 GUI + v2 clean-slate native 后端”的贯通验证，不是生产等价替换：当前默认已开启 `prod-full`（地形/LOS/steering/Squad/技能/弹丸/火场/死亡事件），但 v2 仍忽略用户指令、不更新胜利条件，且与 v1 字段级哈希不等价；§4 为 prod-full 最新复测。
 
 ## 1. 接线方式
 
@@ -19,8 +19,8 @@
 2. **GUI 线程边界**：`GameState::from_setup` 在 `CRAFT_V2_BACKEND` 存在且拿到 `SceneConfig` 时：
    - 序列化场景为 RON，从宿主 `VoxelWorld` 一次性采样 `(map_x * map_z)` 地表高度场，启动 `SimWorker::spawn_v2(...)` 独立线程持有 v2 `App`；
    - 保留 v1 `build_scene` 生成的地形/相机/初始渲染副本；第一次 v2 step 输出后由既有 `SnapshotProjector` 投影为 `UnitSnapshot` 覆盖 `game.units`，后续完全沿用既有渲染、LOD、UI、`perf_log`、`dev_screenshot` 管线；
-   - `worker_main_v2` 每 tick：`step_native_app` → `snapshot_native_sim` → 按 (x,z) 查高度场写 `pos.y` → `SnapshotProjector::project(tick, sim_snapshots, [], [], &mut units)` → `StepOutput`（projectiles/fire/events 为空、team_stats 统计存活、terrain_patch=None）；复用既有 `BufferPool`/回收通道；
-   - 环境变量：`CRAFT_V2_BACKEND=1`，`CRAFT_V2_WORKERS`（默认 2）、`CRAFT_V2_ARCH=direct|dataflow`、`CRAFT_V2_POOL=dedicated|shared`、`CRAFT_V2_MULTI_EXECUTOR=1`、`CRAFT_V2_INTRA=0/1`、`CRAFT_V2_ACQUIRE/COMBAT_PROD/SEP_PROD=on|off`。
+   - `worker_main_v2` 每 tick：`step_native_app` → `snapshot_native_sim` + `snapshot_native_projectiles/fire_patches/events` → 按 (x,z) 查高度场写 `pos.y` → `SnapshotProjector::project(tick, sim_snapshots, &projectiles, &events, &mut units)` → `StepOutput`（含 v2 投射物/火场/事件、team_stats 统计存活、terrain_patch=None）；复用既有 `BufferPool`/回收通道；
+   - 环境变量：`CRAFT_V2_BACKEND=1`，`CRAFT_V2_PROD_FULL`（默认 on；关闭回退 legacy 合成能力模式）、`CRAFT_V2_WORKERS`（默认 2）、`CRAFT_V2_ARCH=direct|dataflow`、`CRAFT_V2_POOL=dedicated|shared`、`CRAFT_V2_MULTI_EXECUTOR=1`、`CRAFT_V2_INTRA=0/1`、`CRAFT_V2_ACQUIRE/COMBAT_PROD/SEP_PROD=on|off`。
 
 ## 2. 同 GUI 对照结果（3×2 秒采样中位）
 
@@ -53,3 +53,15 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 \
   CRAFT_SCREENSHOT=/tmp/v2.png CRAFT_SCREENSHOT_MIN_SECONDS=6.5 \
   target/release/craft-app --scene scenes/alpha_300k.ron
 ```
+## 4. 最新复测：默认启用 prod-full（`CRAFT_V2_PROD_FULL=1`）
+
+`craft-app` v2 后端现默认启用全链路生产模式（`prod_full=true`）；同一真实窗口 1440×900、`CRAFT_PERF_LOG=1`、3 条 2 秒采样中位：
+
+| 配置 | sim_avg / p95 / p99 (ms) | fps | pack_ms | 截图 |
+| --- | --- | ---: | ---: | --- |
+| v2 full 100k w4 | 19.30 / 24.16 / 24.58 | 144.0 | 1.96 | 2468×1316 / 6.2MB / 2780 色正常（蓝/红方阵、地形、HUD 可见） |
+| v2 full 300k w4 | 83.28 / 101.10 / 111.18 | 128.1 | 5.06 | 正常 |
+
+- 100k full 在 60Hz 31.25ms tick 预算内（p95 24.16ms）；300k full 超出预算，需要后续性能优化；
+- GUI 桥已支持 v2 弹丸/火场/事件/旋转/切武器/灼烧导出（见 §1 更新）；
+- 详见 [生产玩法全链路验证](v2-production-full-validation.md) 与 [验证报告 §3.13](bevy-v2-validation-report.md)。

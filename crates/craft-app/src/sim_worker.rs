@@ -18,7 +18,9 @@ use craft_sim::{
 };
 use craft_sim_bevy::ScenarioSpec;
 use craft_sim_bevy::native::{
-    NativeArch, NativeOptions, PoolMode, build_native_app, snapshot_native_sim, step_native_app,
+    NativeArch, NativeOptions, PoolMode, build_native_app, snapshot_native_events,
+    snapshot_native_fire_patches, snapshot_native_projectiles, snapshot_native_sim,
+    step_native_app,
 };
 use craft_voxel::VoxelWorld;
 use std::sync::Arc;
@@ -371,6 +373,7 @@ fn worker_main_v2(
         acquire: v2_env_bool("CRAFT_V2_ACQUIRE", true),
         combat_prod: v2_env_bool("CRAFT_V2_COMBAT_PROD", true),
         sep_prod: v2_env_bool("CRAFT_V2_SEP_PROD", true),
+        prod_full: v2_env_bool("CRAFT_V2_PROD_FULL", true),
     };
     let spec = ScenarioSpec {
         units: 10_000,
@@ -421,8 +424,10 @@ fn worker_main_v2(
                     mut events,
                     mut team_stats,
                 } = pool.take(&recycle_rx);
-                projectiles.clear();
-                events.clear();
+                snapshot_native_projectiles(&mut app, &mut projectiles);
+                snapshot_native_events(&mut app, &mut events);
+                let mut fire_patches = Vec::new();
+                snapshot_native_fire_patches(&mut app, &mut fire_patches);
                 team_stats.clear();
                 for (team, initial) in &initial_team_counts {
                     let alive = sim_snapshots
@@ -449,7 +454,7 @@ fn worker_main_v2(
                     tick_count,
                     units,
                     projectiles,
-                    fire_patches: Vec::new(),
+                    fire_patches,
                     events,
                     terrain_patch: None,
                     terrain_version: INITIAL_TERRAIN_VERSION,

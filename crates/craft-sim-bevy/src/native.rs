@@ -34,17 +34,17 @@ use crate::resources::{ScenarioSpec, SimClock, SimConfig, SimNav, StaticCatalog}
 use crate::scene;
 
 pub const NATIVE_TIMING_SLOTS: usize = 11;
-const T_MORALE: usize = 0;
-const T_FIREARM: usize = 1;
-const T_BURNING: usize = 2;
-const T_FLIGHT: usize = 3;
-const T_ACQUIRE: usize = 4;
-const T_AIM: usize = 5;
-const T_MOVE: usize = 6;
-const T_INTEGRATE: usize = 7;
-const T_SEPARATION: usize = 8;
-const T_COMBAT: usize = 9;
-const T_SNAPSHOT: usize = 10;
+pub(crate) const T_MORALE: usize = 0;
+pub(crate) const T_FIREARM: usize = 1;
+pub(crate) const T_BURNING: usize = 2;
+pub(crate) const T_FLIGHT: usize = 3;
+pub(crate) const T_ACQUIRE: usize = 4;
+pub(crate) const T_AIM: usize = 5;
+pub(crate) const T_MOVE: usize = 6;
+pub(crate) const T_INTEGRATE: usize = 7;
+pub(crate) const T_SEPARATION: usize = 8;
+pub(crate) const T_COMBAT: usize = 9;
+pub(crate) const T_SNAPSHOT: usize = 10;
 
 pub const NATIVE_TIMING_NAMES: [&str; NATIVE_TIMING_SLOTS] = [
     "morale",
@@ -68,7 +68,7 @@ const ACQUIRE_REFRESH_TICKS: u64 = 64;
 pub struct NativeTick;
 
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum NtSet {
+pub(crate) enum NtSet {
     TickBegin,
     Caps,
     Acquire,
@@ -77,6 +77,8 @@ enum NtSet {
     Integrate,
     Separation,
     Combat,
+    Projectile,
+    Fire,
     Snapshot,
 }
 
@@ -151,6 +153,8 @@ pub struct NtMotion {
     pub impact_cooldown: f32,
     pub stagger: f32,
     pub charge: f32,
+    /// Production steering stuck counter (only maintained in full-production mode).
+    pub steer_stuck: u32,
 }
 
 /// Rare/capability state components. Default SparseSet keeps the hot table archetype compact;
@@ -280,6 +284,9 @@ pub struct NativeOptions {
     pub combat_prod: bool,
     /// Production SepGrid collision/momentum/damage separation mode.
     pub sep_prod: bool,
+    /// Full production semantics: projectiles/ballistics/splash, fire/burning, LOS/terrain,
+    /// squad morale/rout, skills, deaths/events, terrain-aware steering + flow cache.
+    pub prod_full: bool,
 }
 
 #[derive(Resource)]
@@ -288,8 +295,8 @@ pub struct NativeDedicatedPool {
 }
 
 #[derive(Resource)]
-struct NtAcquireGrid {
-    grid: AcquireGrid,
+pub(crate) struct NtAcquireGrid {
+    pub(crate) grid: AcquireGrid,
 }
 
 #[derive(Resource, Default)]
@@ -312,7 +319,7 @@ impl Default for NativeTimings {
 
 impl NativeTimings {
     #[inline]
-    fn finish(&self, slot: usize, started: Instant) {
+    pub(crate) fn finish(&self, slot: usize, started: Instant) {
         let ns = started.elapsed().as_nanos() as u64;
         self.slots[slot].fetch_add(ns, Ordering::Relaxed);
     }
@@ -326,7 +333,7 @@ impl NativeTimings {
     }
 }
 
-fn run_pool_scope<'env, T, F>(
+pub(crate) fn run_pool_scope<'env, T, F>(
     options: &NativeOptions,
     dedicated: Option<&'env NativeDedicatedPool>,
     f: F,
@@ -354,9 +361,9 @@ pub struct NativeOutput {
 /// Stable SimId-sorted dense Entity index; snapshot chunks read this order directly instead
 /// of sorting per-tick query output.
 #[derive(Resource, Default)]
-struct NtEntityIndex {
-    ids: Vec<u32>,
-    entities: Vec<Entity>,
+pub(crate) struct NtEntityIndex {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) entities: Vec<Entity>,
 }
 
 const NT_SNAPSHOT_SHARDS: usize = 4;
@@ -479,13 +486,14 @@ pub fn setup_native(world: &mut World) {
             .transpose()
             .unwrap_or_else(|err| panic!("{err}"))
     };
-    let (map_x, map_z, tick_hz, seed, deployments) = if let Some(scene) = &parsed {
+    let (map_x, map_z, tick_hz, seed, deployments, map_cfg) = if let Some(scene) = &parsed {
         (
             scene.map.size_x.max(64),
             scene.map.size_z.max(64),
             scene.tick_hz.max(1),
             scene.seed,
             Some(scene.deployments.as_slice()),
+            Some(scene.map.clone()),
         )
     } else {
         (
@@ -494,40 +502,65 @@ pub fn setup_native(world: &mut World) {
             32,
             spec.seed,
             None,
+            None,
         )
     };
     world.resource_mut::<SimConfig>().tick_hz = tick_hz;
     world.resource_mut::<SimConfig>().seed = seed;
 
-    let grid = NavGrid::from_surface_heights(
-        map_x,
-        map_z,
-        1.0,
-        Vec2::ZERO,
-        3.0,
-        vec![Some(0.0); map_x * map_z],
-    );
+    let (grid, terrain_opt) = if options.prod_full {
+        let (grid, terrain, _is_scene) =
+            crate::native_full::build_terrain(map_cfg.as_ref(), &spec, map_x, map_z);
+        (grid, Some(terrain))
+    } else {
+        (
+            NavGrid::from_surface_heights(
+                map_x,
+                map_z,
+                1.0,
+                Vec2::ZERO,
+                3.0,
+                vec![Some(0.0); map_x * map_z],
+            ),
+            None,
+        )
+    };
     let target_cell = (map_x as i32 / 2, map_z as i32 / 2);
     let flow = FlowField::compute(&grid, target_cell);
     let center = Vec2::new(map_x as f32 * 0.5, map_z as f32 * 0.5);
-    if options.acquire || options.combat_prod {
+    if options.acquire || options.combat_prod || options.prod_full {
         world.insert_resource(NtAcquireGrid {
             grid: AcquireGrid::from_nav_grid(&grid),
         });
+    }
+    if let Some(terrain) = terrain_opt {
+        world.insert_resource(terrain);
     }
     world.insert_resource(SimNav { grid, flow });
 
     let templates = &catalog.templates;
     let mut batch: Vec<NtUnitBundle> = Vec::new();
     let mut next_id = 0u32;
+    let mut squad_of: Vec<u32> = Vec::new();
+    let mut squad_meta: Vec<(u8, u32)> = Vec::new();
+    let mut unit_kinds: Vec<UnitKind> = Vec::new();
+    let mut flow_targets: Vec<Vec2> = Vec::new();
 
     let push_unit = |batch: &mut Vec<NtUnitBundle>,
+                     squad_of: &mut Vec<u32>,
+                     unit_kinds: &mut Vec<UnitKind>,
+                     flow_targets: &mut Vec<Vec2>,
                      id: u32,
                      kind_idx: usize,
                      team: u8,
                      pos: Vec2,
-                     target: Vec2| {
+                     target: Vec2,
+                     squad_id: u32| {
         let template = templates[kind_idx % templates.len()];
+        squad_of.push(squad_id);
+        unit_kinds.push(UnitKind::from_index(kind_idx).unwrap_or(UnitKind::Swordsman));
+        flow_targets.push(target);
+        let _ = template;
         batch.push((
             NtSimId(id),
             NtTeam(team),
@@ -569,6 +602,8 @@ pub fn setup_native(world: &mut World) {
                         dep.origin.0 + ix as f32 * dep.stride.0,
                         dep.origin.1 + iz as f32 * dep.stride.1,
                     );
+                    let squad_id = squad_meta.len() as u32;
+                    squad_meta.push((dep.team, dep.count as u32));
                     for member in 0..dep.count {
                         let col = member % side;
                         let row = member / side;
@@ -577,11 +612,15 @@ pub fn setup_native(world: &mut World) {
                         let pos = center_squad + Vec2::new(x, z);
                         push_unit(
                             &mut batch,
+                            &mut squad_of,
+                            &mut unit_kinds,
+                            &mut flow_targets,
                             next_id,
                             dep.kind.index(),
                             dep.team,
                             pos,
                             order_target,
+                            squad_id,
                         );
                         next_id += 1;
                     }
@@ -598,25 +637,40 @@ pub fn setup_native(world: &mut World) {
         let origin_x = map_x as f32 * 0.5 - half_span;
         let origin_z = map_z as f32 * 0.5 - half_span;
         batch.reserve(count);
+        let mut squads_for_team: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        let mut team_counts = [0u32; 2];
         for idx in 0..count {
-            let template = templates[idx % templates.len()];
             let col = idx % cols;
             let row = idx / cols;
             let pos = Vec2::new(origin_x + col as f32 * sx, origin_z + row as f32 * sz);
+            let team = (idx % 2) as u8;
+            let local = team_counts[team as usize];
+            team_counts[team as usize] += 1;
+            let squad_slot = (local / 16) as usize;
+            while squads_for_team[team as usize].len() <= squad_slot {
+                let sid = squad_meta.len() as u32;
+                squad_meta.push((team, 0));
+                squads_for_team[team as usize].push(sid);
+            }
+            let sid = squads_for_team[team as usize][squad_slot];
+            squad_meta[sid as usize].1 += 1;
             push_unit(
                 &mut batch,
+                &mut squad_of,
+                &mut unit_kinds,
+                &mut flow_targets,
                 idx as u32,
                 idx % templates.len(),
-                (idx % 2) as u8,
+                team,
                 pos,
                 center,
+                sid,
             );
-            let _ = template;
         }
     }
 
     let entities: Vec<Entity> = world.spawn_batch(batch).collect();
-    if options.caps {
+    if options.caps && !options.prod_full {
         // Deterministic mixed capability subsets (future all-kinds / ability lane model).
         for (idx, &entity) in entities.iter().enumerate() {
             let mut entity_mut = world.entity_mut(entity);
@@ -630,14 +684,14 @@ pub fn setup_native(world: &mut World) {
                     },
                     NtAim::default(),
                 ));
-                if options.acquire || options.combat_prod {
+                if (options.acquire || options.combat_prod) && !options.prod_full {
                     entity_mut.insert(NtAttack {
                         next_scan_tick: 1 + (idx as u64 % ACQUIRE_REFRESH_TICKS),
                         ..NtAttack::default()
                     });
                 }
             }
-            if idx % 7 == 0 {
+            if idx % 7 == 0 && !options.prod_full {
                 entity_mut.insert(NtBurning {
                     remaining: 4.0 + (idx % 9) as f32 * 0.1,
                     tick_timer: 0.125,
@@ -652,6 +706,22 @@ pub fn setup_native(world: &mut World) {
                     phase: (idx % 32) as f32,
                 });
             }
+        }
+    }
+    if options.prod_full {
+        for (idx, &entity) in entities.iter().enumerate() {
+            let mut entity_mut = world.entity_mut(entity);
+            entity_mut.insert((
+                NtAim::default(),
+                NtAttack {
+                    next_scan_tick: 1 + (idx as u64 % 6),
+                    ..NtAttack::default()
+                },
+                NtMorale {
+                    value: 1.0,
+                    stress: 0.0,
+                },
+            ));
         }
     }
     let mut indexed: Vec<(u32, Entity)> = entities
@@ -669,12 +739,26 @@ pub fn setup_native(world: &mut World) {
     let mut index = world.resource_mut::<NtEntityIndex>();
     index.ids = ids;
     index.entities = sorted_entities;
+    if options.prod_full {
+        crate::native_full::init_prod_state(world, &squad_of, &squad_meta, &unit_kinds, seed);
+        let flow_cache = {
+            let nav = world.resource::<SimNav>();
+            crate::native_full::build_flow_cache(&nav.grid, &flow_targets)
+        };
+        world.insert_resource(flow_cache);
+    }
 }
 
 // ----------------------------- Systems -----------------------------
 
-fn tick_begin(mut clock: ResMut<SimClock>) {
+fn tick_begin(
+    mut clock: ResMut<SimClock>,
+    mut prod: Option<ResMut<crate::native_full::NtProdStore>>,
+) {
     clock.tick = clock.tick.wrapping_add(1);
+    if let Some(prod) = prod.as_deref_mut() {
+        prod.events.clear();
+    }
 }
 
 fn update_morale(
@@ -749,7 +833,7 @@ fn update_flight(
 }
 
 #[inline]
-fn unit_kind_from_tag(tag: NtBlueprintTag) -> UnitKind {
+pub(crate) fn unit_kind_from_tag(tag: NtBlueprintTag) -> UnitKind {
     UnitKind::from_index(tag.0 as usize).unwrap_or(UnitKind::Swordsman)
 }
 
@@ -1039,7 +1123,13 @@ fn resolve_combat(
 }
 
 #[inline]
-fn update_motion_prod(motion: &mut NtMotion, start: Vec2, cur: Vec2, kind: UnitKind, dt: f32) {
+pub(crate) fn update_motion_prod(
+    motion: &mut NtMotion,
+    start: Vec2,
+    cur: Vec2,
+    kind: UnitKind,
+    dt: f32,
+) {
     let delta = cur - start;
     if delta.length_squared() <= 1e-12
         && motion.momentum.length_squared() <= 1e-6
@@ -1273,7 +1363,7 @@ fn integrate_pose(
 ) {
     let started = Instant::now();
     let dt = 1.0 / cfg.tick_hz.max(1) as f32;
-    let sep_prod = options.sep_prod;
+    let sep_prod = options.sep_prod || options.prod_full;
     if options.intra_parallel && options.workers > 1 {
         query
             .par_iter_mut()
@@ -1540,6 +1630,8 @@ fn separate_prod(
     cfg: Res<SimConfig>,
     options: Res<NativeOptions>,
     dedicated: Option<Res<NativeDedicatedPool>>,
+    mut prod_store: Option<ResMut<crate::native_full::NtProdStore>>,
+    clock: Res<SimClock>,
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
@@ -1621,8 +1713,7 @@ fn separate_prod(
     scratch.timing_build += phase.elapsed().as_secs_f64();
     phase = Instant::now();
     let touched_len = grid.touched.len();
-    let parallel_path =
-        dense >= 8192 && touched_len >= 2 && options.intra_parallel && options.workers > 1;
+    let parallel_path = dense >= 8192 && touched_len >= 2;
     let shards = if parallel_path {
         4usize.min(touched_len)
     } else {
@@ -1638,18 +1729,32 @@ fn separate_prod(
     let buffers = &mut scratch.buffers[..shards];
     if parallel_path && shards > 1 {
         let touched = &grid_ref.touched;
-        run_pool_scope(&options, dedicated.as_deref(), |scope| {
+        if options.intra_parallel && options.workers > 1 {
+            run_pool_scope(&options, dedicated.as_deref(), |scope| {
+                for (shard, buf) in buffers.iter_mut().enumerate() {
+                    let start = touched_len * shard / shards;
+                    let end = touched_len * (shard + 1) / shards;
+                    let cells = &touched[start..end];
+                    scope.spawn(async move {
+                        native_sep_prod::accumulate_separation_chunk(
+                            units_ref, grid_ref, cells, strength, buf,
+                        );
+                    });
+                }
+            });
+        } else {
             for (shard, buf) in buffers.iter_mut().enumerate() {
                 let start = touched_len * shard / shards;
                 let end = touched_len * (shard + 1) / shards;
-                let cells = &touched[start..end];
-                scope.spawn(async move {
-                    native_sep_prod::accumulate_separation_chunk(
-                        units_ref, grid_ref, cells, strength, buf,
-                    );
-                });
+                native_sep_prod::accumulate_separation_chunk(
+                    units_ref,
+                    grid_ref,
+                    &touched[start..end],
+                    strength,
+                    buf,
+                );
             }
-        });
+        }
     } else {
         native_sep_prod::accumulate_separation_chunk(
             units_ref,
@@ -1757,6 +1862,12 @@ fn separate_prod(
             motion.knockback = kb;
         }
         if has_impact {
+            if options.prod_full
+                && let Some(ps) = prod_store.as_deref_mut()
+                && let Some(e) = ps.units.get_mut(su.unit_idx as usize)
+            {
+                e.impact_seq = e.impact_seq.wrapping_add(1);
+            }
             motion.stagger = (motion.stagger + acc.impact.clamp(0.0, 1.0)).min(1.0);
             if su.kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
                 motion.charge =
@@ -1786,7 +1897,22 @@ fn separate_prod(
             Vec2::ZERO
         };
         if acc.damage.is_finite() && acc.damage > 0.0 {
+            let hp_before = health.hp;
             health.hp = (health.hp - acc.damage).max(0.0);
+            if options.prod_full
+                && let Some(ps) = prod_store.as_deref_mut()
+            {
+                let died = hp_before > 0.0 && health.hp <= 0.0;
+                ps.record_hit_morale(su.unit_idx, acc.damage, health.max_hp, clock.tick, died);
+                if died {
+                    ps.push_event(craft_sim::SimEvent::UnitDied {
+                        id: craft_sim::UnitId(su.unit_idx),
+                        team: craft_sim::TeamId(su.team),
+                        kind: su.kind,
+                        pos: craft_core::Vec3::new(su.pos.x, 0.0, su.pos.y),
+                    });
+                }
+            }
         }
         affected += 1;
     }
@@ -1833,6 +1959,7 @@ fn nt_record_hash(
     acquire: bool,
     combat_prod: bool,
     sep_prod: bool,
+    prod_full: bool,
 ) -> u64 {
     let (id, team, tag, pose, health, morale, firearm, burning, flight, aim, attack, motion) =
         query.get(entity).expect("indexed entity remains alive");
@@ -1873,6 +2000,9 @@ fn nt_record_hash(
         fnv_write_f32(&mut rh, a.dir.y);
         fnv_write_f32(&mut rh, a.lock);
     }
+    if prod_full {
+        fnv_write_u32(&mut rh, motion.steer_stuck);
+    }
     if sep_prod {
         fnv_write_f32(&mut rh, motion.momentum.x);
         fnv_write_f32(&mut rh, motion.momentum.y);
@@ -1882,7 +2012,7 @@ fn nt_record_hash(
         fnv_write_f32(&mut rh, motion.stagger);
         fnv_write_f32(&mut rh, motion.charge);
     }
-    if acquire || combat_prod {
+    if acquire || combat_prod || prod_full {
         fnv_write_u32(&mut rh, u32::from(attack.is_some()));
         if let Some(atk) = attack {
             fnv_write_u32(&mut rh, atk.target_id);
@@ -1890,7 +2020,7 @@ fn nt_record_hash(
             fnv_write_f32(&mut rh, atk.damage);
             fnv_write_u32(&mut rh, (atk.next_scan_tick & 0xFFFF_FFFF) as u32);
             fnv_write_u32(&mut rh, (atk.next_scan_tick >> 32) as u32);
-            if combat_prod {
+            if combat_prod || prod_full {
                 fnv_write_f32(&mut rh, atk.cooldown);
                 fnv_write_u32(&mut rh, atk.shots);
                 let phase_tag = match atk.phase {
@@ -1908,11 +2038,14 @@ fn nt_record_hash(
     rh
 }
 
+#[allow(clippy::too_many_arguments)]
 fn snapshot_native(
     query: NtSnapshotQuery,
     index: Res<NtEntityIndex>,
     options: Res<NativeOptions>,
     dedicated: Option<Res<NativeDedicatedPool>>,
+    prod_store: Res<crate::native_full::NtProdStore>,
+    prod_info: Res<crate::native_full::NtProdInfo>,
     mut out: ResMut<NativeOutput>,
     timings: Res<NativeTimings>,
 ) {
@@ -1923,6 +2056,7 @@ fn snapshot_native(
     let acquire = options.acquire;
     let combat_prod = options.combat_prod;
     let sep_prod = options.sep_prod;
+    let prod_full = options.prod_full;
     if options.intra_parallel && options.workers > 1 && count > 0 {
         let chunk_len = count.div_ceil(NT_SNAPSHOT_SHARDS).max(1);
         let query_ref = &query;
@@ -1933,20 +2067,30 @@ fn snapshot_native(
             {
                 scope.spawn(async move {
                     for (slot, &entity) in hash_chunk.iter_mut().zip(entity_chunk) {
-                        *slot = nt_record_hash(query_ref, entity, acquire, combat_prod, sep_prod);
+                        *slot = nt_record_hash(
+                            query_ref,
+                            entity,
+                            acquire,
+                            combat_prod,
+                            sep_prod,
+                            prod_full,
+                        );
                     }
                 });
             }
         });
     } else {
         for (slot, &entity) in record_hashes.iter_mut().zip(entities) {
-            *slot = nt_record_hash(&query, entity, acquire, combat_prod, sep_prod);
+            *slot = nt_record_hash(&query, entity, acquire, combat_prod, sep_prod, prod_full);
         }
     }
     let mut hash = 0xCBF2_9CE4_8422_2325u64;
     for record_hash in record_hashes {
         hash ^= record_hash;
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    if prod_full {
+        crate::native_full::hash_store(&prod_store, &prod_info, &mut hash);
     }
     out.units = count;
     out.hash = hash;
@@ -1975,8 +2119,19 @@ pub struct NativeReport {
     pub acquire: bool,
     pub combat_prod: bool,
     pub sep_prod: bool,
+    pub prod_full: bool,
     pub combat_damage_events: u64,
     pub sep_prod_affected_events: u64,
+    pub prod_shots: u64,
+    pub prod_impacts: u64,
+    pub prod_explosions: u64,
+    pub prod_fire_ignited: u64,
+    pub prod_deaths: u64,
+    pub prod_damage_events: u64,
+    pub prod_routing_events: u64,
+    pub prod_spin_casts: u64,
+    pub prod_heavy_hits: u64,
+    pub prod_weapon_swaps: u64,
 }
 
 /// Build and initialize the clean-slate native ECS world (runs Startup).
@@ -2020,32 +2175,84 @@ pub fn build_native_app(spec: ScenarioSpec, options: NativeOptions) -> App {
     app.init_resource::<NtProdSepScratch>();
     app.init_resource::<NtEntityIndex>();
     app.init_resource::<NtSepScratch>();
+    app.init_resource::<crate::native_full::NtProdStore>();
+    app.init_resource::<crate::native_full::NtProdInfo>();
+    app.init_resource::<crate::native_full::NtFlowCache>();
     app.init_schedule(NativeTick);
     app.init_schedule(Startup);
     app.add_systems(Startup, setup_native);
     app.add_systems(NativeTick, tick_begin.in_set(NtSet::TickBegin));
-    app.add_systems(
-        NativeTick,
-        (update_morale, update_firearm, update_burning, update_flight).in_set(NtSet::Caps),
-    );
-    app.add_systems(NativeTick, aim_eval.in_set(NtSet::PoseRead));
-    if options.acquire || options.combat_prod {
-        app.add_systems(NativeTick, acquire_rebuild.in_set(NtSet::Acquire));
-        app.add_systems(NativeTick, resolve_combat.in_set(NtSet::Combat));
+    if options.prod_full {
+        app.add_systems(
+            NativeTick,
+            (
+                crate::native_full::refresh_info_pre,
+                crate::native_full::rebuild_acquire_full,
+                crate::native_full::update_squads_full,
+                crate::native_full::acquire_targets_full,
+            )
+                .chain()
+                .in_set(NtSet::Acquire),
+        );
+        app.add_systems(
+            NativeTick,
+            (
+                crate::native_full::refresh_info_post,
+                crate::native_full::full_combat,
+            )
+                .chain()
+                .in_set(NtSet::Combat),
+        );
+        app.add_systems(
+            NativeTick,
+            crate::native_full::full_projectiles.in_set(NtSet::Projectile),
+        );
+        app.add_systems(
+            NativeTick,
+            crate::native_full::full_fire.in_set(NtSet::Fire),
+        );
+    } else {
+        app.add_systems(
+            NativeTick,
+            (update_morale, update_firearm, update_burning, update_flight).in_set(NtSet::Caps),
+        );
+        app.add_systems(NativeTick, aim_eval.in_set(NtSet::PoseRead));
+        if options.acquire || options.combat_prod {
+            app.add_systems(NativeTick, acquire_rebuild.in_set(NtSet::Acquire));
+            app.add_systems(NativeTick, resolve_combat.in_set(NtSet::Combat));
+        }
     }
-    match (options.arch, options.pool_mode) {
-        (NativeArch::Direct, PoolMode::Dedicated) => {
-            app.add_systems(NativeTick, move_contiguous.in_set(NtSet::Move));
+    if options.prod_full {
+        match options.arch {
+            NativeArch::Direct => {
+                app.add_systems(
+                    NativeTick,
+                    crate::native_full::full_move_direct.in_set(NtSet::Move),
+                );
+            }
+            NativeArch::Dataflow => {
+                app.add_systems(
+                    NativeTick,
+                    crate::native_full::full_move_dataflow.in_set(NtSet::Move),
+                );
+                app.add_systems(NativeTick, integrate_pose.in_set(NtSet::Integrate));
+            }
         }
-        (NativeArch::Direct, PoolMode::Shared) => {
-            app.add_systems(NativeTick, move_direct.in_set(NtSet::Move));
-        }
-        (NativeArch::Dataflow, _) => {
-            app.add_systems(NativeTick, move_delta.in_set(NtSet::Move));
-            app.add_systems(NativeTick, integrate_pose.in_set(NtSet::Integrate));
+    } else {
+        match (options.arch, options.pool_mode) {
+            (NativeArch::Direct, PoolMode::Dedicated) => {
+                app.add_systems(NativeTick, move_contiguous.in_set(NtSet::Move));
+            }
+            (NativeArch::Direct, PoolMode::Shared) => {
+                app.add_systems(NativeTick, move_direct.in_set(NtSet::Move));
+            }
+            (NativeArch::Dataflow, _) => {
+                app.add_systems(NativeTick, move_delta.in_set(NtSet::Move));
+                app.add_systems(NativeTick, integrate_pose.in_set(NtSet::Integrate));
+            }
         }
     }
-    if options.sep_prod {
+    if options.sep_prod || options.prod_full {
         app.add_systems(NativeTick, separate_prod.in_set(NtSet::Separation));
     } else {
         app.add_systems(NativeTick, separate_native.in_set(NtSet::Separation));
@@ -2066,8 +2273,23 @@ pub fn build_native_app(spec: ScenarioSpec, options: NativeOptions) -> App {
             NtSet::Snapshot.after(NtSet::Caps),
             NtSet::Snapshot.after(NtSet::PoseRead),
             NtSet::Snapshot.after(NtSet::Combat),
+            NtSet::Acquire.before(NtSet::Move),
+            NtSet::TickBegin.before(NtSet::Projectile),
+            NtSet::TickBegin.before(NtSet::Fire),
+            NtSet::Snapshot.after(NtSet::Projectile),
+            NtSet::Snapshot.after(NtSet::Fire),
         ),
     );
+    if options.prod_full {
+        app.configure_sets(
+            NativeTick,
+            (
+                NtSet::Combat.before(NtSet::Projectile),
+                NtSet::Projectile.before(NtSet::Fire),
+                NtSet::Fire.before(NtSet::Snapshot),
+            ),
+        );
+    }
     match options.arch {
         NativeArch::Direct => {
             app.configure_sets(
@@ -2124,70 +2346,160 @@ pub fn step_native_app(app: &mut App) {
 pub fn snapshot_native_sim(app: &mut App, out: &mut Vec<craft_sim::SimSnapshot>) {
     use craft_core::Vec3;
     use craft_sim::{AttackPhase, SimSnapshot, TeamId, UnitId, UnitState, WeaponMode};
-    let world = app.world_mut();
-    let mut query = world.query::<(
-        &NtSimId,
-        &NtTeam,
-        &NtBlueprintTag,
-        &NtPose,
-        &NtHealth,
-        &NtMorale,
-        &NtMotion,
-        Option<&NtAttack>,
-        Option<&NtBurning>,
-    )>();
-    out.clear();
-    for (id, team, tag, pose, health, morale, motion, attack, burning) in query.iter(world) {
-        let kind = unit_kind_from_tag(*tag);
-        let alive = health.hp > 0.0;
-        let attack_phase = attack.map_or(AttackPhase::Idle, |a| a.phase);
-        let state = if !alive {
-            UnitState::Dead
-        } else if attack_phase != AttackPhase::Idle {
-            UnitState::Attacking
-        } else {
-            UnitState::Moving
-        };
-        let (attack_cooldown, windup_progress) = match attack {
-            Some(a) => {
-                let progress = if a.phase == AttackPhase::Windup && a.windup_total > 1e-4 {
-                    (1.0 - a.windup_timer / a.windup_total).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                (a.cooldown.max(0.0), progress)
+    {
+        let world = app.world_mut();
+        let mut query = world.query::<(
+            &NtSimId,
+            &NtTeam,
+            &NtBlueprintTag,
+            &NtPose,
+            &NtHealth,
+            &NtMorale,
+            &NtMotion,
+            Option<&NtAttack>,
+            Option<&NtBurning>,
+        )>();
+        out.clear();
+        for (id, team, tag, pose, health, morale, motion, attack, burning) in query.iter(world) {
+            let kind = unit_kind_from_tag(*tag);
+            let alive = health.hp > 0.0;
+            let attack_phase = attack.map_or(AttackPhase::Idle, |a| a.phase);
+            let state = if !alive {
+                UnitState::Dead
+            } else if attack_phase != AttackPhase::Idle {
+                UnitState::Attacking
+            } else {
+                UnitState::Moving
+            };
+            let (attack_cooldown, windup_progress) = match attack {
+                Some(a) => {
+                    let progress = if a.phase == AttackPhase::Windup && a.windup_total > 1e-4 {
+                        (1.0 - a.windup_timer / a.windup_total).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (a.cooldown.max(0.0), progress)
+                }
+                None => (0.0, 0.0),
+            };
+            let burn_ratio = burning
+                .map(|b| (b.remaining / 4.0).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let hp_ratio = if health.max_hp > 1e-4 {
+                (health.hp / health.max_hp).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            out.push(SimSnapshot {
+                id: UnitId(id.0),
+                team: TeamId(team.0),
+                kind,
+                pos: Vec3::new(pose.pos.x, 0.0, pose.pos.y),
+                yaw: pose.yaw,
+                hp_ratio,
+                morale: morale.value,
+                state,
+                attack_cooldown,
+                attack_phase,
+                windup_progress,
+                charge: motion.charge,
+                spin_progress: 0.0,
+                weapon_mode: WeaponMode::Bow,
+                weapon_swap_progress: 0.0,
+                burn_ratio,
+                lod_stride: 1,
+                lod_phase: 0,
+            });
+        }
+    }
+    let store = app
+        .world()
+        .get_resource::<crate::native_full::NtProdStore>();
+    let terrain = app.world().get_resource::<crate::native_full::NtTerrain>();
+    let tick_hz = app
+        .world()
+        .get_resource::<SimConfig>()
+        .map_or(32, |c| c.tick_hz.max(1));
+    for snap in out.iter_mut() {
+        let dense = snap.id.0 as usize;
+        if let Some(terrain) = terrain {
+            let h = terrain.height_at(craft_core::Vec2::new(snap.pos.x, snap.pos.z));
+            snap.pos.y = h;
+        }
+        if let Some(store) = store
+            && let Some(ext) = store.units.get(dense)
+        {
+            let max_burn = (1.5 * tick_hz as f32).round().max(1.0);
+            snap.burn_ratio = (ext.burn_remaining_ticks as f32 / max_burn).clamp(0.0, 1.0);
+            snap.weapon_mode = ext.weapon();
+            snap.weapon_swap_progress = if ext.weapon_swap_total > 1e-4 {
+                (1.0 - ext.weapon_swap_timer / ext.weapon_swap_total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if ext.spin_timer > 0.0 {
+                snap.spin_progress =
+                    (ext.spin_timer / craft_sim::ROSE_SPIN_DURATION.max(1e-4)).clamp(0.0, 1.0);
             }
-            None => (0.0, 0.0),
-        };
-        let burn_ratio = burning
-            .map(|b| (b.remaining / 4.0).clamp(0.0, 1.0))
-            .unwrap_or(0.0);
-        let hp_ratio = if health.max_hp > 1e-4 {
-            (health.hp / health.max_hp).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        out.push(SimSnapshot {
-            id: UnitId(id.0),
-            team: TeamId(team.0),
-            kind,
-            pos: Vec3::new(pose.pos.x, 0.0, pose.pos.y),
-            yaw: pose.yaw,
-            hp_ratio,
-            morale: morale.value,
-            state,
-            attack_cooldown,
-            attack_phase,
-            windup_progress,
-            charge: motion.charge,
-            spin_progress: 0.0,
-            weapon_mode: WeaponMode::Bow,
-            weapon_swap_progress: 0.0,
-            burn_ratio,
-            lod_stride: 1,
-            lod_phase: 0,
+        }
+    }
+}
+
+/// Export active v2 projectiles via the existing GUI contract.
+pub fn snapshot_native_projectiles(app: &mut App, out: &mut Vec<craft_sim::ProjectileSnapshot>) {
+    out.clear();
+    let Some(store) = app
+        .world()
+        .get_resource::<crate::native_full::NtProdStore>()
+    else {
+        return;
+    };
+    for p in &store.projectiles {
+        out.push(craft_sim::ProjectileSnapshot {
+            kind: p.kind,
+            team: craft_sim::TeamId(p.team),
+            owner: craft_sim::UnitId(p.owner),
+            attacker: p.attacker,
+            pos: p.pos,
+            velocity: p.velocity,
+            launch_pitch: p.launch_pitch,
         });
     }
+}
+
+/// Export active v2 fire patches via the existing GUI contract.
+pub fn snapshot_native_fire_patches(app: &mut App, out: &mut Vec<craft_sim::FirePatchSnapshot>) {
+    out.clear();
+    let Some(store) = app
+        .world()
+        .get_resource::<crate::native_full::NtProdStore>()
+    else {
+        return;
+    };
+    let tick_hz = app
+        .world()
+        .get_resource::<SimConfig>()
+        .map_or(32, |c| c.tick_hz.max(1));
+    for f in &store.fires {
+        out.push(craft_sim::FirePatchSnapshot {
+            pos: f.pos,
+            radius: f.radius,
+            remaining: f.remaining_ticks as f32 / tick_hz as f32,
+            owner_team: craft_sim::TeamId(f.owner_team),
+            seed: f.seed,
+        });
+    }
+}
+
+/// Append this tick's production events to the GUI event buffer.
+pub fn snapshot_native_events(app: &mut App, out: &mut Vec<craft_sim::SimEvent>) {
+    let Some(store) = app
+        .world()
+        .get_resource::<crate::native_full::NtProdStore>()
+    else {
+        return;
+    };
+    out.extend(store.events.iter().cloned());
 }
 
 pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) -> NativeReport {
@@ -2229,8 +2541,59 @@ pub fn run_native_probe(spec: ScenarioSpec, ticks: u64, options: NativeOptions) 
         acquire: options.acquire,
         combat_prod: options.combat_prod,
         sep_prod: options.sep_prod,
+        prod_full: options.prod_full,
         combat_damage_events,
         sep_prod_affected_events: app.world().resource::<NtProdSepScratch>().affected_events,
+        prod_shots: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .shots,
+        prod_impacts: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .impacts,
+        prod_explosions: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .explosions,
+        prod_fire_ignited: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .fire_ignited,
+        prod_deaths: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .deaths,
+        prod_damage_events: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .damage_events,
+        prod_routing_events: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .routing_events,
+        prod_spin_casts: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .spin_casts,
+        prod_heavy_hits: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .heavy_hits,
+        prod_weapon_swaps: app
+            .world()
+            .resource::<crate::native_full::NtProdStore>()
+            .stats
+            .weapon_swaps,
     }
 }
 
@@ -2263,6 +2626,7 @@ mod tests {
             acquire: false,
             combat_prod: false,
             sep_prod: false,
+            prod_full: false,
         };
         let shared = run_native_probe(spec(), 4, options);
         let dedicated = run_native_probe(
@@ -2290,6 +2654,7 @@ mod tests {
             acquire: true,
             combat_prod: false,
             sep_prod: false,
+            prod_full: false,
         };
         let reference = run_native_probe(spec(), 70, base);
         assert!(reference.combat_damage_events > 0);
@@ -2331,6 +2696,7 @@ mod tests {
             acquire: false,
             combat_prod: true,
             sep_prod: false,
+            prod_full: false,
         };
         let reference = run_native_probe(spec(), 70, base);
         assert!(reference.combat_damage_events > 0);
@@ -2359,6 +2725,134 @@ mod tests {
         }
     }
 
+    fn full_scene_probe(scene_ron: &str, ticks: u64) -> NativeReport {
+        run_native_probe(
+            ScenarioSpec {
+                units: 0,
+                map_size_x: 512,
+                map_size_z: 512,
+                seed: 0,
+                scene_path: None,
+                scene_ron: Some(scene_ron.to_string()),
+            },
+            ticks,
+            NativeOptions {
+                workers: 2,
+                multithreaded_executor: false,
+                arch: NativeArch::Direct,
+                intra_parallel: true,
+                caps: false,
+                aim_work: 1,
+                pool_mode: PoolMode::Shared,
+                acquire: false,
+                combat_prod: false,
+                sep_prod: false,
+                prod_full: true,
+            },
+        )
+    }
+
+    #[test]
+    fn production_full_scenes_cover_fire_skills_projectiles_and_terrain() {
+        let fire = full_scene_probe(include_str!("../../../scenes/fire_pot_demo.ron"), 300);
+        assert!(fire.prod_shots > 0 && fire.prod_impacts > 0);
+        assert!(
+            fire.prod_fire_ignited > 0,
+            "fire pots should ignite patches"
+        );
+        assert!(
+            fire.prod_routing_events > 0,
+            "fire/morale should trigger routs"
+        );
+        assert!(fire.prod_deaths > 0 && fire.prod_damage_events > 0);
+
+        let horse = full_scene_probe(include_str!("../../../scenes/horse_archer_demo.ron"), 300);
+        assert!(horse.prod_shots > 0 && horse.prod_impacts > 0);
+        assert!(
+            horse.prod_weapon_swaps > 0,
+            "horse archers should swap bow/sword"
+        );
+        assert!(horse.prod_deaths > 0);
+
+        let rose = full_scene_probe(
+            include_str!("../../../scenes/rose_knight_breakthrough_demo.ron"),
+            300,
+        );
+        assert!(rose.prod_spin_casts > 0, "rose knight spin should trigger");
+        assert!(
+            rose.prod_heavy_hits > 0,
+            "rose knight heavy strike should trigger"
+        );
+
+        let artillery = full_scene_probe(
+            include_str!("../../../scenes/rose_knight_artillery_demo.ron"),
+            300,
+        );
+        assert!(artillery.prod_explosions > 0, "cannon shells should splash");
+        assert!(artillery.prod_impacts > 0);
+    }
+
+    #[test]
+    fn production_full_matches_across_modes_and_workers_and_triggers_full_events() {
+        let base = NativeOptions {
+            workers: 1,
+            multithreaded_executor: false,
+            arch: NativeArch::Direct,
+            intra_parallel: false,
+            caps: false,
+            aim_work: 1,
+            pool_mode: PoolMode::Shared,
+            acquire: false,
+            combat_prod: false,
+            sep_prod: false,
+            prod_full: true,
+        };
+        let spec = ScenarioSpec {
+            units: 1_800,
+            map_size_x: 128,
+            map_size_z: 128,
+            seed: 23,
+            scene_path: None,
+            scene_ron: None,
+        };
+        let reference = run_native_probe(spec.clone(), 150, base);
+        assert!(reference.prod_shots > 0, "expected ranged shots");
+        assert!(reference.prod_impacts > 0, "expected projectile impacts");
+        assert!(reference.prod_damage_events > 0, "expected damage events");
+        assert!(reference.prod_deaths > 0, "expected deaths");
+        for (arch, multi, workers, intra, pool) in [
+            (NativeArch::Direct, false, 4, true, PoolMode::Shared),
+            (NativeArch::Direct, true, 4, true, PoolMode::Shared),
+            (NativeArch::Direct, false, 4, true, PoolMode::Dedicated),
+            (NativeArch::Dataflow, false, 1, true, PoolMode::Shared),
+            (NativeArch::Dataflow, true, 4, true, PoolMode::Shared),
+        ] {
+            let out = run_native_probe(
+                spec.clone(),
+                150,
+                NativeOptions {
+                    workers,
+                    multithreaded_executor: multi,
+                    arch,
+                    intra_parallel: intra,
+                    pool_mode: pool,
+                    ..base
+                },
+            );
+            assert_eq!(
+                reference.state_hash, out.state_hash,
+                "prod_full arch={arch:?} multi={multi} workers={workers} intra={intra} pool={pool:?}"
+            );
+            assert_eq!(reference.prod_shots, out.prod_shots);
+            assert_eq!(reference.prod_impacts, out.prod_impacts);
+            assert_eq!(reference.prod_explosions, out.prod_explosions);
+            assert_eq!(reference.prod_fire_ignited, out.prod_fire_ignited);
+            assert_eq!(reference.prod_deaths, out.prod_deaths);
+            assert_eq!(reference.prod_damage_events, out.prod_damage_events);
+            assert_eq!(reference.prod_routing_events, out.prod_routing_events);
+        }
+    }
+
     #[test]
     fn production_separation_matches_across_modes_and_workers() {
         let base = NativeOptions {
@@ -2372,6 +2866,7 @@ mod tests {
             acquire: false,
             combat_prod: false,
             sep_prod: true,
+            prod_full: false,
         };
         let reference = run_native_probe(spec(), 70, base);
         assert!(reference.sep_prod_affected_events > 0);
@@ -2419,6 +2914,7 @@ mod tests {
                 acquire: false,
                 combat_prod: false,
                 sep_prod: false,
+                prod_full: false,
             },
         );
         for (arch, multi, workers, intra) in [
@@ -2442,6 +2938,7 @@ mod tests {
                     acquire: false,
                     combat_prod: false,
                     sep_prod: false,
+                    prod_full: false,
                 },
             );
             assert_eq!(

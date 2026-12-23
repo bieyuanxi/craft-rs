@@ -2417,6 +2417,8 @@ dependencies = [
  "craft-core",
  "craft-nav",
  "craft-sim",
+ "craft-spatial",
+ "craft-voxel",
  "libc",
  "ron",
  "serde",

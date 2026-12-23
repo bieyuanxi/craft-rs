@@ -9,6 +9,7 @@ pub mod extension;
 pub mod movement;
 pub mod native;
 mod native_acquire;
+mod native_full;
 mod native_sep_prod;
 pub mod resources;
 pub mod scene;

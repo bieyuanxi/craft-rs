@@ -1,0 +1,2694 @@
+//! Full-production semantic extension for the clean-slate native backend (`--prod-full`).
+//!
+//! This module ports the remaining v1 gameplay kernels that were still missing from the
+//! probe: terrain-aware LOS/steering + flow cache, deterministic squad morale/rout, RoseKnight
+//! spin/heavy strike, HorseArcher weapon swap, ballistic projectile simulation with splash and
+//! LongArrow speed scaling, FirePot initial blast + fire patches + lingering burn, death/events,
+//! and production movement speed/steering modifiers.
+//!
+//! It intentionally lives behind a separate flag so the earlier `--acquire/--combat-prod/
+//! --sep-prod` validation hashes stay byte-for-byte reproducible.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use bevy_ecs::prelude::*;
+use craft_core::{Rng, TeamId, TerrainQuery, UnitId, Vec2, Vec3};
+use craft_nav::{FlowField, NavGrid};
+use craft_sim::{
+    ActiveWeapon, AttackPhase, ProjectileKind, SimEvent, UnitKind, UnitStats, UnitTraits,
+    WeaponMode, effective_damage,
+};
+use craft_spatial::SpatialHash;
+use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
+
+use crate::native::{
+    NativeOptions, NativeTimings, NtAcquireGrid, NtAim, NtAttack, NtBlueprintTag, NtDenseIndex,
+    NtEntityIndex, NtHealth, NtMorale, NtMotion, NtMoveDelta, NtOrder, NtPose, NtSimId, NtTeam,
+    T_ACQUIRE, T_COMBAT, T_INTEGRATE, T_MOVE, unit_kind_from_tag,
+};
+use crate::native_sep_prod;
+use crate::resources::{SimClock, SimConfig, SimNav};
+
+// ------------------------- Production tuning constants -------------------------
+
+const FIRE_PATCH_SECONDS: f32 = 4.0;
+const FIRE_PATCH_REFRESH_SECONDS: f32 = 0.125;
+const FIRE_BURN_LINGER_SECONDS: f32 = 1.5;
+const FIRE_BURN_TICK_SECONDS: f32 = 0.5;
+const FIRE_PATCH_RADIUS: f32 = 2.8;
+const FIRE_IMPACT_RADIUS: f32 = 1.5;
+const FIRE_IMPACT_DAMAGE: f32 = 6.0;
+const FIRE_BURN_DAMAGE: f32 = 4.0;
+const FIRE_VERTICAL_TOLERANCE: f32 = 2.0;
+const MOUNTED_FIRE_MORALE_MULT: f32 = 1.5;
+const MAX_SUBSTEP_DIST: f32 = 0.5;
+const MAX_SUBSTEPS: usize = 32;
+const HIT_QUERY_MARGIN: f32 = 1.0;
+const LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN: f32 = 0.70;
+const LONG_ARROW_SPEED_DAMAGE_FACTOR_MAX: f32 = 1.25;
+const ARTILLERY_MORALE_SHOCK: f32 = 0.03;
+const EYE_HEIGHT: f32 = 1.2;
+const MELEE_SIGHT_HEIGHT: f32 = 0.6;
+const UNIT_HIT_HEIGHT: f32 = 2.0;
+const LOS_TOLERANCE: f32 = 1e-3;
+const LOS_TARGET_EPS: f32 = 0.05;
+const SPLASH_VERTICAL_TOLERANCE: f32 = 2.0;
+const CAVALRY_CHARGE_DAMAGE_BONUS: f32 = 1.0;
+const CAVALRY_CHARGE_SPEED_BONUS: f32 = 0.35;
+const FLANK_MORALE_DAMAGE: f32 = 0.01;
+const TURN_RATE: f32 = 10.0;
+const STAGGER_SPEED_SLOW: f32 = 0.8;
+const PRESS_CHARGE_MIN: f32 = 0.3;
+const PRESS_STAGGER_LIMIT: f32 = 0.3;
+const MIN_ROUT_SQUAD_SIZE: u32 = 8;
+const MORALE_ROUT_THRESHOLD: f32 = 0.30;
+const MORALE_RALLY_VALUE: f32 = 0.55;
+const ROUT_CALM_TICKS: u32 = 96;
+const ROUT_SPEED_MULT: f32 = 1.15;
+const ROUT_FLEE_DISTANCE: f32 = 80.0;
+const ROUT_RETARGET_TICKS: u64 = 64;
+const ARRIVE_EPS: f32 = 1e-3;
+const DIRECT_NEAR: f32 = 2.0;
+const HASH_CELL_SIZE: f32 = 4.0;
+const FIRE_PATCH_CAP_DEFAULT: usize = 256;
+const ACQUIRE_REFRESH_TICKS: u64 = 6;
+
+// ------------------------- State tables -------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NtProdUnitExt {
+    pub squad: u32,
+    pub weapon_mode: u8, // 0 = Bow, 1 = Sword
+    pub weapon_swap_timer: f32,
+    pub weapon_swap_total: f32,
+    pub spin_timer: f32,
+    pub spin_cooldown: f32,
+    pub heavy_cooldown: f32,
+    pub burn_remaining_ticks: u32,
+    pub burn_tick_timer: u32,
+    pub burn_attacker: u16,
+    pub impact_seq: u32,
+    pub windup_impact_seq: u32,
+    pub kite_dir: Vec2,
+    pub kite_timer: f32,
+}
+
+impl NtProdUnitExt {
+    #[inline]
+    pub fn weapon(&self) -> WeaponMode {
+        if self.weapon_mode == 1 {
+            WeaponMode::Sword
+        } else {
+            WeaponMode::Bow
+        }
+    }
+    #[inline]
+    pub fn set_weapon(&mut self, mode: WeaponMode) {
+        self.weapon_mode = mode.tag();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NtSquadState {
+    pub team: u8,
+    pub initial_members: u32,
+    pub alive: u32,
+    pub morale: f32,
+    pub last_damage_tick: u64,
+    pub routing: bool,
+    pub rout_target: Vec2,
+    pub calm_ticks: u32,
+    pub next_rout_retarget: u64,
+    pub target_id: u32,
+    pub members: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NtProjectile {
+    pub kind: ProjectileKind,
+    pub owner: u32,
+    pub attacker: UnitKind,
+    pub team: u8,
+    pub pos: Vec3,
+    pub velocity: Vec3,
+    pub launch_pitch: f32,
+    pub gravity_multiplier: f32,
+    pub damage: f32,
+    pub splash_radius: f32,
+    pub age: f32,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NtFirePatch {
+    pub pos: Vec3,
+    pub radius: f32,
+    pub remaining_ticks: u32,
+    pub refresh_countdown: u32,
+    pub owner_team: u8,
+    pub attacker: UnitKind,
+    pub seed: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NtProdStats {
+    pub shots: u64,
+    pub impacts: u64,
+    pub explosions: u64,
+    pub fire_ignited: u64,
+    pub deaths: u64,
+    pub damage_events: u64,
+    pub routing_events: u64,
+    pub spin_casts: u64,
+    pub heavy_hits: u64,
+    pub weapon_swaps: u64,
+}
+
+#[derive(Resource)]
+pub struct NtProdStore {
+    pub units: Vec<NtProdUnitExt>,
+    pub rngs: Vec<Rng>,
+    pub squads: Vec<NtSquadState>,
+    pub projectiles: Vec<NtProjectile>,
+    pub fires: Vec<NtFirePatch>,
+    pub fire_seq: u32,
+    pub burn_units: Vec<u32>,
+    pub events: Vec<SimEvent>,
+    pub stats: NtProdStats,
+    pub gravity: f32,
+    pub max_projectile_time: f32,
+    pub fire_friendly_fire: bool,
+    pub max_fire_patches: usize,
+}
+
+impl Default for NtProdStore {
+    fn default() -> Self {
+        Self {
+            units: Vec::new(),
+            rngs: Vec::new(),
+            squads: Vec::new(),
+            projectiles: Vec::new(),
+            fires: Vec::new(),
+            fire_seq: 0,
+            burn_units: Vec::new(),
+            events: Vec::new(),
+            stats: NtProdStats::default(),
+            gravity: 9.8,
+            max_projectile_time: 12.0,
+            fire_friendly_fire: false,
+            max_fire_patches: 256,
+        }
+    }
+}
+
+impl NtProdStore {
+    pub fn push_event(&mut self, event: SimEvent) {
+        match &event {
+            SimEvent::Impact { .. } => self.stats.impacts += 1,
+            SimEvent::Explosion { .. } => self.stats.explosions += 1,
+            SimEvent::FireIgnited { .. } => self.stats.fire_ignited += 1,
+            SimEvent::UnitDied { .. } => self.stats.deaths += 1,
+            SimEvent::Shot { .. } => self.stats.shots += 1,
+        }
+        self.events.push(event);
+    }
+
+    pub fn record_hit_morale(
+        &mut self,
+        target_id: u32,
+        damage: f32,
+        max_hp: f32,
+        tick: u64,
+        died: bool,
+    ) {
+        self.stats.damage_events += 1;
+        let Some(ext) = self.units.get(target_id as usize) else {
+            return;
+        };
+        let sid = ext.squad as usize;
+        let Some(sq) = self.squads.get_mut(sid) else {
+            return;
+        };
+        if max_hp.is_finite() && max_hp > 0.0 {
+            let ratio = (damage / max_hp).clamp(0.0, 1.0);
+            let hit_loss = 0.08 * ratio / sq.initial_members.max(8) as f32;
+            sq.morale = (sq.morale - hit_loss).clamp(0.0, 1.0);
+            sq.last_damage_tick = sq.last_damage_tick.max(tick);
+        }
+        if died {
+            sq.alive = sq.alive.saturating_sub(1);
+            let share = 0.5 / sq.initial_members.max(1) as f32;
+            sq.morale = (sq.morale - share).clamp(0.0, 1.0);
+            sq.last_damage_tick = sq.last_damage_tick.max(tick);
+        }
+    }
+
+    pub fn add_squad_morale(&mut self, squad: u32, amount: f32, tick: u64) {
+        if !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        if let Some(sq) = self.squads.get_mut(squad as usize) {
+            if sq.alive == 0 {
+                return;
+            }
+            sq.morale = (sq.morale - amount).clamp(0.0, 1.0);
+            sq.last_damage_tick = sq.last_damage_tick.max(tick);
+        }
+    }
+
+    pub fn squad_morale(&self, squad: u32) -> f32 {
+        self.squads.get(squad as usize).map_or(1.0, |sq| sq.morale)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NtUnitInfo {
+    pub id: u32,
+    pub team: u8,
+    pub kind: Option<UnitKind>,
+    pub pos: Vec2,
+    pub yaw: f32,
+    pub hp: f32,
+    pub alive: bool,
+    pub charge: f32,
+    pub stagger: f32,
+    pub impact_cooldown: f32,
+    pub speed_ratio: f32,
+}
+
+#[derive(Resource)]
+pub struct NtProdInfo {
+    pub units: Vec<NtUnitInfo>,
+    pub spatial: SpatialHash,
+}
+
+impl Default for NtProdInfo {
+    fn default() -> Self {
+        Self {
+            units: Vec::new(),
+            spatial: SpatialHash::new(HASH_CELL_SIZE),
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct NtFlowCache {
+    pub fields: HashMap<(i32, i32), FlowField>,
+}
+
+#[derive(Resource)]
+pub struct NtTerrain {
+    pub world: VoxelWorld,
+}
+
+impl NtTerrain {
+    pub fn height_at(&self, p: Vec2) -> f32 {
+        TerrainQuery::surface_height(&self.world, p.x.floor() as i32, p.y.floor() as i32)
+            .unwrap_or(0.0)
+    }
+    pub fn pos3(&self, p: Vec2) -> Vec3 {
+        Vec3::new(p.x, self.height_at(p), p.y)
+    }
+}
+
+// ------------------------- Setup / helpers -------------------------
+
+pub fn build_terrain(
+    map: Option<&crate::scene::MapConfig>,
+    spec: &crate::resources::ScenarioSpec,
+    map_x: usize,
+    map_z: usize,
+) -> (NavGrid, NtTerrain, bool) {
+    if let Some(map) = map {
+        let cfg = WorldGenConfig {
+            seed: map.seed,
+            size_x: map.size_x,
+            size_z: map.size_z,
+            max_height: map.max_height,
+            base_height: map.base_height,
+            hill_amplitude: map.hill_amplitude,
+        };
+        let world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
+        let heights = world.nav_heights(0, 0, map.size_x, map.size_z, 1, map.max_height as i32);
+        let grid =
+            NavGrid::from_surface_heights(map.size_x, map.size_z, 1.0, Vec2::ZERO, 3.0, heights);
+        return (grid, NtTerrain { world }, true);
+    }
+    let cfg = WorldGenConfig {
+        seed: spec.seed,
+        size_x: map_x,
+        size_z: map_z,
+        max_height: 4,
+        base_height: 1.0,
+        hill_amplitude: 0.0,
+    };
+    let world = VoxelWorld::generate(BlockRegistry::default_blocks(), &cfg);
+    let heights = world.nav_heights(0, 0, map_x, map_z, 1, 4);
+    let grid = NavGrid::from_surface_heights(map_x, map_z, 1.0, Vec2::ZERO, 3.0, heights);
+    (grid, NtTerrain { world }, false)
+}
+
+pub fn derive_unit_rng(seed: u64, unit_id: u32, kind: UnitKind) -> Rng {
+    let kind_salt = kind.def().rng_salt;
+    let base = Rng::from_seed(seed);
+    let stream = ((unit_id as u64) << 8) ^ kind_salt.wrapping_mul(0xD1B5_4A32_D192_ED03);
+    base.fork(stream)
+}
+
+pub fn init_prod_state(
+    world: &mut World,
+    squad_of: &[u32],
+    squad_meta: &[(u8, u32)],
+    kinds: &[UnitKind],
+    seed: u64,
+) {
+    let mut units = Vec::with_capacity(squad_of.len());
+    let mut rngs = Vec::with_capacity(squad_of.len());
+    for (idx, &squad) in squad_of.iter().enumerate() {
+        let kind = kinds.get(idx).copied().unwrap_or(UnitKind::Swordsman);
+        units.push(NtProdUnitExt {
+            squad,
+            ..NtProdUnitExt::default()
+        });
+        rngs.push(derive_unit_rng(seed, idx as u32, kind));
+    }
+    let mut squads: Vec<NtSquadState> = squad_meta
+        .iter()
+        .map(|&(team, count)| NtSquadState {
+            team,
+            initial_members: count,
+            alive: count,
+            morale: 1.0,
+            last_damage_tick: 0,
+            routing: false,
+            rout_target: Vec2::ZERO,
+            calm_ticks: 0,
+            next_rout_retarget: 0,
+            target_id: u32::MAX,
+            members: Vec::new(),
+        })
+        .collect();
+    for (idx, &sid) in squad_of.iter().enumerate() {
+        if let Some(sq) = squads.get_mut(sid as usize) {
+            sq.members.push(idx as u32);
+        }
+    }
+    let _ = seed;
+    world.insert_resource(NtProdStore {
+        units,
+        rngs,
+        squads,
+        ..NtProdStore::default()
+    });
+    world.insert_resource(NtProdInfo::default());
+}
+
+pub fn build_flow_cache(grid: &NavGrid, targets: &[Vec2]) -> NtFlowCache {
+    let mut fields = HashMap::new();
+    for &target in targets {
+        if let Some(cell) = grid.world_to_cell(target) {
+            if fields.contains_key(&cell) || fields.len() >= 256 {
+                continue;
+            }
+            fields.insert(cell, FlowField::compute(grid, cell));
+        }
+    }
+    NtFlowCache { fields }
+}
+
+#[inline]
+pub fn smooth_yaw(current: f32, target: f32, max_delta: f32) -> f32 {
+    let diff = wrap_angle(target - current);
+    if diff.abs() <= max_delta {
+        wrap_angle(target)
+    } else {
+        wrap_angle(current + diff.signum() * max_delta)
+    }
+}
+
+#[inline]
+pub fn wrap_angle(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let tau = std::f32::consts::TAU;
+    (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+}
+
+#[inline]
+fn attack_line_clear(terrain: &dyn TerrainQuery, is_ranged: bool, from: Vec3, to: Vec3) -> bool {
+    let h = if is_ranged {
+        EYE_HEIGHT
+    } else {
+        MELEE_SIGHT_HEIGHT
+    };
+    let from = Vec3::new(from.x, from.y + h, from.z);
+    let to = Vec3::new(to.x, to.y + h, to.z);
+    let delta = to - from;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 1e-4 {
+        return true;
+    }
+    let dir = delta / dist;
+    match terrain.raycast(from, dir, dist) {
+        Some(hit) => !(hit.distance > LOS_TOLERANCE && hit.distance < dist - LOS_TARGET_EPS),
+        None => true,
+    }
+}
+
+#[inline]
+fn attack_los_clear(
+    terrain: &dyn TerrainQuery,
+    stats: &UnitStats,
+    weapon: ActiveWeapon,
+    from: Vec3,
+    to: Vec3,
+) -> bool {
+    if weapon.is_ranged && stats.high_arc {
+        return true;
+    }
+    attack_line_clear(terrain, weapon.is_ranged, from, to)
+}
+
+pub fn solve_launch_velocity(origin: Vec3, target: Vec3, speed: f32, gravity: f32) -> Vec3 {
+    solve_launch_velocity_arc(origin, target, speed, gravity, false)
+}
+
+fn solve_launch_velocity_arc(
+    origin: Vec3,
+    target: Vec3,
+    speed: f32,
+    gravity: f32,
+    high_arc: bool,
+) -> Vec3 {
+    if !speed.is_finite() || speed <= 0.0 || !origin.is_finite() || !target.is_finite() {
+        return Vec3::ZERO;
+    }
+    let dx = target.x - origin.x;
+    let dz = target.z - origin.z;
+    let d = (dx * dx + dz * dz).sqrt();
+    let dy = target.y - origin.y;
+    if !d.is_finite() || !dy.is_finite() {
+        return Vec3::ZERO;
+    }
+    if d <= 1e-4 {
+        let vy = if dy >= 0.0 { speed } else { -speed };
+        return Vec3::new(0.0, vy, 0.0);
+    }
+    let hdir = Vec3::new(dx / d, 0.0, dz / d);
+    let g = if gravity.is_finite() && gravity > 0.0 {
+        gravity
+    } else {
+        0.0
+    };
+    let theta = if g <= 1e-6 {
+        dy.atan2(d)
+    } else {
+        let v2 = speed * speed;
+        let a = g * d * d / (2.0 * v2);
+        let c = dy + a;
+        let disc = d * d - 4.0 * a * c;
+        if disc >= 0.0 {
+            let root = disc.sqrt();
+            let numer = if high_arc { d + root } else { d - root };
+            let t = numer / (2.0 * a);
+            t.atan()
+        } else {
+            std::f32::consts::FRAC_PI_4
+        }
+    };
+    let vh = speed * theta.cos();
+    let vv = speed * theta.sin();
+    Vec3::new(hdir.x * vh, vv, hdir.z * vh)
+}
+
+fn solve_high_arc_velocity(
+    origin: Vec3,
+    target: Vec3,
+    min_speed: f32,
+    max_speed: f32,
+    gravity: f32,
+) -> Option<Vec3> {
+    if !origin.is_finite()
+        || !target.is_finite()
+        || !min_speed.is_finite()
+        || !max_speed.is_finite()
+    {
+        return None;
+    }
+    let v_min = min_speed.max(0.0);
+    let v_max = max_speed.max(0.0);
+    if v_min <= 0.0 || v_max < v_min {
+        return None;
+    }
+    let dx = target.x - origin.x;
+    let dz = target.z - origin.z;
+    let d = (dx * dx + dz * dz).sqrt();
+    let dy = target.y - origin.y;
+    if !d.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    if d <= 1e-4 {
+        let vy = if dy >= 0.0 { v_max } else { -v_max };
+        return Some(Vec3::new(0.0, vy, 0.0));
+    }
+    let hdir = Vec3::new(dx / d, 0.0, dz / d);
+    let g = if gravity.is_finite() && gravity > 0.0 {
+        gravity
+    } else {
+        0.0
+    };
+    if g <= 1e-6 {
+        return Some(launch_velocity_at(dy.atan2(d), v_min, hdir));
+    }
+    if d > dy + 1e-4 {
+        let v45 = (g * d * d / (d - dy)).sqrt();
+        if v45.is_finite() && v45 >= v_min && v45 <= v_max {
+            return Some(launch_velocity_at(std::f32::consts::FRAC_PI_4, v45, hdir));
+        }
+    }
+    if let Some(vel) = low_arc_at_speed(v_min, d, dy, g, hdir) {
+        return Some(vel);
+    }
+    let a = g * d * d / (2.0 * v_max * v_max);
+    let c = dy + a;
+    let disc = d * d - 4.0 * a * c;
+    if disc >= 0.0 {
+        let t = (d + disc.sqrt()) / (2.0 * a);
+        return Some(launch_velocity_at(t.atan(), v_max, hdir));
+    }
+    None
+}
+
+fn launch_velocity_at(theta: f32, speed: f32, hdir: Vec3) -> Vec3 {
+    let vh = speed * theta.cos();
+    let vv = speed * theta.sin();
+    Vec3::new(hdir.x * vh, vv, hdir.z * vh)
+}
+
+fn low_arc_at_speed(speed: f32, d: f32, dy: f32, gravity: f32, hdir: Vec3) -> Option<Vec3> {
+    if speed <= 0.0 || gravity <= 0.0 {
+        return None;
+    }
+    let a = gravity * d * d / (2.0 * speed * speed);
+    let c = dy + a;
+    let disc = d * d - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let u = (d - disc.sqrt()) / (2.0 * a);
+    if !u.is_finite() || u > 1.0 + 1e-4 {
+        return None;
+    }
+    Some(launch_velocity_at(u.atan(), speed, hdir))
+}
+
+fn launch_pitch(velocity: Vec3) -> f32 {
+    if !velocity.is_finite() {
+        return 0.0;
+    }
+    let horizontal = (velocity.x * velocity.x + velocity.z * velocity.z).sqrt();
+    if horizontal <= 1e-6 && velocity.y.abs() <= 1e-6 {
+        return 0.0;
+    }
+    velocity.y.atan2(horizontal)
+}
+
+fn apply_spread(vel: Vec3, spread: f32, rng: &mut Rng) -> Vec3 {
+    apply_spread_with_speed(vel, spread, 0.0, rng)
+}
+
+fn apply_spread_with_speed(vel: Vec3, spread: f32, speed_spread: f32, rng: &mut Rng) -> Vec3 {
+    if !vel.is_finite() || vel.length_squared() <= 1e-12 {
+        return vel;
+    }
+    let mut out = vel;
+    if spread.is_finite() && spread > 0.0 {
+        let yaw_offset = (rng.next_f32() * 2.0 - 1.0) * spread;
+        let (s, c) = yaw_offset.sin_cos();
+        let vx = out.x * c - out.z * s;
+        let vz = out.x * s + out.z * c;
+        out = Vec3::new(vx, out.y, vz);
+    }
+    if speed_spread.is_finite() && speed_spread > 0.0 {
+        let factor = 1.0 + (rng.next_f32() * 2.0 - 1.0) * speed_spread.clamp(0.0, 1.0);
+        out *= factor;
+    }
+    out
+}
+
+fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> ProjectileKind {
+    if let Some(projectile) = kind.def().projectile_kind {
+        return projectile;
+    }
+    if stats.splash_radius > 0.0 {
+        ProjectileKind::Cannonball
+    } else {
+        ProjectileKind::Bullet
+    }
+}
+
+fn long_arrow_speed_factor(attacker: UnitKind, impact_speed: f32) -> f32 {
+    if !impact_speed.is_finite() || impact_speed <= 0.0 {
+        return LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN;
+    }
+    let v_ref = attacker.default_stats().projectile_speed;
+    if !v_ref.is_finite() || v_ref <= 0.0 {
+        return 1.0;
+    }
+    (impact_speed / v_ref).clamp(
+        LONG_ARROW_SPEED_DAMAGE_FACTOR_MIN,
+        LONG_ARROW_SPEED_DAMAGE_FACTOR_MAX,
+    )
+}
+
+fn seconds_to_ticks(seconds: f32, hz: u32) -> u32 {
+    (seconds * hz.max(1) as f32).round().max(1.0) as u32
+}
+
+fn is_mounted_fire_kind(kind: UnitKind) -> bool {
+    matches!(kind, UnitKind::Cavalry | UnitKind::HorseArcher)
+}
+
+fn clamp_to_map(nav: &NavGrid, p: Vec2, margin: f32) -> Vec2 {
+    if !p.is_finite() {
+        return p;
+    }
+    let cell = nav.cell_size();
+    let w = nav.width() as f32 * cell;
+    let d = nav.depth() as f32 * cell;
+    if !cell.is_finite() || cell <= 0.0 || w <= 0.0 || d <= 0.0 {
+        return p;
+    }
+    let o = nav.origin();
+    let mx = (w * 0.5).min(margin.max(0.0));
+    let mz = (d * 0.5).min(margin.max(0.0));
+    Vec2::new(
+        p.x.clamp(o.x + mx, o.x + w - mx),
+        p.y.clamp(o.y + mz, o.y + d - mz),
+    )
+}
+
+// ------------------------- Info / Acquire / Squads -------------------------
+
+type FullInfoQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NtDenseIndex,
+        &'static NtSimId,
+        &'static NtTeam,
+        &'static NtBlueprintTag,
+        &'static NtPose,
+        &'static NtHealth,
+        &'static NtMotion,
+    ),
+>;
+
+fn rebuild_info(query: &FullInfoQuery, info: &mut NtProdInfo, rebuild_spatial: bool) {
+    let total = query.iter().len();
+    if info.units.len() != total {
+        info.units.clear();
+        info.units.resize_with(total, NtUnitInfo::default);
+    }
+    for (dense, id, team, tag, pose, health, motion) in query.iter() {
+        let d = dense.0 as usize;
+        if d >= info.units.len() {
+            continue;
+        }
+        info.units[d] = NtUnitInfo {
+            id: id.0,
+            team: team.0,
+            kind: Some(unit_kind_from_tag(*tag)),
+            pos: pose.pos,
+            yaw: pose.yaw,
+            hp: health.hp,
+            alive: health.hp > 0.0,
+            charge: motion.charge,
+            stagger: motion.stagger,
+            impact_cooldown: motion.impact_cooldown,
+            speed_ratio: {
+                let kind = unit_kind_from_tag(*tag);
+                let speed = kind.default_stats().speed.max(1e-3);
+                let actual = motion.momentum.length() / kind.mass().max(1e-3);
+                (actual / speed).clamp(0.0, 1.0)
+            },
+        };
+    }
+    if rebuild_spatial {
+        let mut entries = Vec::with_capacity(info.units.len());
+        for u in &info.units {
+            if u.alive {
+                entries.push((u.id, u.pos));
+            }
+        }
+        info.spatial.clear();
+        info.spatial.rebuild(entries);
+    }
+}
+
+pub fn refresh_info_pre(
+    query: FullInfoQuery,
+    mut info: ResMut<NtProdInfo>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    rebuild_info(&query, &mut info, false);
+    timings.finish(T_ACQUIRE, started);
+}
+
+pub fn refresh_info_post(
+    query: FullInfoQuery,
+    mut info: ResMut<NtProdInfo>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    rebuild_info(&query, &mut info, true);
+    timings.finish(T_COMBAT, started);
+}
+
+pub fn rebuild_acquire_full(
+    query: Query<(&NtSimId, &NtTeam, &NtPose, &NtHealth)>,
+    mut grid: ResMut<NtAcquireGrid>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    grid.grid.rebuild(
+        query
+            .iter()
+            .filter_map(|(id, team, pose, hp)| (hp.hp > 0.0).then_some((id.0, team.0, pose.pos))),
+    );
+    timings.finish(T_ACQUIRE, started);
+}
+
+fn vertical_gap(terrain: &NtTerrain, unit_pos: Vec2, impact_pos: Vec3) -> f32 {
+    let base = terrain.height_at(unit_pos);
+    let top = base + UNIT_HIT_HEIGHT;
+    if impact_pos.y < base {
+        base - impact_pos.y
+    } else if impact_pos.y > top {
+        impact_pos.y - top
+    } else {
+        0.0
+    }
+}
+
+fn clamp_scan_direction(p: Vec2, other: Vec2) -> Vec2 {
+    let d = p - other;
+    let len = d.length();
+    if len.is_finite() && len > 1e-4 {
+        d / len
+    } else {
+        Vec2::ZERO
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn update_squads_full(
+    mut store: ResMut<NtProdStore>,
+    info: Res<NtProdInfo>,
+    grid: Res<NtAcquireGrid>,
+    nav: Res<SimNav>,
+    clock: Res<SimClock>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let tick = clock.tick;
+    let mut scratch = Vec::new();
+    let mut actions: Vec<(usize, bool, Vec2, u32)> = Vec::new();
+    for sid in 0..store.squads.len() {
+        let sq = &store.squads[sid];
+        if sq.alive == 0 {
+            continue;
+        }
+        let mut leader = None;
+        for &mid in &sq.members {
+            if let Some(u) = info.units.get(mid as usize)
+                && u.alive
+            {
+                leader = Some(u.pos);
+                break;
+            }
+        }
+        let Some(leader_pos) = leader else {
+            continue;
+        };
+        if sq.routing {
+            let since_damage = tick.saturating_sub(sq.last_damage_tick);
+            if since_damage >= u64::from(ROUT_CALM_TICKS) {
+                actions.push((sid, false, sq.rout_target, 0));
+            } else if tick >= sq.next_rout_retarget {
+                grid.grid
+                    .collect_enemies(sq.team, leader_pos, 72.0, &mut scratch);
+                let mut nearest: Option<(f32, u32)> = None;
+                let mut repulse = Vec2::ZERO;
+                for &uid in &scratch {
+                    let Some(e) = info.units.get(uid as usize) else {
+                        continue;
+                    };
+                    if !e.alive {
+                        continue;
+                    }
+                    let d = leader_pos - e.pos;
+                    let d2 = d.length_squared();
+                    if !d2.is_finite() {
+                        continue;
+                    }
+                    if nearest.is_none_or(|(bd, bid)| d2 < bd || (d2 == bd && uid < bid)) {
+                        nearest = Some((d2, uid));
+                    }
+                    let dist = d2.sqrt();
+                    if dist > 1e-4 {
+                        repulse += d / dist / (dist + 1.0);
+                    }
+                }
+                let dir = if repulse.length_squared() > 0.04 {
+                    repulse.normalize()
+                } else {
+                    nearest
+                        .and_then(|(_, uid)| info.units.get(uid as usize))
+                        .map_or(Vec2::ZERO, |e| clamp_scan_direction(leader_pos, e.pos))
+                };
+                if dir.length_squared() > 1e-6 {
+                    actions.push((sid, true, leader_pos + dir * ROUT_FLEE_DISTANCE, 0));
+                }
+            }
+        } else if sq.initial_members >= MIN_ROUT_SQUAD_SIZE && sq.morale <= MORALE_ROUT_THRESHOLD {
+            grid.grid
+                .collect_enemies(sq.team, leader_pos, 72.0, &mut scratch);
+            let mut nearest: Option<(f32, u32)> = None;
+            let mut repulse = Vec2::ZERO;
+            for &uid in &scratch {
+                let Some(e) = info.units.get(uid as usize) else {
+                    continue;
+                };
+                if !e.alive {
+                    continue;
+                }
+                let d = leader_pos - e.pos;
+                let d2 = d.length_squared();
+                if !d2.is_finite() {
+                    continue;
+                }
+                if nearest.is_none_or(|(bd, bid)| d2 < bd || (d2 == bd && uid < bid)) {
+                    nearest = Some((d2, uid));
+                }
+                let dist = d2.sqrt();
+                if dist > 1e-4 {
+                    repulse += d / dist / (dist + 1.0);
+                }
+            }
+            let dir = if repulse.length_squared() > 0.04 {
+                repulse.normalize()
+            } else {
+                nearest
+                    .and_then(|(_, uid)| info.units.get(uid as usize))
+                    .map_or(Vec2::ZERO, |e| clamp_scan_direction(leader_pos, e.pos))
+            };
+            let target = if dir.length_squared() > 1e-6 {
+                leader_pos + dir * ROUT_FLEE_DISTANCE
+            } else {
+                leader_pos
+            };
+            actions.push((sid, true, target, 1));
+        }
+    }
+    let _ = &info;
+    for (sid, routing, rout_target, trigger_kind) in actions {
+        let clamped_target = clamp_to_map(&nav.grid, rout_target, 2.0);
+        if trigger_kind == 1 {
+            store.stats.routing_events += 1;
+        }
+        if let Some(sq) = store.squads.get_mut(sid) {
+            if trigger_kind == 1 {
+                sq.routing = true;
+                sq.calm_ticks = 0;
+                sq.next_rout_retarget = tick.saturating_add(ROUT_RETARGET_TICKS);
+            } else if !routing {
+                // Rally.
+                sq.routing = false;
+                sq.calm_ticks = 0;
+                sq.morale = sq.morale.max(MORALE_RALLY_VALUE);
+            }
+            if routing {
+                sq.rout_target = clamped_target;
+            }
+        }
+    }
+    timings.finish(T_ACQUIRE, started);
+}
+
+pub fn acquire_targets_full(
+    mut query: Query<(&NtDenseIndex, &NtTeam, &mut NtAttack)>,
+    info: Res<NtProdInfo>,
+    mut store: ResMut<NtProdStore>,
+    grid: Res<NtAcquireGrid>,
+    clock: Res<SimClock>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let tick = clock.tick;
+    for (dense, team, mut atk) in &mut query {
+        let dense_idx = dense.0 as usize;
+        let Some(u) = info.units.get(dense_idx).copied() else {
+            continue;
+        };
+        if !u.alive {
+            atk.has_target = false;
+            atk.target_id = u32::MAX;
+            atk.damage = 0.0;
+            continue;
+        }
+        let ext = store.units.get(dense_idx).copied().unwrap_or_default();
+        let squad_idx = ext.squad as usize;
+        let routing = store.squads.get(squad_idx).is_some_and(|sq| sq.routing);
+        if routing {
+            atk.has_target = false;
+            atk.target_id = u32::MAX;
+            atk.damage = 0.0;
+            continue;
+        }
+        let kind = u.kind.unwrap_or(UnitKind::Swordsman);
+        let weapon = kind.active_weapon(ext.weapon());
+        let vision = kind.default_stats().vision_range.max(weapon.range);
+        let valid_target = |tid: u32| {
+            let t = info.units.get(tid as usize);
+            t.is_some_and(|t| {
+                t.alive && t.team != team.0 && (t.pos - u.pos).length_squared() <= vision * vision
+            })
+        };
+        let valid_cached = atk.has_target && valid_target(atk.target_id);
+        let invalidated_target = atk.has_target && !valid_cached;
+        if tick >= atk.next_scan_tick || invalidated_target {
+            if invalidated_target {
+                atk.has_target = false;
+                atk.target_id = u32::MAX;
+            }
+            let squad_target = store
+                .squads
+                .get(squad_idx)
+                .map_or(u32::MAX, |sq| sq.target_id);
+            let target = if valid_target(squad_target) {
+                squad_target
+            } else {
+                let chosen = grid
+                    .grid
+                    .nearest_enemy_target(team.0, u.pos, vision)
+                    .map_or(u32::MAX, |(tid, _, _)| tid);
+                if let Some(sq) = store.squads.get_mut(squad_idx) {
+                    sq.target_id = chosen;
+                }
+                chosen
+            };
+            atk.target_id = target;
+            atk.has_target = target != u32::MAX;
+            atk.next_scan_tick = tick.saturating_add(ACQUIRE_REFRESH_TICKS);
+            atk.damage = 0.0;
+        }
+    }
+    timings.finish(T_ACQUIRE, started);
+}
+
+// ------------------------- Full movement -------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn full_steer_one(
+    pose: &NtPose,
+    order: &NtOrder,
+    tag: NtBlueprintTag,
+    dense: NtDenseIndex,
+    motion: &mut NtMotion,
+    dt: f32,
+    nav: &SimNav,
+    flow_cache: &NtFlowCache,
+    store: &NtProdStore,
+    info: &NtProdInfo,
+) -> Option<(Vec2, f32)> {
+    let dense_idx = dense.0 as usize;
+    let uinfo = info.units.get(dense_idx)?;
+    if !uinfo.alive {
+        return None;
+    }
+    let ext = store.units.get(dense_idx).copied().unwrap_or_default();
+    if ext.spin_timer > 0.0 || ext.weapon_swap_timer > 0.0 {
+        return None;
+    }
+    let kind = unit_kind_from_tag(tag);
+    let squad = store.squads.get(ext.squad as usize);
+    let routing = squad.is_some_and(|sq| sq.routing);
+    let target = if routing {
+        squad.map_or(order.target, |sq| sq.rout_target)
+    } else {
+        order.target
+    };
+    let cur = pose.pos;
+    let to_target = target - cur;
+    let dist = to_target.length();
+    if !dist.is_finite() || dist <= ARRIVE_EPS {
+        return None;
+    }
+    let mut speed = kind.default_stats().speed.max(0.0);
+    if motion.stagger > 0.0 {
+        speed *= (1.0 - STAGGER_SPEED_SLOW * motion.stagger.clamp(0.0, 1.0)).max(0.2);
+    }
+    if !routing && kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) && motion.charge > 0.0 {
+        speed *= 1.0 + CAVALRY_CHARGE_SPEED_BONUS * motion.charge.clamp(0.0, 1.0);
+    }
+    if routing {
+        speed *= ROUT_SPEED_MULT;
+    }
+    if !speed.is_finite() || speed <= 0.0 {
+        return None;
+    }
+    let step = (speed * dt).min(dist);
+    if !step.is_finite() || step <= 0.0 {
+        return None;
+    }
+    let direct = to_target / dist;
+    let mut dir = direct;
+    if ext.kite_timer > 0.0 && ext.weapon() == WeaponMode::Bow && kind.def().skirmisher.is_some() {
+        dir = if ext.kite_dir.length_squared() > 1e-6 {
+            ext.kite_dir.normalize()
+        } else {
+            direct
+        };
+    } else if !routing
+        && dist > DIRECT_NEAR
+        && let Some(cell) = nav.grid.world_to_cell(target)
+        && let Some(field) = flow_cache.fields.get(&cell)
+    {
+        let d = field.sample_world(cur);
+        if d.length_squared() > 1e-8 {
+            dir = d.normalize();
+        }
+    }
+    let desired = cur + dir * step;
+    let mut new_xz = native_sep_prod::try_move_xz(&nav.grid, cur, desired);
+    let mut moved = new_xz - cur;
+    if moved.length() <= 1e-6 {
+        // Perpendicular slide fallback (production steer fallback).
+        let perp_a = Vec2::new(-dir.y, dir.x);
+        let perp_b = Vec2::new(dir.y, -dir.x);
+        for perp in [perp_a, perp_b] {
+            let cand = native_sep_prod::try_move_xz(&nav.grid, cur, cur + perp * step);
+            let mv = cand - cur;
+            if mv.length() > 1e-6 {
+                new_xz = cand;
+                moved = mv;
+                break;
+            }
+        }
+    }
+    if !moved.is_finite() || moved.length() <= 1e-6 {
+        motion.steer_stuck = motion.steer_stuck.saturating_add(1);
+        return None;
+    }
+    motion.steer_stuck = 0;
+    let target_yaw = moved.x.atan2(moved.y);
+    let new_yaw = smooth_yaw(pose.yaw, target_yaw, TURN_RATE * dt);
+    Some((new_xz - cur, new_yaw))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn full_move_direct(
+    mut query: Query<(
+        &mut NtPose,
+        &NtOrder,
+        &NtBlueprintTag,
+        &NtDenseIndex,
+        &mut NtMotion,
+    )>,
+    store: Res<NtProdStore>,
+    info: Res<NtProdInfo>,
+    flow_cache: Res<NtFlowCache>,
+    nav: Res<SimNav>,
+    cfg: Res<SimConfig>,
+    options: Res<NativeOptions>,
+    dedicated: Option<Res<crate::native::NativeDedicatedPool>>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    let store_ref = &*store;
+    let info_ref = &*info;
+    let flow_ref = &*flow_cache;
+    let nav_ref = &*nav;
+    if options.intra_parallel && options.workers > 1 {
+        let Ok(tables) = query.contiguous_iter_mut() else {
+            panic!("full move query must be dense");
+        };
+        for (mut poses, orders, tags, dense_ids, mut motions) in tables {
+            let count = poses.len();
+            if count == 0 {
+                continue;
+            }
+            let pose_slice = poses.bypass_change_detection();
+            let motion_slice = motions.bypass_change_detection();
+            let shard_len = count.div_ceil(4).max(1);
+            crate::native::run_pool_scope(&options, dedicated.as_deref(), |scope| {
+                for ((((pose_chunk, order_chunk), tag_chunk), dense_chunk), motion_chunk) in
+                    pose_slice
+                        .chunks_mut(shard_len)
+                        .zip(orders.chunks(shard_len))
+                        .zip(tags.chunks(shard_len))
+                        .zip(dense_ids.chunks(shard_len))
+                        .zip(motion_slice.chunks_mut(shard_len))
+                {
+                    scope.spawn(async move {
+                        for i in 0..pose_chunk.len() {
+                            let pose = &mut pose_chunk[i];
+                            let start = pose.pos;
+                            let motion = &mut motion_chunk[i];
+                            if let Some((delta, yaw)) = full_steer_one(
+                                pose,
+                                &order_chunk[i],
+                                tag_chunk[i],
+                                dense_chunk[i],
+                                motion,
+                                dt,
+                                nav_ref,
+                                flow_ref,
+                                store_ref,
+                                info_ref,
+                            ) {
+                                pose.pos += delta;
+                                pose.yaw = yaw;
+                            }
+                            let kind = unit_kind_from_tag(tag_chunk[i]);
+                            crate::native::update_motion_prod(motion, start, pose.pos, kind, dt);
+                        }
+                    });
+                }
+            });
+        }
+    } else {
+        for (mut pose, order, tag, dense, mut motion) in &mut query {
+            let start = pose.pos;
+            if let Some((delta, yaw)) = full_steer_one(
+                &pose,
+                order,
+                *tag,
+                *dense,
+                &mut motion,
+                dt,
+                nav_ref,
+                flow_ref,
+                store_ref,
+                info_ref,
+            ) {
+                pose.pos += delta;
+                pose.yaw = yaw;
+            }
+            let kind = unit_kind_from_tag(*tag);
+            crate::native::update_motion_prod(&mut motion, start, pose.pos, kind, dt);
+        }
+    }
+    timings.finish(T_MOVE, started);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn full_move_dataflow(
+    mut query: Query<(
+        &NtDenseIndex,
+        &NtOrder,
+        &NtBlueprintTag,
+        &NtPose,
+        &mut NtMoveDelta,
+        &mut NtMotion,
+    )>,
+    store: Res<NtProdStore>,
+    info: Res<NtProdInfo>,
+    flow_cache: Res<NtFlowCache>,
+    nav: Res<SimNav>,
+    cfg: Res<SimConfig>,
+    options: Res<NativeOptions>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    let store_ref = &*store;
+    let info_ref = &*info;
+    let flow_ref = &*flow_cache;
+    let nav_ref = &*nav;
+    if options.intra_parallel && options.workers > 1 {
+        query
+            .par_iter_mut()
+            .for_each(move |(dense, order, tag, pose, mut delta, mut motion)| {
+                if let Some((mv, yaw)) = full_steer_one(
+                    pose,
+                    order,
+                    *tag,
+                    *dense,
+                    &mut motion,
+                    dt,
+                    nav_ref,
+                    flow_ref,
+                    store_ref,
+                    info_ref,
+                ) {
+                    delta.delta = mv;
+                    delta.yaw = yaw;
+                    delta.active = true;
+                } else {
+                    delta.delta = Vec2::ZERO;
+                    delta.yaw = pose.yaw;
+                    delta.active = false;
+                }
+            });
+    } else {
+        for (dense, order, tag, pose, mut delta, mut motion) in &mut query {
+            if let Some((mv, yaw)) = full_steer_one(
+                pose,
+                order,
+                *tag,
+                *dense,
+                &mut motion,
+                dt,
+                nav_ref,
+                flow_ref,
+                store_ref,
+                info_ref,
+            ) {
+                delta.delta = mv;
+                delta.yaw = yaw;
+                delta.active = true;
+            } else {
+                delta.delta = Vec2::ZERO;
+                delta.yaw = pose.yaw;
+                delta.active = false;
+            }
+        }
+    }
+    timings.finish(T_MOVE, started);
+}
+
+// ------------------------- Combat / damage helpers -------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_damage(
+    target_id: u32,
+    attacker: UnitKind,
+    raw_damage: f32,
+    ranged: bool,
+    tick: u64,
+    extra_stagger: f32,
+    extra_knockback: Vec2,
+    extra_morale: f32,
+    index: &NtEntityIndex,
+    healths: &mut Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    info: &mut NtProdInfo,
+    store: &mut NtProdStore,
+) -> bool {
+    let dense = target_id as usize;
+    let Some(tinfo) = info.units.get(dense).copied() else {
+        return false;
+    };
+    if !tinfo.alive {
+        return false;
+    }
+    let Some(kind) = tinfo.kind else {
+        return false;
+    };
+    let Some(&entity) = index.entities.get(dense) else {
+        return false;
+    };
+    let final_damage = effective_damage(attacker, kind, raw_damage, ranged);
+    if !final_damage.is_finite() || final_damage <= 0.0 {
+        return false;
+    }
+    let Ok((mut health, mut morale, mut motion)) = healths.get_mut(entity) else {
+        return false;
+    };
+    let hp_before = health.hp;
+    let died = {
+        health.hp = (health.hp - final_damage).max(0.0);
+        health.hp <= 0.0 && hp_before > 0.0
+    };
+    if extra_stagger.is_finite() && extra_stagger > 0.0 {
+        motion.stagger = (motion.stagger + extra_stagger).clamp(0.0, 1.0);
+    }
+    if extra_knockback.is_finite() && extra_knockback.length_squared() > 0.0 {
+        motion.knockback += extra_knockback;
+    }
+    store.record_hit_morale(target_id, final_damage, health.max_hp, tick, died);
+    if extra_morale.is_finite() && extra_morale > 0.0 {
+        let sid = store.units.get(dense).map(|e| e.squad).unwrap_or(0);
+        store.add_squad_morale(sid, extra_morale, tick);
+    }
+    let ext = store.units.get(dense).copied().unwrap_or_default();
+    let sq_morale = store.squad_morale(ext.squad);
+    morale.value = sq_morale;
+    if let Some(iu) = info.units.get_mut(dense) {
+        iu.hp = health.hp;
+        iu.alive = health.hp > 0.0;
+    }
+    if died {
+        store.push_event(SimEvent::UnitDied {
+            id: UnitId(target_id),
+            team: TeamId(tinfo.team),
+            kind,
+            pos: Vec3::new(tinfo.pos.x, 0.0, tinfo.pos.y),
+        });
+    }
+    died
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn full_combat(
+    mut units: Query<(
+        &NtDenseIndex,
+        &NtSimId,
+        &NtTeam,
+        &NtBlueprintTag,
+        &mut NtPose,
+        &mut NtAttack,
+        &mut NtAim,
+    )>,
+    mut targets: Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    index: Res<NtEntityIndex>,
+    mut info: ResMut<NtProdInfo>,
+    mut store: ResMut<NtProdStore>,
+    terrain: Res<NtTerrain>,
+    cfg: Res<SimConfig>,
+    clock: Res<SimClock>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+    let tick = clock.tick;
+    let info_ref = &mut *info;
+    let store_ref = &mut *store;
+    for (dense, _id, team, tag, mut pose, mut atk, mut aim) in &mut units {
+        let dense_idx = dense.0 as usize;
+        let Some(self_info) = info_ref.units.get(dense_idx).copied() else {
+            continue;
+        };
+        if !self_info.alive {
+            atk.target_id = u32::MAX;
+            atk.has_target = false;
+            atk.damage = 0.0;
+            atk.phase = AttackPhase::Idle;
+            continue;
+        }
+        let kind = unit_kind_from_tag(*tag);
+        let ext = store_ref.units.get(dense_idx).copied().unwrap_or_default();
+        atk.cooldown = (atk.cooldown - dt).max(0.0);
+        if atk.phase == AttackPhase::Recovery && atk.cooldown <= 0.0 {
+            atk.phase = AttackPhase::Idle;
+        }
+        // Capability timers (real-time decremented).
+        if let Some(e) = store_ref.units.get_mut(dense_idx) {
+            if e.weapon_swap_timer > 0.0 {
+                e.weapon_swap_timer = (e.weapon_swap_timer - dt).max(0.0);
+                if e.weapon_swap_timer <= 0.0 {
+                    e.weapon_swap_total = 0.0;
+                }
+            }
+            if kind == UnitKind::RoseKnight {
+                e.spin_timer = (e.spin_timer - dt).max(0.0);
+                e.spin_cooldown = (e.spin_cooldown - dt).max(0.0);
+                e.heavy_cooldown = (e.heavy_cooldown - dt).max(0.0);
+            }
+            if e.kite_timer > 0.0 {
+                e.kite_timer = (e.kite_timer - dt).max(0.0);
+            }
+        }
+        let _ = ext;
+        let ext = store_ref.units.get(dense_idx).copied().unwrap_or_default();
+        let squad = store_ref.squads.get(ext.squad as usize);
+        if squad.is_some_and(|sq| sq.routing) {
+            if atk.phase == AttackPhase::Windup {
+                atk.phase = AttackPhase::Idle;
+                atk.windup_timer = 0.0;
+                atk.windup_total = 0.0;
+                atk.windup_target = u32::MAX;
+            }
+            continue;
+        }
+        if ext.spin_timer > 0.0 {
+            continue;
+        }
+        if ext.weapon_swap_timer > 0.0 {
+            continue;
+        }
+        // HorseArcher weapon swap hysteresis.
+        if let Some(sk) = kind.def().skirmisher {
+            let tid = atk.target_id;
+            let target_dist = if atk.has_target
+                && info_ref
+                    .units
+                    .get(tid as usize)
+                    .is_some_and(|t| t.alive && t.team != team.0)
+            {
+                info_ref
+                    .units
+                    .get(tid as usize)
+                    .map(|t| (t.pos - pose.pos).length())
+            } else {
+                None
+            };
+            let mode = ext.weapon();
+            let switch_to = match mode {
+                WeaponMode::Bow if target_dist.is_some_and(|d| d <= sk.melee_enter_distance) => {
+                    Some(WeaponMode::Sword)
+                }
+                WeaponMode::Sword if target_dist.is_none_or(|d| d >= sk.melee_exit_distance) => {
+                    Some(WeaponMode::Bow)
+                }
+                _ => None,
+            };
+            if let Some(mode) = switch_to {
+                if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                    e.set_weapon(mode);
+                    e.weapon_swap_timer = sk.swap_time;
+                    e.weapon_swap_total = sk.swap_time;
+                }
+                store_ref.stats.weapon_swaps += 1;
+                atk.phase = AttackPhase::Idle;
+                atk.windup_timer = 0.0;
+                atk.windup_total = 0.0;
+                atk.windup_target = u32::MAX;
+                continue;
+            }
+        }
+        // Skirmisher kite: start retreating when a valid target enters the kite start radius.
+        if let Some(sk) = kind.def().skirmisher {
+            let ext_now = store_ref.units.get(dense_idx).copied().unwrap_or_default();
+            if ext_now.weapon() == WeaponMode::Bow
+                && ext_now.kite_timer <= 0.0
+                && atk.has_target
+                && let Some(t) = info_ref.units.get(atk.target_id as usize).copied()
+                && t.alive
+                && t.team != team.0
+            {
+                let dist = (t.pos - pose.pos).length();
+                if dist <= sk.kite_start {
+                    let away = pose.pos - t.pos;
+                    if away.length_squared() > 1e-8
+                        && let Some(e) = store_ref.units.get_mut(dense_idx)
+                    {
+                        e.kite_dir = away.normalize();
+                        e.kite_timer = 0.8;
+                    }
+                }
+            }
+        }
+        let weapon = kind.active_weapon(ext.weapon());
+        let stats = kind.default_stats();
+        // Windup hit frame.
+        if atk.phase == AttackPhase::Windup {
+            let tid = atk.windup_target;
+            let target_info = info_ref.units.get(tid as usize).copied();
+            let valid = atk.has_target
+                && atk.target_id == tid
+                && target_info.is_some_and(|t| t.alive && t.team != team.0);
+            if !valid || ext.impact_seq != ext.windup_impact_seq {
+                atk.phase = AttackPhase::Idle;
+                atk.windup_timer = 0.0;
+                atk.windup_total = 0.0;
+                atk.windup_target = u32::MAX;
+                continue;
+            }
+            let target = target_info.unwrap();
+            let to = target.pos - pose.pos;
+            let dist = to.length();
+            let desired_yaw = if dist > 1e-4 {
+                to.x.atan2(to.y)
+            } else {
+                pose.yaw
+            };
+            pose.yaw = smooth_yaw(pose.yaw, desired_yaw, TURN_RATE * dt);
+            atk.windup_timer -= dt;
+            if atk.windup_timer > 0.0 {
+                continue;
+            }
+            let windup_total = atk.windup_total;
+            atk.phase = AttackPhase::Recovery;
+            atk.windup_timer = 0.0;
+            atk.windup_total = 0.0;
+            atk.windup_target = u32::MAX;
+            let interval = if weapon.interval.is_finite() {
+                weapon.interval.max(0.0)
+            } else {
+                0.0
+            };
+            atk.cooldown = (interval - windup_total).max(0.0);
+            let in_range = dist <= weapon.range;
+            let from = terrain.pos3(pose.pos);
+            let to3 = terrain.pos3(target.pos);
+            let los = attack_los_clear(&terrain.world, &stats, weapon, from, to3);
+            if in_range && los {
+                resolve_melee(
+                    dense_idx,
+                    tid,
+                    pose.pos,
+                    kind,
+                    &ext,
+                    &self_info,
+                    weapon.damage,
+                    &mut targets,
+                    &index,
+                    info_ref,
+                    store_ref,
+                    terrain.as_ref(),
+                    tick,
+                );
+                atk.shots = atk.shots.wrapping_add(1);
+            }
+            let _ = &mut aim;
+            continue;
+        }
+        if !atk.has_target {
+            continue;
+        }
+        let tid = atk.target_id;
+        let Some(target) = info_ref.units.get(tid as usize).copied() else {
+            continue;
+        };
+        if !target.alive || target.team == team.0 {
+            continue;
+        }
+        let to = target.pos - pose.pos;
+        let dist = to.length();
+        if !dist.is_finite() {
+            continue;
+        }
+        let from = terrain.pos3(pose.pos);
+        let to3 = terrain.pos3(target.pos);
+        // RoseKnight spin ability triggers before normal range check.
+        if let Some(spin) = kind.def().special.and_then(|s| s.spin)
+            && ext.spin_cooldown <= 0.0
+            && dist <= spin.radius
+            && attack_line_clear(&terrain.world, false, from, to3)
+        {
+            let desired_yaw = if dist > 1e-4 {
+                to.x.atan2(to.y)
+            } else {
+                pose.yaw
+            };
+            pose.yaw = smooth_yaw(pose.yaw, desired_yaw, TURN_RATE * dt);
+            perform_spin(
+                dense_idx,
+                team.0,
+                pose.pos,
+                kind,
+                stats.attack_damage,
+                spin,
+                &mut targets,
+                &index,
+                info_ref,
+                store_ref,
+                terrain.as_ref(),
+                tick,
+            );
+            store_ref.stats.spin_casts += 1;
+            if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                e.spin_timer = spin.duration;
+                e.spin_cooldown = spin.cooldown;
+            }
+            atk.phase = AttackPhase::Idle;
+            atk.windup_timer = 0.0;
+            atk.windup_total = 0.0;
+            atk.windup_target = u32::MAX;
+            continue;
+        }
+        if dist > weapon.range {
+            continue;
+        }
+        let desired_yaw = if dist > 1e-4 {
+            to.x.atan2(to.y)
+        } else {
+            pose.yaw
+        };
+        pose.yaw = smooth_yaw(pose.yaw, desired_yaw, TURN_RATE * dt);
+        aim.dir = if dist > 1e-4 { to / dist } else { aim.dir };
+        aim.lock = (aim.lock + dt).min(1.0);
+        if !attack_los_clear(&terrain.world, &stats, weapon, from, to3) {
+            continue;
+        }
+        if atk.cooldown > 0.0 {
+            continue;
+        }
+        let interval = if weapon.interval.is_finite() {
+            weapon.interval.max(0.0)
+        } else {
+            0.0
+        };
+        if !weapon.is_ranged {
+            let pressing = self_info.stagger < PRESS_STAGGER_LIMIT
+                && self_info.impact_cooldown <= 0.0
+                && kind.def().skirmisher.is_none()
+                && ((kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY)
+                    && self_info.charge >= PRESS_CHARGE_MIN)
+                    || false);
+            let target_radius = target.kind.map_or(0.3, |k| k.default_stats().radius);
+            if pressing && dist > stats.radius + target_radius {
+                continue;
+            }
+            if weapon.windup > 0.0 {
+                atk.phase = AttackPhase::Windup;
+                atk.windup_timer = weapon.windup;
+                atk.windup_total = weapon.windup;
+                atk.windup_target = tid;
+                atk.target_id = tid;
+                if let Some(e) = store_ref.units.get_mut(dense_idx) {
+                    e.windup_impact_seq = e.impact_seq;
+                }
+                continue;
+            }
+            atk.phase = AttackPhase::Recovery;
+            atk.cooldown = interval;
+            resolve_melee(
+                dense_idx,
+                tid,
+                pose.pos,
+                kind,
+                &ext,
+                &self_info,
+                weapon.damage,
+                &mut targets,
+                &index,
+                info_ref,
+                store_ref,
+                terrain.as_ref(),
+                tick,
+            );
+            atk.shots = atk.shots.wrapping_add(1);
+        } else {
+            let origin = Vec3::new(
+                pose.pos.x,
+                terrain.height_at(pose.pos) + EYE_HEIGHT,
+                pose.pos.y,
+            );
+            let aim_pos = Vec3::new(
+                target.pos.x,
+                terrain.height_at(target.pos) + EYE_HEIGHT,
+                target.pos.y,
+            );
+            let gravity = 9.8 * stats.projectile_gravity;
+            let velocity = if stats.high_arc {
+                let Some(v) = solve_high_arc_velocity(
+                    origin,
+                    aim_pos,
+                    stats.projectile_speed_min,
+                    stats.projectile_speed,
+                    gravity,
+                ) else {
+                    continue;
+                };
+                v
+            } else {
+                solve_launch_velocity(origin, aim_pos, stats.projectile_speed, gravity)
+            };
+            let velocity = {
+                let rng = &mut store_ref.rngs[dense_idx];
+                if stats.high_arc {
+                    apply_spread_with_speed(velocity, stats.spread, stats.speed_spread, rng)
+                } else {
+                    let spread = stats.spread
+                        + kind
+                            .def()
+                            .skirmisher
+                            .map_or(0.0, |sk| sk.move_spread * self_info.speed_ratio);
+                    apply_spread(velocity, spread, rng)
+                }
+            };
+            let shot_pitch = launch_pitch(velocity);
+            let kind_proj = projectile_kind_for(kind, &stats);
+            store_ref.projectiles.push(NtProjectile {
+                kind: kind_proj,
+                owner: dense_idx as u32,
+                attacker: kind,
+                team: team.0,
+                pos: origin,
+                velocity,
+                launch_pitch: shot_pitch,
+                gravity_multiplier: stats.projectile_gravity,
+                damage: weapon.damage,
+                splash_radius: stats.splash_radius,
+                age: 0.0,
+                alive: true,
+            });
+            store_ref.push_event(SimEvent::Shot {
+                owner: UnitId(dense_idx as u32),
+                launch_pitch: shot_pitch,
+            });
+            atk.phase = AttackPhase::Recovery;
+            atk.windup_timer = 0.0;
+            atk.windup_total = 0.0;
+            atk.windup_target = u32::MAX;
+            atk.cooldown = interval;
+            atk.shots = atk.shots.wrapping_add(1);
+        }
+    }
+    let _ = store_ref;
+    timings.finish(T_COMBAT, started);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_melee(
+    attacker_dense: usize,
+    tid: u32,
+    attacker_pos: Vec2,
+    kind: UnitKind,
+    ext: &NtProdUnitExt,
+    attacker_info: &NtUnitInfo,
+    attack_damage: f32,
+    targets: &mut Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    index: &NtEntityIndex,
+    info: &mut NtProdInfo,
+    store: &mut NtProdStore,
+    terrain: &NtTerrain,
+    tick: u64,
+) {
+    let Some(target_info) = info.units.get(tid as usize).copied() else {
+        return;
+    };
+    let target_kind = target_info.kind.unwrap_or(UnitKind::Swordsman);
+    let to_attacker = attacker_pos - target_info.pos;
+    let forward = Vec2::new(target_info.yaw.sin(), target_info.yaw.cos());
+    let len = to_attacker.length();
+    let mut extra_morale = 0.0;
+    if len > 1e-6 && forward.dot(to_attacker / len) < -0.35 {
+        let initial = store
+            .units
+            .get(tid as usize)
+            .and_then(|e| store.squads.get(e.squad as usize))
+            .map_or(8, |sq| sq.initial_members);
+        let scale = 8.0 / initial.max(8) as f32;
+        extra_morale += FLANK_MORALE_DAMAGE * scale;
+    }
+    let mut charge_mult = 1.0;
+    if kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
+        charge_mult = 1.0 + CAVALRY_CHARGE_DAMAGE_BONUS * attacker_info.charge.clamp(0.0, 1.0);
+    }
+    let heavy = kind
+        .def()
+        .special
+        .and_then(|s| s.heavy)
+        .filter(|_| ext.heavy_cooldown <= 0.0);
+    let heavy_mult = heavy.map_or(1.0, |h| h.damage_mult);
+    let raw_damage = attack_damage * charge_mult * heavy_mult;
+    let _ = target_kind;
+    let mut stagger = heavy.map_or(0.0, |h| h.stagger);
+    let _ = (attacker_dense, ext);
+    if let Some(h) = heavy {
+        extra_morale += h.morale_shock;
+        if let Some(e) = store.units.get_mut(attacker_dense) {
+            e.heavy_cooldown = h.cooldown;
+        }
+        store.stats.heavy_hits += 1;
+    }
+    if kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
+        // charge is in motion component; handled loosely through info refresh
+        stagger += 0.0;
+    }
+    let _ = terrain;
+    apply_damage(
+        tid,
+        kind,
+        raw_damage,
+        false,
+        tick,
+        stagger,
+        Vec2::ZERO,
+        extra_morale,
+        index,
+        targets,
+        info,
+        store,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_spin(
+    caster_dense: usize,
+    caster_team: u8,
+    caster_pos: Vec2,
+    kind: UnitKind,
+    base_attack: f32,
+    spin: craft_sim::SpinAttackDef,
+    targets: &mut Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    index: &NtEntityIndex,
+    info: &mut NtProdInfo,
+    store: &mut NtProdStore,
+    terrain: &NtTerrain,
+    tick: u64,
+) {
+    let _ = caster_dense;
+    let center = caster_pos;
+    let radius_sq = spin.radius * spin.radius;
+    let mut victims = Vec::new();
+    for u in &info.units {
+        if !u.alive || u.team == caster_team {
+            continue;
+        }
+        let d = u.pos - center;
+        if d.length_squared() > radius_sq {
+            continue;
+        }
+        let from = terrain.pos3(center);
+        let to = terrain.pos3(u.pos);
+        if !attack_line_clear(&terrain.world, false, from, to) {
+            continue;
+        }
+        victims.push(u.id);
+    }
+    victims.sort_unstable();
+    victims.dedup();
+    let raw_base = base_attack * spin.damage_mult;
+    for vid in victims {
+        let Some(v) = info.units.get(vid as usize).copied() else {
+            continue;
+        };
+        if !v.alive {
+            continue;
+        }
+        let d = v.pos - center;
+        let dist = d.length();
+        let dir = if dist > 1e-6 { d / dist } else { Vec2::ZERO };
+        let _ = kind;
+        apply_damage(
+            vid,
+            kind,
+            raw_base,
+            false,
+            tick,
+            spin.stagger,
+            dir * spin.knockback,
+            spin.morale_shock,
+            index,
+            targets,
+            info,
+            store,
+        );
+    }
+}
+
+// ------------------------- Projectiles / Fire -------------------------
+
+fn projectile_out_of_bounds(nav: &NavGrid, pos: Vec3) -> bool {
+    if !pos.is_finite() || pos.y < -64.0 {
+        return true;
+    }
+    let w = nav.width();
+    let d = nav.depth();
+    let cell = nav.cell_size();
+    if w == 0 || d == 0 || !cell.is_finite() || cell <= 0.0 {
+        return false;
+    }
+    let origin = nav.origin();
+    let margin = 32.0;
+    let max_x = origin.x + w as f32 * cell + margin;
+    let max_z = origin.y + d as f32 * cell + margin;
+    pos.x < origin.x - margin || pos.x > max_x || pos.z < origin.y - margin || pos.z > max_z
+}
+
+fn find_projectile_unit_hit(
+    prev: Vec3,
+    next: Vec3,
+    team: u8,
+    terrain: &NtTerrain,
+    info: &NtProdInfo,
+) -> Option<(u32, Vec3)> {
+    let p0 = Vec2::new(prev.x, prev.z);
+    let p1 = Vec2::new(next.x, next.z);
+    if !p0.is_finite() || !p1.is_finite() || !prev.y.is_finite() || !next.y.is_finite() {
+        return None;
+    }
+    let min = Vec2::new(
+        p0.x.min(p1.x) - HIT_QUERY_MARGIN,
+        p0.y.min(p1.y) - HIT_QUERY_MARGIN,
+    );
+    let max = Vec2::new(
+        p0.x.max(p1.x) + HIT_QUERY_MARGIN,
+        p0.y.max(p1.y) + HIT_QUERY_MARGIN,
+    );
+    let mut ids = Vec::new();
+    info.spatial.query_aabb(min, max, &mut ids);
+    let seg = p1 - p0;
+    let seg_len2 = seg.length_squared();
+    let mut best: Option<(u32, f32)> = None;
+    for &uid in &ids {
+        let Some(u) = info.units.get(uid as usize) else {
+            continue;
+        };
+        if !u.alive || u.team == team {
+            continue;
+        }
+        let center = u.pos;
+        let r = u.kind.map_or(0.35, |k| k.default_stats().radius.max(0.0));
+        let t = if seg_len2 > 1e-12 {
+            let f = p0 - center;
+            let b = 2.0 * f.dot(seg);
+            let c = f.length_squared() - r * r;
+            if c <= 0.0 {
+                0.0
+            } else {
+                let disc = b * b - 4.0 * seg_len2 * c;
+                if disc < 0.0 {
+                    continue;
+                }
+                let sq = disc.sqrt();
+                let t0 = (-b - sq) / (2.0 * seg_len2);
+                let t1 = (-b + sq) / (2.0 * seg_len2);
+                if (0.0..=1.0).contains(&t0) {
+                    t0
+                } else if (0.0..=1.0).contains(&t1) {
+                    t1
+                } else {
+                    continue;
+                }
+            }
+        } else if (p0 - center).length_squared() <= r * r {
+            0.0
+        } else {
+            continue;
+        };
+        let y = prev.y + (next.y - prev.y) * t;
+        let base = terrain.height_at(center);
+        if !y.is_finite() || y < base - 0.05 || y > base + UNIT_HIT_HEIGHT {
+            continue;
+        }
+        match best {
+            Some((_, bt)) if bt <= t => {}
+            _ => best = Some((uid, t)),
+        }
+    }
+    best.map(|(uid, t)| (uid, prev.lerp(next, t)))
+}
+
+#[derive(Clone, Copy)]
+struct ImpactSpec {
+    pos: Vec3,
+    kind: ProjectileKind,
+    attacker: UnitKind,
+    team: u8,
+    damage: f32,
+    splash_radius: f32,
+    impact_speed: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_impact(
+    impact: ImpactSpec,
+    hit_unit: Option<u32>,
+    terrain: &NtTerrain,
+    targets: &mut Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    index: &NtEntityIndex,
+    info: &mut NtProdInfo,
+    store: &mut NtProdStore,
+    cfg: &SimConfig,
+    tick: u64,
+) {
+    store.push_event(SimEvent::Impact {
+        pos: impact.pos,
+        kind: impact.kind,
+    });
+    if impact.kind == ProjectileKind::FirePot {
+        handle_fire_pot_impact(
+            impact, hit_unit, terrain, targets, index, info, store, cfg, tick,
+        );
+        return;
+    }
+    if impact.splash_radius.is_finite() && impact.splash_radius > 0.0 {
+        store.push_event(SimEvent::Explosion {
+            pos: impact.pos,
+            radius: impact.splash_radius,
+        });
+        apply_splash_damage(impact, terrain, targets, index, info, store, tick);
+    } else if let Some(uid) = hit_unit {
+        let raw_damage = if impact.kind == ProjectileKind::LongArrow {
+            impact.damage * long_arrow_speed_factor(impact.attacker, impact.impact_speed)
+        } else {
+            impact.damage
+        };
+        apply_damage(
+            uid,
+            impact.attacker,
+            raw_damage,
+            true,
+            tick,
+            0.0,
+            Vec2::ZERO,
+            0.0,
+            index,
+            targets,
+            info,
+            store,
+        );
+    }
+}
+
+fn apply_splash_damage(
+    impact: ImpactSpec,
+    terrain: &NtTerrain,
+    targets: &mut Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    index: &NtEntityIndex,
+    info: &mut NtProdInfo,
+    store: &mut NtProdStore,
+    tick: u64,
+) {
+    if !impact.pos.is_finite() || !impact.damage.is_finite() || impact.splash_radius < 0.0 {
+        return;
+    }
+    let center = Vec2::new(impact.pos.x, impact.pos.z);
+    let radius = impact.splash_radius;
+    let shock_radius = (radius * 1.8).max(radius);
+    let mut ids = Vec::new();
+    info.spatial.query_radius(center, shock_radius, &mut ids);
+    let radius2 = radius * radius;
+    let shock2 = shock_radius * shock_radius;
+    let mut shocked_squads = Vec::new();
+    for &uid in &ids {
+        let Some(u) = info.units.get(uid as usize).copied() else {
+            continue;
+        };
+        if !u.alive || u.team == impact.team {
+            continue;
+        }
+        let dx = u.pos.x - center.x;
+        let dz = u.pos.y - center.y;
+        let d2 = dx * dx + dz * dz;
+        if d2 > shock2 + 1e-4 {
+            continue;
+        }
+        if vertical_gap(terrain, u.pos, impact.pos) > SPLASH_VERTICAL_TOLERANCE {
+            continue;
+        }
+        if d2 <= radius2 + 1e-4 {
+            apply_damage(
+                uid,
+                impact.attacker,
+                impact.damage,
+                true,
+                tick,
+                0.0,
+                Vec2::ZERO,
+                0.0,
+                index,
+                targets,
+                info,
+                store,
+            );
+        }
+        if d2 <= shock2
+            && let Some(ext) = store.units.get(uid as usize)
+            && !shocked_squads.contains(&ext.squad)
+        {
+            shocked_squads.push(ext.squad);
+        }
+    }
+    for sid in shocked_squads {
+        store.add_squad_morale(sid, ARTILLERY_MORALE_SHOCK, tick);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_fire_pot_impact(
+    impact: ImpactSpec,
+    hit_unit: Option<u32>,
+    terrain: &NtTerrain,
+    targets: &mut Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    index: &NtEntityIndex,
+    info: &mut NtProdInfo,
+    store: &mut NtProdStore,
+    cfg: &SimConfig,
+    tick: u64,
+) {
+    let pos = hit_unit
+        .and_then(|uid| info.units.get(uid as usize).map(|u| terrain.pos3(u.pos)))
+        .unwrap_or(impact.pos);
+    if !pos.is_finite() {
+        return;
+    }
+    let center = Vec2::new(pos.x, pos.z);
+    let mut ids = Vec::new();
+    info.spatial
+        .query_radius(center, FIRE_IMPACT_RADIUS, &mut ids);
+    let mut victims = Vec::new();
+    for &uid in &ids {
+        let Some(u) = info.units.get(uid as usize).copied() else {
+            continue;
+        };
+        if !u.alive {
+            continue;
+        }
+        if !store.fire_friendly_fire && u.team == impact.team {
+            continue;
+        }
+        if (u.pos - center).length_squared() > FIRE_IMPACT_RADIUS * FIRE_IMPACT_RADIUS + 1e-4 {
+            continue;
+        }
+        if vertical_gap(terrain, u.pos, pos) > FIRE_VERTICAL_TOLERANCE {
+            continue;
+        }
+        victims.push(uid);
+    }
+    let base_damage = if impact.damage.is_finite() && impact.damage >= 0.0 {
+        impact.damage
+    } else {
+        FIRE_IMPACT_DAMAGE
+    };
+    for uid in victims {
+        apply_damage(
+            uid,
+            impact.attacker,
+            base_damage,
+            true,
+            tick,
+            0.0,
+            Vec2::ZERO,
+            0.0,
+            index,
+            targets,
+            info,
+            store,
+        );
+    }
+    let cap = if store.max_fire_patches == 0 {
+        FIRE_PATCH_CAP_DEFAULT
+    } else {
+        store.max_fire_patches
+    };
+    if store.fires.len() >= cap {
+        return;
+    }
+    let seed = store.fire_seq;
+    store.fire_seq = store.fire_seq.wrapping_add(1);
+    let hz = cfg.tick_hz.max(1);
+    store.fires.push(NtFirePatch {
+        pos,
+        radius: FIRE_PATCH_RADIUS,
+        remaining_ticks: seconds_to_ticks(FIRE_PATCH_SECONDS, hz),
+        refresh_countdown: 0,
+        owner_team: impact.team,
+        attacker: impact.attacker,
+        seed,
+    });
+    store.push_event(SimEvent::FireIgnited {
+        pos,
+        radius: FIRE_PATCH_RADIUS,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn full_projectiles(
+    mut projectiles: ResMut<NtProdStore>,
+    mut info: ResMut<NtProdInfo>,
+    index: Res<NtEntityIndex>,
+    terrain: Res<NtTerrain>,
+    nav: Res<SimNav>,
+    cfg: Res<SimConfig>,
+    mut targets: Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    clock: Res<SimClock>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    if !projectiles.projectiles.is_empty() {
+        let dt = 1.0 / cfg.tick_hz.max(1) as f32;
+        let tick = clock.tick;
+        let store = &mut *projectiles;
+        let info_ref = &mut *info;
+        let mut active = std::mem::take(&mut store.projectiles);
+        let gravity = store.gravity;
+        let max_time = store.max_projectile_time;
+        for proj in active.iter_mut() {
+            if !proj.alive {
+                continue;
+            }
+            proj.age += dt;
+            if proj.age > max_time {
+                proj.alive = false;
+                continue;
+            }
+            let raw_g = gravity * proj.gravity_multiplier;
+            let g = if raw_g.is_finite() { raw_g } else { 0.0 };
+            let speed = proj.velocity.length();
+            if !speed.is_finite() {
+                proj.alive = false;
+                continue;
+            }
+            let total_step = speed * dt;
+            let sub_count = if total_step.is_finite() && total_step > 0.0 {
+                ((total_step / MAX_SUBSTEP_DIST).ceil() as i64).clamp(1, MAX_SUBSTEPS as i64)
+                    as usize
+            } else {
+                1
+            };
+            let sub_dt = dt / sub_count as f32;
+            let mut resolved = false;
+            for _ in 0..sub_count {
+                let prev = proj.pos;
+                let mut vel = proj.velocity;
+                vel.y -= g * sub_dt;
+                let next = prev + vel * sub_dt;
+                proj.velocity = vel;
+                if !prev.is_finite() || !next.is_finite() {
+                    proj.alive = false;
+                    resolved = true;
+                    break;
+                }
+                let impact_speed = vel.length();
+                let delta = next - prev;
+                let len = delta.length();
+                if len > 1e-6 {
+                    let dir = delta / len;
+                    if let Some(hit) = TerrainQuery::raycast(&terrain.world, prev, dir, len)
+                        && hit.distance >= -1e-4
+                        && hit.distance <= len + 1e-4
+                        && hit.point.is_finite()
+                    {
+                        let impact = ImpactSpec {
+                            pos: hit.point,
+                            kind: proj.kind,
+                            attacker: proj.attacker,
+                            team: proj.team,
+                            damage: proj.damage,
+                            splash_radius: proj.splash_radius,
+                            impact_speed,
+                        };
+                        handle_impact(
+                            impact,
+                            None,
+                            &terrain,
+                            &mut targets,
+                            &index,
+                            info_ref,
+                            store,
+                            &cfg,
+                            tick,
+                        );
+                        proj.alive = false;
+                        resolved = true;
+                        break;
+                    }
+                }
+                if let Some((hit_uid, hit_pos)) =
+                    find_projectile_unit_hit(prev, next, proj.team, &terrain, info_ref)
+                {
+                    let impact = ImpactSpec {
+                        pos: hit_pos,
+                        kind: proj.kind,
+                        attacker: proj.attacker,
+                        team: proj.team,
+                        damage: proj.damage,
+                        splash_radius: proj.splash_radius,
+                        impact_speed,
+                    };
+                    handle_impact(
+                        impact,
+                        Some(hit_uid),
+                        &terrain,
+                        &mut targets,
+                        &index,
+                        info_ref,
+                        store,
+                        &cfg,
+                        tick,
+                    );
+                    proj.alive = false;
+                    resolved = true;
+                    break;
+                }
+                proj.pos = next;
+            }
+            if !resolved && proj.alive && projectile_out_of_bounds(&nav.grid, proj.pos) {
+                proj.alive = false;
+            }
+        }
+        active.retain(|p| p.alive);
+        store.projectiles = active;
+    }
+    timings.finish(T_INTEGRATE, started);
+}
+
+fn ignite_unit_store(store: &mut NtProdStore, uid: u32, linger_ticks: u32, attacker: UnitKind) {
+    let Some(ext) = store.units.get_mut(uid as usize) else {
+        return;
+    };
+    let was = ext.burn_remaining_ticks > 0;
+    ext.burn_remaining_ticks = linger_ticks;
+    if !was {
+        ext.burn_tick_timer = 0;
+        ext.burn_attacker = attacker.index() as u16;
+        match store.burn_units.binary_search(&uid) {
+            Ok(_) => {}
+            Err(pos) => store.burn_units.insert(pos, uid),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn full_fire(
+    mut store_res: ResMut<NtProdStore>,
+    mut info: ResMut<NtProdInfo>,
+    terrain: Res<NtTerrain>,
+    index: Res<NtEntityIndex>,
+    cfg: Res<SimConfig>,
+    mut targets: Query<(&mut NtHealth, &mut NtMorale, &mut NtMotion)>,
+    clock: Res<SimClock>,
+    timings: Res<NativeTimings>,
+) {
+    let started = Instant::now();
+    let store = &mut *store_res;
+    if store.fires.is_empty() && store.burn_units.is_empty() {
+        timings.finish(T_COMBAT, started);
+        return;
+    }
+    let tick = clock.tick;
+    let hz = cfg.tick_hz.max(1);
+    let refresh_interval = seconds_to_ticks(FIRE_PATCH_REFRESH_SECONDS, hz);
+    let linger_ticks = seconds_to_ticks(FIRE_BURN_LINGER_SECONDS, hz);
+    let burn_interval = seconds_to_ticks(FIRE_BURN_TICK_SECONDS, hz);
+    let need_query = store
+        .fires
+        .iter()
+        .any(|p| p.remaining_ticks > 0 && p.refresh_countdown == 0);
+    if need_query {
+        let mut entries = Vec::new();
+        for u in &info.units {
+            if u.alive {
+                entries.push((u.id, u.pos));
+            }
+        }
+        info.spatial.clear();
+        info.spatial.rebuild(entries);
+    }
+    let patch_count = store.fires.len();
+    for pi in 0..patch_count {
+        let (pos, radius, owner_team, attacker, do_refresh) = {
+            let p = &store.fires[pi];
+            if p.remaining_ticks == 0 {
+                continue;
+            }
+            (
+                p.pos,
+                p.radius,
+                p.owner_team,
+                p.attacker,
+                p.refresh_countdown == 0,
+            )
+        };
+        if do_refresh {
+            let mut ids = Vec::new();
+            info.spatial
+                .query_radius(Vec2::new(pos.x, pos.z), radius, &mut ids);
+            let radius2 = radius * radius;
+            let mut ignite = Vec::new();
+            for &uid in &ids {
+                let Some(u) = info.units.get(uid as usize).copied() else {
+                    continue;
+                };
+                if !u.alive {
+                    continue;
+                }
+                if !store.fire_friendly_fire && u.team == owner_team {
+                    continue;
+                }
+                let dx = u.pos.x - pos.x;
+                let dz = u.pos.y - pos.z;
+                if dx * dx + dz * dz > radius2 + 1e-4 {
+                    continue;
+                }
+                if vertical_gap(&terrain, u.pos, pos) > FIRE_VERTICAL_TOLERANCE {
+                    continue;
+                }
+                ignite.push(uid);
+            }
+            for uid in ignite {
+                ignite_unit_store(store, uid, linger_ticks, attacker);
+            }
+            store.fires[pi].refresh_countdown = refresh_interval;
+        }
+        let p = &mut store.fires[pi];
+        p.refresh_countdown = p.refresh_countdown.saturating_sub(1);
+        p.remaining_ticks = p.remaining_ticks.saturating_sub(1);
+    }
+    store.fires.retain(|p| p.remaining_ticks > 0);
+
+    let mut i = 0usize;
+    let info_ref = &mut *info;
+    while i < store.burn_units.len() {
+        let uid = store.burn_units[i];
+        let Some(unit_info) = info_ref.units.get(uid as usize).copied() else {
+            store.burn_units.remove(i);
+            continue;
+        };
+        let Some(ext) = store.units.get(uid as usize).copied() else {
+            store.burn_units.remove(i);
+            continue;
+        };
+        if !unit_info.alive || ext.burn_remaining_ticks == 0 {
+            if let Some(e) = store.units.get_mut(uid as usize) {
+                e.burn_remaining_ticks = 0;
+                e.burn_tick_timer = 0;
+            }
+            store.burn_units.remove(i);
+            continue;
+        }
+        let should_damage = ext.burn_tick_timer == 0;
+        if should_damage {
+            let kind = unit_info.kind.unwrap_or(UnitKind::Swordsman);
+            let attacker = UnitKind::from_index(ext.burn_attacker as usize)
+                .unwrap_or(UnitKind::FirePotThrower);
+            apply_damage(
+                uid,
+                attacker,
+                FIRE_BURN_DAMAGE,
+                true,
+                tick,
+                0.0,
+                Vec2::ZERO,
+                0.0,
+                &index,
+                &mut targets,
+                info_ref,
+                store,
+            );
+            if info_ref.units.get(uid as usize).is_some_and(|u| u.alive) {
+                let mult = if is_mounted_fire_kind(kind) {
+                    MOUNTED_FIRE_MORALE_MULT
+                } else {
+                    1.0
+                };
+                let sid = store.units[uid as usize].squad;
+                store.add_squad_morale(sid, 0.008 * mult, tick);
+            }
+        }
+        let alive_after = info_ref.units.get(uid as usize).is_some_and(|u| u.alive);
+        let still = if !alive_after {
+            false
+        } else if let Some(e) = store.units.get_mut(uid as usize) {
+            if should_damage {
+                e.burn_tick_timer = burn_interval;
+            }
+            e.burn_tick_timer = e.burn_tick_timer.saturating_sub(1);
+            e.burn_remaining_ticks = e.burn_remaining_ticks.saturating_sub(1);
+            e.burn_remaining_ticks > 0
+        } else {
+            false
+        };
+        if still {
+            i += 1;
+        } else {
+            if let Some(e) = store.units.get_mut(uid as usize) {
+                e.burn_remaining_ticks = 0;
+                e.burn_tick_timer = 0;
+            }
+            store.burn_units.remove(i);
+        }
+    }
+    timings.finish(T_COMBAT, started);
+}
+
+// ------------------------- Snapshot/hash helpers -------------------------
+
+pub fn hash_store(store: &NtProdStore, info: &NtProdInfo, h: &mut u64) {
+    fn u32h(h: &mut u64, v: u32) {
+        *h ^= u64::from(v);
+        *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    fn f32h(h: &mut u64, v: f32) {
+        u32h(h, v.to_bits());
+    }
+    u32h(h, store.units.len() as u32);
+    for e in &store.units {
+        u32h(h, e.squad);
+        u32h(h, u32::from(e.weapon_mode));
+        f32h(h, e.weapon_swap_timer);
+        f32h(h, e.weapon_swap_total);
+        f32h(h, e.spin_timer);
+        f32h(h, e.spin_cooldown);
+        f32h(h, e.heavy_cooldown);
+        u32h(h, e.burn_remaining_ticks);
+        u32h(h, e.burn_tick_timer);
+        u32h(h, u32::from(e.burn_attacker));
+        u32h(h, e.impact_seq);
+        u32h(h, e.windup_impact_seq);
+        f32h(h, e.kite_dir.x);
+        f32h(h, e.kite_dir.y);
+        f32h(h, e.kite_timer);
+    }
+    u32h(h, store.squads.len() as u32);
+    for sq in &store.squads {
+        u32h(h, u32::from(sq.team));
+        u32h(h, sq.initial_members);
+        u32h(h, sq.alive);
+        f32h(h, sq.morale);
+        u32h(h, (sq.last_damage_tick & 0xFFFF_FFFF) as u32);
+        u32h(h, (sq.last_damage_tick >> 32) as u32);
+        u32h(h, u32::from(sq.routing));
+        f32h(h, sq.rout_target.x);
+        f32h(h, sq.rout_target.y);
+        u32h(h, sq.calm_ticks);
+        u32h(h, sq.target_id);
+    }
+    u32h(h, store.projectiles.len() as u32);
+    for p in &store.projectiles {
+        u32h(h, u32::from(p.kind.tag()));
+        u32h(h, p.owner);
+        u32h(h, p.attacker.tag() as u32);
+        u32h(h, u32::from(p.team));
+        f32h(h, p.pos.x);
+        f32h(h, p.pos.y);
+        f32h(h, p.pos.z);
+        f32h(h, p.velocity.x);
+        f32h(h, p.velocity.y);
+        f32h(h, p.velocity.z);
+        f32h(h, p.launch_pitch);
+        f32h(h, p.damage);
+        f32h(h, p.splash_radius);
+        f32h(h, p.age);
+        u32h(h, u32::from(p.alive));
+    }
+    u32h(h, store.fires.len() as u32);
+    for f in &store.fires {
+        f32h(h, f.pos.x);
+        f32h(h, f.pos.y);
+        f32h(h, f.pos.z);
+        f32h(h, f.radius);
+        u32h(h, f.remaining_ticks);
+        u32h(h, f.refresh_countdown);
+        u32h(h, u32::from(f.owner_team));
+        u32h(h, f.attacker.tag() as u32);
+        u32h(h, f.seed);
+    }
+    u32h(h, store.fire_seq);
+    u32h(h, store.burn_units.len() as u32);
+    u32h(h, store.events.len() as u32);
+    let s = &store.stats;
+    for v in [
+        s.shots,
+        s.impacts,
+        s.explosions,
+        s.fire_ignited,
+        s.deaths,
+        s.damage_events,
+        s.routing_events,
+        s.spin_casts,
+        s.heavy_hits,
+        s.weapon_swaps,
+    ] {
+        u32h(h, (v & 0xFFFF_FFFF) as u32);
+        u32h(h, (v >> 32) as u32);
+    }
+    let _ = info;
+}
+
+// ------------------------- Schedule registration -------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_core::RayHit;
+
+    struct LowWallTerrain {
+        z: f32,
+        height: f32,
+    }
+
+    impl TerrainQuery for LowWallTerrain {
+        fn is_solid(&self, _x: i32, y: i32, _z: i32) -> bool {
+            y < 0
+        }
+        fn surface_height(&self, _x: i32, _z: i32) -> Option<f32> {
+            Some(0.0)
+        }
+        fn raycast(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<RayHit> {
+            if !origin.is_finite() || !dir.is_finite() || max_distance <= 0.0 {
+                return None;
+            }
+            let len = dir.length();
+            if len <= 1e-6 {
+                return None;
+            }
+            let d = dir / len;
+            if d.z.abs() <= 1e-6 {
+                return None;
+            }
+            let t = (self.z - origin.z) / d.z;
+            if !(0.0..=max_distance).contains(&t) {
+                return None;
+            }
+            let p = origin + d * t;
+            if p.y >= 0.0 && p.y <= self.height {
+                Some(RayHit {
+                    distance: t,
+                    point: p,
+                    normal: Vec3::new(0.0, 0.0, -1.0),
+                    block: 1,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn production_los_respects_eye_height_melee_height_and_high_arc_skip() {
+        let wall = LowWallTerrain {
+            z: 1.5,
+            height: 1.0,
+        };
+        let from = Vec3::new(0.0, 0.0, 0.0);
+        let to = Vec3::new(0.0, 0.0, 3.0);
+        let bow = UnitKind::HighArcArcher.active_weapon(WeaponMode::Bow);
+        let stats = UnitKind::HighArcArcher.default_stats();
+        assert!(attack_los_clear(&wall, &stats, bow, from, to));
+        assert!(!attack_line_clear(&wall, false, from, to));
+        assert!(attack_line_clear(&wall, true, from, to));
+        let melee = UnitKind::Swordsman.active_weapon(WeaponMode::Bow);
+        assert!(!attack_los_clear(
+            &wall,
+            &UnitKind::Swordsman.default_stats(),
+            melee,
+            from,
+            to
+        ));
+        // Over a taller wall, ranged eye height is also blocked.
+        let tall = LowWallTerrain {
+            z: 1.5,
+            height: 2.0,
+        };
+        assert!(!attack_line_clear(&tall, true, from, to));
+    }
+
+    #[test]
+    fn production_ballistics_solve_high_arc_and_speed_spread_is_deterministic() {
+        let origin = Vec3::new(0.0, EYE_HEIGHT, 0.0);
+        let aim = Vec3::new(30.0, EYE_HEIGHT + 4.0, 40.0);
+        let g = 9.8;
+        let low = solve_launch_velocity(origin, aim, 28.0, g);
+        let high = solve_high_arc_velocity(origin, aim, 18.0, 28.0, g).expect("high arc reachable");
+        assert!(low.is_finite() && high.is_finite());
+        assert!(launch_pitch(high) > launch_pitch(low));
+        let mut a = Rng::from_seed(7);
+        let mut b = Rng::from_seed(7);
+        let va = apply_spread_with_speed(high, 0.055, 0.06, &mut a);
+        let vb = apply_spread_with_speed(high, 0.055, 0.06, &mut b);
+        assert_eq!(va, vb);
+        assert_ne!(va, high);
+    }
+}

@@ -65,6 +65,7 @@ fn main() {
     let mut acquire = false;
     let mut combat_prod = false;
     let mut sep_prod = false;
+    let mut prod_full = false;
     let mut load = true;
     let mut load_mode = "pool".to_string();
     let mut render_tasks = 0usize;
@@ -157,9 +158,15 @@ fn main() {
             }
             "--sep-prod" => {
                 i += 1;
-                sep_prod = args.get(i).is_some_and(|v| {
-                    matches!(v.as_str(), "on" | "true" | "1" | "yes")
-                });
+                sep_prod = args
+                    .get(i)
+                    .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "1" | "yes"));
+            }
+            "--prod-full" => {
+                i += 1;
+                prod_full = args
+                    .get(i)
+                    .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "1" | "yes"));
             }
             _ => {}
         }
@@ -200,6 +207,7 @@ fn main() {
         acquire,
         combat_prod,
         sep_prod,
+        prod_full,
     };
 
     let finished = Arc::new(AtomicBool::new(false));
@@ -294,6 +302,17 @@ fn main() {
         "acquire": report.acquire,
         "combat_prod": report.combat_prod,
         "sep_prod": report.sep_prod,
+        "prod_full": report.prod_full,
+        "prod_shots": report.prod_shots,
+        "prod_impacts": report.prod_impacts,
+        "prod_explosions": report.prod_explosions,
+        "prod_fire_ignited": report.prod_fire_ignited,
+        "prod_deaths": report.prod_deaths,
+        "prod_damage_events": report.prod_damage_events,
+        "prod_routing_events": report.prod_routing_events,
+        "prod_spin_casts": report.prod_spin_casts,
+        "prod_heavy_hits": report.prod_heavy_hits,
+        "prod_weapon_swaps": report.prod_weapon_swaps,
         "contention": {
             "enabled": load,
             "mode": contention_mode,
