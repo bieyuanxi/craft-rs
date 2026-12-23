@@ -60,7 +60,7 @@ use ballistic::{
 };
 use capability::{BurningState, HorseArcherState, RoseKnightState};
 use formation::formation_offsets;
-use movement::{FlowCacheMap, MoveShardOut, NavReach};
+use movement::{FlowCacheMap, FlowPrefetch, MoveShardOut, NavReach};
 use parallel::StagePool;
 use fire::FirePatch;
 use projectile::Projectile;
@@ -102,6 +102,8 @@ pub struct SimWorld {
     events: Vec<SimEvent>,
     /// 按目标单元缓存流场；set_nav_grid 时清空。
     flow_cache: FlowCacheMap,
+    /// 流场投机预取状态（独立 staging，不参与模拟状态/哈希）。
+    flow_prefetch: FlowPrefetch,
     spatial: SpatialHash,
     /// 粗粒度索敌分区索引（与细粒度碰撞哈希分离）。
     acquire_grid: AcquireGrid,

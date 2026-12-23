@@ -315,7 +315,13 @@ impl SimWorld {
             // 串行语义中最早请求该缺失单元的单位会消耗 1 点预算并计算整图流场；
             // 提前提交同一确定性变更后重跑本块，使后续单位直接命中缓存。
             self.flow_budget -= 1;
-            let field = FlowField::compute(&self.nav_grid, cell);
+            let field = match self.flow_prefetch.take_staged(cell) {
+                Some(field) => field,
+                None => {
+                    self.flow_prefetch.note_sync_fallback();
+                    FlowField::compute(&self.nav_grid, cell)
+                }
+            };
             self.flow_cache.insert(cell, field);
             self.move_inserted_cells.push(cell);
         }

@@ -47,6 +47,7 @@ impl SimWorld {
             avoid_targets: HashMap::new(),
             events: Vec::new(),
             flow_cache: FlowCacheMap::default(),
+            flow_prefetch: FlowPrefetch::default(),
             spatial: SpatialHash::new(HASH_CELL_SIZE),
             acquire_grid,
             seed,
@@ -107,6 +108,7 @@ impl SimWorld {
     pub fn set_nav_grid(&mut self, grid: NavGrid) {
         self.nav_grid = grid;
         self.flow_cache.clear();
+        self.invalidate_flow_prefetch();
         self.goal_cell_cache = None;
         self.spatial.clear();
         self.acquire_grid = AcquireGrid::from_nav_grid(&self.nav_grid);
@@ -175,6 +177,7 @@ impl SimWorld {
             max_z = max_z.max(cz);
         }
         if topology_changed {
+            self.invalidate_flow_prefetch();
             self.goal_cell_cache = None;
             let mut changed_edges: Vec<((i32, i32), (i32, i32))> = Vec::new();
             for &(a, b, old) in &old_edges {
@@ -251,6 +254,8 @@ impl SimWorld {
         self.update_hierarchy_ai(tick_index);
         // 1. 校正小队集火目标（无效/死亡/友军目标回到自动索敌）。
         self.validate_targets();
+        // 指令更新后扫描流场候选并启动后台预取（staging 不影响模拟状态）。
+        self.flow_prefetch_after_ai(tick_index);
         mark_stage(&mut clock, &mut stages.ai_ms);
         // 2. 重建粗粒度索敌索引并刷新到期的小队共享目标（O(N)）。
         self.rebuild_acquire_grid();
@@ -258,6 +263,7 @@ impl SimWorld {
         mark_stage(&mut clock, &mut stages.acquire_ms);
         // 3. AI 决策与移动（不再增量维护碰撞空间哈希）。
         self.update_ai_and_movement(terrain, dt, tick_index, &mut scratch);
+        self.flow_prefetch_after_movement(tick_index);
         mark_stage(&mut clock, &mut stages.movement_ms);
         // 4. 群体分离：使用稠密网格按无序对计算，不再依赖空间哈希。
         let mut sep_moved = false;
