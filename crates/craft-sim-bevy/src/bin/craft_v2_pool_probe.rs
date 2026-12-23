@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bevy_tasks::{ComputeTaskPool, TaskPoolBuilder};
 use craft_sim_bevy::ScenarioSpec;
@@ -66,6 +66,7 @@ fn main() {
     let mut load_mode = "pool".to_string();
     let mut render_tasks = 0usize;
     let mut burn = 250_000u64;
+    let mut frame_ms = 16.6667f64;
 
     let mut i = 1;
     while i < args.len() {
@@ -135,6 +136,10 @@ fn main() {
                 i += 1;
                 burn = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(burn);
             }
+            "--frame-ms" => {
+                i += 1;
+                frame_ms = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(frame_ms);
+            }
             _ => {}
         }
         i += 1;
@@ -184,6 +189,8 @@ fn main() {
 
     let load_started = Instant::now();
     let mut waves = 0u64;
+    let mut busy_ns = 0u128;
+    let mut frames = 0u64;
     let os_stop = Arc::new(AtomicBool::new(false));
     let mut os_threads = Vec::new();
     if load && load_mode == "os" {
@@ -194,6 +201,31 @@ fn main() {
                     burn_iters(burn);
                 }
             }));
+        }
+    } else if load && load_mode == "frame" {
+        let period = Duration::from_secs_f64(frame_ms.max(0.1) / 1000.0);
+        let mut next_deadline = Instant::now() + period;
+        while !finished.load(Ordering::Acquire) {
+            let burst = Instant::now();
+            let _ = global_pool.scope(|scope| {
+                for _ in 0..render_tasks {
+                    scope.spawn(async move { burn_iters(burn) });
+                }
+            });
+            busy_ns += burst.elapsed().as_nanos();
+            frames += 1;
+            // Duty-cycled 60Hz-like frame: sleep until next frame deadline while checking stop.
+            while !finished.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now >= next_deadline {
+                    break;
+                }
+                std::thread::sleep((next_deadline - now).min(Duration::from_millis(2)));
+            }
+            next_deadline += period;
+            if next_deadline < Instant::now() {
+                next_deadline = Instant::now() + period;
+            }
         }
     } else if load {
         while !finished.load(Ordering::Acquire) {
@@ -239,8 +271,13 @@ fn main() {
             "mode": contention_mode,
             "render_tasks": render_tasks,
             "burn_iters": burn,
+            "frame_ms": frame_ms,
+            "frames": frames,
             "waves": waves,
             "load_ms": load_ms,
+            "busy_ms": busy_ns as f64 / 1_000_000.0,
+            "busy_ms_per_frame": if frames > 0 { busy_ns as f64 / 1_000_000.0 / frames as f64 } else { 0.0 },
+            "duty_ratio": if load_ms > 0.0 { (busy_ns as f64 / 1_000_000.0) / load_ms } else { 0.0 },
         },
         "build_ms": report.build_ms,
         "sim_wall_ms": sim_wall_ms,

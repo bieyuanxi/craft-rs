@@ -197,7 +197,8 @@ TickBegin
    - `ComputeTaskPool` 是进程级全局池；且 Bevy 0.20 的 `MultiThreadedExecutor` 与 `Query::par_iter*` 硬编码该池。GUI 渲染类任务共享池时（探针：4×1M burn task），100k `shared-multi` tick p95 `2.361→6.271ms`（**+165.6%**）、300k `6.597→12.005ms`（+82.0%）；全部哈希仍一致但尾延迟不可接受，详见 [bevy-v2-pool-contention.md](bevy-v2-pool-contention.md)；
    - 只把 separation/snapshot 换到局部 `TaskPool` 仍退化（100k p95 +73.6%）：movement 仍走 `Query::par_iter_mut` 全局池，且局部池与全局池并发导致过订阅；
    - 当前全私有池（Direct）改用 **`Query::contiguous_iter_mut()` 直接拿 Table 列切片**（`ContiguousMut<NtPose>` + `&[NtOrder]` + `&[NtMoveStats]`），私有 `TaskPool` 固定 4 分片在切片上原地更新，无 query→buffer→entity 复制/随机写回，配合 `SingleThreadedExecutor` 与私有 separation/snapshot：4-worker 无竞争 tick 100k `2.094` vs 共享 `2.140ms`、300k `6.317` vs `6.267ms`，**已追平共享吞吐**；但 4+4 线程在 4 个渲染任务下仍过订阅（p95 +86%/+50%）；**2-worker 私有池**竞争 p95 仅 +9.3%（100k）/+3.3%（300k），强竞争下 100k p95 `3.300` vs `6.271ms`（-47.4%）、300k `9.226` vs `12.005ms`（-23.1%），代价无竞争基线慢 32%～37%；
-   - 可行决策：A）模拟 worker 采用**单线程 executor + 私有确定性 `TaskPool` + `Query::contiguous_iter_mut()` 列切片原地内核**（不调用 `Query::par_iter*`/共享 `MultiThreadedExecutor`），按宿主剩余性能核与渲染并发做 worker 预算（本机 4P+4 渲染任务下 w2 稳定、w3/w4 过订阅）；热组件稳定 Table + 稀有组件 SparseSet 以保证 contiguous 少 table；B）若坚持共享池/system 级并行，必须显式配置总池线程 `≥ 模拟 worker 槽位 + 渲染并发任务 + margin`，限制渲染并发/任务粒度，以 p95 作为验收门禁。
+   - 可行决策：A）模拟 worker 采用**单线程 executor + 私有确定性 `TaskPool` + `Query::contiguous_iter_mut()` 列切片原地内核**（不调用 `Query::par_iter*`/共享 `MultiThreadedExecutor`），按宿主剩余性能核与渲染并发做 worker 预算（本机 4P+4 渲染任务下 w2 稳定、w3/w4 过订阅；但在 60Hz 占空比帧负载下 w4 无需连续饱和且 avg/p95 均优于共享池，w2 尾延迟最稳）；热组件稳定 Table + 稀有组件 SparseSet 以保证 contiguous 少 table；B）若坚持共享池/system 级并行，必须显式配置总池线程 `≥ 模拟 worker 槽位 + 渲染并发任务 + margin`，限制渲染并发/任务粒度，以 p95 作为验收门禁；
+   - 60Hz 占空比帧负载（每 16.67ms 提交 4 个 burn 任务）：轻帧 duty ~10% 即便共享池 100k p95 +38.7%；重帧 duty ~35% 共享池 100k p95 2.361→7.371ms（+212%）、300k 6.597→11.730ms（+78%）；私有 contiguous **w4** 重帧 avg/p95 100k 2.554/4.490ms、300k 7.356/9.177ms（优于共享）；**w2** 重帧 100k 2.945/3.347ms、300k 8.915/9.368ms（近隔离，代价无竞争慢 32%～37%）。
 
 **Clean-slate 分层/组件布局补充（探针实测，见 [native-rearchitecture](bevy-v2-native-rearchitecture.md)）**：
 
@@ -343,5 +344,5 @@ Go 条件（建议）：
 
 1. ~~先建 PoC crate/基准脚手架，完成 Phase 0 机制与依赖验证~~（已完成）；
 2. ~~实现 Phase 1 的 `craft-sim-bevy` 垂直切片并发布首轮性能/确定性数据~~（已完成，含 1/2/4/8 worker 并行补测）；
-3. 若继续 Phase 2/3：把生产移动/分离/快照与缺失阶段（Acquire/Combat/Projectile/Fire）接入“**contiguous 列切片 + 私有确定性池 + 稳定 SimId 索引快照**”路径，在真实 GUI 渲染任务模式/占空比下做 worker 预算（w2/w4）与 p95 验证，再做同功能集/语义/哈希对照；
+3. 若继续 Phase 2/3：先用真实 `craft-app` 主 App 渲染/提取负载验证（替代 burn 模型），再把生产移动/分离/快照与缺失阶段（Acquire/Combat/Projectile/Fire）接入“**contiguous 列切片 + 私有确定性池 + 稳定 SimId 索引快照**”路径并做同功能集/语义/哈希对照；
 4. 对主线 v1：优先回流“能力/蓝图组件化 + 稀疏能力侧表/缓存局部性 + 并行意图/固定分片契约 + SimId 有序快照”，不引入 Bevy 依赖；v1 私有 `StagePool` 已在并发隔离上具备架构优势。

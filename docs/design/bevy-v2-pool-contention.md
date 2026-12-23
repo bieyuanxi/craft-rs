@@ -6,7 +6,7 @@
 - 关联实现：`crates/craft-sim-bevy/src/native.rs`（`PoolMode::Dedicated`）
 - 关联文档：[clean-slate 重新架构评估](bevy-v2-native-rearchitecture.md)、[验证报告](bevy-v2-validation-report.md)、[RFC](bevy-v2.md)
 - 环境：macOS / Apple M4（10 核：4P+6E）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
-- 结论：**共享全局 `ComputeTaskPool` 竞争是严重高 p95 风险（100k p95 +169%、300k +81%，哈希不变）。全私有池 + `Query::contiguous_iter_mut()` 直写同列表/组件切片已消除缓冲复制代价：4-worker 私有池无竞争已与共享池持平/略快（100k 2.094 vs 2.140ms，300k 6.317 vs 6.267ms）；2-worker 私有池在 4 并发渲染任务下接近隔离（100k p95 +9.3% / 300k +3.3%），强竞争下 100k p95 3.300 vs 共享 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价是无竞争基线慢 32%～37%。worker 预算（w2 稳定 / w4 过订阅）是 GUI 并发的关键旋钮。**
+- 结论：**共享全局 `ComputeTaskPool` 竞争是严重高 p95 风险（连续竞争 100k p95 +166%、300k +82%；60Hz 占空比帧负载下轻帧 p95 +39%/+18%、重帧 +212%/+78%，哈希不变）。全私有池 + `Query::contiguous_iter_mut()` 直写同列表/组件切片已消除缓冲复制代价：4-worker 私有池无竞争已与共享池持平/略快（100k 2.094 vs 2.140ms，300k 6.317 vs 6.267ms）；2-worker 私有池在 4 并发渲染任务下接近隔离（100k p95 +9.3% / 300k +3.3%），强竞争下 100k p95 3.300 vs 共享 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价是无竞争基线慢 32%～37%。worker 预算（w2 稳定 / w4 过订阅）是 GUI 并发的关键旋钮。**
 
 > 竞争任务是连续提交到同一全局 `ComputeTaskPool` 的 4 并发 CPU burn 任务（每任务 1,000,000 次确定性整数迭代，`render_tasks=4`），代表最坏情况下渲染/提取并行后台负载；不是生产 GUI 渲染基准。所有运行 `state_hash` 与无竞争逐位一致。
 
@@ -85,9 +85,46 @@
 - 竞争随渲染并发任务数上升；共享池增加线程只缓解不消除；
 - 全私有池的 worker 数必须按宿主剩余性能核/渲染并发配置：本机 4P 核 + 4 渲染任务下 w2 稳定、w3/w4 过订阅；不能把私有池线程数直接等于共享池 worker 数。
 
-## 5. 架构结论与下一步
+## 5. 60Hz 占空比帧负载验证（替代连续 burn）
+
+连续 burn 代表最坏 CPU 饱和；为接近 GUI 帧调度，`craft-v2-pool-probe` 新增 `--load-mode frame --frame-ms 16.6667`：主线程每 16.67ms 帧周期向全局 `ComputeTaskPool` 提交 4 个 burn 任务，然后休眠到下一帧；在模拟期间测 `burn_iters=1M`（轻帧：busy ≈ 1.4～2.5ms/帧、duty ≈ 9%～15%）与 `4M`（重帧：busy ≈ 5.4～10.2ms/帧、duty ≈ 33%～61%，不同模式因模拟总时长不同帧数不同）。所有运行 `state_hash` 不变。
+
+### 100k 帧负载（alpha_100k，200 tick，3 次中位；无竞争基线见 §2）
+
+| 帧负载 | 配置 | tick avg / p95 / p99 (ms) | 相对无竞争 avg / p95 | frames / busy_per_frame / duty |
+| --- | --- | --- | --- | --- |
+| 轻帧 1M | shared-multi w4 | 2.261 / 3.276 / 3.519 | +5.7% / **+38.7%** | 29 / 1.71ms / 0.104 |
+| 轻帧 1M | dedicated-contig w4 | 2.167 / 2.682 / 2.977 | +3.5% / +18.1% | 28 / 1.42ms / 0.087 |
+| 轻帧 1M | dedicated-contig w2 | 2.799 / 3.062 / 3.150 | -1.1% / +1.4% | 35 / 2.51ms / 0.152 |
+| 轻帧 1M | serial-isolated | 4.520 / 4.896 / 4.934 | +0.7% / +0.3% | 56 / 1.47ms / 0.089 |
+| 重帧 4M | shared-multi w4 | 2.844 / **7.371** / 7.581 | +32.9% / **+212.2%** | 36 / 5.74ms / 0.350 |
+| 重帧 4M | dedicated-contig w4 | **2.554** / 4.490 / 4.742 | +22.0% / +97.8% | 32 / 5.40ms / 0.325 |
+| 重帧 4M | dedicated-contig w2 | 2.945 / **3.347** / 3.497 | +4.1% / +10.8% | 37 / 10.11ms / 0.613 |
+| 重帧 4M | serial-isolated | 4.526 / 5.001 / 5.058 | +0.8% / +2.5% | 56 / 5.70ms / 0.344 |
+
+### 300k 帧负载（alpha_300k，200 tick，3 次中位）
+
+| 帧负载 | 配置 | tick avg / p95 / p99 (ms) | 相对无竞争 avg / p95 | frames / busy_per_frame / duty |
+| --- | --- | --- | --- | --- |
+| 轻帧 1M | shared-multi w4 | 6.659 / 7.776 / 7.975 | +6.3% / **+17.9%** | 84 / 2.13ms / 0.129 |
+| 轻帧 1M | dedicated-contig w4 | 6.390 / 6.948 / 7.293 | +1.2% / +5.9% | 80 / 1.47ms / 0.088 |
+| 轻帧 1M | dedicated-contig w2 | 8.626 / 8.889 / 9.046 | +0.5% / -0.5% | 107 / 2.54ms / 0.152 |
+| 轻帧 1M | serial-isolated | 13.480 / 13.995 / 14.194 | +0.8% / +0.7% | 166 / 1.47ms / 0.089 |
+| 重帧 4M | shared-multi w4 | 8.365 / **11.730** / 11.973 | +33.5% / **+77.8%** | 104 / 6.21ms / 0.373 |
+| 重帧 4M | dedicated-contig w4 | **7.356** / 9.177 / 9.429 | +16.5% / +39.8% | 92 / 5.53ms / 0.333 |
+| 重帧 4M | dedicated-contig w2 | 8.915 / **9.368** / 9.548 | +3.9% / +4.9% | 111 / 10.16ms / 0.612 |
+| 重帧 4M | serial-isolated | 13.456 / 14.118 / 14.312 | +0.6% / +1.6% | 165 / 5.73ms / 0.345 |
+
+- 即使轻帧（约 1.5～2ms/帧、duty ~10%）共享池 100k p95 也已 +38.7%；重帧下共享池 p95 +212%（100k）/ +77.8%（300k），说明“偶尔一帧重活”就会造成明显长尾；
+- 全私有 contiguous **w4** 在帧负载下兼顾吞吐与长尾：100k 重帧 avg 2.554ms 快于共享 2.844ms、p95 4.490 vs 7.371（-39.1%）；300k 重帧 avg 7.356 vs 8.365（-12.1%）、p95 9.177 vs 11.730（-21.8%）；自身相对无竞争仍有约 +98%/+40% p95 膨胀，但绝对尾延迟仍优于共享池；
+- 全私有 **w2** 无竞争基线较慢，但重帧下 100k p95 3.347ms 为最低、300k p95 9.368ms（比共享低 20.1%），且相对自身无竞争仅 +10.8%（100k）/+4.9%（300k）；如果 GUI 要求严格尾延迟，w2 是稳态隔离选项；
+- `dedicated-contig w4` 轻/重帧相对无竞争 p95 +18%/+98%（100k）、+6%/+40%（300k），说明即使私有池，若帧突发重到与私有 worker 叠加也可能挤占性能核；实际 GUI 仍需按帧预算/并发调 worker；
+- 该帧负载仍是同进程 `ComputeTaskPool` 的 ECS 任务模型，不是 `craft-app` 的真实 GPU/渲染主 App；真实 GUI 集成验证仍列为下一步。
+
+## 6. 架构结论与下一步
 
 1. **共享池风险已量化**：`MultiThreadedExecutor` 与 `Query::par_iter*` 硬编码全局 `ComputeTaskPool`；GUI 渲染并发导致模拟 p95 放大 1.7～2.2 倍，哈希仍一致。坚持共享池必须显式配置 `pool_threads ≥ 模拟 worker + 渲染并发 + margin`、限制渲染并发/任务粒度并以 p95 验收。
 2. **Bevy 组件列式存储可直接被私有池利用**：`Query::contiguous_iter_mut()` 返回每个 Table 的直接列切片（`ContiguousMut<T>` 与 `&[T]`），私有 `TaskPool` 可直接在切片上做固定分片确定性内核，无需复制到外部 SoA；这同时保留 Bevy 的 Table 列缓存局部性并绕开全局 `ComputeTaskPool`。前提是热组件保持稳定 Table（稀有组件 SparseSet，避免 Table 碎片形成多 table；contiguous 迭代也会逐 table 处理）。
 3. **推荐架构模式**：模拟 worker = `SingleThreadedExecutor` + 私有固定 worker 数的确定性 `TaskPool` + `Query::contiguous_iter_mut()` 原地列内核 + 稳定 SimId 索引快照；worker 数按 GUI 预留预算（本机竞争下 w2），或使用 v1 式私有 `StagePool`。不再依赖 `Query::par_iter*`/共享 `MultiThreadedExecutor` 驱动热点阶段。
-4. **权衡**：私有 w4 中性吞吐已与共享持平；若 GUI 渲染负载可控（共享池有余量）可考虑共享池但必须预算/门禁；若渲染并发高，w2 私有池用 32%～37% 无竞争吞吐换取竞争下明显更低的 avg/p95。下一步：用真实 GUI 主 App 的渲染任务模式/占空比替换 burn 任务验证，再将生产 movement/separation/缺失阶段接入 contiguous 私有池路径，做同功能集/语义/哈希对照。
+4. **权衡与 60Hz 帧负载**：私有 w4 中性吞吐已与共享持平，重帧下 100k/300k 仍是 avg/p95 双优；w2 用 32%～37% 无竞争吞吐换取接近隔离的尾延迟（重帧 100k p95 3.347、300k 9.368）；共享池轻帧已 +39%/+18% p95，重帧 +212%/+78%，必须预算/门禁；
+5. **下一步**：接入真实 `craft-app` 主 App 负载/占空比（非 burn 任务）验证，并把生产 movement/separation/缺失阶段（Acquire/Combat/Projectile/Fire、生产 steering/精确分离）接入 contiguous 私有池路径，做同功能集/语义/哈希对照。

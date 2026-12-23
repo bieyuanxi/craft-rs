@@ -23,7 +23,7 @@
 | GUI 共享池竞争 + 全私有池（补测） | 模拟 worker 与渲染类 4×1M burn 任务共用全局 `ComputeTaskPool`：100k `shared-multi` tick avg 2.140→4.585 ms（+114.3%）、p95 2.361→6.271 ms（**+165.6%**）；300k 6.267→10.004 ms（+59.6%）、p95 6.597→12.005 ms（**+82.0%**）；全私有池用 `Query::contiguous_iter_mut()` 直接对 Table 列切片原地计算（无缓冲复制）：4-worker 无竞争与共享持平/略快（100k 2.094 vs 2.140，300k 6.317 vs 6.267），竞争下仍因 4+4 线程过订阅；**2-worker 私有池竞争 p95 仅 +9.3%/+3.3%**，强竞争下 100k p95 3.300 vs 6.271（-47.4%）、300k 9.226 vs 12.005（-23.1%），代价无竞争慢 32%～37%；所有哈希不变 | ✅ 风险量化；私有 contiguous 路径恢复吞吐且可按 worker 预算隔离 |
 | 性能（同功能集，200 tick 中位） | 原单线程 PoC 100k 3.799 ms，慢于完整 v1 3.202 ms；并行 PoC 100k 2.170 ms / 300k 6.290 ms，但仍缺 Acquire/Combat/Projectile/Fire、生产 steering/分离与快照优化，不能与 v1 完整模拟等价 | ❌ 仍未证明全量迁移的同功能集收益 |
 | 扩展性 | `Flying`/`Firearm` 组件骨架 + `FlightPlugin`/`FirearmPlugin` 单测验证：系统只作用于带能力组件的实体，无需扩展 `UnitKind` 分支；新能力能否并行取决于组件/资源访问是否无冲突 | ✅ 组件化/插件方向明确；并行扩展契约待接入真实能力阶段 |
-| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 3,331 行（含约 1.8k 行 clean-slate/池竞争探针）仍只是垂直切片/探针，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
+| 迁移成本 / 风险 | v1 `craft-sim` 14,582 行 + `craft-app/game` 15,040 行；v2 PoC 约 3,368 行（含约 1.85k 行 clean-slate/池竞争探针）仍只是垂直切片/探针，尚缺生产内核、全部阶段、地形/回放/工具/渲染桥与哈希对齐 | ❌ 全量迁移风险高 |
 
 **决定（并行复评后修订）**：
 
@@ -62,7 +62,7 @@
 | 唯一依赖包（`cargo tree -e normal --prefix none --format '{p}'` 去重；初版口径 36/106） | 29 | 88 |
 | Bevy 相关包（同上口径；初版 18） | 0（工具不依赖 Bevy） | 12（仅 ECS/App/Tasks/Reflect/Platform/Macro 等） |
 | `bevy_render` / `bevy_winit` / `bevy_asset` / `bevy_audio` / `wgpu` / `winit` | 无 | 无（验证通过） |
-| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | **3,331**（垂直切片 1,518 + clean-slate/池竞争探针约 1.8k） |
+| 源码行数（本原型 / v1 对照） | `craft-sim` 14,582；`craft-app`+`craft-game` 15,040 | **3,368**（垂直切片 1,518 + clean-slate/池竞争探针约 1.85k） |
 
 - 验证命令结果：`cargo check --offline --workspace --all-targets` 通过；`cargo test --offline -p craft-sim-bevy` 6 passed（含 1/2/4/8 worker、MultiThreadedExecutor、native Direct/Dataflow 与 dedicated/shared pool 哈希一致测试）；`cargo clippy --offline -p craft-sim-bevy --all-targets -- -D warnings` 无告警；`--features native-cap-table` check 通过；
 - 依赖边界目标“工具不编译渲染栈”可实现，但即使仅 ECS/App/Tasks，无头 PoC 依赖规模约为 v1 工具的 3.0 倍（初版口径约 2.9 倍）；并行补测新增直接依赖 `bevy_tasks`（原先已经间接存在）并启用 `multi_threaded` feature，未引入 render/winit/asset/audio。
@@ -197,6 +197,12 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 当前 `Query::contiguous_iter_mut()` 直接列切片原地写消除了复制开销：私有 w4 无竞争 100k 2.094ms / 300k 6.317ms，已与共享 2.140/6.267ms 持平（100k movement 0.173 vs 0.271ms，300k 0.465 vs 0.613ms），并保留 Bevy Table 列式缓存；**hot 组件保持 Table、稀有组件 SparseSet** 是 contiguous 单/少表路径的前提；
 - worker 预算决定竞争稳定性：本机 4P 核 + 4 渲染任务下 w4/w3 私有池过订阅仍 +50%～87%；**w2 私有池几乎隔离（100k +6.0%/+9.3%，300k +2.5%/+3.3%）**，强竞争下 100k avg 3.001 vs 4.585（-34.5%）、p95 3.300 vs 6.271（-47.4%），300k avg 8.792 vs 10.004（-12.1%）、p95 9.226 vs 12.005（-23.1%）；代价是无竞争基线慢 32.2%（100k）/36.9%（300k）；
 - 结论：**共享池在 GUI 并发下不可直接沿用；`contiguous_iter_mut` + 私有确定性池 + 合理 worker 预算既保留 Table 缓存局部性，又避免 `Query::par_iter*`/共享 `MultiThreadedExecutor` 的全局池排队。** 下一步：真实 GUI 渲染任务模式/占空比替代 burn 负载，并将生产 movement/separation/缺失阶段接入该私有 contiguous 路径做同功能集/语义/哈希对照。
+- **60Hz 占空比帧负载补充**（`--load-mode frame --frame-ms 16.6667`；每帧向全局池提交 4 个 burn 任务，轻帧 `1M`约 busy 1.4～2.1ms/帧、duty 9%～13%，重帧 `4M`约 5.4～6.2ms/帧、duty 33%～37%；3 次中位、哈希一致）：
+  - 100k 轻帧：共享 `shared-multi w4` 2.261/3.276ms（p95 +38.7%）；私有 contiguous w4 2.167/2.682；w2 2.799/3.062；串行 4.520/4.896；
+  - 100k 重帧：共享 2.844/**7.371**ms（p95 +212%）；私有 w4 **2.554**/4.490；私有 w2 2.945/**3.347**；串行 4.526/5.001；
+  - 300k 轻帧：共享 6.659/7.776（p95 +17.9%）；私有 w4 6.390/6.948；w2 8.626/8.889；串行 13.480/13.995；
+  - 300k 重帧：共享 8.365/**11.730**；私有 w4 **7.356**/9.177；私有 w2 8.915/**9.368**；串行 13.456/14.118；
+  - 结论：即使轻帧占空比 ~10%，共享池 p95 已 +39%（100k）；重帧尾部显著放大；w4 私有 contiguous 在帧负载下 avg/p95 均优于共享池（100k p95 -39%、300k -22%），w2 更接近隔离（相对自身无竞争 p95 +4.9%～+10.8%）但吞吐代价较大。帧任务仍是替代负载，真实 `craft-app` 主 App 渲染负载/占空比验证列入下一步。
 
 ## 4. 对照 issue #71 Go 条件
 
