@@ -49,3 +49,33 @@
 
 - 300k full GUI p95 累计从 101.1ms 降到 45.0ms（-55.5%），仍高于 31.25ms 60Hz 预算；下一阶段继续优化渲染打包/投影并行与 worker 主阶段；
 - 确定性/哈希不变：`craft-sim-bevy` 15 tests、`craft-app` lib 72 tests；headless prod-full/legacy 哈希路径未触碰。
+
+
+## 5. GUI worker 去逐 tick state hash + SpatialHash 重建优化
+
+### 5.1 改动
+
+- **GUI 关闭逐 tick 状态哈希**：`snapshot_native` 每 tick 对全部单位与 store 做确定性 digest（300k 约 3.5ms），GUI 工作线程从不消费该哈希（仅测试/探针需要）；新增 `set_native_state_hash_enabled(app,false)`，在 `worker_main_v2` 关闭逐 tick digest，探针/单测默认仍开启，旧哈希与最终哈希语义不变；
+- **SpatialHash 唯一 id 快速重建**：`craft-spatial` 新增 `rebuild_unique`，跳过 `id -> Entry` 哈希表维护，只保留查询所需的 cell 桶；`NtProdInfo.spatial` 的所有单位 id 均唯一；
+- **延迟单位空间索引重建**：`refresh_info_post` 不再每 tick 无条件重建 300k 单位空间哈希；仅当 `full_projectiles` 有活跃投射物、或 `full_fire` 需要半径刷新时才重建，避免无命中查询的 tick 承担 O(N) 重建。
+
+### 5.2 结果（macOS M4，本地数据）
+
+Headless prod-full（200 tick，4 worker）哈希不变：
+
+| 场景 | 优化前 tick avg/p95 | 优化后 tick avg/p95 | 关键阶段（后） |
+| --- | --- | --- | --- |
+| alpha_100k | 7.01 / 7.64ms | **6.06 / 6.53ms** | acquire1.48 combat0.57 move1.16 sep1.22 integrate0.50 snapshot1.13 |
+| alpha_300k | 24.87 / 26.45ms | **21.36 / 23.48ms** | acquire4.73 combat1.83 move3.43 sep5.38 integrate2.48 snapshot3.49 |
+
+真实 `craft-app` 1440×900，v2 默认 prod-full，4 worker，`CRAFT_PERF_LOG=1`，稳态 2×2s 采样：
+
+| 配置 | sim avg / p50 / p95 / p99 (ms) | pack_ms | fps | 备注 |
+| --- | --- | ---: | ---: | --- |
+| v2 full 300k w4 | **24.42 / 24.34 / 25.81～26.16 / 25.92～27.28** | 3.05～3.48 | 60 | 首 2s 启动窗口 p95=39.97ms（shader 预热瞬态）；稳态 p95 **低于 31.25ms 预算**；截图 2.9MB |
+| v2 full 100k w4 | **7.08～7.12 / 7.12～7.16 / 7.49～7.65 / 7.78～7.98** | 2.09～2.32 | 60 | 截图 2.7MB |
+
+- 300k full GUI p95 从最初 101.1ms → 45.02ms（上一轮）→ **稳态 25.81～26.16ms**，首次进入 60Hz 31.25ms tick 预算（本地 macOS，Windows 仍未验证）；
+- 哈希：prod-full 100k `0xe93ddfc9ee3d415a`、300k `0xc18f60b7da99fbf0` 不变；旧模式 off/acquire/combat/sep 仍为 `0x04e7dffd1d5752b0`/`0x652495e72cf1675b`/`0x4d2662a77bb3ee77`/`0xf7a7ca47c3b4e15d`；
+- `craft-spatial` 10 passed、`craft-sim-bevy` 15 passed、`craft-app` lib 72 passed；clippy（spatial/sim-bevy/compare）`-D warnings` 通过；
+- 边界：本优化仅移除 GUI 不需要的哈希与无效 spatial 重建，未改变玩法规则/事件/快照契约；GUI 仍落后 v1 同功能集以外观设计性能目标（headless 300k 21.36ms vs v1 13.28ms），后续可继续压缩 separation/acquire。

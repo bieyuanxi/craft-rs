@@ -967,8 +967,7 @@ fn rebuild_info_post(query: &FullInfoQuery, info: &mut NtProdInfo, rebuild_spati
                 entries.push((u.id, u.pos));
             }
         }
-        info.spatial.clear();
-        info.spatial.rebuild(entries);
+        info.spatial.rebuild_unique(entries);
     }
 }
 
@@ -988,7 +987,7 @@ pub fn refresh_info_post(
     timings: Res<NativeTimings>,
 ) {
     let started = Instant::now();
-    rebuild_info_post(&query, &mut info, true);
+    rebuild_info_post(&query, &mut info, false);
     timings.finish(T_COMBAT, started);
 }
 
@@ -2609,6 +2608,15 @@ pub fn full_projectiles(
 ) {
     let started = Instant::now();
     if !projectiles.projectiles.is_empty() {
+        // Unit spatial index is only needed when projectiles actually query hits/
+        // splash this tick; rebuilding it every tick costs O(N) even with no shots.
+        let mut entries = Vec::with_capacity(info.units.len());
+        for u in &info.units {
+            if u.alive {
+                entries.push((u.id, u.pos));
+            }
+        }
+        info.spatial.rebuild_unique(entries);
         let dt = 1.0 / cfg.tick_hz.max(1) as f32;
         let tick = clock.tick;
         let store = &mut *projectiles;
@@ -2775,8 +2783,7 @@ pub fn full_fire(
                 entries.push((u.id, u.pos));
             }
         }
-        info.spatial.clear();
-        info.spatial.rebuild(entries);
+        info.spatial.rebuild_unique(entries);
     }
     let patch_count = store.fires.len();
     for pi in 0..patch_count {

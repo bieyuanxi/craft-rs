@@ -372,6 +372,24 @@ pub struct NativeOutput {
     pub hash: u64,
 }
 
+/// Per-tick state hash computation is useful for deterministic probes/tests, but
+/// GUI workers never consume it; allow disabling it to remove one full-entity digest pass.
+#[derive(Resource)]
+struct NtStateHashEnabled(bool);
+
+impl Default for NtStateHashEnabled {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+/// Enable/disable per-tick state hash digest computation (default enabled).
+pub fn set_native_state_hash_enabled(app: &mut App, enabled: bool) {
+    if let Some(mut flag) = app.world_mut().get_resource_mut::<NtStateHashEnabled>() {
+        flag.0 = enabled;
+    }
+}
+
 /// Stable SimId-sorted dense Entity index; snapshot chunks read this order directly instead
 /// of sorting per-tick query output.
 #[derive(Resource, Default)]
@@ -2344,10 +2362,16 @@ fn snapshot_native(
     prod_info: Res<crate::native_full::NtProdInfo>,
     mut out: ResMut<NativeOutput>,
     timings: Res<NativeTimings>,
+    hash_enabled: Res<NtStateHashEnabled>,
 ) {
     let started = Instant::now();
     let entities = &index.entities;
     let count = entities.len();
+    if !hash_enabled.0 {
+        out.units = count;
+        timings.finish(T_SNAPSHOT, started);
+        return;
+    }
     let mut record_hashes = vec![0u64; count];
     let acquire = options.acquire;
     let combat_prod = options.combat_prod;
@@ -2495,6 +2519,7 @@ pub fn build_native_app(spec: ScenarioSpec, options: NativeOptions) -> App {
     app.init_resource::<StaticCatalog>();
     app.init_resource::<NativeTimings>();
     app.init_resource::<NativeOutput>();
+    app.init_resource::<NtStateHashEnabled>();
     app.init_resource::<NtCombatStats>();
     app.init_resource::<NtProdSepScratch>();
     app.init_resource::<NtEntityIndex>();

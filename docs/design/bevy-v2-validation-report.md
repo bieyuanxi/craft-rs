@@ -435,7 +435,8 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 - 最新 prod-full 哈希/性能：100k `0xe93ddfc9ee3d415a`（~7.44ms/p95 7.86）、300k `0xc18f60b7da99fbf0`（~25.0ms/p95 26.5）；旧模式哈希仍不变；
 - 追加骑射风筝玩法对齐：风筝威胁改查 AcquireGrid 最近敌人（独立于共享小队目标），并按指令门控（仅 AttackMove/AttackTarget；Hold/Stop/Move 不后撤）+ leash 原地驻留；horse_archer tick300 位置 mean 17.8→8.48m、deaths 28/15→28/19、alive 80/93→80/89、swaps 17，fire_pot 保持 92/92 与火场 8/8；combat idle 快速路径前置，300k 约 24.95ms（combat 8.02、separation 5.37、acquire 4.67、snapshot 3.50）；
 - **验收口径修正**：逐 tick 表现/phase/state 与 v1 `state_hash` 不再作为 v2 验收门禁；harness 降级为定位工具，门禁改为共享规则一致、关键场景玩法结果容差、v2 内部确定性、性能/GUI 预算与平台功能；
-- 文档：[v2-differential-harness.md](v2-differential-harness.md)。
+- **性能优化（GUI/headless）**：GUI 关闭不消费的逐 tick state hash（300k 约 3.5ms）；`SpatialHash::rebuild_unique` 跳过 id→Entry 哈希表；`NtProdInfo.spatial` 延迟到有投射物/火场查询时才重建；headless 300k 24.87→**21.36ms**（p95 23.48）、100k 7.01→**6.06ms**；真实 GUI 300k w4 稳态 sim avg/p50/p95 **24.42/24.34/25.81～26.16ms**（2×2s 采样，pack 3.05～3.48ms，60fps，截图 2.9MB），**进入 60Hz 31.25ms 预算**；GUI 100k avg~7.1ms/p95 7.5～7.65ms；prod-full 与旧模式哈希均不变；`craft-spatial` 10 tests、`craft-sim-bevy` 15 tests、`craft-app` lib 72 tests 通过；
+- 文档：[v2-differential-harness.md](v2-differential-harness.md)、[v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md)。
 
 ## 4. 对照 issue #71 Go 条件
 
@@ -450,7 +451,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 | GUI v2 快照桥优化 | §3.16 地形 dense 高度缓存 + prod-full 跳过宿主高度回填；GUI 300k full p95 101.1→63.4ms（-37.3%），截图复测正常；哈希不变 | ✅ 桥优化有效；⚠️ 300k 仍超 60Hz 预算 |
 | v2/v1 依赖解耦 | §3.15 `craft-sim-bevy` 已移除 `craft-sim` 依赖，只依赖共享 kernel+api（纯 Rust/API）+ Bevy/纯 Rust voxel/spatial；所有哈希/测试不变；🟡 GUI/驱动层仍共享同一 SimSnapshot/Event API | ✅ 依赖边界完成解耦 |
 | v1/v2 差分 harness | §3.21 新增 `craft-v2-compare` 同场景字段/事件差分；定位并修复阵型排布、出生点/目录、Idle/Moving、Squad 阵型槽位、骑射风筝威胁与指令门控；horse_archer tick300 位置 mean 17.8→8.48m、deaths 28/15→28/19；fire_pot tick30 92/92、fire 8/8；prod-full 哈希 0xe93ddfc9ee3d415a/0xc18f60b7da99fbf0 | ✅ 定位工具与玩法对齐；🔄 按修正口径不再追逐帧/hash，仅修玩法级偏差 |
-| GUI 快照导出/投影快路径 | §3.20 SnapshotProjector stride=1/Idle 快路径 + snapshot_sim 纯 Table 查询；GUI 300k full p95 63.4→45.0ms（累计较 101.1 -55.5%），截图正常；哈希/测试不变 | ✅ GUI 桥持续优化；⚠️ 300k 仍超 31.25ms 预算 |
+| GUI 快照导出/投影快路径 | §3.20 SnapshotProjector stride=1/Idle 快路径 + snapshot_sim 纯 Table 查询；§3.21 追加 GUI 关闭逐 tick hash、SpatialHash rebuild_unique、延迟 spatial 重建；GUI 300k full 稳态 p95 **25.81～26.16ms**（60Hz 预算内，pack 3.05～3.48ms），100k avg~7.1ms；headless 300k 21.36ms；哈希/测试不变 | ✅ 300k GUI 预算达标（macOS）；⚠️ headless 仍慢于 v1 同功能集 |
 | 战斗 idle fast-path | §3.19 idle 无目标/无计时单位跳过 rest 逻辑；100k tick 8.99→8.56ms、combat 2.7→2.42ms，哈希/事件不变 | ✅ 低风险收益 |
 | full combat contiguous 列切片 | §3.18 `full_combat` 改用 `contiguous_iter_mut()` 直接 Table 列切片，去掉 300k 次 `get_mut(entity)`；combat 300k 10.1→9.2ms（100k 3.0→2.7ms），哈希/事件不变 | ✅ 战斗热循环进一步缓存友好 |
 | 快照 store 哈希并行化 | §3.17 固定 4 分片 store digest；prod-full snapshot 300k 6.8→3.0ms、tick 100k 10.2→9.0ms/300k 32.8→28.5ms；新哈希 0xe50df748bcc8da31/0x5106cab0811be4a6，跨模式一致；旧模式哈希不变 | ✅ 全链路延迟进一步下降 |

@@ -172,3 +172,13 @@ CRAFT_PERF_LOG=1 CRAFT_V2_BACKEND=1 CRAFT_V2_WORKERS=4 CRAFT_V2_PROD_FULL=1 \
 - 修复 horse_archer_demo 中路目标过远导致不风筝、以及 Hold 单位被错误后撤的问题；harness tick300 位置 mean 17.8→8.48m、deaths 28/15→28/19、alive 80/93→80/89、swaps 17；
 - combat idle 快速路径前置减少 idle 单位拷贝；300k 约 24.95ms（combat 8.02、separation 5.37、acquire 4.67、snapshot 3.50），100k/300k prod-full 哈希仍为 `0xe93ddfc9ee3d415a`/`0xc18f60b7da99fbf0`；旧模式哈希不变；
 - 验收口径：不追逐 tick 表现/v1 state_hash，改为玩法不变量 + 内部确定性 + 性能/GUI 预算。
+
+
+## 性能优化：GUI 去逐 tick hash 与空间索引重建（2026-12-23）
+
+- `set_native_state_hash_enabled(app,false)` 允许 GUI worker 关闭不消费的逐 tick state hash（默认探针/单测仍开启，哈希不变）；
+- `craft-spatial::SpatialHash::rebuild_unique` 在单位 id 唯一场景下跳过 `id -> Entry` 哈希表，只构建 cell 桶；
+- `NtProdInfo.spatial` 从每 tick 无条件重建改为仅在 `full_projectiles` 有活跃投射物 / `full_fire` 需刷新时重建；
+- headless prod-full 300k：24.87/26.45 → **21.36/23.48ms**，100k：7.01/7.64 → **6.06/6.53ms**；prod-full 哈希 100k `0xe93ddfc9ee3d415a`、300k `0xc18f60b7da99fbf0` 不变，旧模式四项哈希不变；
+- 真实 GUI 300k w4 稳态 sim avg/p50/p95 **24.42/24.34/25.81～26.16ms**、pack 3.05～3.48ms、60fps（进入 31.25ms 预算）；100k avg~7.1ms/p95 7.5～7.65ms；
+- `craft-spatial` 10 tests、`craft-sim-bevy` 15 tests、`craft-app` lib 72 tests 通过；Windows 验证仍待做。

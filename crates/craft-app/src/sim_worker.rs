@@ -385,6 +385,7 @@ fn worker_main_v2(
         scene_ron: Some(scene_ron),
     };
     let mut app = build_native_app(spec, options);
+    craft_sim_bevy::native::set_native_state_hash_enabled(&mut app, false);
     let mut sim_snapshots: Vec<SimSnapshot> = Vec::new();
     let mut projector = SnapshotProjector::new();
     let mut pool = BufferPool::default();

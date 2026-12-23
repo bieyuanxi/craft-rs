@@ -61,6 +61,7 @@ pub struct SpatialHash {
     cell_size: f32,
     buckets: FastMap<(i32, i32), Vec<(u32, Vec2)>>,
     entries: FastMap<u32, Entry>,
+    count: usize,
 }
 
 impl SpatialHash {
@@ -112,6 +113,7 @@ impl SpatialHash {
             cell_size: cs,
             buckets: FastMap::default(),
             entries: FastMap::default(),
+            count: 0,
         }
     }
 
@@ -122,6 +124,7 @@ impl SpatialHash {
     pub fn clear(&mut self) {
         self.buckets.clear();
         self.entries.clear();
+        self.count = 0;
     }
 
     pub fn insert(&mut self, id: u32, pos: Vec2) {
@@ -156,6 +159,7 @@ impl SpatialHash {
         } else {
             self.entries.insert(id, Entry { pos, cell });
             self.buckets.entry(cell).or_default().push((id, pos));
+            self.count += 1;
         }
     }
 
@@ -166,6 +170,7 @@ impl SpatialHash {
             bucket.clear();
         }
         self.entries.clear();
+        self.count = 0;
         for (id, pos) in items {
             if !pos.is_finite() {
                 continue;
@@ -180,6 +185,32 @@ impl SpatialHash {
                 }
             }
             self.buckets.entry(cell).or_default().push((id, pos));
+            self.count += 1;
+        }
+        if self.buckets.len() > PRUNE_BUCKET_THRESHOLD {
+            let occupied = self.buckets.values().filter(|b| !b.is_empty()).count();
+            if occupied * 2 < self.buckets.len() {
+                self.buckets.retain(|_, bucket| !bucket.is_empty());
+                self.buckets.shrink_to(occupied.max(16));
+            }
+        }
+    }
+
+    /// 批量重建唯一 id 点集：跳过每个条目的 id→Entry 哈希表维护，
+    /// 仅保留查询所需的 cell 桶；调用方保证 items 中 id 唯一。
+    pub fn rebuild_unique(&mut self, items: impl IntoIterator<Item = (u32, Vec2)>) {
+        for bucket in self.buckets.values_mut() {
+            bucket.clear();
+        }
+        self.entries.clear();
+        self.count = 0;
+        for (id, pos) in items {
+            if !pos.is_finite() {
+                continue;
+            }
+            let cell = self.cell_of(pos);
+            self.buckets.entry(cell).or_default().push((id, pos));
+            self.count += 1;
         }
         if self.buckets.len() > PRUNE_BUCKET_THRESHOLD {
             let occupied = self.buckets.values().filter(|b| !b.is_empty()).count();
@@ -192,7 +223,7 @@ impl SpatialHash {
 
     pub fn query_radius(&self, center: Vec2, radius: f32, out: &mut Vec<u32>) {
         out.clear();
-        if !center.is_finite() || radius.is_nan() || radius < 0.0 || self.entries.is_empty() {
+        if !center.is_finite() || radius.is_nan() || radius < 0.0 || self.count == 0 {
             return;
         }
         let r2 = radius * radius;
@@ -230,7 +261,7 @@ impl SpatialHash {
 
     pub fn query_aabb(&self, min: Vec2, max: Vec2, out: &mut Vec<u32>) {
         out.clear();
-        if !min.is_finite() || !max.is_finite() || self.entries.is_empty() {
+        if !min.is_finite() || !max.is_finite() || self.count == 0 {
             return;
         }
         let (lo, hi) = Self::normalize_bounds(min, max);
@@ -260,7 +291,7 @@ impl SpatialHash {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
