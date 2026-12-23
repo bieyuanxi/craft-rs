@@ -17,7 +17,9 @@
 - 共享模拟 API 契约 crate：[craft-sim-api-crate.md](craft-sim-api-crate.md)
 - GUI v2 快照桥优化（地形高度缓存）：[v2-gui-bridge-optimization.md](v2-gui-bridge-optimization.md)
 - v1/v2 同场景差分对照 harness：[v2-differential-harness.md](v2-differential-harness.md)
-- 验证日期：2026-12-23（并行架构复评补测同日）
+- Go/No-Go 最终决策记录：[v2-go-no-go-decision.md](v2-go-no-go-decision.md)
+- 主线后续 issue 草稿：[v2-mainline-followups.md](v2-mainline-followups.md)
+- 验证日期：2026-12-23（并行架构复评补测同日；2026-12-24 Windows 复测通过并冻结决策）
 - 验证环境：macOS / Apple M4（10 核）/ 16 GB，rustc/cargo 1.100.1，release `lto="thin"` + `codegen-units=1`
 - **阶段结论：全量 Bevy v2 重写暂不启动（No-Go 保留）；但原“Bevy 并行没有发挥/不可行”的推断已撤回。** 并行优先的「ECS 编排 + 纯 Rust 确定性内核」混合架构已完成机制验证，可作为未来应对新单位/能力扩展的候选路线，下一步需以生产内核同功能集接入后再做 Go/No-Go。
 
@@ -471,7 +473,7 @@ v2 分阶段（100k / 300k）：movement `0.588 / 1.729 ms`、separation `2.350 
 
 ## 5. 最终建议与后续动作
 
-**决策：全量重写暂不启动；采用「主线借鉴局部设计 + v2 按并行优先契约继续预研」的双轨，不因并行补测直接放行全量迁移。**
+**决策：全量重写 No-Go；v2 分支进入冻结/维护状态，仅保留验证平台；主线按独立 issue 借鉴局部设计（最终决策与治理见 [v2-go-no-go-decision.md](v2-go-no-go-decision.md)、[v2-mainline-followups.md](v2-mainline-followups.md)）。**
 
 建议落到主线的方向（按后续独立 issue 推进，不在本验证分支直接改 `main`）：
 
