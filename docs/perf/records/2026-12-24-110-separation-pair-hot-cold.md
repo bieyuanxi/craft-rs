@@ -6,9 +6,9 @@
 | 类型 | 性能优化 |
 | 日期 | 2026-12-24 |
 | 关联 | #110 / PR #111 / commit `8ac87f7` / `main@60d3984`（PR #109 合并后） |
-| 平台 | macOS 27.0.1 / Apple M4（10 核，4P+6E）/ 16 GB / release（`lto="thin"` + `codegen-units=1`，200 tick） |
+| 平台 | macOS 27.0.1 / Apple M4（10 核，4P+6E）/ 16 GB / release；Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan）/ release（均为 `lto="thin"` + `codegen-units=1`，200 tick） |
 | 基线 | `main@60d3984`；[2026-12-24 主线基线](2026-12-24-mainline-baseline.md)、[分离快照优化（#100）](2026-12-24-100-separation-geometry-snapshot.md) |
-| 结论 | 100k/300k/500k separation avg **-19.8% / -19.7% / -19.0%**、separation p95 **-19.0% / -18.7% / -16.1%**、tick avg **-8.7% / -7.5% / -7.1%**、tick p95 **-7.8% / -7.6% / -9.3%**；10k separation -16.3%、tick -5.3%；四档 `state_hash` 不变，RSS/movement/acquire/combat 基本不变 |
+| 结论 | macOS：100k/300k/500k separation avg **-19.8% / -19.7% / -19.0%**、separation p95 **-19.0% / -18.7% / -16.1%**、tick avg **-8.7% / -7.5% / -7.1%**、tick p95 **-7.8% / -7.6% / -9.3%**；10k separation -16.3%、tick -5.3%。Windows 复测（`0d1b8b0`）：100k/300k/500k separation avg **-15.2% / -12.8% / -14.0%**、separation p95 **-18.0% / -12.1% / -11.1%**、tick avg **-9.3% / -5.6% / -5.8%**、tick p95 **-13.7% / -5.0% / -5.3%**，300k tick p99 **-26.9%**；双平台各档 `state_hash` 不变，RSS/movement/acquire/combat 基本不变 |
 
 ## 背景与发现
 
@@ -86,13 +86,37 @@ TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 HIGH_SCALES=1 VERIFY_HASH=1 \
 - 收益来自候选对热路径代码生成/调用开销消除：99.6%+ 候选对只走内联半径/平方距离拒绝，罕见重叠慢路径保持 out-of-line，代码体积不再进入每个邻格内层循环；
 - 后续可继续针对 remaining snapshot（500k ~1.2ms）与单遍网格构建（~1.4ms）做并行化/布局优化，或继续 movement 深度优化。
 
+## Windows 复测（PR #111 评论，最终提交 `0d1b8b0`）
+
+- 环境：Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan）；rustc/cargo 1.100.1；release `lto="thin"` + `codegen-units=1`；基线 `main@60d3984`，PR `0d1b8b0`（代码 `8ac87f7`）；200 tick；
+- 基础检查：
+  - `cargo check --offline --workspace --all-targets` 通过；
+  - `cargo test --offline --workspace`：**288 passed / 0 failed / 1 ignored doc-test**（`craft-sim` 34 lib + 81 integration 等）；
+  - `cargo clippy --offline -p craft-sim --lib -- -D warnings` 通过；
+  - `cargo build --release --offline --bin craft-tools` 成功；
+  - `scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200 -HighScales -VerifyHash`：**PASS**（`passed=true`、`failures=[]`，四档 `--expect-hash` 通过）。
+- A/B 口径：基线与 PR release 二进制同机交替 5 次取中位数（200 tick）。
+
+| 场景 | sep avg 基线→PR | sep p95 | sep p99 | tick avg | tick p95 | tick p99 | tick max | RSS 基线→PR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 0.360 → **0.330 ms（-8.5%）** | 0.507 → 0.493 ms（-2.7%） | 0.599 → 0.596 ms（-0.6%） | 1.834 → **1.783 ms（-2.7%）** | 2.430 → 2.403 ms（-1.1%） | 2.706 → 2.786 ms（+3.0%*） | 5.926 → 5.577 ms（-5.9%） | 33,924 → 33,968 KB（+0.1%） |
+| 100k | 3.778 → **3.205 ms（-15.2%）** | 4.946 → **4.055 ms（-18.0%）** | 5.777 → 4.509 ms（-22.0%） | 8.286 → **7.517 ms（-9.3%）** | 10.360 → **8.942 ms（-13.7%）** | 13.596 → 9.893 ms（-27.2%） | 23.067 → 22.270 ms（-3.5%） | 197,060 → 197,208 KB（+0.1%） |
+| 300k | 10.267 → **8.953 ms（-12.8%）** | 13.157 → **11.571 ms（-12.1%）** | 15.181 → 12.712 ms（-16.3%） | 24.326 → **22.964 ms（-5.6%）** | 30.321 → **28.794 ms（-5.0%）** | 44.521 → 32.565 ms（-26.9%） | 59.516 → 58.509 ms（-1.7%） | 558,484 → 558,392 KB（0.0%） |
+| 500k | 16.666 → **14.332 ms（-14.0%）** | 21.423 → **19.052 ms（-11.1%）** | 27.079 → 22.256 ms（-17.8%） | 40.627 → **38.282 ms（-5.8%）** | 50.867 → **48.157 ms（-5.3%）** | 66.100 → 61.201 ms（-7.4%） | 97.097 → 95.764 ms（-1.4%） | 900,380 → 900,364 KB（0.0%） |
+
+- 100k/300k/500k separation avg `-15.2% / -12.8% / -14.0%`、p95 `-18.0% / -12.1% / -11.1%`、p99 `-22.0% / -16.3% / -17.8%`；tick avg `-9.3% / -5.6% / -5.8%`、p95 `-13.7% / -5.0% / -5.3%`、p99 也明显下降（`-27.2% / -26.9% / -7.4%`）；
+- 10k 无回退：sep avg -8.5%、tick avg -2.7%、p95 -1.1%（tick p99 +3.0% 属小基数噪声）；
+- 其他阶段无串扰：movement avg 变化 `+0.4% / -4.2% / +0.1% / +0.6%`、acquire `-4.4% / -1.7% / 0.0% / +0.2%`、combat `-1.7% / -8.2% / +1.3% / -0.7%`；RSS ±0.1% 不变；
+- Windows 确定性：四档 `state_hash` 与基线一致（10k `0xda20d345ebd98766`、100k `0x2e45cc977bdcfc98`、300k `0x0c46b16abd0d11eb`、500k `0xdbd22f3293bfd4f6`）；`CRAFT_SIM_WORKERS=1/4/8` 下 100k/300k `--expect-hash` 全部通过；额外场景一致：`alpha_100k_all_kinds` 400t `0x226c28e0aa335923`、`fire_pot_demo` 400t `0x43bf4d999a228651`、`horse_archer_demo` 400t `0x905408cdf93ea07d`、`rose_knight_spin_demo` 400t `0x4523dd2fc2efca70`、`alpha_100k` 1000t `0x6514761da1cf8c84`；
+- 结论：Windows 侧复测通过，无系统回退；Windows separation avg 降幅略低于 macOS（-12.8%～-15.2% vs -19%～-20%），但 tick p99/separation p99 改善更明显。
+
 ## 确定性与注意事项
 
 - 四档 macOS `state_hash` 与基线逐位一致：10k `0x30e917f82dc33578`、100k `0x4dafb9161cf16962`、300k `0x21b1c221c5283507`、500k `0x34f5a66f9d2facc3`；
 - 额外确定性通过：`alpha_100k_all_kinds` 400t `0xa11cd4058168a32a`、`fire_pot_demo` `0x43bf4d999a228651`、`horse_archer_demo` `0x8a96262553b5d3b4`、`rose_knight_spin_demo` `0x4523dd2fc2efca70`、`alpha_100k` 1000t `0x1027a2b79e1ee9a8`；`CRAFT_SIM_WORKERS=1/4/8` alpha_300k 200t 哈希一致（`0x21b1c221c5283507`）；
 - 校验通过：`cargo test --offline --workspace`、`cargo clippy --offline -p craft-sim --lib -- -D warnings`、`python3 scripts/perf_records.py check`、`git diff --check`；
 - `accumulate_sep_pair_overlap` 显式 `#[inline(never)]`，避免不同平台 LTO 再次把慢路径内联进热点循环导致 codegen 回退；
-- Windows 复测待 PR 评论补充；跨平台数值/哈希仅作平台内比较。
+- Windows 已在 `0d1b8b0` 完成复测并通过（见上）；跨平台数值/哈希仅作平台内比较。
 
 ## 相关记录
 
