@@ -82,6 +82,7 @@ pub(crate) fn has_line_of_sight(terrain: &dyn TerrainQuery, from: Vec3, to: Vec3
     }
 }
 
+#[inline]
 pub(crate) fn smooth_yaw(current: f32, target: f32, max_delta: f32) -> f32 {
     let diff = wrap_angle(target - current);
     if diff.abs() <= max_delta {
@@ -91,12 +92,26 @@ pub(crate) fn smooth_yaw(current: f32, target: f32, max_delta: f32) -> f32 {
     }
 }
 
+#[inline]
 pub(crate) fn wrap_angle(angle: f32) -> f32 {
     if !angle.is_finite() {
         return 0.0;
     }
     let tau = std::f32::consts::TAU;
-    (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+    let shifted = angle + std::f32::consts::PI;
+    // 常见单位朝向/角度均落在 [-2π, 2π] 的加法范围内：直接按区间折叠，
+    // 与 `rem_euclid` 逐位等价（移位值为整数倍 TAU 时取整余数，仅单次舍入），
+    // 避免每单位每 tick 调用 libm fmodf；极端输入回退原实现。
+    let wrapped = if shifted >= 0.0 && shifted < tau {
+        shifted
+    } else if shifted >= tau && shifted < tau * 2.0 {
+        shifted - tau
+    } else if shifted >= -tau && shifted < 0.0 {
+        shifted + tau
+    } else {
+        shifted.rem_euclid(tau)
+    };
+    wrapped - std::f32::consts::PI
 }
 
 /// 小队模拟 LOD 错峰相位（按 SquadId 哈希，与 `update_ai_and_movement` 保持一致）。
@@ -160,9 +175,64 @@ mod tests {
     }
 
     #[test]
+    fn wrap_angle_fast_path_matches_rem_euclid_bitwise() {
+        let old = |angle: f32| {
+            if !angle.is_finite() {
+                return 0.0;
+            }
+            let tau = std::f32::consts::TAU;
+            (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+        };
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            std::f32::consts::PI,
+            -std::f32::consts::PI,
+            std::f32::consts::TAU,
+            -std::f32::consts::TAU,
+            std::f32::consts::FRAC_PI_2,
+            -std::f32::consts::FRAC_PI_2,
+            100.0,
+            -100.0,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for &value in &values {
+            assert_eq!(
+                wrap_angle(value).to_bits(),
+                old(value).to_bits(),
+                "angle={value:?}"
+            );
+        }
+        let mut bits = 0u32;
+        loop {
+            let value = f32::from_bits(bits);
+            if value.is_finite() && value.abs() <= 16.0 {
+                assert_eq!(
+                    wrap_angle(value).to_bits(),
+                    old(value).to_bits(),
+                    "bits={bits:#x} angle={value:?}"
+                );
+            }
+            bits = bits.wrapping_add(0x10001);
+            if bits < 0x10001 {
+                break;
+            }
+        }
+    }
+
+    #[test]
     fn attack_los_uses_active_weapon_sight_height() {
         // 1m 墙：近战 0.6m 低位视线被挡；远程 1.2m 眼位可越过。
-        let terrain = LowWallTerrain { z: 1.5, height: 1.0 };
+        let terrain = LowWallTerrain {
+            z: 1.5,
+            height: 1.0,
+        };
         let from = Vec3::new(0.0, 0.0, 0.0);
         let to = Vec3::new(0.0, 0.0, 3.0);
         let stats = UnitKind::HorseArcher.default_stats();
@@ -182,7 +252,10 @@ mod tests {
 
     #[test]
     fn high_arc_skips_straight_los_only_for_ranged_weapon() {
-        let terrain = LowWallTerrain { z: 1.5, height: 10.0 };
+        let terrain = LowWallTerrain {
+            z: 1.5,
+            height: 10.0,
+        };
         let from = Vec3::new(0.0, 0.0, 0.0);
         let to = Vec3::new(0.0, 0.0, 3.0);
         let stats = UnitKind::HighArcArcher.default_stats();

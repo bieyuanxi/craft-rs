@@ -319,27 +319,61 @@ impl MoveView<'_> {
         active_tick: u64,
         scratch: &mut Vec<u32>,
     ) -> Option<UnitId> {
-        if !(radius > 0.0 && radius.is_finite()) {
+        if !(radius > 0.0 && radius.is_finite()) || !state.pos.is_finite() {
             return None;
         }
+        let u = &self.units[state.idx];
+        let manual_targeting = u.manual_order || u.manual_stance.is_some();
+        if !manual_targeting
+            && let Some(sid) = u.squad
+            && let Some(squad) = self.squads.get(sid.0 as usize)
+            && squad.target.is_none()
+        {
+            return None;
+        }
+        self.acquire_auto_slow(
+            state,
+            cur_target,
+            refresh,
+            radius,
+            tick_index,
+            active_tick,
+            scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_auto_slow(
+        &self,
+        state: &mut MoveState,
+        cur_target: Option<UnitId>,
+        refresh: bool,
+        radius: f32,
+        tick_index: u64,
+        active_tick: u64,
+        scratch: &mut Vec<u32>,
+    ) -> Option<UnitId> {
         let idx = state.idx;
-        let (cur_pos, stats, squad, manual_targeting, weapon_mode) = {
-            let u = &self.units[idx];
-            (
-                state.pos,
-                u.stats(),
-                u.squad,
-                u.manual_order || u.manual_stance.is_some(),
-                state
-                    .horse
-                    .as_ref()
-                    .map_or(WeaponMode::Bow, |h| h.weapon_mode),
-            )
-        };
-        let active = self.units[idx].kind.active_weapon(weapon_mode);
+        let cur_pos = state.pos;
         if !cur_pos.is_finite() {
             return None;
         }
+        let (squad, manual_targeting) = {
+            let u = &self.units[idx];
+            (u.squad, u.manual_order || u.manual_stance.is_some())
+        };
+
+        let los_clear = |state: &MoveState, target: UnitId| -> bool {
+            let u = &self.units[idx];
+            let stats = u.stats();
+            let weapon_mode = state
+                .horse
+                .as_ref()
+                .map_or(WeaponMode::Bow, |h| h.weapon_mode);
+            let active = u.kind.active_weapon(weapon_mode);
+            let tp = self.units[target.0 as usize].pos;
+            attack_los_clear(self.terrain, &stats, active, cur_pos, tp)
+        };
 
         if !manual_targeting
             && let Some(sid) = squad
@@ -350,8 +384,7 @@ impl MoveView<'_> {
                     let los_due = active_tick
                         .wrapping_add((idx as u64).wrapping_mul(7))
                         .is_multiple_of(MEMBER_LOS_CHECK_STRIDE);
-                    let tp = self.units[t.0 as usize].pos;
-                    if !(los_due && !attack_los_clear(self.terrain, &stats, active, cur_pos, tp)) {
+                    if !(los_due && !los_clear(state, t)) {
                         return Some(t);
                     }
                     state.mark_target_avoid(t, tick_index, LOS_AVOID_TICKS);
@@ -362,8 +395,7 @@ impl MoveView<'_> {
                     if !refresh {
                         return Some(t);
                     }
-                    let tp = self.units[t.0 as usize].pos;
-                    if attack_los_clear(self.terrain, &stats, active, cur_pos, tp) {
+                    if los_clear(state, t) {
                         return Some(t);
                     }
                     state.mark_target_avoid(t, tick_index, LOS_AVOID_TICKS);
@@ -382,8 +414,7 @@ impl MoveView<'_> {
             if !refresh {
                 return Some(t);
             }
-            let tp = self.units[t.0 as usize].pos;
-            if attack_los_clear(self.terrain, &stats, active, cur_pos, tp) {
+            if los_clear(state, t) {
                 return Some(t);
             }
             state.mark_target_avoid(t, tick_index, LOS_AVOID_TICKS);
@@ -535,24 +566,6 @@ impl MoveView<'_> {
             Vec2::new(1.0, 0.0)
         };
         KiteCommand::Retreat(away)
-    }
-
-    #[inline]
-    pub(super) fn cleanup_sweep_for(&self, idx: usize) -> Option<Vec2> {
-        let u = self.units.get(idx)?;
-        if !u.alive || u.manual_order {
-            return None;
-        }
-        let sid = u.squad?;
-        let sq = self.squads.get(sid.0 as usize)?;
-        if !matches!(sq.order, Some(Order::AttackMove { .. }))
-            || sq.stance != Stance::Aggressive
-            || sq.routing
-            || sq.manual_control
-        {
-            return None;
-        }
-        sq.cleanup_sweep
     }
 
     #[inline]

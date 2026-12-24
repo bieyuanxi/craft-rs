@@ -4,6 +4,13 @@ use super::{MoveState, MoveView, OptFlow};
 use crate::tuning::*;
 use crate::util::*;
 
+#[derive(Clone, Copy)]
+struct MoveStep {
+    pos: Vec2,
+    /// 候选位置所在导航格（若已计算；与 `pos` 的 `world_to_cell` 一致）。
+    cell: Option<(i32, i32)>,
+}
+
 impl<'a> MoveView<'a> {
     #[inline]
     pub(super) fn clamp_to_map(&self, p: Vec2) -> Vec2 {
@@ -101,14 +108,6 @@ impl<'a> MoveView<'a> {
     }
 
     #[inline]
-    fn is_walkable_at(&self, p: Vec2) -> bool {
-        match self.nav_grid.world_to_cell(p) {
-            Some(cell) => self.nav_grid.is_walkable(cell.0, cell.1),
-            None => false,
-        }
-    }
-
-    #[inline]
     fn quantized_flow_point(&self, p: Vec2, block: i32) -> Vec2 {
         let block = block.max(1);
         let Some((cx, cz)) = self.nav_grid.world_to_cell(p) else {
@@ -135,20 +134,67 @@ impl<'a> MoveView<'a> {
     }
 
     #[inline]
-    fn try_move_xz_cached(&self, cur: Vec2, cur_cell: Option<(i32, i32)>, desired: Vec2) -> Vec2 {
+    fn resolve_flow_target_cell_cached(
+        &self,
+        state: &mut MoveState,
+        point: Vec2,
+    ) -> Option<(i32, i32)> {
+        let key = (point.x.to_bits() as u64, point.y.to_bits() as u64);
+        if let Some((cached_key, cell)) = state.flow_target_cache
+            && cached_key == key
+        {
+            return cell;
+        }
+        let cell = self.resolve_flow_target_cell(point);
+        state.flow_target_cache = Some((key, cell));
+        cell
+    }
+
+    #[inline]
+    fn target_reach_label(&self, state: &mut MoveState, cell: (i32, i32)) -> u32 {
+        if let Some((cached_cell, label)) = state.target_label_cache
+            && cached_cell == cell
+        {
+            return label;
+        }
+        let label = self.reach.label_of(cell);
+        state.target_label_cache = Some((cell, label));
+        label
+    }
+
+    #[inline]
+    fn try_move_xz_cached(
+        &self,
+        cur: Vec2,
+        cur_cell: Option<(i32, i32)>,
+        desired: Vec2,
+        cur_known_walkable: bool,
+    ) -> MoveStep {
         if !cur.is_finite() || !desired.is_finite() {
-            return cur;
+            return MoveStep {
+                pos: cur,
+                cell: cur_cell,
+            };
         }
         let Some(mut cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
-            return cur;
+            return MoveStep {
+                pos: cur,
+                cell: None,
+            };
         };
-        if !self.nav_grid.is_walkable(cell.0, cell.1) {
-            return cur;
+        if !cur_known_walkable && !self.nav_grid.is_walkable(cell.0, cell.1) {
+            return MoveStep {
+                pos: cur,
+                cell: Some(cell),
+            };
         }
         let delta = desired - cur;
         let dist = delta.length();
         if !dist.is_finite() || dist <= 1e-9 {
-            return cur;
+            return MoveStep {
+                pos: cur,
+                cell: Some(cell),
+            };
         }
         let max_seg = (self.nav_grid.cell_size() * 0.5).max(0.25);
         if dist <= max_seg {
@@ -165,42 +211,63 @@ impl<'a> MoveView<'a> {
                 pos + dir * seg_len
             };
             let next = self.try_move_xz_segment(pos, cell, target);
-            if (next - pos).length() <= 1e-6 {
+            if (next.pos - pos).length() <= 1e-6 {
                 break;
             }
-            pos = next;
-            let Some(next_cell) = self.nav_grid.world_to_cell(pos) else {
-                break;
+            pos = next.pos;
+            let Some(next_cell) = next.cell.or_else(|| self.nav_grid.world_to_cell(pos)) else {
+                return MoveStep { pos, cell: None };
             };
             cell = next_cell;
         }
-        pos
+        MoveStep {
+            pos,
+            cell: Some(cell),
+        }
     }
 
     #[inline]
-    fn try_move_xz_segment(&self, cur: Vec2, cur_cell: (i32, i32), desired: Vec2) -> Vec2 {
-        let legal = |cand: Vec2| -> bool {
+    fn try_move_xz_segment(&self, cur: Vec2, cur_cell: (i32, i32), desired: Vec2) -> MoveStep {
+        let legal = |cand: Vec2| -> Option<(i32, i32)> {
             match self.nav_grid.world_to_cell(cand) {
-                Some(cell) if cell == cur_cell => true,
-                Some(cell) => {
-                    self.nav_grid.is_walkable(cell.0, cell.1)
-                        && self.nav_grid.can_step(cur_cell, cell)
+                Some(cell) if cell == cur_cell => Some(cell),
+                Some(cell)
+                    if self.nav_grid.is_walkable(cell.0, cell.1)
+                        && self.nav_grid.can_step(cur_cell, cell) =>
+                {
+                    Some(cell)
                 }
-                None => false,
+                _ => None,
             }
         };
-        if legal(desired) {
-            return desired;
+        if let Some(cell) = legal(desired) {
+            return MoveStep {
+                pos: desired,
+                cell: Some(cell),
+            };
         }
         let slide_x = Vec2::new(desired.x, cur.y);
-        if (slide_x.x - cur.x).abs() > 1e-6 && legal(slide_x) {
-            return slide_x;
+        if (slide_x.x - cur.x).abs() > 1e-6
+            && let Some(cell) = legal(slide_x)
+        {
+            return MoveStep {
+                pos: slide_x,
+                cell: Some(cell),
+            };
         }
         let slide_z = Vec2::new(cur.x, desired.y);
-        if (slide_z.y - cur.y).abs() > 1e-6 && legal(slide_z) {
-            return slide_z;
+        if (slide_z.y - cur.y).abs() > 1e-6
+            && let Some(cell) = legal(slide_z)
+        {
+            return MoveStep {
+                pos: slide_z,
+                cell: Some(cell),
+            };
         }
-        cur
+        MoveStep {
+            pos: cur,
+            cell: Some(cur_cell),
+        }
     }
 
     /// 位于不可行走/界外单元时，朝最近可行走单元中心脱离；返回是否移动。
@@ -208,15 +275,16 @@ impl<'a> MoveView<'a> {
     pub(super) fn escape_unwalkable(&self, state: &mut MoveState, dt: f32) -> bool {
         let alive = self.units[state.idx].alive;
         let cur = Vec2::new(state.pos.x, state.pos.z);
-        let yaw = state.yaw;
-        let speed = self.units[state.idx].stats().speed;
         let old_y = state.pos.y;
         if !alive || !cur.is_finite() {
             return false;
         }
-        if self.is_walkable_at(cur) {
+        // `nav_cell/nav_height` 已由调用方在本 tick 按同一位置计算；高度存在即当前格可走。
+        if state.nav_height.is_some() {
             return false;
         }
+        let yaw = state.yaw;
+        let speed = self.units[state.idx].stats().speed;
         let Some((_, target_cell)) = self
             .resolve_walkable_cell(cur, 8)
             .map(|c| (c, self.nav_grid.cell_center(c.0, c.1)))
@@ -340,6 +408,7 @@ impl<'a> MoveView<'a> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_steer_move(
         &self,
         state: &mut MoveState,
@@ -348,8 +417,18 @@ impl<'a> MoveView<'a> {
         old_y: f32,
         yaw: f32,
         dt: f32,
+        new_cell: Option<(i32, i32)>,
     ) -> SteerOutcome {
-        let new_y = match self.nav_grid.surface_height_at_world(new_xz) {
+        let new_cell = new_cell.or_else(|| self.nav_grid.world_to_cell(new_xz));
+        let sampled_height = if let (Some(cell), Some(cached_cell), Some(h)) =
+            (new_cell, state.nav_cell, state.nav_height)
+            && cell == cached_cell
+        {
+            Some(h)
+        } else {
+            new_cell.and_then(|cell| self.nav_grid.height(cell.0, cell.1))
+        };
+        let new_y = match sampled_height {
             Some(h) if h.is_finite() => h,
             _ => old_y,
         };
@@ -358,6 +437,8 @@ impl<'a> MoveView<'a> {
         state.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
         state.yaw = new_yaw;
         state.stuck_ticks = 0;
+        state.nav_cell = new_cell;
+        state.nav_height = sampled_height;
         SteerOutcome::Moved
     }
 
@@ -408,7 +489,9 @@ impl<'a> MoveView<'a> {
 
         let mut flow_cell: Option<(i32, i32)> = None;
         let mut flow_probe_cell: Option<(i32, i32)> = None;
-        let mut cur_cell: Option<(i32, i32)> = None;
+        // 本 tick 已算好的当前位置格；无流场时也可安全复用于移动合法性检查。
+        let mut cur_cell: Option<(i32, i32)> = state.nav_cell;
+        let cur_known_walkable = state.nav_cell.is_some() && state.nav_height.is_some();
         let mut near_target = true;
         let formation_anchor = cur - formation_slot;
         if let Some(ft) = flow_target {
@@ -418,11 +501,11 @@ impl<'a> MoveView<'a> {
             } else {
                 ft
             };
-            let Some(cell) = self.resolve_flow_target_cell(flow_point) else {
+            let Some(cell) = self.resolve_flow_target_cell_cached(state, flow_point) else {
                 Self::bump_stuck(state);
                 return SteerOutcome::Unreachable;
             };
-            let Some(unit_cell) = self.nav_grid.world_to_cell(cur) else {
+            let Some(unit_cell) = state.nav_cell else {
                 Self::bump_stuck(state);
                 return SteerOutcome::Unreachable;
             };
@@ -433,10 +516,11 @@ impl<'a> MoveView<'a> {
             };
             let probe_cell = self
                 .nav_grid
-                .world_to_cell(probe_point)
-                .filter(|c| self.nav_grid.is_walkable(c.0, c.1))
+                .walkable_cell_at_world(probe_point)
                 .unwrap_or(unit_cell);
-            if !self.reach.same_component(probe_cell, cell) {
+            let target_label = self.target_reach_label(state, cell);
+            let probe_label = self.reach.label_of(probe_cell);
+            if probe_label == 0 || probe_label != target_label {
                 Self::bump_stuck(state);
                 return SteerOutcome::Unreachable;
             }
@@ -447,11 +531,20 @@ impl<'a> MoveView<'a> {
             near_target = d_ft <= direct_radius.max(0.5) || dist <= DIRECT_NEAR;
         }
 
-        let mut direct_candidate: Option<Vec2> = None;
+        let mut direct_candidate: Option<MoveStep> = None;
         if direct_first {
-            let cand = self.try_move_xz_cached(cur, cur_cell, cur + direct_dir * step);
-            if (cand - cur).length() >= step * 0.999 {
-                return self.apply_steer_move(state, cand, cand - cur, old_y, yaw, dt);
+            let cand =
+                self.try_move_xz_cached(cur, cur_cell, cur + direct_dir * step, cur_known_walkable);
+            if (cand.pos - cur).length() >= step * 0.999 {
+                return self.apply_steer_move(
+                    state,
+                    cand.pos,
+                    cand.pos - cur,
+                    old_y,
+                    yaw,
+                    dt,
+                    cand.cell,
+                );
             }
             direct_candidate = Some(cand);
         }
@@ -479,16 +572,22 @@ impl<'a> MoveView<'a> {
         } else {
             direct_dir
         };
-        let (mut new_xz, mut moved_vec) = if dir == direct_dir {
-            let cand = match direct_candidate {
+        let initial = if dir == direct_dir {
+            match direct_candidate {
                 Some(cand) => cand,
-                None => self.try_move_xz_cached(cur, cur_cell, cur + direct_dir * step),
-            };
-            (cand, cand - cur)
+                None => self.try_move_xz_cached(
+                    cur,
+                    cur_cell,
+                    cur + direct_dir * step,
+                    cur_known_walkable,
+                ),
+            }
         } else {
-            let cand = self.try_move_xz_cached(cur, cur_cell, cur + dir * step);
-            (cand, cand - cur)
+            self.try_move_xz_cached(cur, cur_cell, cur + dir * step, cur_known_walkable)
         };
+        let mut new_xz = initial.pos;
+        let mut new_cell = initial.cell;
+        let mut moved_vec = initial.pos - cur;
         if moved_vec.length() <= 1e-6 {
             if flow_dir.length_squared() <= 1e-8
                 && let Some(cell) = flow_cell
@@ -508,10 +607,16 @@ impl<'a> MoveView<'a> {
                 }
             }
             if flow_dir.length_squared() > 1e-8 && (dir - flow_dir).length() > 1e-3 {
-                let cand = self.try_move_xz_cached(cur, cur_cell, cur + flow_dir * step);
-                let mv = cand - cur;
+                let cand = self.try_move_xz_cached(
+                    cur,
+                    cur_cell,
+                    cur + flow_dir * step,
+                    cur_known_walkable,
+                );
+                let mv = cand.pos - cur;
                 if mv.length() > 1e-6 {
-                    new_xz = cand;
+                    new_xz = cand.pos;
+                    new_cell = cand.cell;
                     moved_vec = mv;
                 }
             }
@@ -521,10 +626,12 @@ impl<'a> MoveView<'a> {
             for sign in [1.0f32, -1.0f32] {
                 let (ss, cc) = (s * sign, c);
                 let perp = Vec2::new(dir.x * cc - dir.y * ss, dir.x * ss + dir.y * cc);
-                let cand = self.try_move_xz_cached(cur, cur_cell, cur + perp * step);
-                let mv = cand - cur;
+                let cand =
+                    self.try_move_xz_cached(cur, cur_cell, cur + perp * step, cur_known_walkable);
+                let mv = cand.pos - cur;
                 if mv.length() > 1e-6 {
-                    new_xz = cand;
+                    new_xz = cand.pos;
+                    new_cell = cand.cell;
                     moved_vec = mv;
                     break;
                 }
@@ -535,7 +642,7 @@ impl<'a> MoveView<'a> {
             Self::bump_stuck(state);
             return SteerOutcome::Blocked;
         }
-        self.apply_steer_move(state, new_xz, moved_vec, old_y, yaw, dt)
+        self.apply_steer_move(state, new_xz, moved_vec, old_y, yaw, dt, new_cell)
     }
 
     #[inline]
