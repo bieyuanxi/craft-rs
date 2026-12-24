@@ -5,10 +5,10 @@
 | 记录 ID | `2026-12-24-96-separation-compact-neighbors` |
 | 类型 | 性能优化 |
 | 日期 | 2026-12-24 |
-| 关联 | #96 / `main@a6c4d03` / 基线 [2026-12-24 主线基线](2026-12-24-mainline-baseline.md) |
-| 平台 | macOS 27.0.1 / Apple M4（10 核，4P+6E）/ 16 GB / release（`lto="thin"` + `codegen-units=1`） |
+| 关联 | #96 / PR #97 / `main@a6c4d03` / 基线 [2026-12-24 主线基线](2026-12-24-mainline-baseline.md) |
+| 平台 | macOS 27.0.1 / Apple M4（10 核，4P+6E）/ 16 GB / release；Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan）/ release（均为 `lto="thin"` + `codegen-units=1`，200 tick） |
 | 基线 | [2026-12-24 主线 macOS/Windows 复测基线](2026-12-24-mainline-baseline.md) |
-| 结论 | 300k separation avg **5.640→3.726 ms（-33.9%）**、tick avg **12.334→10.287 ms（-16.6%）**；500k separation **9.428→6.233 ms（-33.9%）**、tick avg **20.717→17.299 ms（-16.5%）**；10k/100k 保持原路径；四档 `state_hash` 不变 |
+| 结论 | macOS：300k separation avg **5.640→3.726 ms（-33.9%）**、tick avg **12.334→10.287 ms（-16.6%）**；500k separation **9.428→6.233 ms（-33.9%）**、tick avg **20.717→17.299 ms（-16.5%）**。Windows 复测（`cdb572f`）：300k separation **-25.4%**/tick **-11.4%**、500k separation **-25.9%**/tick **-10.9%**；100k 修复宽路径代码生成后回到基线噪声内（sep avg +1.0%、p95 +0.5%、tick avg +1.4%），各平台内四档 `state_hash` 与基线一致 |
 
 ## 背景与发现
 
@@ -71,11 +71,34 @@ TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 HIGH_SCALES=1 VERIFY_HASH=1 \
 
 - `VERIFY_HASH=1` 四档独立进程校验全部通过；`perf_bench.sh` `passed=true`。
 
+## Windows 复测（PR #97 评论，最终提交 `cdb572f`）
+
+- 环境：Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop；rustc/cargo 1.100.1；release `lto="thin"` + `codegen-units=1`；基线 `main@a6c4d03`，PR `cdb572f`；200 tick；
+- 检查：`cargo check --workspace --all-targets`、`cargo test -p craft-sim`（32 lib + 81 integration）、clippy `-D warnings`、`perf_bench.ps1 -SkipBuild -SkipGui -HighScales -VerifyHash` 全部通过；
+- 过程中首版 `6368daa` 在 Windows 100k 宽路径出现 separation avg +4.5%、p95 +7.4%、tick avg +3.9% 的代码生成回退；已在 `cdb572f` 将 4/12 邻格通过 `accumulate_separation_chunk_n::<N>` 单态化恢复固定数组循环，最终复测如下：
+
+| 场景/指标 | 基线 | `cdb572f` | 变化 |
+| --- | ---: | ---: | ---: |
+| 10k tick avg / p95 | 2.386 / 3.139 ms | 2.370 / 3.106 ms | -0.7% / -1.1% |
+| 10k separation avg / p95 | 0.395 / 0.585 ms | 0.392 / 0.587 ms | -0.8% / +0.3% |
+| 100k separation avg / p95 / p99 | 4.015 / 4.976 / 5.719 ms | 4.054 / 5.003 / 6.090 ms | +1.0% / +0.5% / +6.5%* |
+| 100k tick avg / p95 / p99 | 10.035 / 11.972 / 13.062 ms | 10.175 / 12.701 / 13.818 ms | +1.4% / +6.1% / +5.8%* |
+| 300k separation avg / p95 / p99 | 15.340 / 19.078 / 21.752 ms | 11.444 / 14.652 / 16.767 ms | **-25.4% / -23.2% / -22.9%** |
+| 300k tick avg / p95 / p99 | 33.926 / 41.802 / 52.814 ms | 30.060 / 36.924 / 43.385 ms | **-11.4% / -11.7% / -17.9%** |
+| 500k separation avg / p95 / p99 | 25.112 / 31.045 / 38.197 ms | 18.600 / 23.549 / 28.144 ms | **-25.9% / -24.1% / -26.3%** |
+| 500k tick avg / p95 / p99 | 55.769 / 68.535 / 84.973 ms | 49.687 / 62.033 / 73.555 ms | **-10.9% / -9.5% / -13.4%** |
+
+\* 100k 尾部差异为单次样本调度/抖动噪声（基线与 PR 的 p95/p99 样本区间重叠、配对差方向不一致）；均值与中位 p95 回到基线噪声内（修复前为 +4.5% / +7.4%）。
+
+- Windows 确定性：四档 `state_hash` 与基线一致（10k `0xda20d345ebd98766`、100k `0x2e45cc977bdcfc98`、300k `0x0c46b16abd0d11eb`、500k `0xdbd22f3293bfd4f6`）；`CRAFT_SIM_WORKERS=1/4`、`alpha_100k_all_kinds` 400t、`alpha_100k` 1000t 全部 `--expect-hash` 通过；
+- macOS 复核（`cdb572f`）：100k separation avg +0.6%、p95 -1.8%、tick avg +0.7%；300k separation -34.6%/tick -17.1%；500k separation -34.8%/tick -17.0%；
+- 结论：Windows 侧通过，PR #97 合入。
+
 ## 确定性与注意事项
 
 - 四档 `state_hash` 与基线逐位一致（见上）；`compact` 路径仅省略不可能重叠的远邻格，配对遍历顺序不变；
 - `cargo test --offline -p craft-sim` 通过（32 lib + 81 integration；包含新回归测试与 worker 1/2/4/8 确定性测试）；
-- 未改动 Windows 侧代码；Windows 需按同一提交复测四档与 `-VerifyHash`；
+- Windows 侧已在 `cdb572f` 完成四档与 `-VerifyHash` 复测并通过（见上）；
 - 该优化针对 `MAX_SEP_CELLS` 触发的较大 cell_size 场景；对 100k 以下 cell_size < 2*max_radius 的场景不改变路径，不引入额外每格半径数组/分支。
 
 ## 相关记录
