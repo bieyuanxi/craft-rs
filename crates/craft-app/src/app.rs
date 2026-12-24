@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
-use bevy::window::WindowResolution;
+use bevy::window::{PresentMode, WindowResolution};
 
 use crate::anim_lab;
 use crate::camera::{RtsCamera, camera_controls, fit_camera_to_scene, setup_camera_and_light};
@@ -24,12 +24,20 @@ enum BattleUpdateSet {
     Render,
 }
 
+fn window_present_mode() -> PresentMode {
+    match std::env::var("CRAFT_NO_VSYNC").as_deref() {
+        Ok("1") | Ok("true") | Ok("TRUE") => PresentMode::AutoNoVsync,
+        _ => PresentMode::default(),
+    }
+}
+
 pub fn run_gui(scene: Option<PathBuf>, replay: Option<PathBuf>, record_replay: Option<PathBuf>) {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Craft-rs | 体素战争模拟器（M2 Alpha）".into(),
                 resolution: WindowResolution::new(1440, 900),
+                present_mode: window_present_mode(),
                 ..default()
             }),
             ..default()
@@ -101,6 +109,7 @@ pub fn run_anim_lab() {
             primary_window: Some(Window {
                 title: "Craft-rs | 兵种动作回归台".into(),
                 resolution: WindowResolution::new(1280, 800),
+                present_mode: window_present_mode(),
                 ..default()
             }),
             ..default()

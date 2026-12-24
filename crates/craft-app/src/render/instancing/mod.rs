@@ -1,21 +1,25 @@
-//! GPU 实例化渲染：单位/投射物紧凑实例打包 + 单批次 Storage Buffer 实例绘制。
+//! GPU 实例化渲染。
 //!
-//! 架构：
-//! - 主世界：`pack_instances` 每帧把存活单位与活跃投射物打包为 64 字节实例
-//!   （位置/旋转四元数/线性配色/形状尺寸），复用同一 `Vec<u8>` 缓冲避免分配抖动；
-//! - 渲染世界：提取实例数据 → 持久化 storage buffer（容量不足才重建）→ 每视图
-//!   写入相机矩阵与光照参数 → 在 Core3d 主通道后以 `draw(0..36, 0..count)` 一次绘制。
-//! - 环境变量 `CRAFT_RENDER=cpu`（或 `CRAFT_CPU_RENDER=1`）可切换回逐实体 CPU 回退路径。
+//! - 默认路径 `GpuCompute`：主世界只做可见性/LOD 与 80B 单位状态打包，GPU Compute
+//!   展开静态模型部件；渲染世界每帧在同一命令编码器内 dispatch compute 后直接绘制
+//!   （不再需要间接绘制）；
+//! - 回退路径 `GpuInstanced`（`CRAFT_RENDER=gpu`）：旧 CPU 64B 实例打包 + 单批次
+//!   Storage Buffer 实例绘制；
+//! - 回退路径 `CpuFallback`（`CRAFT_RENDER=cpu` 或 `CRAFT_CPU_RENDER=1`）：逐实体 CPU 渲染。
+//! - `CRAFT_RENDER=compute` 可显式指定 GPU Compute（等价默认）；未识别的值保守回退旧 GPU 路径。
 
 use std::sync::{Arc, OnceLock};
 
 use bevy::prelude::*;
 use bevy::shader::Shader;
 
+pub(crate) mod expand;
 pub(crate) mod gpu;
 mod pack;
+use pack::PackGpuScratch;
 
 pub use gpu::InstancedRenderPlugin;
+pub(crate) use expand::draw_gpu_expanded_units;
 pub(crate) use gpu::draw_instanced_units;
 pub use pack::{RenderCamera, pack_instances, pack_scene_into_lod};
 
@@ -25,11 +29,22 @@ pub const INSTANCE_STRIDE: usize = 64;
 pub const CUBE_VERTEX_COUNT: u32 = 36;
 /// 视图 uniform 字节数：mat4 + 3 × vec4。
 pub const VIEW_UNIFORM_SIZE: u64 = 112;
+/// GPU 计算展开输入：紧凑单位状态（5 × vec4<f32/u32>）。
+pub(crate) const GPU_UNIT_STRIDE: usize = 80;
+/// GPU 静态模型部件模板字节数（3 × vec4<f32>）。
+pub(crate) const GPU_PART_STRIDE: usize = 48;
+/// GPU 模型模板范围表项字节数（start/count 两个 u32）。
+pub(crate) const GPU_RANGE_STRIDE: usize = 8;
+/// GPU 调色板条目字节数（vec4<f32>）。
+pub(crate) const GPU_PALETTE_STRIDE: usize = 16;
 
-/// 渲染后端选择（默认 GPU 实例化；CPU 回退用于小规模/兼容排查）。
+/// 渲染后端选择（默认 GPU Compute；显式环境变量可回退）。
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderBackend {
+    /// 旧 GPU 实例化打包路径（`CRAFT_RENDER=gpu` 回退）。
     GpuInstanced,
+    /// GPU Compute 展开部件实例（默认路径）。
+    GpuCompute,
     CpuFallback,
 }
 
@@ -45,15 +60,36 @@ impl RenderBackend {
         *CACHE.get_or_init(|| {
             let mode = std::env::var("CRAFT_RENDER").unwrap_or_default();
             let cpu_env = std::env::var("CRAFT_CPU_RENDER").unwrap_or_default();
-            if mode.eq_ignore_ascii_case("cpu")
-                || mode.eq_ignore_ascii_case("fallback")
-                || matches!(cpu_env.as_str(), "1" | "true" | "TRUE")
-            {
-                RenderBackend::CpuFallback
-            } else {
-                RenderBackend::GpuInstanced
-            }
+            Self::from_values(&mode, &cpu_env)
         })
+    }
+
+    /// 解析显式回退/指定值；未设置或 `compute` 时默认走 GPU Compute。
+    fn from_values(mode: &str, cpu_env: &str) -> Self {
+        let mode = mode.trim();
+        let cpu_env = cpu_env.trim();
+        if mode.eq_ignore_ascii_case("cpu")
+            || mode.eq_ignore_ascii_case("fallback")
+            || cpu_env == "1"
+            || cpu_env.eq_ignore_ascii_case("true")
+        {
+            RenderBackend::CpuFallback
+        } else if mode.eq_ignore_ascii_case("gpu")
+            || mode.eq_ignore_ascii_case("gpu_instanced")
+            || mode.eq_ignore_ascii_case("gpu-instanced")
+            || mode.eq_ignore_ascii_case("instanced")
+        {
+            RenderBackend::GpuInstanced
+        } else if mode.is_empty()
+            || mode.eq_ignore_ascii_case("compute")
+            || mode.eq_ignore_ascii_case("gpu_compute")
+            || mode.eq_ignore_ascii_case("gpu-compute")
+        {
+            RenderBackend::GpuCompute
+        } else {
+            // 环境变量拼写错误等未知值保守回退旧路径。
+            RenderBackend::GpuInstanced
+        }
     }
 }
 
@@ -83,6 +119,33 @@ impl InstancedRenderData {
     }
 }
 
+/// GPU Compute 展开路径的主世界紧凑单位状态缓冲（双缓冲 Arc 交接渲染世界）。
+#[derive(Resource, Default)]
+pub struct GpuUnitRenderData {
+    /// 本帧紧凑 `GpuUnit` 记录字节。
+    pub bytes: Arc<Vec<u8>>,
+    spare: Arc<Vec<u8>>,
+    /// 可见单位数量（每条 80 字节）。
+    pub unit_count: u32,
+    /// 这些单位展开后的部件实例总数（用于 GPU 输出缓冲容量/绘制实例数）。
+    pub unit_part_count: u32,
+    /// 本帧快照插值 alpha 与动画时钟（供 GPU 计算单位姿态）。
+    pub alpha: f32,
+    pub elapsed: f32,
+    /// CPU 可见性/LOD 分级临时缓冲。
+    pub(crate) scratch: PackGpuScratch,
+}
+
+impl GpuUnitRenderData {
+    pub(crate) fn writable_spare_with_scratch(&mut self) -> (&mut Vec<u8>, &mut PackGpuScratch) {
+        (Arc::make_mut(&mut self.spare), &mut self.scratch)
+    }
+
+    pub(crate) fn swap_buffers(&mut self) {
+        std::mem::swap(&mut self.bytes, &mut self.spare);
+    }
+}
+
 /// 主世界持有的实例化着色器资源。
 #[derive(Resource)]
 pub struct InstancedAssets {
@@ -97,6 +160,73 @@ impl FromWorld for InstancedAssets {
             "instanced_units.wesl",
         ));
         Self { shader }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RenderBackend;
+
+    #[test]
+    fn render_backend_defaults_to_gpu_compute() {
+        assert_eq!(
+            RenderBackend::from_values("", ""),
+            RenderBackend::GpuCompute
+        );
+        for mode in [
+            "compute",
+            "gpu_compute",
+            "gpu-compute",
+            "Compute",
+            " COMPUTE ",
+        ] {
+            assert_eq!(
+                RenderBackend::from_values(mode, ""),
+                RenderBackend::GpuCompute,
+                "mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_backend_keeps_explicit_fallbacks() {
+        for mode in [
+            "gpu",
+            "gpu_instanced",
+            "gpu-instanced",
+            "instanced",
+            "GPU",
+            "unknown",
+            "typo",
+        ] {
+            assert_eq!(
+                RenderBackend::from_values(mode, ""),
+                RenderBackend::GpuInstanced,
+                "mode={mode:?}"
+            );
+        }
+        for mode in ["cpu", "fallback", "CPU", " fallback "] {
+            assert_eq!(
+                RenderBackend::from_values(mode, ""),
+                RenderBackend::CpuFallback,
+                "mode={mode:?}"
+            );
+        }
+        for cpu_env in ["1", "true", "TRUE", " True "] {
+            assert_eq!(
+                RenderBackend::from_values("compute", cpu_env),
+                RenderBackend::CpuFallback,
+                "cpu_env={cpu_env:?}"
+            );
+        }
+        assert_eq!(
+            RenderBackend::from_values("gpu", "0"),
+            RenderBackend::GpuInstanced
+        );
+        assert_eq!(
+            RenderBackend::from_values("", "false"),
+            RenderBackend::GpuCompute
+        );
     }
 }
 

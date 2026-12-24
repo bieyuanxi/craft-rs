@@ -17,7 +17,7 @@ Craft-rs 使用 Rust 2024 + Bevy 0.20（当前锁定 0.20.1）+ wgpu，采用“
 - **RTS 指挥**：单击/框选、集火、攻击移动、移动、停止、坚守、冲锋、撤退；5 种阵型与 3 种姿态；小队与战斗群编制。
 - **分层 AI 与士气**：阵营指挥官 → 战斗群 → 小队逐级决策（主攻、包抄、远程支援、预备队、防守），结合伤亡、侧翼压力等触发溃逃与重整。
 - **模拟 LOD 与确定性**：按配额划分 L0/L1/L2 模拟精度；每类随机行为使用独立确定性种子流，同平台固定种子、固定 tick 的状态哈希可复现。
-- **实例化渲染**：自定义 wgpu 实例化管线与 WESL 着色器，按 LOD 选择网格/代理模型，支持 GPU 实例化与 `CRAFT_RENDER=cpu` 逐实体回退路径；表现层通过快照插值，不反向写入模拟状态。
+- **实例化渲染**：自定义 wgpu 实例化管线与 WESL 着色器，默认 GPU Compute 展开单位部件，支持 `CRAFT_RENDER=gpu` 回退旧 GPU 实例化打包与 `CRAFT_RENDER=cpu` 逐实体回退路径；表现层通过快照插值，不反向写入模拟状态。
 - **开发与验收工具**：独立 GUI、兵种动作回归台、无头模拟 CLI、确定性指令回归台、回放录制/校验、浸泡测试与统一性能基准脚本。
 
 ## 工程结构
@@ -210,6 +210,8 @@ CRAFT_FULL_SOAK=1 scripts/m2_acceptance.sh
 | --- | --- |
 | `CRAFT_UI_FONT` | 指定界面中文字体文件路径 |
 | `CRAFT_PERF_LOG=1` | GUI 每 2 秒输出一行 `[perf]` 性能日志 |
+| `CRAFT_RENDER=compute` | 显式启用 GPU Compute 部件展开（默认路径，等价未设置） |
+| `CRAFT_RENDER=gpu` | 回退旧 GPU 实例化打包路径 |
 | `CRAFT_RENDER=cpu` / `CRAFT_CPU_RENDER=1` | 关闭 GPU 实例化，走逐实体 CPU 回退渲染路径 |
 | `CRAFT_SIM_WORKERS=1\|2\|4\|8` | 模拟阶段并行物理 worker 数（默认 4，不影响确定性结果） |
 | `CRAFT_CAM_FOCUS_X` / `_Y` / `_Z`、`CRAFT_CAM_YAW`、`CRAFT_CAM_PITCH`、`CRAFT_CAM_DIST` | 覆盖初始相机焦点、朝向、俯仰与视距 |

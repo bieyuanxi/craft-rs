@@ -164,7 +164,7 @@ codegen-units = 1
    - `pack_ms` 高：瓶颈在主线程实例打包/LOD 选择；
    - 两者都低但 `fps` 低：排查 GPU/驱动/窗口合成/垂直同步。
 3. **用基准脚本留档**：运行 `scripts/perf_bench.ps1`，保存 `target/perf-bench/summary.json`，记录机器、系统、构建配置和 tick 数，避免只凭肉眼判断。
-4. **隔离模拟与渲染**：用 `--headless --scene scenes/alpha_100k.ron --ticks 200 --report ...` 测纯模拟；再对比 GUI 的 `sim_ms`/`pack_ms`，区分是模拟还是渲染问题。也可用 `CRAFT_RENDER=cpu` 对比 GPU 实例化与 CPU 回退路径。
+4. **隔离模拟与渲染**：用 `--headless --scene scenes/alpha_100k.ron --ticks 200 --report ...` 测纯模拟；再对比 GUI 的 `sim_ms`/`pack_ms`，区分是模拟还是渲染问题。默认走 GPU Compute 部件展开；可用 `CRAFT_RENDER=gpu` 对比旧 GPU 实例化打包路径，用 `CRAFT_RENDER=cpu` 对比逐实体 CPU 回退路径。
 5. **检查系统干扰**：
    - 电源计划切换为高性能/卓越性能，确认 CPU 未因温度降频；
    - 任务管理器确认没有其他进程抢占 CPU/GPU/磁盘；

@@ -616,7 +616,7 @@ pub fn pack_lab_instances(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut data: ResMut<InstancedRenderData>,
 ) {
-    if *backend != RenderBackend::GpuInstanced {
+    if *backend == RenderBackend::CpuFallback {
         data.count = 0;
         return;
     }
