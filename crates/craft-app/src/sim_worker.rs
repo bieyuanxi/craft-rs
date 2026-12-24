@@ -13,8 +13,7 @@ use craft_game::step::step_world;
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch};
 use craft_game::VictoryConfig;
 use craft_sim::{
-    AiStats, FirePatchSnapshot, Order, ProjectileSnapshot, SimEvent, SimSnapshot, SimWorld,
-    TeamStats,
+    AiStats, FirePatchSnapshot, Order, ProjectileSnapshot, SimEvent, SimWorld, TeamStats,
 };
 use craft_voxel::VoxelWorld;
 
@@ -196,8 +195,7 @@ fn worker_main(
     let mut tick_count = 0u64;
     let mut terrain_version = INITIAL_TERRAIN_VERSION;
     let mut pool = BufferPool::default();
-    // 权威模拟快照仅在 worker 内复用；渲染快照由投影层输出后走既有缓冲池。
-    let mut sim_snapshots: Vec<SimSnapshot> = Vec::new();
+    // 渲染快照由投影层直接流式读取模拟世界后输出，走既有缓冲池复用。
     let mut projector = SnapshotProjector::new();
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -243,11 +241,10 @@ fn worker_main(
                     &victory,
                     &teams,
                 );
-                sim.units_snapshot(&mut sim_snapshots);
                 sim.projectiles_snapshot(&mut projectiles);
                 let mut fire_patches = Vec::new();
                 sim.fire_patches_snapshot(&mut fire_patches);
-                projector.project(tick_count, &sim_snapshots, &projectiles, &events, &mut units);
+                projector.project_world(tick_count, &sim, &projectiles, &events, &mut units);
                 sim.all_team_stats_into(&mut team_stats);
                 let out = StepOutput {
                     tick_count,

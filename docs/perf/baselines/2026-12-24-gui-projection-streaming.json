@@ -1,0 +1,575 @@
+{
+  "record_id": "2026-12-24-gui-projection-streaming",
+  "date": "2026-12-24",
+  "platform": "macOS 27.0.1 (Build 26A434) / Apple M4 10-core (4P+6E) / 16 GB / release lto=\"thin\" codegen-units=1",
+  "baseline": "main@64a91c6 (craft-app-base64)",
+  "optimized": "perf/gui-projection@e53c124 (craft-app-final)",
+  "environment_note": "同机交替 A/B，9s/次，丢弃每条日志首个 [perf] 采样；后台存在系统/桌面负载，报告保留中位数/IQR 与原始样本。",
+  "scenarios": {
+    "100k_closeup": {
+      "base": {
+        "sim": {
+          "n": 9,
+          "median": 6.79,
+          "mean": 7.387,
+          "p25": 6.44,
+          "p75": 7.195,
+          "min": 6.39,
+          "max": 12.39,
+          "values": [
+            12.39,
+            6.64,
+            7.16,
+            6.39,
+            6.79,
+            6.48,
+            7.0,
+            6.4,
+            7.23
+          ]
+        },
+        "fps": {
+          "n": 9,
+          "median": 144.0,
+          "mean": 138.9,
+          "p25": 137.95,
+          "p75": 144.0,
+          "min": 110.6,
+          "max": 144.1,
+          "values": [
+            110.6,
+            139.8,
+            144.0,
+            136.1,
+            144.0,
+            144.0,
+            143.5,
+            144.1,
+            144.0
+          ]
+        },
+        "pack": {
+          "n": 9,
+          "median": 1.65,
+          "mean": 1.74,
+          "p25": 1.605,
+          "p75": 1.775,
+          "min": 1.54,
+          "max": 2.4,
+          "values": [
+            2.4,
+            1.75,
+            1.67,
+            1.65,
+            1.58,
+            1.54,
+            1.64,
+            1.63,
+            1.8
+          ]
+        }
+      },
+      "opt": {
+        "sim": {
+          "n": 8,
+          "median": 6.0,
+          "mean": 6.071,
+          "p25": 5.77,
+          "p75": 6.38,
+          "min": 5.64,
+          "max": 6.75,
+          "values": [
+            6.06,
+            6.75,
+            5.83,
+            6.46,
+            5.94,
+            5.75,
+            5.64,
+            6.14
+          ]
+        },
+        "fps": {
+          "n": 8,
+          "median": 144.0,
+          "mean": 144.012,
+          "p25": 144.0,
+          "p75": 144.0,
+          "min": 144.0,
+          "max": 144.1,
+          "values": [
+            144.1,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0
+          ]
+        },
+        "pack": {
+          "n": 8,
+          "median": 1.65,
+          "mean": 1.635,
+          "p25": 1.58,
+          "p75": 1.695,
+          "min": 1.52,
+          "max": 1.7,
+          "values": [
+            1.61,
+            1.66,
+            1.68,
+            1.64,
+            1.52,
+            1.7,
+            1.57,
+            1.7
+          ]
+        }
+      }
+    },
+    "300k_closeup": {
+      "base": {
+        "sim": {
+          "n": 8,
+          "median": 24.27,
+          "mean": 24.663,
+          "p25": 23.475,
+          "p75": 25.365,
+          "min": 19.94,
+          "max": 31.34,
+          "values": [
+            23.4,
+            24.1,
+            25.54,
+            23.7,
+            19.94,
+            24.84,
+            31.34,
+            24.44
+          ]
+        },
+        "fps": {
+          "n": 8,
+          "median": 124.7,
+          "mean": 125.188,
+          "p25": 123.85,
+          "p75": 127.15,
+          "min": 123.2,
+          "max": 128.3,
+          "values": [
+            124.9,
+            124.0,
+            124.5,
+            128.3,
+            124.9,
+            123.8,
+            123.2,
+            127.9
+          ]
+        },
+        "pack": {
+          "n": 8,
+          "median": 4.585,
+          "mean": 4.589,
+          "p25": 4.44,
+          "p75": 4.885,
+          "min": 3.78,
+          "max": 5.14,
+          "values": [
+            4.67,
+            5.14,
+            3.78,
+            4.42,
+            4.5,
+            4.92,
+            4.5,
+            4.78
+          ]
+        }
+      },
+      "opt": {
+        "sim": {
+          "n": 8,
+          "median": 21.515,
+          "mean": 21.304,
+          "p25": 19.585,
+          "p75": 22.905,
+          "min": 19.24,
+          "max": 23.18,
+          "values": [
+            19.24,
+            22.09,
+            20.23,
+            20.94,
+            19.37,
+            23.12,
+            22.26,
+            23.18
+          ]
+        },
+        "fps": {
+          "n": 8,
+          "median": 127.2,
+          "mean": 126.825,
+          "p25": 126.175,
+          "p75": 128.875,
+          "min": 121.3,
+          "max": 129.1,
+          "values": [
+            126.9,
+            126.1,
+            126.4,
+            129.1,
+            127.5,
+            128.2,
+            121.3,
+            129.1
+          ]
+        },
+        "pack": {
+          "n": 8,
+          "median": 4.29,
+          "mean": 4.107,
+          "p25": 3.57,
+          "p75": 4.518,
+          "min": 3.24,
+          "max": 4.87,
+          "values": [
+            4.42,
+            3.24,
+            4.3,
+            4.28,
+            4.87,
+            4.55,
+            3.66,
+            3.54
+          ]
+        }
+      }
+    },
+    "100k_default": {
+      "base": {
+        "sim": {
+          "n": 9,
+          "median": 5.48,
+          "mean": 5.558,
+          "p25": 5.39,
+          "p75": 5.805,
+          "min": 5.28,
+          "max": 5.95,
+          "values": [
+            5.42,
+            5.88,
+            5.73,
+            5.48,
+            5.5,
+            5.41,
+            5.28,
+            5.37,
+            5.95
+          ]
+        },
+        "fps": {
+          "n": 9,
+          "median": 144.0,
+          "mean": 143.944,
+          "p25": 144.0,
+          "p75": 144.0,
+          "min": 143.5,
+          "max": 144.0,
+          "values": [
+            144.0,
+            143.5,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0
+          ]
+        },
+        "pack": {
+          "n": 9,
+          "median": 1.9,
+          "mean": 1.906,
+          "p25": 1.88,
+          "p75": 1.935,
+          "min": 1.85,
+          "max": 1.97,
+          "values": [
+            1.9,
+            1.91,
+            1.88,
+            1.89,
+            1.94,
+            1.97,
+            1.93,
+            1.88,
+            1.85
+          ]
+        }
+      },
+      "opt": {
+        "sim": {
+          "n": 9,
+          "median": 4.93,
+          "mean": 4.931,
+          "p25": 4.815,
+          "p75": 5.0,
+          "min": 4.77,
+          "max": 5.21,
+          "values": [
+            4.78,
+            4.85,
+            5.21,
+            4.95,
+            4.99,
+            4.93,
+            5.01,
+            4.77,
+            4.89
+          ]
+        },
+        "fps": {
+          "n": 9,
+          "median": 144.0,
+          "mean": 144.0,
+          "p25": 144.0,
+          "p75": 144.0,
+          "min": 144.0,
+          "max": 144.0,
+          "values": [
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0,
+            144.0
+          ]
+        },
+        "pack": {
+          "n": 9,
+          "median": 1.91,
+          "mean": 1.91,
+          "p25": 1.865,
+          "p75": 1.945,
+          "min": 1.85,
+          "max": 1.97,
+          "values": [
+            1.85,
+            1.94,
+            1.91,
+            1.95,
+            1.97,
+            1.85,
+            1.91,
+            1.93,
+            1.88
+          ]
+        }
+      }
+    }
+  },
+  "sample_profile": {
+    "note": "macOS sample 3s after 2s warmup on alpha_300k fixed closeup; craft-sim worker thread; counts are stack-sample units (not wall-clock ms). Ratios are used because background machine load varied.",
+    "runs": [
+      {
+        "binary": "base",
+        "worker_total": 705,
+        "step_world_branch": 483,
+        "projection_plus_snapshot_branches": [
+          112,
+          67
+        ],
+        "projection_plus_snapshot_over_step_pct": 37.1
+      },
+      {
+        "binary": "opt",
+        "worker_total": 717,
+        "step_world_branch": 569,
+        "project_world_branch": 115,
+        "project_world_over_step_pct": 20.2
+      },
+      {
+        "binary": "base",
+        "worker_total": 831,
+        "step_world_branch": 574,
+        "projection_plus_snapshot_branches": [
+          145,
+          84
+        ],
+        "projection_plus_snapshot_over_step_pct": 39.9
+      },
+      {
+        "binary": "opt",
+        "worker_total": 814,
+        "step_world_branch": 645,
+        "project_world_branch": 138,
+        "project_world_over_step_pct": 21.4
+      }
+    ]
+  },
+  "official_smoke": {
+    "passed": true,
+    "failures": [],
+    "ticks": 200,
+    "gui_frames": 360,
+    "gui_default": {
+      "fps": 117.3,
+      "sim_ms": 5.04,
+      "pack_ms": 1.71,
+      "instances": 78898,
+      "units": 99933,
+      "lod": [
+        0,
+        0,
+        78154
+      ]
+    },
+    "gui_closeup": {
+      "fps": 117.1,
+      "sim_ms": 6.7,
+      "pack_ms": 1.6,
+      "instances": 167308,
+      "units": 99933,
+      "lod": [
+        8944,
+        9520,
+        49086
+      ]
+    },
+    "hashes": {
+      "10k": "0x30e917f82dc33578",
+      "100k": "0x4dafb9161cf16962",
+      "300k": "0x21b1c221c5283507",
+      "500k": "0x34f5a66f9d2facc3"
+    }
+  },
+  "determinism": {
+    "headless_200t": {
+      "10k": "0x30e917f82dc33578",
+      "100k": "0x4dafb9161cf16962",
+      "300k": "0x21b1c221c5283507",
+      "500k": "0x34f5a66f9d2facc3"
+    },
+    "workers_1_4_8_alpha_100k_300k": "all matched baseline",
+    "extra_scenes": "alpha_100k_all_kinds 400t 0xa11cd4058168a32a; fire_pot_demo 400t 0x43bf4d999a228651; horse_archer_demo 400t 0x8a96262553b5d3b4; rose_knight_spin_demo 400t 0x4523dd2fc2efca70; alpha_100k 1000t 0x1027a2b79e1ee9a8"
+  },
+  "windows": {
+    "environment": "Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H (8c16t) / 15.2 GiB / RTX 3060 Laptop (Vulkan) / release lto=thin codegen-units=1",
+    "baseline": "main@64a91c6",
+    "optimized": "perf/gui-projection@19e452e",
+    "official_smoke": {
+      "passed": true,
+      "failures": [],
+      "headless_avg_ms": {
+        "10k": 1.89,
+        "100k": 8.68,
+        "300k": 24.99,
+        "500k": 40.72
+      },
+      "gui_default": {
+        "fps": 97.5,
+        "sim_ms": 17.73,
+        "pack_ms": 6.12
+      },
+      "gui_closeup": {
+        "fps": 86.3,
+        "sim_ms": 22.46,
+        "pack_ms": 9.59
+      }
+    },
+    "gui_ab": {
+      "100k_default": {
+        "base_sim_median": 18.95,
+        "base_sim_iqr": [
+          18.7,
+          21.43
+        ],
+        "opt_sim_median": 16.55,
+        "opt_sim_iqr": [
+          16.0,
+          17.59
+        ],
+        "sim_median_delta_pct": -12.7,
+        "base_sim_mean": 20.41,
+        "opt_sim_mean": 17.09,
+        "sim_mean_delta_pct": -16.2,
+        "base_pack_median": 7.02,
+        "opt_pack_median": 6.61,
+        "base_fps_median": 83.8,
+        "opt_fps_median": 86.8
+      },
+      "100k_closeup": {
+        "base_sim_median": 21.97,
+        "base_sim_iqr": [
+          21.37,
+          25.59
+        ],
+        "opt_sim_median": 19.79,
+        "opt_sim_iqr": [
+          19.2,
+          22.18
+        ],
+        "sim_median_delta_pct": -9.9,
+        "base_sim_mean": 23.81,
+        "opt_sim_mean": 20.91,
+        "sim_mean_delta_pct": -12.2,
+        "base_pack_median": 8.81,
+        "opt_pack_median": 9.36,
+        "base_fps_median": 70.6,
+        "opt_fps_median": 70.9
+      },
+      "300k_closeup": {
+        "base_sim_median": 54.64,
+        "base_sim_iqr": [
+          49.64,
+          62.59
+        ],
+        "opt_sim_median": 50.86,
+        "opt_sim_iqr": [
+          47.98,
+          55.86
+        ],
+        "sim_median_delta_pct": -6.9,
+        "base_sim_mean": 57.75,
+        "opt_sim_mean": 52.63,
+        "sim_mean_delta_pct": -8.9,
+        "base_pack_median": 12.0,
+        "opt_pack_median": 12.85,
+        "base_fps_median": 37.2,
+        "opt_fps_median": 37.0
+      }
+    },
+    "hashes": {
+      "10k": "0xda20d345ebd98766",
+      "100k": "0x2e45cc977bdcfc98",
+      "300k": "0x0c46b16abd0d11eb",
+      "500k": "0xdbd22f3293bfd4f6"
+    },
+    "headless_ab_tick_avg_ms": {
+      "10k": [
+        1.855,
+        1.878
+      ],
+      "100k": [
+        7.976,
+        8.032
+      ],
+      "300k": [
+        23.075,
+        23.101
+      ],
+      "500k": [
+        38.39,
+        38.606
+      ]
+    }
+  }
+}

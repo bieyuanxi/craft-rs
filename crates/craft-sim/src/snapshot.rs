@@ -270,46 +270,52 @@ impl SimWorld {
         out
     }
 
-    /// 覆盖写入所有存活单位的权威模拟快照（`out` 先 clear，按 UnitId 升序）。
-    /// 不包含表现层平滑/动画计时字段；这些由 craft-app 投影层根据本快照历史生成。
-    pub fn units_snapshot(&self, out: &mut Vec<SimSnapshot>) {
-        out.clear();
-        out.reserve(self.alive_unit_count);
+    /// 按 UnitId 升序遍历所有存活单位的权威模拟快照，不构造整块中间 Vec。
+    /// 供 GUI 投影层直接流式消费，避免先写 `units_snapshot` 再逐项读取的二次内存流量。
+    pub fn for_each_unit_snapshot(&self, mut visit: impl FnMut(SimSnapshot)) {
         // 灼烧列表与单位列表同为按 UnitId 升序：顺序归并读取，避免对每个存活单位查侧表。
-        let mut burn_iter = self.burning_units.iter().copied().peekable();
+        let burns = &self.burning_units;
+        let mut burn_i = 0usize;
+        let mut last_squad: Option<(SquadId, f32)> = None;
         for (idx, u) in self.units.iter().enumerate() {
             if !u.alive {
                 continue;
             }
             let uid = idx as u32;
             let mut burn_ticks = 0u32;
-            while let Some(&burn_uid) = burn_iter.peek() {
-                if burn_uid < uid {
-                    burn_iter.next();
-                    continue;
-                }
-                if burn_uid == uid {
-                    burn_iter.next();
-                    burn_ticks = self
-                        .burning_states
-                        .get(&burn_uid)
-                        .map_or(0, |state| state.ticks_remaining);
-                }
-                break;
+            while burn_i < burns.len() && burns[burn_i] < uid {
+                burn_i += 1;
             }
-            let max_hp = u.stats().max_hp;
+            if burn_i < burns.len() && burns[burn_i] == uid {
+                burn_i += 1;
+                burn_ticks = self
+                    .burning_states
+                    .get(&uid)
+                    .map_or(0, |state| state.ticks_remaining);
+            }
+            let max_hp = u.kind.def().stats.max_hp;
             let hp_ratio = if max_hp > 0.0 && max_hp.is_finite() {
                 (u.hp / max_hp).clamp(0.0, 1.0)
             } else {
                 0.0
             };
             let morale = match u.squad {
-                Some(sid) => self
-                    .squads
-                    .get(sid.0 as usize)
-                    .map(|sq| sq.morale)
-                    .unwrap_or(1.0)
-                    .clamp(0.0, 1.0),
+                Some(sid) => {
+                    if let Some((cached_sid, morale)) = last_squad
+                        && cached_sid == sid
+                    {
+                        morale
+                    } else {
+                        let morale = self
+                            .squads
+                            .get(sid.0 as usize)
+                            .map(|sq| sq.morale)
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 1.0);
+                        last_squad = Some((sid, morale));
+                        morale
+                    }
+                }
                 None => 1.0,
             };
             let spin_timer = if u.kind == UnitKind::RoseKnight {
@@ -335,7 +341,7 @@ impl SimWorld {
             } else {
                 (WeaponMode::Bow, 0.0)
             };
-            out.push(SimSnapshot {
+            visit(SimSnapshot {
                 id: UnitId(uid),
                 team: u.team,
                 kind: u.kind,
@@ -375,6 +381,14 @@ impl SimWorld {
                 lod_phase: u.lod_phase,
             });
         }
+    }
+
+    /// 覆盖写入所有存活单位的权威模拟快照（`out` 先 clear，按 UnitId 升序）。
+    /// 不包含表现层平滑/动画计时字段；这些由 craft-app 投影层根据本快照历史生成。
+    pub fn units_snapshot(&self, out: &mut Vec<SimSnapshot>) {
+        out.clear();
+        out.reserve(self.alive_unit_count);
+        self.for_each_unit_snapshot(|snapshot| out.push(snapshot));
     }
 
     /// 覆盖写入所有活跃投射物快照。
