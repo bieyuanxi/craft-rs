@@ -1,0 +1,693 @@
+{
+  "record": "2026-12-25-gpu-buffer-ring",
+  "code": {
+    "baseline": "main@83889f5",
+    "candidate": "a0f33a6",
+    "pr": "#125"
+  },
+  "macos": {
+    "environment": "macOS 27.0.1 / Apple M4 10-core / 16GB / release lto=thin codegen-units=1",
+    "method": "same-machine CPU profile, 3 scenes x 3 rounds x 5s, CRAFT_PROFILE=1 CRAFT_PROFILE_GPU_STRIDE=10, steady median",
+    "baseline": {
+      "100k_default": {
+        "profile": {
+          "vis_ms": {
+            "median": 0.424,
+            "mean": 0.4293,
+            "n": 3
+          },
+          "lod_ms": {
+            "median": 0.362,
+            "mean": 0.365,
+            "n": 3
+          },
+          "encode_ms": {
+            "median": 0.684,
+            "mean": 0.6957,
+            "n": 3
+          },
+          "extras_ms": {
+            "median": 0.006,
+            "mean": 0.006,
+            "n": 3
+          },
+          "fire_ms": {
+            "median": 0.268,
+            "mean": 0.2687,
+            "n": 3
+          },
+          "prepare_ms": {
+            "median": 0.952,
+            "mean": 0.9553,
+            "n": 3
+          },
+          "upload_kb": {
+            "median": 5953.5,
+            "mean": 5953.6667,
+            "n": 3
+          },
+          "writes": {
+            "median": 3.57,
+            "mean": 3.5733,
+            "n": 3
+          },
+          "vec_allocs": {
+            "median": 2.0,
+            "mean": 2.0,
+            "n": 3
+          },
+          "buf_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "bg_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_n": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_compute_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_draw_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          }
+        },
+        "perf": {
+          "fps": {
+            "median": 60.0,
+            "mean": 60.0,
+            "n": 3
+          },
+          "sim_ms": {
+            "median": 5.81,
+            "mean": 5.8633,
+            "n": 3
+          },
+          "pack_ms": {
+            "median": 1.7,
+            "mean": 1.53,
+            "n": 3
+          },
+          "inst": {
+            "median": 104154.0,
+            "mean": 104151.3333,
+            "n": 3
+          }
+        },
+        "profile_samples": 3
+      },
+      "100k_closeup": {
+        "profile": {
+          "vis_ms": {
+            "median": 0.419,
+            "mean": 0.4263,
+            "n": 3
+          },
+          "lod_ms": {
+            "median": 0.314,
+            "mean": 0.314,
+            "n": 3
+          },
+          "encode_ms": {
+            "median": 0.609,
+            "mean": 0.6087,
+            "n": 3
+          },
+          "extras_ms": {
+            "median": 0.006,
+            "mean": 0.006,
+            "n": 3
+          },
+          "fire_ms": {
+            "median": 0.287,
+            "mean": 0.286,
+            "n": 3
+          },
+          "prepare_ms": {
+            "median": 0.825,
+            "mean": 0.8237,
+            "n": 3
+          },
+          "upload_kb": {
+            "median": 4892.0,
+            "mean": 4891.9667,
+            "n": 3
+          },
+          "writes": {
+            "median": 3.57,
+            "mean": 3.57,
+            "n": 3
+          },
+          "vec_allocs": {
+            "median": 2.0,
+            "mean": 2.0,
+            "n": 3
+          },
+          "buf_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "bg_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_n": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_compute_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_draw_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          }
+        },
+        "perf": {
+          "fps": {
+            "median": 60.1,
+            "mean": 60.0667,
+            "n": 3
+          },
+          "sim_ms": {
+            "median": 5.9,
+            "mean": 5.9133,
+            "n": 3
+          },
+          "pack_ms": {
+            "median": 1.58,
+            "mean": 1.5133,
+            "n": 3
+          },
+          "inst": {
+            "median": 233842.0,
+            "mean": 233845.0,
+            "n": 3
+          }
+        },
+        "profile_samples": 3
+      },
+      "300k_closeup": {
+        "profile": {
+          "vis_ms": {
+            "median": 0.687,
+            "mean": 0.685,
+            "n": 3
+          },
+          "lod_ms": {
+            "median": 0.185,
+            "mean": 0.186,
+            "n": 3
+          },
+          "encode_ms": {
+            "median": 0.555,
+            "mean": 0.5527,
+            "n": 3
+          },
+          "extras_ms": {
+            "median": 0.01,
+            "mean": 0.0097,
+            "n": 3
+          },
+          "fire_ms": {
+            "median": 0.53,
+            "mean": 0.5317,
+            "n": 3
+          },
+          "prepare_ms": {
+            "median": 0.544,
+            "mean": 0.5433,
+            "n": 3
+          },
+          "upload_kb": {
+            "median": 4132.3,
+            "mean": 4132.2,
+            "n": 3
+          },
+          "writes": {
+            "median": 4.0,
+            "mean": 4.0,
+            "n": 3
+          },
+          "vec_allocs": {
+            "median": 2.0,
+            "mean": 2.0,
+            "n": 3
+          },
+          "buf_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "bg_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_n": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_compute_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_draw_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          }
+        },
+        "perf": {
+          "fps": {
+            "median": 60.0,
+            "mean": 60.0333,
+            "n": 3
+          },
+          "sim_ms": {
+            "median": 10.55,
+            "mean": 10.4633,
+            "n": 3
+          },
+          "pack_ms": {
+            "median": 1.62,
+            "mean": 1.5267,
+            "n": 3
+          },
+          "inst": {
+            "median": 224851.0,
+            "mean": 224808.6667,
+            "n": 3
+          }
+        },
+        "profile_samples": 3
+      }
+    },
+    "after": {
+      "100k_default": {
+        "profile": {
+          "vis_ms": {
+            "median": 0.421,
+            "mean": 0.4063,
+            "n": 3
+          },
+          "lod_ms": {
+            "median": 0.358,
+            "mean": 0.3507,
+            "n": 3
+          },
+          "encode_ms": {
+            "median": 0.669,
+            "mean": 0.6523,
+            "n": 3
+          },
+          "extras_ms": {
+            "median": 0.006,
+            "mean": 0.0117,
+            "n": 3
+          },
+          "fire_ms": {
+            "median": 0.268,
+            "mean": 0.262,
+            "n": 3
+          },
+          "prepare_ms": {
+            "median": 0.921,
+            "mean": 0.9007,
+            "n": 3
+          },
+          "upload_kb": {
+            "median": 5953.4,
+            "mean": 5916.0,
+            "n": 3
+          },
+          "writes": {
+            "median": 2.57,
+            "mean": 2.71,
+            "n": 3
+          },
+          "vec_allocs": {
+            "median": 0.0,
+            "mean": 0.0033,
+            "n": 3
+          },
+          "buf_rebuilds": {
+            "median": 0.0,
+            "mean": 1.3333,
+            "n": 3
+          },
+          "bg_rebuilds": {
+            "median": 0.0,
+            "mean": 1.3333,
+            "n": 3
+          },
+          "gpu_n": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_compute_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_draw_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          }
+        },
+        "perf": {
+          "fps": {
+            "median": 60.0,
+            "mean": 57.4667,
+            "n": 3
+          },
+          "sim_ms": {
+            "median": 5.79,
+            "mean": 5.8067,
+            "n": 3
+          },
+          "pack_ms": {
+            "median": 1.71,
+            "mean": 1.69,
+            "n": 3
+          },
+          "inst": {
+            "median": 104146.0,
+            "mean": 103115.0,
+            "n": 3
+          }
+        },
+        "profile_samples": 3
+      },
+      "100k_closeup": {
+        "profile": {
+          "vis_ms": {
+            "median": 0.428,
+            "mean": 0.4257,
+            "n": 3
+          },
+          "lod_ms": {
+            "median": 0.312,
+            "mean": 0.3127,
+            "n": 3
+          },
+          "encode_ms": {
+            "median": 0.583,
+            "mean": 0.5847,
+            "n": 3
+          },
+          "extras_ms": {
+            "median": 0.006,
+            "mean": 0.006,
+            "n": 3
+          },
+          "fire_ms": {
+            "median": 0.284,
+            "mean": 0.285,
+            "n": 3
+          },
+          "prepare_ms": {
+            "median": 0.768,
+            "mean": 0.7677,
+            "n": 3
+          },
+          "upload_kb": {
+            "median": 4891.8,
+            "mean": 4891.8,
+            "n": 3
+          },
+          "writes": {
+            "median": 2.58,
+            "mean": 2.5733,
+            "n": 3
+          },
+          "vec_allocs": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "buf_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "bg_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_n": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_compute_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_draw_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          }
+        },
+        "perf": {
+          "fps": {
+            "median": 60.0,
+            "mean": 60.0333,
+            "n": 3
+          },
+          "sim_ms": {
+            "median": 6.08,
+            "mean": 5.9767,
+            "n": 3
+          },
+          "pack_ms": {
+            "median": 1.7,
+            "mean": 1.51,
+            "n": 3
+          },
+          "inst": {
+            "median": 233842.0,
+            "mean": 233845.0,
+            "n": 3
+          }
+        },
+        "profile_samples": 3
+      },
+      "300k_closeup": {
+        "profile": {
+          "vis_ms": {
+            "median": 0.693,
+            "mean": 0.6907,
+            "n": 3
+          },
+          "lod_ms": {
+            "median": 0.189,
+            "mean": 0.188,
+            "n": 3
+          },
+          "encode_ms": {
+            "median": 0.564,
+            "mean": 0.5603,
+            "n": 3
+          },
+          "extras_ms": {
+            "median": 0.01,
+            "mean": 0.01,
+            "n": 3
+          },
+          "fire_ms": {
+            "median": 0.545,
+            "mean": 0.5407,
+            "n": 3
+          },
+          "prepare_ms": {
+            "median": 0.52,
+            "mean": 0.5207,
+            "n": 3
+          },
+          "upload_kb": {
+            "median": 4132.1,
+            "mean": 4132.1,
+            "n": 3
+          },
+          "writes": {
+            "median": 3.0,
+            "mean": 3.0,
+            "n": 3
+          },
+          "vec_allocs": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "buf_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "bg_rebuilds": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_n": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_compute_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          },
+          "gpu_draw_ms": {
+            "median": 0.0,
+            "mean": 0.0,
+            "n": 3
+          }
+        },
+        "perf": {
+          "fps": {
+            "median": 60.0,
+            "mean": 60.0333,
+            "n": 3
+          },
+          "sim_ms": {
+            "median": 10.45,
+            "mean": 10.4067,
+            "n": 3
+          },
+          "pack_ms": {
+            "median": 1.61,
+            "mean": 1.4733,
+            "n": 3
+          },
+          "inst": {
+            "median": 224851.0,
+            "mean": 224808.6667,
+            "n": 3
+          }
+        },
+        "profile_samples": 3
+      }
+    },
+    "note": "display sleep prevented Core3d draw during local post-change runs; CPU prepare/pack fields unaffected"
+  },
+  "windows": {
+    "environment": "Windows 10 Home 19045 / Ryzen 7 6800H 8C16T / 15.2 GiB / RTX 3060 Laptop Vulkan 617.42 / rustc 1.100.1 / release lto=thin codegen-units=1",
+    "checks": {
+      "check": "pass",
+      "tests": "295 passed, 0 failed, 1 ignored",
+      "clippy": "exit 0 no new warnings",
+      "perf_records_check": "PASS"
+    },
+    "method": "CRAFT_PROFILE=1 CRAFT_PERF_LOG=1 CRAFT_NO_VSYNC=1 CRAFT_PROFILE_GPU_STRIDE=10, alternating 4 rounds x 9s, discard first transient, 100k n=8/side, 300k n=4/side",
+    "ab_median": {
+      "100k_default": {
+        "fps_base": 174.5,
+        "fps_new": 174.45,
+        "sim_ms_base": 14.48,
+        "sim_ms_new": 13.79,
+        "pack_ms_base": 3.33,
+        "pack_ms_new": 3.03,
+        "prepare_ms_base": 0.8135,
+        "prepare_ms_new": 0.814,
+        "upload_kb_base": 6011.8,
+        "upload_kb_new": 6011.7,
+        "writes_base": 3.475,
+        "writes_new": 2.48,
+        "vec_allocs_base": 2.0,
+        "vec_allocs_new": 0.0
+      },
+      "100k_closeup": {
+        "fps_base": 184.6,
+        "fps_new": 183.05,
+        "sim_ms_base": 13.82,
+        "sim_ms_new": 14.05,
+        "pack_ms_base": 2.67,
+        "pack_ms_new": 2.21,
+        "prepare_ms_base": 0.598,
+        "prepare_ms_new": 0.5975,
+        "upload_kb_base": 4901.0,
+        "upload_kb_new": 4900.9,
+        "writes_base": 3.475,
+        "writes_new": 2.475,
+        "vec_allocs_base": 2.0,
+        "vec_allocs_new": 0.0
+      },
+      "300k_closeup": {
+        "fps_base": 89.35,
+        "fps_new": 89.1,
+        "sim_ms_base": 36.97,
+        "sim_ms_new": 36.86,
+        "pack_ms_base": 4.4,
+        "pack_ms_new": 4.68,
+        "prepare_ms_base": 0.6385,
+        "prepare_ms_new": 0.6165,
+        "upload_kb_base": 5316.8,
+        "upload_kb_new": 5316.9,
+        "writes_base": 4.0,
+        "writes_new": 3.0,
+        "vec_allocs_base": 2.0,
+        "vec_allocs_new": 0.0
+      }
+    },
+    "steady_rebuilds": {
+      "buf_rebuilds": 0,
+      "bg_rebuilds": 0
+    },
+    "screenshots": {
+      "resolution": "2880x1800",
+      "scene_mean_abs_diff_0_255": {
+        "fire_pot_demo": 0.018,
+        "horse_archer_demo": 0.109,
+        "rose_knight_spin_demo": 0.002,
+        "100k_default": 11.5,
+        "100k_closeup": 6.0,
+        "300k_closeup": 12.4
+      },
+      "note": "large scenes differ by sim/frame phase; layout/content matched; logs no errors"
+    },
+    "memory_300k_40s": {
+      "rss_ws_mb_start_highwater": 1387.2,
+      "rss_ws_mb_end": 1406.8,
+      "private_mb_start_highwater": 2234.8,
+      "private_mb_end": 2256.7,
+      "gpu_dedicated_mb_16_samples": 45.9,
+      "note": "bounded, no per-frame growth; baseline also drifts slowly due game state"
+    },
+    "hashes": {
+      "4scales": [
+        "0xda20d345ebd98766",
+        "0x2e45cc977bdcfc98",
+        "0x0c46b16abd0d11eb",
+        "0xdbd22f3293bfd4f6"
+      ],
+      "workers_extra": "all pass; CRAFT_RENDER=gpu fallback normal"
+    },
+    "conclusion": "pass: vec_allocs 2->0, writes -1/frame, prepare_ms no regression (300k -3.4%), fps flat, screenshots/hashes/memory bounded"
+  }
+}
