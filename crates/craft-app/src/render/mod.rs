@@ -206,9 +206,22 @@ pub fn draw_markers(
         gizmos.circle(iso, radius, color).resolution(40);
     }
 
+    if game.selection.is_empty() {
+        return;
+    }
     let mut drawn = 0usize;
+    // 选区与快照均按 UnitId 升序：双指针合并，避免对每个单位查 BTreeSet。
+    let mut selected = game.selection.iter().copied().peekable();
     for s in &game.units {
-        if game.selection.contains(&s.id) {
+        while let Some(&id) = selected.peek() {
+            if id < s.id {
+                selected.next();
+            } else {
+                break;
+            }
+        }
+        if selected.peek().copied() == Some(s.id) {
+            selected.next();
             if drawn >= 1500 {
                 break;
             }

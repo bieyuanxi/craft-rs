@@ -120,8 +120,7 @@ pub fn pack_fire_fx(
     dst.clear();
     dst.reserve(
         patches.len() * 2 * FIRE_FX_STRIDE
-            + units.iter().filter(|u| u.burn_ratio > 0.0).count().min(MAX_BURN_SPRITES)
-                * FIRE_FX_STRIDE,
+            + units.len().min(MAX_BURN_SPRITES) * FIRE_FX_STRIDE,
     );
     // 视觉合并：同一点被多枚火油罐重叠覆盖时，合并为一个更完整的火场集群，
     // 避免多份焦痕/火焰/烟柱在同一位置叠加成一团过曝的色块（模拟层语义不变）。

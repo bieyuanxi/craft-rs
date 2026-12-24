@@ -126,6 +126,7 @@ pub fn update_hud(
     render: Res<InstancedRenderData>,
     time: Res<Time>,
     mut fps: ResMut<UiFps>,
+    mut refresh: Local<f32>,
     mut hud_q: Query<&mut Text, With<HudText>>,
 ) {
     let dt = time.delta_secs().max(1e-4);
@@ -135,6 +136,12 @@ pub fn update_hud(
     } else {
         fps.smooth * 0.92 + inst * 0.08
     };
+    // HUD 文本无需每帧重建/重排；限制到约 10Hz，降低每帧 UI/文字布局成本。
+    *refresh += dt;
+    if *refresh < 0.1 {
+        return;
+    }
+    *refresh = 0.0;
 
     let blue = game.team_stats(PLAYER_TEAM);
     let red = game.team_stats(ENEMY_TEAM);
