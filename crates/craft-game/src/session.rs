@@ -453,6 +453,9 @@ impl GameSession {
 
     /// 确定性状态哈希（FNV-1a 64）：覆盖步数、阵营统计、体素变化计数、
     /// 全部存活单位与活跃投射物，用于固定种子回归（AS-08）。
+    ///
+    /// 哈希只覆盖逻辑模拟状态；阶段耗时、AI 耗时等墙钟遥测、指针地址或
+    /// 随机迭代顺序不得进入权威 digest，否则会导致跨进程/跨平台不确定性。
     pub fn state_hash(&self) -> u64 {
         let mut h = StateHasher::new();
         h.write_u64(self.tick_count);
@@ -687,6 +690,23 @@ SceneConfig(
             c.step();
         }
         assert_ne!(a.state_hash(), c.state_hash());
+    }
+
+    #[test]
+    fn stage_profiling_telemetry_does_not_change_state_hash() {
+        let scene = small_scene();
+        let mut baseline = GameSession::from_scene(&scene).expect("build baseline");
+        let mut profiled = GameSession::from_scene(&scene).expect("build profiled");
+        profiled.set_stage_profiling(true);
+        for _ in 0..60 {
+            baseline.step();
+            profiled.step();
+        }
+        assert_eq!(
+            baseline.state_hash(),
+            profiled.state_hash(),
+            "wall-clock stage profiling must not affect authoritative state_hash"
+        );
     }
 
     #[test]
