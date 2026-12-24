@@ -160,8 +160,10 @@ impl RenderProfile {
         let Ok(mut acc) = self.shared.lock() else {
             return ProfileReport::default();
         };
+        let gpu_timestamps = acc.gpu_timestamps;
         let report = ProfileAccum::from_accum(&acc);
         *acc = ProfileAccum::default();
+        acc.gpu_timestamps = gpu_timestamps;
         report
     }
 }
@@ -300,6 +302,9 @@ mod tests {
         assert_eq!(report.gpu_samples, 2);
         assert!((report.gpu_compute_ms - 2.0).abs() < 1e-6);
         assert!((report.gpu_draw_ms - 4.0).abs() < 1e-6);
-        assert_eq!(profile.take_report().main_frames, 0);
+        let cleared = profile.take_report();
+        assert_eq!(cleared.main_frames, 0);
+        assert!(cleared.gpu_timestamps, "gpu_ts 能力标记应跨日志周期保留");
+        assert_eq!(cleared.gpu_samples, 0);
     }
 }
