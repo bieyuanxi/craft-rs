@@ -434,7 +434,10 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
 }
 
 /// 对一个无序单位对施加对称质量加权分离推力与动量碰撞结算（基于同一份位置/动量快照）。
-#[inline]
+///
+/// 绝大多数候选对（>99.6%）不重叠：这里只保留半径/距离筛选并强制内联，
+/// 重叠后的质量/动量碰撞结算拆到独立 out-of-line 函数，避免热循环巨大的代码体积。
+#[inline(always)]
 pub(crate) fn accumulate_sep_pair<S: SepAccumSink>(
     out: &mut S,
     units: &[Unit],
@@ -453,6 +456,23 @@ pub(crate) fn accumulate_sep_pair<S: SepAccumSink>(
     if !d2.is_finite() || d2 >= min_dist * min_dist {
         return;
     }
+    accumulate_sep_pair_overlap(out, units, i, j, ui, uj, min_dist, offset, d2, strength);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_sep_pair_overlap<S: SepAccumSink>(
+    out: &mut S,
+    units: &[Unit],
+    i: usize,
+    j: usize,
+    ui: &SepUnit,
+    uj: &SepUnit,
+    min_dist: f32,
+    offset: Vec2,
+    d2: f32,
+    strength: f32,
+) {
     let (dir, dist) = if d2 > 1e-12 {
         let d = d2.sqrt();
         (offset / d, d)
