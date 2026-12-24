@@ -115,6 +115,21 @@ PATH=/Users/<you>/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr
 
 修改 `.env` 后重启服务：`./svc.sh stop && ./svc.sh start`。
 
+### 可选：缓存 action 加速
+
+runner 默认会在每个 job 开始时清空 `_work/_actions` 并重新下载 workflow 引用的 action。可以在 runner 机器上预填充本地缓存，并在 runner 根目录 `.env` 中启用（macOS / Linux）：
+
+```bash
+scripts/prepare_runner_action_cache.sh "$HOME/actions-runner-craft-rs/_action-cache"
+```
+
+```dotenv
+ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=/Users/<you>/actions-runner-craft-rs/_action-cache
+ACTIONS_RUNNER_SYMLINK_CACHED_ACTIONS=true
+```
+
+重启 runner 服务后，后续 job 会直接软链已解包的 action。workflow 中 action 的固定版本变更后，重新执行一次 `prepare_runner_action_cache.sh` 即可。
+
 ### Windows 安装示例（PowerShell）
 
 ```powershell
@@ -146,7 +161,7 @@ Windows 机器需将 `cargo`、`python`（或 `python3`）、`opencode`（若使
 
 ## 安全与限制
 
-- `issue_comment` 触发时，解析任务运行在 GitHub 托管 runner；只有通过作者权限和同仓库 PR 检查后才会把任务发往自托管 runner。
+- `issue_comment` 触发时，`parse` 与 `cleanup` job 运行在带 `self-hosted, craft-rs` 标签的 runner（任意在线 runner 均可）；`parse` 的 job 级 `if` 只允许受信作者（`OWNER` / `MEMBER` / `COLLABORATOR`）的 PR 评论触发，且解析阶段不 checkout PR 代码，通过作者权限与同仓库 PR 检查后才会在目标机器执行任务。
 - 自托管 runner 会执行 PR 代码和 `opencode run --auto`；不要把它开放给不受信任的用户或 fork PR 的自动触发。
 - `agent` 命令可执行本地命令与修改工作区，但工作流不会自动 `git push`/创建提交；结果和 `git status` 只作为评论返回。
 - `perf` 目前不会自动写入 `docs/perf/records/`，需要人工按 `docs/perf/README.md` 规范归档。
