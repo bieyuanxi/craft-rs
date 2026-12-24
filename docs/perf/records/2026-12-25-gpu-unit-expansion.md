@@ -5,10 +5,10 @@
 | 记录 ID | `2026-12-25-gpu-unit-expansion` |
 | 类型 | 性能优化 |
 | 日期 | 2026-12-25 |
-| 关联 | PR #117 / 分支 `perf/gpu-unit-expansion` / commit `9eb9995` / 基线 `main@1210dda` |
-| 平台 | macOS 27.0.1（Build 26A434）/ Apple M4（10 核，4P+6E）/ 16 GB / release（`lto="thin"` + `codegen-units=1`）；Windows 复测待 PR 评论补充 |
+| 关联 | PR #117 / 分支 `perf/gpu-unit-expansion` / 代码 `9eb9995`（Windows 报告 `75b89b8`；DX12 修复待复测 `9f13a7a`）/ 基线 `main@1210dda` |
+| 平台 | macOS 27.0.1（Build 26A434）/ Apple M4（10 核，4P+6E）/ 16 GB / release；Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan 617.42 / DX12 32.0.16.1742）/ release（均为 `lto="thin"` + `codegen-units=1`） |
 | 基线 | `main@1210dda` 旧 `CRAFT_RENDER=gpu` 实例化路径；[2026-12-24 主线基线](2026-12-24-mainline-baseline.md)、[GUI 快照投影优化（PR #114）](2026-12-24-gui-projection-streaming.md) |
-| 结论 | 原型路径（`CRAFT_RENDER=compute`）将 CPU 逐部件展开/上传改为 GPU Compute 展开：macOS 无垂直同步 A/B `pack_ms` 中位 100k 近景 **-49.7%**、100k 默认 **-36.9%**、300k 近景 **-33.1%**，FPS 100k 近景 **+4.3%**、300k 近景 **+10.4%**（100k 默认 GPU 绘制上限持平）；GPU 输出与 CPU 打包逐实例误差 `<2e-4`，截图与旧路径一致，四档 `state_hash` 不变；Windows 待验证 |
+| 结论 | 原型路径（`CRAFT_RENDER=compute`）：macOS `pack_ms` 中位 **-49.7% / -36.9% / -33.1%**，FPS +4.3% / -0.2% / +10.4%；Windows Vulkan `pack_ms` 中位 **-54.6% / -27.8% / -53.5%**，FPS **+69.7% / +33.0% / +55.9%**（100k 近景90.5→153.6、300k 47.2→73.6），截图/哈希/测试通过；DX12 下 compute 路径在 `75b89b8` 仍静默丢失 3D 世界（旧路径本身地形缺失），已提交同编码器直接绘制修复 `9f13a7a` 待 Windows 复测 |
 
 ## 背景与发现
 
@@ -79,12 +79,42 @@ CRAFT_RENDER=compute SKIP_BUILD=1 HIGH_SCALES=1 VERIFY_HASH=1 TICKS=200 GUI_FRAM
 - 与 PR #116 的关系：PR #116 优化旧 CPU 打包路径，仍保留为默认/回退路径；本 PR 是 GPU 化第一里程碑，当前通过 `CRAFT_RENDER=compute` opt-in，待 Windows 侧验证 GPU Compute 性能/兼容性后再决定是否设为默认；
 - 后续方向：把可见性/LOD 选择与投射物/阵亡/爆炸也移入 GPU、持久缓冲/间接批次优化、以及基于 GPU 展开的高精度模型/合并网格。
 
+## Windows 复测（PR #117 评论，`75b89b8` / 代码 `9eb9995`）
+
+- 环境：Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan 617.42，DX12 32.0.16.1742，默认 Vulkan）；rustc/cargo 1.100.1；release `lto="thin"` + `codegen-units=1`；基线 `main@1210dda`；
+- 基础检查：
+  - `cargo check --offline --workspace --all-targets` 通过；
+  - `cargo test --offline --workspace`：**291 passed / 0 failed / 1 ignored doc-test**；`gpu_compute_matches_cpu_packed_units` 在真实 GPU 上运行通过（未跳过）；
+  - `cargo clippy --offline -p craft-sim -p craft-app --all-targets` exit 0（无新增告警）；
+  - `python scripts/perf_records.py check`：PASS；官方 `scripts/perf_bench.ps1 -SkipBuild -Ticks 200 -HighScales -VerifyHash`（`CRAFT_RENDER=compute`，含 GUI 截图）：**PASS**（`passed=true`、`failures=[]`）；
+  - smoke headless 10k/100k/300k/500k avg `1.84 / 7.82 / 25.58 / 43.64 ms`，四档 `-VerifyHash` 通过；GUI default `fps=92.7 sim_ms=20.54 pack_ms=4.05 inst=101,059`、closeup `fps=96.9 sim_ms=11.54 pack_ms=1.69 inst=234,895`。
+- Vulkan 无垂直同步 GUI A/B（9s/次、丢弃首条瞬态、同机交替 5 轮；100k 每侧 n=10、300k 每侧 n=5）：
+
+| 场景 | `pack_ms` 中位（IQR）旧 GPU→compute | 均值变化 | FPS 中位 旧→compute | `sim_ms` 中位 旧→compute | 实例数中位 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100k 默认远景 | 5.24（5.17～5.53）→ **3.79（2.92～4.13）ms，-27.8%** | -32.1% | 110.2 → **146.4（+33.0%）** | 13.68 → 17.31 ms（+26.6%，预算内） | 104,875 → 104,856 |
+| 100k 固定近景 | 7.22（6.85～7.45）→ **3.28（2.92～3.83）ms，-54.6%** | -54.8% | 90.5 → **153.6（+69.7%）** | 15.86 → 16.18 ms（+2.0%） | 233,488 → 233,574 |
+| 300k 固定近景 | 11.22（10.71～11.52）→ **5.22（5.18～5.40）ms，-53.5%** | -53.2% | 47.2 → **73.6（+55.9%）** | 40.55 → 39.06 ms（-3.7%） | 238,062 → 238,120 |
+
+- 5/5 轮配对均为 compute `pack_ms` 更低、FPS 更高；LOD/实例数基本一致；战斗期/高负载下 100k 近景 FPS 90→150+（最高160.4）、300k 47→66～75；100k 默认 `sim_ms` +26.6%（5/5 轮一致，仍在31.25ms预算内）推测为更高帧率/GPU提交与 worker 竞争，需持续观察；
+- Vulkan 截图：`100k 默认/近景`、`300k 近景`、`fire_pot_demo`、`horse_archer_demo`、`rose_knight_spin_demo`、`alpha_100k_all_kinds` 全部地形/单位/投射物/HUD 正常，与旧路径画面一致，无 ERROR/WARN/panic/Validation；
+- Windows 四档 `state_hash` 与基线一致（10k `0xda20d345ebd98766`、100k `0x2e45cc977bdcfc98`、300k `0x0c46b16abd0d11eb`、500k `0xdbd22f3293bfd4f6`）；workers 1/4/8、额外场景哈希全部通过。
+
+### DX12 阻塞与修复（`9f13a7a` 待复测）
+
+- DX12 下旧 `CRAFT_RENDER=gpu` 路径单位/HUD 可见但地形缺失（issue #115 已知问题）；
+- `CRAFT_RENDER=compute` 在 DX12 可启动、无 validation/shader/driver 错误，但 **3D 世界完全未渲染（仅 HUD，纯天空蓝背景）**，100k 默认/近景 / 多种 `WGPU_DX12_*` 选项/无垂直同步均复现（截图约289KB，Vulkan 6.7～9.1MB）；
+- 后续提交 `9f13a7a`：
+  - 移除不再需要的间接绘制（CPU 已精确知道总实例数），改回与旧路径一致的 `draw(0..36, 0..draw_count)`；
+  - 将 GPU compute dispatch 与主渲染 draw 放入同一 `RenderContext` 命令编码器/系统（每帧一次），避免跨命令缓冲区 storage buffer 写后读同步（DX12 UAV barrier 更敏感）；
+  - 仍需 Windows 侧以 `9f13a7a` 复测 DX12 画面与 Vulkan A/B，未复测前 compute 仅作为 Vulkan opt-in，默认保持旧路径。
+
 ## 确定性与注意事项
 
 - 四档 200 tick `state_hash` 与基线一致（`CRAFT_RENDER=compute` 烟测 `VERIFY_HASH` 通过）：10k `0x30e917f82dc33578`、100k `0x4dafb9161cf16962`、300k `0x21b1c221c5283507`、500k `0x34f5a66f9d2facc3`；
 - `cargo test --offline --workspace` 通过；新增 GPU parity 测试在无可用 adapter 环境会跳过；
 - `cargo clippy --offline -p craft-app --all-targets` 无新增告警（既有告警仍在）；`python3 scripts/perf_records.py check` 与 `git diff --check` 通过；
-- GPU compute 路径当前为实验性开关，Windows 上需重点验证 Vulkan/DX12 shader 编译与运行、截图一致性、`pack_ms`/FPS/战斗期 `sim_ms` 与旧路径对比；跨平台绝对数值不可直接比较。
+- GPU compute 路径当前为实验性开关；Windows Vulkan 已验证通过，DX12 在 `75b89b8` 存在静默丢失 3D 世界问题，`9f13a7a` 修复待复测；跨平台绝对数值不可直接比较。
 
 ## 相关记录
 
