@@ -45,6 +45,14 @@
 
 `all` 当前展开为 `macos` + `windows`。有效命令被受理时，bot 会给触发评论添加一个 👀（eyes）表情作为受理反馈，不再发送额外的受理文字评论；任务处理完成并回复后，该受理表情会被自动移除。`check` / `perf` 完成后回复摘要评论与 Actions 运行链接，`agent` 只回复最终回答正文，`reset` 回复简短确认。
 
+### Bot 身份
+
+`agent` 命令执行 `opencode` 时会注入 `craft-rs-agent[bot]` 的 GitHub App installation token：
+
+- 设置 `GH_TOKEN` / `GITHUB_TOKEN` 为本次任务的 App token，并隔离 `GH_CONFIG_DIR`，因此 `gh pr create`、`gh issue comment`、`gh api` 等命令均以 `craft-rs-agent[bot]` 身份执行，不再使用 runner 机器上登录的个人 `gh` 账号；
+- 设置 `GIT_AUTHOR_*` / `GIT_COMMITTER_*` 为 `craft-rs-agent[bot]`（`373056693+craft-rs-agent[bot]@users.noreply.github.com`），agent 创建的提交也归属 bot；
+- 当前 GitHub App 的 `contents` 权限为只读，agent 推送分支仍沿用 runner 已有的 git 凭据；通过 `gh` 创建的 PR、发布的评论均为 `craft-rs-agent[bot]` 身份。若需要 bot 也能通过 HTTPS 推送分支或直接合并 PR，请将 GitHub App 的 `Contents` 权限调整为 `Read and write`。
+
 ### Agent 会话上下文
 
 `agent` 命令使用确定性会话 ID：`ses-craft-rs-pr-<PR号>-<机器>`（`workflow_dispatch` 为 `ses-craft-rs-manual-<机器>`），并持久化在对应 runner 所在机器的 OpenCode 数据库（`~/.local/share/opencode/opencode.db`）。因此：
