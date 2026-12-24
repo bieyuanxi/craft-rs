@@ -1,0 +1,197 @@
+{
+  "record": "2026-12-25-gpu-unit-pack-fast",
+  "code": {
+    "baseline_121": "c6a2c57",
+    "baseline_119": "83889f5",
+    "candidate": "e026468",
+    "validated_snapshot": "593e5b2",
+    "pr": "#128"
+  },
+  "macos": {
+    "environment": "macOS 27.0.1 / Apple M4 10-core / 16GB / release lto=thin codegen-units=1",
+    "profile_median_ms": {
+      "100k_default": {
+        "vis_base": 0.418,
+        "vis_new": 0.421,
+        "lod_base": 0.37,
+        "lod_new": 0.0,
+        "encode_base": 0.667,
+        "encode_new": 0.668,
+        "sum_base": 1.455,
+        "sum_new": 1.089,
+        "sum_delta_pct": -25.2
+      },
+      "100k_closeup": {
+        "vis_base": 0.452,
+        "vis_new": 0.429,
+        "lod_base": 0.318,
+        "lod_new": 0.0,
+        "encode_base": 0.631,
+        "encode_new": 0.612,
+        "sum_base": 1.401,
+        "sum_new": 1.041,
+        "sum_delta_pct": -25.7
+      },
+      "300k_closeup": {
+        "vis_base": 0.707,
+        "vis_new": 0.714,
+        "lod_base": 0.192,
+        "lod_new": 0.0,
+        "encode_base": 0.619,
+        "encode_new": 0.624,
+        "sum_base": 1.518,
+        "sum_new": 1.338,
+        "sum_delta_pct": -11.9
+      },
+      "500k_closeup_directional": {
+        "vis_base": 1.276,
+        "vis_new": 1.047,
+        "lod_base": 0.134,
+        "lod_new": 0.0,
+        "encode_base": 1.041,
+        "encode_new": 0.886,
+        "sum_base": 2.451,
+        "sum_new": 1.933,
+        "sum_delta_pct": -21.1
+      }
+    },
+    "tests": "workspace tests/check/clippy/perf_records check pass; GPU parity passes"
+  },
+  "windows": {
+    "environment": "Windows 10 Home 19045 / Ryzen 7 6800H 8C16T / 15.2 GiB / RTX 3060 Laptop Vulkan 617.42 / rustc 1.100.1 / release lto=thin codegen-units=1",
+    "checks": {
+      "check": "pass",
+      "tests": "296 passed, 0 failed, 1 ignored",
+      "clippy": "exit 0 no new warnings",
+      "perf_records_check": "PASS"
+    },
+    "matrix_vs_119": {
+      "100k_default": {
+        "lod_ms_base": 0.974,
+        "lod_ms_new": 0.0,
+        "vis_ms_base": 0.931,
+        "vis_ms_new": 0.843,
+        "encode_ms_base": 1.329,
+        "encode_ms_new": 1.552,
+        "sum_base": 3.234,
+        "sum_new": 2.395,
+        "sum_delta_pct": -25.9,
+        "fps_base": 174.4,
+        "fps_new": 222.0,
+        "fps_delta_pct": 27.3,
+        "pack_ms_base": 2.84,
+        "pack_ms_new": 2.21,
+        "pack_delta_pct": -22.2
+      },
+      "100k_closeup": {
+        "lod_ms_base": 0.71,
+        "lod_ms_new": 0.0,
+        "vis_ms_base": 0.738,
+        "vis_ms_new": 0.887,
+        "encode_ms_base": 1.219,
+        "encode_ms_new": 1.348,
+        "sum_base": 2.667,
+        "sum_new": 2.235,
+        "sum_delta_pct": -16.2,
+        "fps_base": 189.9,
+        "fps_new": 228.9,
+        "fps_delta_pct": 20.5,
+        "pack_ms_base": 2.34,
+        "pack_ms_new": 1.84,
+        "pack_delta_pct": -21.4
+      },
+      "300k_closeup": {
+        "lod_ms_base": 0.783,
+        "lod_ms_new": 0.0,
+        "vis_ms_base": 1.921,
+        "vis_ms_new": 2.432,
+        "encode_ms_base": 1.717,
+        "encode_ms_new": 1.916,
+        "sum_base": 4.421,
+        "sum_new": 4.348,
+        "sum_delta_pct": -1.7,
+        "fps_base": 109.5,
+        "fps_new": 146.8,
+        "fps_delta_pct": 34.1,
+        "pack_ms_base": 4.28,
+        "pack_ms_new": 4.44,
+        "pack_delta_pct": 3.7
+      },
+      "500k_closeup": {
+        "lod_ms_base": 0.759,
+        "lod_ms_new": 0.0,
+        "vis_ms_base": 2.779,
+        "vis_ms_new": 2.99,
+        "encode_ms_base": 2.466,
+        "encode_ms_new": 2.442,
+        "sum_base": 6.004,
+        "sum_new": 5.432,
+        "sum_delta_pct": -9.5,
+        "fps_base": 65.3,
+        "fps_new": 96.0,
+        "fps_delta_pct": 47.0,
+        "pack_ms_base": 5.9,
+        "pack_ms_new": 5.67,
+        "pack_delta_pct": -3.9
+      }
+    },
+    "matrix_vs_121_parent": {
+      "100k_default": {
+        "sum_base": 3.424,
+        "sum_new": 2.395,
+        "sum_delta_pct": -30.0,
+        "fps_base": 184.3,
+        "fps_new": 222.0,
+        "fps_delta_pct": 20.5,
+        "pack_ms_base": 3.27,
+        "pack_ms_new": 2.21,
+        "pack_delta_pct": -32.4
+      },
+      "100k_closeup": {
+        "sum_base": 2.741,
+        "sum_new": 2.235,
+        "sum_delta_pct": -18.5,
+        "fps_base": 207.0,
+        "fps_new": 228.9,
+        "fps_delta_pct": 10.6,
+        "pack_ms_base": 2.36,
+        "pack_ms_new": 1.84,
+        "pack_delta_pct": -22.0
+      },
+      "300k_closeup": {
+        "sum_base": 4.846,
+        "sum_new": 4.348,
+        "sum_delta_pct": -10.3,
+        "fps_base": 132.0,
+        "fps_new": 146.8,
+        "fps_delta_pct": 11.2,
+        "pack_ms_base": 4.98,
+        "pack_ms_new": 4.44,
+        "pack_delta_pct": -10.8
+      },
+      "500k_closeup": {
+        "sum_base": 6.183,
+        "sum_new": 5.432,
+        "sum_delta_pct": -12.1,
+        "fps_base": 87.8,
+        "fps_new": 96.0,
+        "fps_delta_pct": 9.3,
+        "pack_ms_base": 6.39,
+        "pack_ms_new": 5.67,
+        "pack_delta_pct": -11.3
+      }
+    },
+    "lod_distribution": "100k default/closeup shared ticks LOD counts identical; 300k/500k median distribution differs <1.5% due higher fps/tick sampling; no jumps",
+    "screenshots": "new path 100k/300k/500k, all_kinds, fire_pot, horse_archer, rose_knight + CRAFT_RENDER=gpu old path all 2880x1800 normal, no missing/seams/jumps; logs no errors",
+    "hashes": {
+      "4scales": [
+        "0xda20d345ebd98766",
+        "0x2e45cc977bdcfc98",
+        "0x0c46b16abd0d11eb",
+        "0xdbd22f3293bfd4f6"
+      ],
+      "workers_extra": "all pass"
+    },
+    "conclusion": "pass: lod_ms -> 0 all scenes, vis+lod+encode -10.3%..-30.0% vs #121 parent, fps +9.3%..+20.5%, pack_ms -10.8%..-32.4%; LOD distribution/screenshots/fallback/hashes/tests pass"
+  }
+}
