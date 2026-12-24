@@ -27,8 +27,8 @@ use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::shader::Shader;
 
 use super::{
-    CUBE_VERTEX_COUNT, INSTANCE_STRIDE, InstancedAssets, InstancedRenderData, RenderBackend,
-    VIEW_UNIFORM_SIZE,
+    CUBE_VERTEX_COUNT, GpuUnitRenderData, INSTANCE_STRIDE, InstancedAssets, InstancedRenderData,
+    RenderBackend, VIEW_UNIFORM_SIZE,
 };
 
 // ---------------------------------------------------------------------------
@@ -36,9 +36,10 @@ use super::{
 // ---------------------------------------------------------------------------
 
 #[derive(Resource, Default)]
-struct RenderInstances {
+pub(crate) struct RenderInstances {
     bytes: Arc<Vec<u8>>,
     count: u32,
+    backend: RenderBackend,
 }
 
 #[derive(Resource, Default)]
@@ -74,7 +75,7 @@ pub(crate) struct InstancedGpu {
     views: HashMap<Entity, PreparedView>,
 }
 
-fn layout_descriptor() -> BindGroupLayoutDescriptor {
+pub(crate) fn layout_descriptor() -> BindGroupLayoutDescriptor {
     let entries = BindGroupLayoutEntries::<2>::sequential(
         ShaderStages::VERTEX_FRAGMENT,
         (
@@ -151,10 +152,12 @@ fn extract_instanced(
     mut shader_res: ResMut<ExtractedInstancedShader>,
     data: Extract<Res<InstancedRenderData>>,
     assets: Extract<Option<Res<InstancedAssets>>>,
+    backend: Extract<Res<RenderBackend>>,
 ) {
     // 主世界使用双缓冲 Arc：这里只克隆引用，避免每帧复制十几 MB 实例字节。
     render_data.bytes = data.bytes.clone();
     render_data.count = data.count;
+    render_data.backend = **backend;
     shader_res.shader = assets.as_ref().map(|a| a.shader.clone());
 }
 
@@ -196,6 +199,9 @@ fn prepare_instanced(
     let Some(shader) = shader_res.shader.clone() else {
         return;
     };
+    if data.backend == RenderBackend::GpuCompute {
+        return;
+    }
     let valid_count = data
         .count
         .min((data.bytes.len() / INSTANCE_STRIDE) as u32);
@@ -302,10 +308,14 @@ pub(crate) fn draw_instanced_units(
         &ViewDepthStencilTexture,
         Option<&MainPassResolutionOverride>,
     )>,
+    data: Res<RenderInstances>,
     gpu: Res<InstancedGpu>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
+    if data.backend == RenderBackend::GpuCompute {
+        return;
+    }
     let Some(prepared) = gpu.views.get(&view.entity()) else {
         return;
     };
@@ -343,10 +353,12 @@ impl Plugin for InstancedRenderPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RenderBackend>();
         app.init_resource::<InstancedRenderData>();
+        app.init_resource::<GpuUnitRenderData>();
         if !app.world().contains_resource::<InstancedAssets>() {
             let assets = InstancedAssets::from_world(app.world_mut());
             app.insert_resource(assets);
         }
+        super::expand::register_gpu_expand(app);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .init_resource::<RenderInstances>()

@@ -6,14 +6,16 @@ use std::sync::OnceLock;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitState};
+use craft_sim::{ProjectileKind, ProjectileSnapshot, UnitArchetype, UnitState};
 
 use crate::game::{DeathFx, ExplosionFx, GameState};
 use crate::presentation::UnitSnapshot;
 use crate::render::animation::*;
 use crate::render::models::*;
 
-use super::{INSTANCE_STRIDE, InstancedRenderData, RenderBackend};
+use super::{
+    GPU_UNIT_STRIDE, GpuUnitRenderData, INSTANCE_STRIDE, InstancedRenderData, RenderBackend,
+};
 
 /// 精细箭矢模型的实例部件数：木箭杆 + 阶梯金属箭头（2 段）+ 三片尾羽。
 const ARROW_MODEL_PARTS: usize = 6;
@@ -467,11 +469,18 @@ fn min_cut(a: LodCut, b: LodCut) -> LodCut {
 
 /// 可见单位条目：保留原始单位下标以维持确定性输出顺序。
 #[derive(Clone, Copy)]
-struct VisibleUnit {
+pub(crate) struct VisibleUnit {
     depth: f32,
     id: u32,
     idx: u32,
     lod: u8,
+    part_offset: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct PackGpuScratch {
+    visible: Vec<VisibleUnit>,
+    order: Vec<u32>,
 }
 
 impl VisibleUnit {
@@ -950,6 +959,7 @@ fn pack_scene_into_lod_inner(
             id: s.id.0,
             idx: idx as u32,
             lod: 0,
+            part_offset: 0,
         });
     }
     let (full_cut, mid_cut) = match camera {
@@ -1049,6 +1059,192 @@ fn pack_scene_into_lod_inner(
     count
 }
 
+/// 把枚举 archetype 映射为 GPU compute shader 使用的稳定编号（顺序与 kernel 声明一致）。
+fn archetype_tag(archetype: UnitArchetype) -> u32 {
+    match archetype {
+        UnitArchetype::InfantrySword => 0,
+        UnitArchetype::InfantrySpear => 1,
+        UnitArchetype::Cavalry => 2,
+        UnitArchetype::Artillery => 3,
+        UnitArchetype::RangedBow => 4,
+        UnitArchetype::RangedHighArc => 5,
+        UnitArchetype::InfantryGreatsword => 6,
+        UnitArchetype::MountedArcher => 7,
+        UnitArchetype::FirePotThrower => 8,
+    }
+}
+
+#[cfg(not(target_endian = "little"))]
+#[inline]
+fn push_f32(out: &mut Vec<u8>, value: f32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(not(target_endian = "little"))]
+#[inline]
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// GPU Compute 展开路径的 CPU 侧紧凑打包：
+/// 仅做视锥剔除/LOD 分级与每单位姿态计算，输出 80B/单位的 `GpuUnit` 记录，
+/// 部件展开与最终 64B 实例生成交给 GPU compute shader。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_gpu_units_into(
+    units: &[UnitSnapshot],
+    prev_units: &[UnitSnapshot],
+    camera: Option<RenderCamera>,
+    out: &mut Vec<u8>,
+    lod_counts: &mut [usize; 3],
+    scratch: &mut PackGpuScratch,
+) -> (u32, u32) {
+    lod_counts[0] = 0;
+    lod_counts[1] = 0;
+    lod_counts[2] = 0;
+    let visible = &mut scratch.visible;
+    visible.clear();
+    for (idx, s) in units.iter().enumerate() {
+        if s.state == UnitState::Dead {
+            continue;
+        }
+        let depth = match camera {
+            None => 0.0,
+            Some(cam) => match cam.visible_depth(s.pos) {
+                Some(depth) => depth,
+                None => continue,
+            },
+        };
+        visible.push(VisibleUnit {
+            depth,
+            id: s.id.0,
+            idx: idx as u32,
+            lod: 0,
+            part_offset: 0,
+        });
+    }
+    let (full_cut, mid_cut) = match camera {
+        None => (LodCut::All, LodCut::All),
+        Some(cam) => {
+            let visible_count = visible.len();
+            let l0 = RENDER_L0_MAX_UNITS.min(visible_count);
+            let l1 = RENDER_L1_MAX_UNITS.min(visible_count - l0);
+            let order = &mut scratch.order;
+            order.clear();
+            order.extend(0..visible_count as u32);
+            let full_depth_cut = LodCut::Key(LodKey {
+                depth: cam.lod0_depth,
+                id: u32::MAX,
+            });
+            let mid_depth_cut = LodCut::Key(LodKey {
+                depth: cam.lod1_depth,
+                id: u32::MAX,
+            });
+            let full_quota_cut = lod_cut_for_rank_indices(order, l0, visible.as_slice());
+            let mid_quota_cut = lod_cut_for_rank_indices(order, l0 + l1, visible.as_slice());
+            (
+                min_cut(full_depth_cut, full_quota_cut),
+                min_cut(mid_depth_cut, mid_quota_cut),
+            )
+        }
+    };
+    let mut unit_parts = 0u32;
+    for v in visible.iter_mut() {
+        let key = v.key();
+        v.lod = if full_cut.allows(key) {
+            0
+        } else if mid_cut.allows(key) {
+            1
+        } else {
+            2
+        };
+        lod_counts[v.lod as usize] += 1;
+        let s = &units[v.idx as usize];
+        v.part_offset = unit_parts;
+        unit_parts += unit_instance_count_for_kind(s.kind, v.lod as usize) as u32;
+    }
+    out.clear();
+    out.reserve(visible.len() * GPU_UNIT_STRIDE);
+    let mut prev_ptr = 0usize;
+    for v in visible.iter() {
+        let s = &units[v.idx as usize];
+        while prev_ptr < prev_units.len() && prev_units[prev_ptr].id.0 < s.id.0 {
+            prev_ptr += 1;
+        }
+        let prev = prev_units
+            .get(prev_ptr)
+            .filter(|p| p.id == s.id && p.state != UnitState::Dead);
+        let prev = prev.unwrap_or(s);
+        let aim_pitch = if s.aim_pitch.is_finite() {
+            s.aim_pitch.clamp(-0.6, 1.05)
+        } else {
+            0.0
+        };
+        let moving = matches!(s.state, UnitState::Moving | UnitState::Routing);
+        let attack_valid = s.attack_elapsed.is_finite() && s.attack_elapsed >= 0.0;
+        let can_charge = s.kind.def().can_charge;
+        let flags = archetype_tag(s.kind.def().archetype)
+            | ((s.weapon_mode.tag() as u32) << 4)
+            | ((attack_valid as u32) << 5)
+            | ((moving as u32) << 6)
+            | ((can_charge as u32) << 7);
+        // 5 × vec4 布局，见 unit_expand.wesl 的 GpuUnit；姿态/动画由 GPU 计算。
+        #[repr(C)]
+        struct GpuUnitRaw {
+            floats: [f32; 16],
+            ints: [u32; 4],
+        }
+        let raw = GpuUnitRaw {
+            floats: [
+                s.pos.x,
+                s.pos.y,
+                s.pos.z,
+                s.yaw,
+                prev.pos.x,
+                prev.pos.y,
+                prev.pos.z,
+                prev.yaw,
+                s.attack_elapsed,
+                s.charge,
+                s.spin_progress,
+                aim_pitch,
+                s.weapon_swap_progress,
+                v.part_offset as f32,
+                0.0,
+                0.0,
+            ],
+            ints: [
+                s.kind.index() as u32,
+                s.id.0,
+                s.team.0.min(1) as u32 | ((v.lod as u32) << 8),
+                flags,
+            ],
+        };
+        #[cfg(target_endian = "little")]
+        {
+            debug_assert_eq!(std::mem::size_of::<GpuUnitRaw>(), GPU_UNIT_STRIDE);
+            // SAFETY: `GpuUnitRaw` 为 #[repr(C)] 且全部字段已初始化、无填充；
+            // 小端平台 f32/u32 原生字节序即 WGSL storage buffer 的小端布局。
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw as *const GpuUnitRaw).cast::<u8>(),
+                    GPU_UNIT_STRIDE,
+                )
+            };
+            out.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for value in raw.floats {
+                push_f32(out, value);
+            }
+            for value in raw.ints {
+                push_u32(out, value);
+            }
+        }
+    }
+    (visible.len() as u32, unit_parts)
+}
+
 /// 纯函数实例打包（无插值版本，保留给单元测试与静态快照工具）。
 #[cfg(test)]
 pub fn pack_instances_into(
@@ -1082,6 +1278,7 @@ fn projectile_shape(idx: usize) -> Vec3 {
 }
 
 /// 主世界系统：按当前模拟快照、透视视锥与屏幕空间深度 LOD 打包实例（默认每帧执行）。
+#[allow(clippy::too_many_arguments)]
 pub fn pack_instances(
     backend: Res<RenderBackend>,
     game: Res<GameState>,
@@ -1089,10 +1286,13 @@ pub fn pack_instances(
     windows: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
     mut data: ResMut<InstancedRenderData>,
+    mut gpu_units: ResMut<GpuUnitRenderData>,
     mut fire: ResMut<crate::render::fire_fx::FireFxRenderData>,
 ) {
-    if *backend != RenderBackend::GpuInstanced {
+    if *backend == RenderBackend::CpuFallback {
         data.count = 0;
+        gpu_units.unit_count = 0;
+        gpu_units.unit_part_count = 0;
         fire.count = 0;
         return;
     }
@@ -1118,26 +1318,66 @@ pub fn pack_instances(
         .filter(|(a, _)| a.is_finite() && *a > 0.1)
         .unwrap_or((1.6, 900.0));
     let render_camera = RenderCamera::from_transform(&transform, aspect, viewport_height);
-    let mut counts = [0usize; 3];
-    let count = {
-        let target = data.writable_spare();
-        pack_scene_into_lod_with_deaths(
-            &game.units,
-            &game.prev_units,
-            alpha,
-            &game.projectiles,
-            proj_advance,
-            &game.explosion_fx,
-            elapsed,
-            &game.death_fx,
-            Some(render_camera),
-            &mut counts,
-            target,
-        )
-    };
-    data.swap_buffers();
-    data.count = count;
-    data.lod_counts = counts;
+    if *backend == RenderBackend::GpuCompute {
+        let mut counts = [0usize; 3];
+        let (unit_count, unit_part_count) = {
+            let (target, scratch) = gpu_units.writable_spare_with_scratch();
+            pack_gpu_units_into(
+                &game.units,
+                &game.prev_units,
+                Some(render_camera),
+                target,
+                &mut counts,
+                scratch,
+            )
+        };
+        gpu_units.swap_buffers();
+        gpu_units.unit_count = unit_count;
+        gpu_units.unit_part_count = unit_part_count;
+        gpu_units.alpha = alpha.clamp(0.0, 1.0);
+        gpu_units.elapsed = elapsed;
+        let mut extra_counts = [0usize; 3];
+        let extra_count = {
+            let target = data.writable_spare();
+            pack_scene_into_lod_with_deaths(
+                &[],
+                &[],
+                alpha,
+                &game.projectiles,
+                proj_advance,
+                &game.explosion_fx,
+                elapsed,
+                &game.death_fx,
+                Some(render_camera),
+                &mut extra_counts,
+                target,
+            )
+        };
+        data.swap_buffers();
+        data.count = extra_count + unit_part_count;
+        data.lod_counts = counts;
+    } else {
+        let mut counts = [0usize; 3];
+        let count = {
+            let target = data.writable_spare();
+            pack_scene_into_lod_with_deaths(
+                &game.units,
+                &game.prev_units,
+                alpha,
+                &game.projectiles,
+                proj_advance,
+                &game.explosion_fx,
+                elapsed,
+                &game.death_fx,
+                Some(render_camera),
+                &mut counts,
+                target,
+            )
+        };
+        data.swap_buffers();
+        data.count = count;
+        data.lod_counts = counts;
+    }
     data.pack_ms = start.elapsed().as_secs_f32() * 1000.0;
     // 火场/灼烧只打包轻量元数据，卡片展开、噪声与摆动全部交给 GPU。
     let rotation = transform.rotation;

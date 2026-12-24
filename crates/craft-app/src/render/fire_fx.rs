@@ -34,7 +34,7 @@ use craft_sim::{FirePatchSnapshot, UnitKind};
 
 use crate::presentation::UnitSnapshot;
 
-use super::instancing::draw_instanced_units;
+use super::instancing::{draw_gpu_expanded_units, draw_instanced_units};
 
 /// 单条火场/灼烧元数据实例字节数：2 × vec4<f32>（位置+半径、种子/寿命/类型）。
 pub const FIRE_FX_STRIDE: usize = 32;
@@ -552,6 +552,7 @@ pub(crate) fn register_fire_fx(app: &mut App) {
                     .in_set(Core3dSystems::MainPass)
                     .after(main_opaque_pass_3d)
                     .after(draw_instanced_units)
+                    .after(draw_gpu_expanded_units)
                     .before(main_transparent_pass_3d),
             );
     }
