@@ -57,7 +57,6 @@ pub(crate) struct SepSparseAccum {
     epoch: u32,
 }
 
-
 impl SepSparseAccum {
     fn begin_tick(&mut self, dense: usize) {
         if self.values.len() != dense {
@@ -102,6 +101,8 @@ pub(crate) struct SepGrid {
     pub(crate) origin: Vec2,
     pub(crate) cols: usize,
     pub(crate) rows: usize,
+    /// Global max radius used to size this grid build (for compact neighbor selection).
+    pub(crate) grid_max_radius: f32,
     /// 每格 bucket 链表头（`SEP_CELL_EMPTY` 为空；构建中间态用 `SEP_CELL_SEEN` 标记占用）。
     heads: Vec<u32>,
     /// 每稠密单位在同格 bucket 链表中的下一个稠密下标（升序链）。
@@ -119,6 +120,7 @@ impl SepGrid {
             origin: Vec2::ZERO,
             cols: 0,
             rows: 0,
+            grid_max_radius: 0.0,
             heads: Vec::new(),
             next: Vec::new(),
             dense_cells: Vec::new(),
@@ -127,6 +129,7 @@ impl SepGrid {
     }
 
     pub(crate) fn reset_geometry(&mut self, nav: &NavGrid, max_radius: f32) {
+        self.grid_max_radius = max_radius.max(0.0);
         let nav_cs = if nav.cell_size().is_finite() && nav.cell_size() > 0.0 {
             nav.cell_size()
         } else {
@@ -190,6 +193,7 @@ impl SepGrid {
             next,
             dense_cells,
             touched,
+            ..
         } = self;
         dense_cells.clear();
         dense_cells.resize(dense, SEP_CELL_EMPTY);
@@ -279,38 +283,34 @@ const SEP_NEIGHBOR_DIRS: [(i32, i32); 12] = [
     (2, 2),
 ];
 
-/// 在指定 touched 单元分片上累积单位分离位移与动量碰撞结果（同时服务于单线程与并行分片路径）。
-/// `sep_units` 为按存活单位构造的紧凑快照，`cells` 中的 bucket 为稠密下标升序链表。
-pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
+/// When the grid cell size is at least `2 * max_radius`, only the four positive
+/// half-plane adjacent cells can contain an overlapping pair; `distance >= 2R`
+/// cannot overlap. This avoids scanning the eight `|delta| == 2` neighbor cells
+/// (common on large maps where `MAX_SEP_CELLS` forces cell size up).
+const SEP_NEIGHBOR_DIRS_COMPACT: [(i32, i32); 4] = [(0, 1), (1, -1), (1, 0), (1, 1)];
+
+/// Dispatch compact (4-neighbor) vs wide (12-neighbor) at the whole-chunk level, and
+/// monomorphize each loop body with a compile-time neighbor count so the wide path keeps
+/// the original fixed-array code generation on all platforms.
+#[inline(always)]
+fn accumulate_separation_chunk_n<const N: usize, S: SepAccumSink>(
     sep_units: &[SepUnit],
     sep_grid: &SepGrid,
     cells: &[u32],
     strength: f32,
+    dirs: &'static [(i32, i32); N],
     out: &mut S,
 ) {
     let cols = sep_grid.cols as i32;
     let rows = sep_grid.rows as i32;
-    if cols == 0 || rows == 0 {
-        return;
-    }
     let cols_usize = cols as usize;
     let heads = &sep_grid.heads;
     let next = &sep_grid.next;
-    // 与 SEP_NEIGHBOR_DIRS 顺序一一对应的线性下标偏移 (dz * cols + dx)。
-    let neighbor_offsets = [
-        cols as isize,
-        2 * cols as isize,
-        -2 * cols as isize + 1,
-        -cols as isize + 1,
-        1,
-        cols as isize + 1,
-        2 * cols as isize + 1,
-        -2 * cols as isize + 2,
-        -cols as isize + 2,
-        2,
-        cols as isize + 2,
-        2 * cols as isize + 2,
-    ];
+    let neighbor_offsets: [isize; N] = std::array::from_fn(|i| {
+        let (dx, dz) = dirs[i];
+        dz as isize * cols as isize + dx as isize
+    });
+    let border = if N == 4 { 1 } else { 2 };
     for &cell_idx in cells {
         let cell_usize = cell_idx as usize;
         let head = heads[cell_usize];
@@ -319,8 +319,8 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
         }
         let cx = (cell_idx as i32) % cols;
         let cz = (cell_idx as i32) / cols;
-        // 内部单元（距边界 ≥2 格）直接使用线性偏移，跳过逐邻格边界判断。
-        let interior = cx >= 2 && cx + 2 < cols && cz >= 2 && cz + 2 < rows;
+        // 内部单元（距边界 ≥border 格）直接使用线性偏移，跳过逐邻格边界判断。
+        let interior = cx >= border && cx + border < cols && cz >= border && cz + border < rows;
         // 大多数占用格仅 1 个单位：单格快路径预取 i/ui，避免每个邻格重复解引用/循环。
         if next[head as usize] == SEP_CELL_EMPTY {
             let i = head as usize;
@@ -336,7 +336,7 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
                     }
                 }
             } else {
-                for &(dx, dz) in &SEP_NEIGHBOR_DIRS {
+                for &(dx, dz) in dirs {
                     let nx = cx + dx;
                     let nz = cz + dz;
                     if nx < 0 || nz < 0 || nx >= cols || nz >= rows {
@@ -387,7 +387,7 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
                 }
             }
         } else {
-            for &(dx, dz) in &SEP_NEIGHBOR_DIRS {
+            for &(dx, dz) in dirs {
                 let nx = cx + dx;
                 let nz = cz + dz;
                 if nx < 0 || nz < 0 || nx >= cols || nz >= rows {
@@ -412,6 +412,39 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
                 }
             }
         }
+    }
+}
+
+/// 在指定 touched 单元分片上累积单位分离位移与动量碰撞结果（同时服务于单线程与并行分片路径）。
+/// `sep_units` 为按存活单位构造的紧凑快照，`cells` 中的 bucket 为稠密下标升序链表。
+pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
+    sep_units: &[SepUnit],
+    sep_grid: &SepGrid,
+    cells: &[u32],
+    strength: f32,
+    out: &mut S,
+) {
+    if sep_grid.cols == 0 || sep_grid.rows == 0 {
+        return;
+    }
+    if sep_grid.cell_size >= 2.0 * sep_grid.grid_max_radius {
+        accumulate_separation_chunk_n::<4, S>(
+            sep_units,
+            sep_grid,
+            cells,
+            strength,
+            &SEP_NEIGHBOR_DIRS_COMPACT,
+            out,
+        );
+    } else {
+        accumulate_separation_chunk_n::<12, S>(
+            sep_units,
+            sep_grid,
+            cells,
+            strength,
+            &SEP_NEIGHBOR_DIRS,
+            out,
+        );
     }
 }
 
@@ -567,10 +600,7 @@ impl SimWorld {
                 };
                 while dense_idx != SEP_CELL_EMPTY {
                     let su = &self.sep_units[dense_idx as usize];
-                    if su.pos.x >= lo.x
-                        && su.pos.x <= hi.x
-                        && su.pos.y >= lo.y
-                        && su.pos.y <= hi.y
+                    if su.pos.x >= lo.x && su.pos.x <= hi.x && su.pos.y >= lo.y && su.pos.y <= hi.y
                     {
                         out.push(su.unit_idx);
                     }
@@ -607,7 +637,8 @@ impl SimWorld {
             let (cx1, cz1) = self.sep_query_cell(hi);
             for cz in cz0..=cz1 {
                 for cx in cx0..=cx1 {
-                    let Some(mut dense_idx) = self.sep_grid.bucket_head(cx as i32, cz as i32) else {
+                    let Some(mut dense_idx) = self.sep_grid.bucket_head(cx as i32, cz as i32)
+                    else {
                         continue;
                     };
                     while dense_idx != SEP_CELL_EMPTY {
@@ -736,13 +767,7 @@ impl SimWorld {
             }
             stage_pool.run_shards(sep_buffers, |shard, local| {
                 let cells = &touched[shard_range(cells_len, shards, shard)];
-                accumulate_separation_chunk(
-                    sep_units_ref,
-                    sep_grid_ref,
-                    cells,
-                    strength,
-                    local,
-                );
+                accumulate_separation_chunk(sep_units_ref, sep_grid_ref, cells, strength, local);
             });
             // 按分片顺序归约每个单位实际被写入的贡献；未触碰分片等价于加零，保持浮点累加顺序一致。
             let Self {
@@ -914,14 +939,7 @@ mod tests {
     use craft_nav::NavGrid;
 
     fn flat_nav() -> NavGrid {
-        NavGrid::from_surface_heights(
-            128,
-            128,
-            1.0,
-            Vec2::ZERO,
-            1.0,
-            vec![Some(0.0); 128 * 128],
-        )
+        NavGrid::from_surface_heights(128, 128, 1.0, Vec2::ZERO, 1.0, vec![Some(0.0); 128 * 128])
     }
 
     fn mix(hash: &mut u64, value: u64) {
@@ -984,11 +1002,7 @@ mod tests {
             let col = idx % 100;
             let row = idx / 100;
             let pos = Vec2::new(6.0 + col as f32 * 0.5, 6.0 + row as f32 * 0.5);
-            world.spawn_unit(
-                UnitKind::Swordsman,
-                TeamId((col % 2) as u8),
-                pos,
-            );
+            world.spawn_unit(UnitKind::Swordsman, TeamId((col % 2) as u8), pos);
         }
         for (idx, u) in world.units.iter_mut().enumerate() {
             let dir = if idx % 3 == 0 { -1.0 } else { 1.0 };
@@ -1027,9 +1041,90 @@ mod tests {
     }
 
     #[test]
+    fn compact_neighbor_scan_matches_wide_scan_and_skips_only_non_overlap_cells() {
+        // 2048x512 grid forces the cell-size cap to double to >= 2*max_radius, taking the
+        // four-neighbor compact path. Verify it produces bit-identical accumulation to the
+        // full twelve-neighbor scan on the same buckets.
+        let nav = NavGrid::from_surface_heights(
+            2048,
+            512,
+            1.0,
+            Vec2::ZERO,
+            1.0,
+            vec![Some(0.0); 2048 * 512],
+        );
+        let mut units = Vec::new();
+        for idx in 0..600usize {
+            let col = idx % 30;
+            let row = idx / 30;
+            let x = 8.0 + col as f32 * 0.62 + (idx % 3) as f32 * 0.11;
+            let z = 8.0 + row as f32 * 0.62 + (idx % 5) as f32 * 0.07;
+            let (kind, radius) = if idx % 29 == 0 {
+                (UnitKind::Cannon, 0.6)
+            } else {
+                (UnitKind::Swordsman, 0.35)
+            };
+            units.push(SepUnit {
+                pos: Vec2::new(x, z),
+                radius,
+                mass: kind.mass(),
+                speed: kind.default_stats().speed.max(0.5),
+                team: TeamId((idx % 2) as u8),
+                kind,
+                impact_cooldown: 0.0,
+                momentum: Vec2::new((idx % 7) as f32 * 0.1, -((idx % 5) as f32) * 0.08),
+                knockback: Vec2::ZERO,
+                unit_idx: idx as u32,
+            });
+        }
+        let mut grid = SepGrid::new();
+        grid.build(&nav, 0.6, &units);
+        assert!(
+            grid.cell_size >= 2.0 * grid.grid_max_radius,
+            "test must exercise compact neighbor path: cell={} max_radius={}",
+            grid.cell_size,
+            grid.grid_max_radius
+        );
+
+        let mut compact = vec![SepUnitAccum::default(); units.len()];
+        {
+            let mut sink = DenseSink { data: &mut compact };
+            accumulate_separation_chunk(&units, &grid, &grid.touched, 1.0, &mut sink);
+        }
+
+        // Force the wide twelve-neighbor traversal on the same grid/buckets for comparison.
+        grid.grid_max_radius = grid.cell_size;
+        let mut wide = vec![SepUnitAccum::default(); units.len()];
+        {
+            let mut sink = DenseSink { data: &mut wide };
+            accumulate_separation_chunk(&units, &grid, &grid.touched, 1.0, &mut sink);
+        }
+
+        for (idx, (a, b)) in compact.iter().zip(wide.iter()).enumerate() {
+            assert_eq!(
+                a.disp.to_array().map(f32::to_bits),
+                b.disp.to_array().map(f32::to_bits),
+                "disp #{idx}"
+            );
+            assert_eq!(
+                a.impulse.to_array().map(f32::to_bits),
+                b.impulse.to_array().map(f32::to_bits),
+                "impulse #{idx}"
+            );
+            assert_eq!(a.impact.to_bits(), b.impact.to_bits(), "impact #{idx}");
+            assert_eq!(a.damage.to_bits(), b.damage.to_bits(), "damage #{idx}");
+        }
+    }
+
+    #[test]
     fn sparse_accum_matches_dense_for_overlapping_units() {
         let nav = flat_nav();
-        let mk = |unit_idx: u32, pos: Vec2, team: TeamId, kind: UnitKind, momentum: Vec2, cooldown: f32| {
+        let mk = |unit_idx: u32,
+                  pos: Vec2,
+                  team: TeamId,
+                  kind: UnitKind,
+                  momentum: Vec2,
+                  cooldown: f32| {
             SepUnit {
                 pos,
                 radius: 0.5,
@@ -1044,18 +1139,51 @@ mod tests {
             }
         };
         let units = vec![
-            mk(10, Vec2::new(5.0, 5.0), TeamId(0), UnitKind::Swordsman, Vec2::new(1.0, 0.5), 0.0),
-            mk(20, Vec2::new(5.2, 5.1), TeamId(1), UnitKind::Cavalry, Vec2::new(-0.5, 0.75), 0.0),
-            mk(30, Vec2::new(5.4, 5.0), TeamId(1), UnitKind::Archer, Vec2::new(0.2, -0.3), 0.0),
-            mk(40, Vec2::new(5.15, 4.95), TeamId(0), UnitKind::RoseKnight, Vec2::new(-0.1, 0.1), 0.0),
-            mk(50, Vec2::new(5.1, 5.15), TeamId(1), UnitKind::Swordsman, Vec2::new(0.4, 0.4), 0.1),
+            mk(
+                10,
+                Vec2::new(5.0, 5.0),
+                TeamId(0),
+                UnitKind::Swordsman,
+                Vec2::new(1.0, 0.5),
+                0.0,
+            ),
+            mk(
+                20,
+                Vec2::new(5.2, 5.1),
+                TeamId(1),
+                UnitKind::Cavalry,
+                Vec2::new(-0.5, 0.75),
+                0.0,
+            ),
+            mk(
+                30,
+                Vec2::new(5.4, 5.0),
+                TeamId(1),
+                UnitKind::Archer,
+                Vec2::new(0.2, -0.3),
+                0.0,
+            ),
+            mk(
+                40,
+                Vec2::new(5.15, 4.95),
+                TeamId(0),
+                UnitKind::RoseKnight,
+                Vec2::new(-0.1, 0.1),
+                0.0,
+            ),
+            mk(
+                50,
+                Vec2::new(5.1, 5.15),
+                TeamId(1),
+                UnitKind::Swordsman,
+                Vec2::new(0.4, 0.4),
+                0.1,
+            ),
         ];
         let mut grid = SepGrid::new();
         grid.build(&nav, 0.5, &units);
         let mut dense = vec![SepUnitAccum::default(); units.len()];
-        let mut dense_sink = DenseSink {
-            data: &mut dense,
-        };
+        let mut dense_sink = DenseSink { data: &mut dense };
         accumulate_separation_chunk(&units, &grid, &grid.touched, 1.0, &mut dense_sink);
         let mut sparse = SepSparseAccum::default();
         sparse.begin_tick(units.len());
