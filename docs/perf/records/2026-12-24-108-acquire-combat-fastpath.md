@@ -6,9 +6,9 @@
 | 类型 | 性能优化 |
 | 日期 | 2026-12-24 |
 | 关联 | #108 / PR #109 / commit `bb70918` / `main@34f9670`（PR #101 合并后） |
-| 平台 | macOS 27.0.1 / Apple M4（10 核，4P+6E）/ 16 GB / release（`lto="thin"` + `codegen-units=1`，200 tick） |
+| 平台 | macOS 27.0.1 / Apple M4（10 核，4P+6E）/ 16 GB / release；Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan）/ release（均为 `lto="thin"` + `codegen-units=1`，200 tick） |
 | 基线 | `main@34f9670`；[2026-12-24 主线基线](2026-12-24-mainline-baseline.md)、[分离快照优化（#100）](2026-12-24-100-separation-geometry-snapshot.md) |
-| 结论 | 100k/300k/500k combat avg **-53.6% / -44.0% / -43.4%**、acquire avg **-27.4% / -22.0% / -20.0%**、tick avg **-10.2% / -11.0% / -10.4%**、tick p95 **-7.5% / -8.3% / -7.6%**；10k combat -46.9%、tick avg -6.1%、acquire 无回退；四档 `state_hash` 不变，RSS 约 +1.3%（大场景有界） |
+| 结论 | macOS：100k/300k/500k combat avg **-53.6% / -44.0% / -43.4%**、acquire avg **-27.4% / -22.0% / -20.0%**、tick avg **-10.2% / -11.0% / -10.4%**、tick p95 **-7.5% / -8.3% / -7.6%**；10k combat -46.9%、tick avg -6.1%。Windows 复测（`ae62de3`）：100k/300k/500k combat avg **-30.7% / -20.4% / -20.0%**、acquire avg **-36.9% / -31.9% / -32.7%**、tick avg **-10.8% / -7.5% / -7.3%**、tick p95 **-13.4% / -6.9% / -5.9%**；Windows 300k tick p95 降至 **30.365 ms（进入 31.25 ms 预算）**；双平台各档 `state_hash` 不变，RSS 大场景约 +1.1%～+1.3%（有界） |
 
 ## 背景与发现
 
@@ -88,6 +88,31 @@ TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 HIGH_SCALES=1 VERIFY_HASH=1 \
 - combat 快路径通过清楚列举所有会写入状态的条件，直接跳过无目标 Idle 普通单位；acquire 并行重建保持与串行逐位一致的 UnitId 分桶顺序与 teams/prefix/total；
 - 下一步可继续优化剩余 separation/movement 尾部、或评估 acquire 分片桶缓存的内存/缓存占用（当前 +1.3% RSS）。
 
+## Windows 复测（PR #109 评论，最终提交 `ae62de3`）
+
+- 环境：Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan）；rustc/cargo 1.100.1；release `lto="thin"` + `codegen-units=1`；基线 `main@34f9670`，PR `ae62de3`（代码 `bb70918`）；200 tick；
+- 基础检查：
+  - `cargo check --offline --workspace --all-targets` 通过；
+  - `cargo test --offline --workspace`：**288 passed / 0 failed / 1 ignored doc-test**（`craft-sim` 34 lib + 81 integration，含新增 `parallel_rebuild_matches_serial_bit_for_bit`）；
+  - `cargo clippy --offline -p craft-sim --lib -- -D warnings` 通过；
+  - `cargo build --release --offline --bin craft-tools` 成功；
+  - `scripts/perf_bench.ps1 -SkipBuild -SkipGui -Ticks 200 -HighScales -VerifyHash`：**PASS**（`passed=true`、`failures=[]`，四档 `--expect-hash` 通过）。
+- A/B 口径：基线与 PR release 二进制同机交替 5 次取中位数（200 tick）。
+
+| 场景 | combat avg 基线→PR | combat p95 | acquire avg | acquire p95 | tick avg | tick p95 | tick p99 | RSS 基线→PR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 0.135 → **0.075 ms（-44.0%）** | 0.236 → 0.164 ms（-30.3%） | 0.143 → 0.144 ms（+0.8%） | 0.214 → 0.206 ms（-3.8%） | 1.864 → 1.854 ms（-0.5%） | 2.470 → 2.411 ms（-2.4%） | 2.772 → 2.730 ms（-1.5%） | 33,988 → 34,100 KB（+0.3%） |
+| 100k | 1.216 → **0.843 ms（-30.7%）** | 1.661 → 1.106 ms（-33.4%） | 1.328 → **0.838 ms（-36.9%）** | 1.754 → 1.012 ms（-42.3%） | 9.012 → **8.037 ms（-10.8%）** | 11.044 → **9.559 ms（-13.4%）** | 11.403 → 10.696 ms（-6.2%） | 194,924 → 197,260 KB（+1.2%） |
+| 300k | 3.781 → **3.011 ms（-20.4%）** | 4.652 → 3.586 ms（-22.9%） | 4.121 → **2.807 ms（-31.9%）** | 5.173 → 3.309 ms（-36.0%） | 29.053 → **26.887 ms（-7.5%）** | 32.622 → **30.365 ms（-6.9%）** | 35.260 → 32.475 ms（-7.9%） | 552,580 → 558,428 KB（+1.1%） |
+| 500k | 6.259 → **5.005 ms（-20.0%）** | 7.500 → 5.993 ms（-20.1%） | 7.022 → **4.724 ms（-32.7%）** | 8.645 → 5.553 ms（-35.8%） | 49.801 → **46.153 ms（-7.3%）** | 58.479 → **55.054 ms（-5.9%）** | 63.653 → 58.062 ms（-8.8%） | 889,832 → 900,280 KB（+1.2%） |
+
+- 重点收益：100k/300k/500k combat avg `-30.7% / -20.4% / -20.0%`、acquire avg `-36.9% / -31.9% / -32.7%`、tick avg `-10.8% / -7.5% / -7.3%`、tick p95 `-13.4% / -6.9% / -5.9%`；10k combat avg -44.0%、tick avg -0.5%/p95 -2.4%、acquire +0.8% 噪声内无回退；
+- **Windows 300k tick p95 从 32.622ms 降至 30.365ms，进入 31.25ms 预算内**（tick avg 26.887ms）；
+- movement / separation 无串扰：100k movement -4.8%/separation +0.9%，300k movement -2.4%/separation +0.7%，500k movement 0.0%/separation -0.3%；10k movement +3.5% 属小基数波动（约 +0.04ms）；
+- RSS 增量符合分片桶缓存预期：100k +2.3MB、300k +5.8MB、500k +10.4MB（+1.1%～+1.2% 有界）；
+- Windows 确定性：四档 `state_hash` 与基线一致（10k `0xda20d345ebd98766`、100k `0x2e45cc977bdcfc98`、300k `0x0c46b16abd0d11eb`、500k `0xdbd22f3293bfd4f6`）；`CRAFT_SIM_WORKERS=1/4/8` 下 100k/300k `--expect-hash` 全部通过；额外场景一致：`alpha_100k_all_kinds` 400t `0x226c28e0aa335923`、`fire_pot_demo` 400t `0x43bf4d999a228651`、`horse_archer_demo` 400t `0x905408cdf93ea07d`、`rose_knight_spin_demo` 400t `0x4523dd2fc2efca70`、`alpha_100k` 1000t `0x6514761da1cf8c84`；
+- 结论：Windows 侧复测通过，无系统回退。
+
 ## 确定性与注意事项
 
 - 四档 macOS `state_hash` 与基线逐位一致：10k `0x30e917f82dc33578`、100k `0x4dafb9161cf16962`、300k `0x21b1c221c5283507`、500k `0x34f5a66f9d2facc3`；
@@ -97,7 +122,7 @@ TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 HIGH_SCALES=1 VERIFY_HASH=1 \
   - `alpha_100k` 1000t `0x1027a2b79e1ee9a8`（tick avg 4.259→4.066ms、acquire 0.584→0.504ms、combat 0.705→0.468ms）；
   - `CRAFT_SIM_WORKERS=1/4/8` alpha_300k 200t 哈希一致（`0x21b1c221c5283507`），1/8 worker 也走确定性等价结果；
 - 校验通过：`cargo test --offline --workspace`（`craft-sim` 34 lib + 81 integration 等）、`cargo clippy --offline -p craft-sim --lib -- -D warnings`、`python3 scripts/perf_records.py check`、`git diff --check`；
-- Windows 复测待 PR 评论补充；跨平台数值/哈希仅作平台内比较。
+- Windows 已在 `ae62de3` 完成复测并通过（见上）；跨平台数值/哈希仅作平台内比较。
 
 ## 相关记录
 
