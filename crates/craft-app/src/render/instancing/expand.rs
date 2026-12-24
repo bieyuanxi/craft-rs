@@ -51,6 +51,7 @@ const UNIT_EXPAND_WORKGROUP: u32 = 64;
 const MODEL_KIND_COUNT: u32 = 9;
 const MODEL_LOD_COUNT: u32 = 3;
 const PARAMS_STRIDE: usize = 32;
+const EXPAND_SLOT_COUNT: usize = 2;
 const GPU_QUERY_COUNT: u32 = 4;
 const GPU_QUERY_BYTES: u64 = (GPU_QUERY_COUNT * wgpu::QUERY_SIZE) as u64;
 
@@ -93,9 +94,26 @@ struct ExpandPipelineKey {
 
 struct ExpandPreparedView {
     uniform_buffer: Buffer,
-    bind_group: BindGroup,
+    uniform_cache: [u8; VIEW_UNIFORM_SIZE as usize],
+    slot_bind_groups: [Option<ExpandViewSlotBindGroup>; EXPAND_SLOT_COUNT],
     pipeline: CachedRenderPipelineId,
+}
+
+struct ExpandViewSlotBindGroup {
     output_generation: u64,
+    bind_group: BindGroup,
+}
+
+struct ExpandSlot {
+    unit_buffer: Buffer,
+    unit_capacity: u32,
+    unit_generation: u64,
+    output_buffer: Buffer,
+    output_capacity: u32,
+    output_generation: u64,
+    params_buffer: Buffer,
+    compute_bind_group: Option<BindGroup>,
+    compute_bind_group_key: (u64, u64),
 }
 
 struct ExpandStaticBuffers {
@@ -103,7 +121,6 @@ struct ExpandStaticBuffers {
     ranges: Buffer,
     palette: Buffer,
     actions: Buffer,
-    params: Buffer,
 }
 
 struct GpuTimestampProfiler {
@@ -191,19 +208,14 @@ impl GpuTimestampProfiler {
 #[derive(Resource, Default)]
 pub(crate) struct GpuExpandGpu {
     static_buffers: Option<ExpandStaticBuffers>,
-    unit_buffer: Option<Buffer>,
-    unit_capacity: u32,
-    unit_generation: u64,
-    output_buffer: Option<Buffer>,
-    output_capacity: u32,
-    output_generation: u64,
+    slots: [Option<ExpandSlot>; EXPAND_SLOT_COUNT],
+    active_slot: usize,
     compute_layout: Option<BindGroupLayout>,
     render_bind_layout: Option<BindGroupLayout>,
     compute_pipeline: Option<CachedComputePipelineId>,
-    compute_bind_group: Option<BindGroup>,
-    compute_bind_group_key: (u64, u64),
     render_pipelines: HashMap<ExpandPipelineKey, CachedRenderPipelineId>,
     views: HashMap<Entity, ExpandPreparedView>,
+    seen_views: Vec<Entity>,
     has_work: bool,
     draw_count: u32,
     frame_counter: u64,
@@ -483,18 +495,11 @@ fn prepare_gpu_expand(
             contents: &action_bytes,
             usage: BufferUsages::STORAGE,
         });
-        let params = device.create_buffer(&BufferDescriptor {
-            label: Some("gpu_expand_params"),
-            size: PARAMS_STRIDE as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         gpu.static_buffers = Some(ExpandStaticBuffers {
             parts,
             ranges,
             palette,
             actions,
-            params,
         });
     }
 
@@ -514,86 +519,124 @@ fn prepare_gpu_expand(
         }));
     }
 
+    let next_frame = gpu.frame_counter.wrapping_add(1);
+    let slot_index = (next_frame & 1) as usize;
+    gpu.frame_counter = next_frame;
+    gpu.active_slot = slot_index;
+
     let unit_needed = data.unit_count.max(1);
-    if gpu.unit_buffer.is_none() || gpu.unit_capacity < unit_needed {
-        let capacity = unit_needed.next_power_of_two().max(256);
-        let buffer = device.create_buffer(&BufferDescriptor {
+    let extra_count = (data.extra_bytes.len() / INSTANCE_STRIDE) as u32;
+    let total_needed = extra_count + data.unit_part_count;
+    let output_needed = total_needed.max(1);
+    if gpu.slots[slot_index].is_none() {
+        let unit_capacity = unit_needed.next_power_of_two().max(256);
+        let unit_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("gpu_expand_units"),
-            size: capacity as u64 * GPU_UNIT_STRIDE as u64,
+            size: unit_capacity as u64 * GPU_UNIT_STRIDE as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        gpu.unit_buffer = Some(buffer);
-        gpu.unit_capacity = capacity;
-        gpu.unit_generation = gpu.unit_generation.wrapping_add(1);
-        buffer_rebuilds += 1;
+        let output_capacity = output_needed.next_power_of_two().max(256);
+        let output_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("gpu_expand_output"),
+            size: output_capacity as u64 * INSTANCE_STRIDE as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("gpu_expand_params"),
+            size: PARAMS_STRIDE as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.slots[slot_index] = Some(ExpandSlot {
+            unit_buffer,
+            unit_capacity,
+            unit_generation: 1,
+            output_buffer,
+            output_capacity,
+            output_generation: 1,
+            params_buffer,
+            compute_bind_group: None,
+            compute_bind_group_key: (0, 0),
+        });
+        buffer_rebuilds += 2;
     }
-    let unit_buffer = gpu.unit_buffer.as_ref().expect("unit buffer").clone();
+    let (unit_buffer, output_buffer, params_buffer, unit_generation, output_generation) = {
+        let slot = gpu.slots[slot_index].as_mut().expect("active expand slot");
+        if slot.unit_capacity < unit_needed {
+            let capacity = unit_needed.next_power_of_two().max(256);
+            slot.unit_buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("gpu_expand_units"),
+                size: capacity as u64 * GPU_UNIT_STRIDE as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            slot.unit_capacity = capacity;
+            slot.unit_generation = slot.unit_generation.wrapping_add(1);
+            buffer_rebuilds += 1;
+        }
+        if slot.output_capacity < output_needed {
+            let capacity = output_needed.next_power_of_two().max(256);
+            slot.output_buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("gpu_expand_output"),
+                size: capacity as u64 * INSTANCE_STRIDE as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            slot.output_capacity = capacity;
+            slot.output_generation = slot.output_generation.wrapping_add(1);
+            buffer_rebuilds += 1;
+        }
+        (
+            slot.unit_buffer.clone(),
+            slot.output_buffer.clone(),
+            slot.params_buffer.clone(),
+            slot.unit_generation,
+            slot.output_generation,
+        )
+    };
+
     let unit_bytes_len = (data.unit_count as usize * GPU_UNIT_STRIDE).min(data.unit_bytes.len());
     if unit_bytes_len > 0 {
         upload_bytes += unit_bytes_len as u64;
         write_calls += 1;
         queue.write_buffer(&unit_buffer, 0, &data.unit_bytes[..unit_bytes_len]);
     }
-
-    let extra_count = (data.extra_bytes.len() / INSTANCE_STRIDE) as u32;
-    let total_needed = extra_count + data.unit_part_count;
-    if gpu.output_buffer.is_none() || gpu.output_capacity < total_needed.max(1) {
-        let capacity = total_needed.max(1).next_power_of_two().max(256);
-        let buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("gpu_expand_output"),
-            size: capacity as u64 * INSTANCE_STRIDE as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.output_buffer = Some(buffer);
-        gpu.output_capacity = capacity;
-        gpu.output_generation = gpu.output_generation.wrapping_add(1);
-        buffer_rebuilds += 1;
-    }
-    let output_buffer = gpu.output_buffer.as_ref().expect("output buffer").clone();
     if extra_count > 0 {
         let extra_len = extra_count as usize * INSTANCE_STRIDE;
         upload_bytes += extra_len as u64;
         write_calls += 1;
         queue.write_buffer(&output_buffer, 0, &data.extra_bytes[..extra_len]);
     }
-    let (parts_buffer, ranges_buffer, palette_buffer, actions_buffer, params_buffer) = {
-        let sb = gpu.static_buffers.as_ref().expect("static buffers");
-        (
-            sb.parts.clone(),
-            sb.ranges.clone(),
-            sb.palette.clone(),
-            sb.actions.clone(),
-            sb.params.clone(),
-        )
-    };
-    vec_allocs += 1;
+    let mut params = [0u8; PARAMS_STRIDE];
+    params[0..4].copy_from_slice(&data.unit_count.to_le_bytes());
+    params[4..8].copy_from_slice(&extra_count.to_le_bytes());
+    params[8..12].copy_from_slice(&(gpu.slots[slot_index].as_ref().expect("active expand slot").output_capacity).to_le_bytes());
+    params[16..20].copy_from_slice(&data.alpha.to_le_bytes());
+    params[20..24].copy_from_slice(&data.elapsed.to_le_bytes());
     upload_bytes += PARAMS_STRIDE as u64;
     write_calls += 1;
-    queue.write_buffer(
-        &params_buffer,
-        0,
-        &{
-            let mut bytes = Vec::with_capacity(PARAMS_STRIDE);
-            write_u32(&mut bytes, data.unit_count);
-            write_u32(&mut bytes, extra_count);
-            write_u32(&mut bytes, gpu.output_capacity);
-            write_u32(&mut bytes, 0);
-            write_f32(&mut bytes, data.alpha);
-            write_f32(&mut bytes, data.elapsed);
-            write_f32(&mut bytes, 0.0);
-            write_f32(&mut bytes, 0.0);
-            bytes
-        },
-    );
-    let output_generation = gpu.output_generation;
+    queue.write_buffer(&params_buffer, 0, &params);
+
     gpu.has_work = total_needed > 0;
     gpu.draw_count = total_needed;
-    gpu.frame_counter = gpu.frame_counter.wrapping_add(1);
 
-    let bind_key = (gpu.unit_generation, output_generation);
-    if gpu.compute_bind_group.is_none() || gpu.compute_bind_group_key != bind_key {
+    let bind_key = (unit_generation, output_generation);
+    let need_compute_bind = {
+        let slot = gpu.slots[slot_index].as_ref().expect("active expand slot");
+        slot.compute_bind_group.is_none() || slot.compute_bind_group_key != bind_key
+    };
+    if need_compute_bind {
+        let (parts_buffer, ranges_buffer, palette_buffer, actions_buffer) = {
+            let sb = gpu.static_buffers.as_ref().expect("static buffers");
+            (
+                sb.parts.clone(),
+                sb.ranges.clone(),
+                sb.palette.clone(),
+                sb.actions.clone(),
+            )
+        };
         let layout = gpu.compute_layout.as_ref().expect("compute layout");
         let entries = [
             BindGroupEntry {
@@ -625,17 +668,19 @@ fn prepare_gpu_expand(
                 resource: actions_buffer.as_entire_binding(),
             },
         ];
-        gpu.compute_bind_group = Some(device.create_bind_group(
-            "gpu_unit_expand_compute_bind_group",
-            layout,
-            &entries,
-        ));
-        gpu.compute_bind_group_key = bind_key;
+        let bind_group =
+            device.create_bind_group("gpu_unit_expand_compute_bind_group", layout, &entries);
+        let slot = gpu.slots[slot_index].as_mut().expect("active expand slot");
+        slot.compute_bind_group = Some(bind_group);
+        slot.compute_bind_group_key = bind_key;
         bind_group_rebuilds += 1;
     }
 
-    vec_allocs += 1;
-    let mut seen: Vec<Entity> = Vec::with_capacity(views.iter().len());
+    let mut seen = std::mem::take(&mut gpu.seen_views);
+    if seen.capacity() < views.iter().len() {
+        vec_allocs += 1;
+    }
+    seen.clear();
     for (entity, view, _camera, msaa) in views.iter() {
         seen.push(entity);
         let key = ExpandPipelineKey {
@@ -657,6 +702,10 @@ fn prepare_gpu_expand(
             view.clip_from_view * view.world_from_view.to_matrix().inverse()
         });
         let uniform = view_uniform_bytes(&clip_from_world);
+        let uniform_unchanged = gpu
+            .views
+            .get(&entity)
+            .is_some_and(|prev| prev.uniform_cache == uniform);
         let uniform_buffer = match gpu.views.get(&entity) {
             Some(prev) => prev.uniform_buffer.clone(),
             None => device.create_buffer(&BufferDescriptor {
@@ -666,13 +715,21 @@ fn prepare_gpu_expand(
                 mapped_at_creation: false,
             }),
         };
-        upload_bytes += VIEW_UNIFORM_SIZE;
-        write_calls += 1;
-        queue.write_buffer(&uniform_buffer, 0, &uniform);
-        let layout = gpu.render_bind_layout.as_ref().expect("render bind layout");
-        let bind_group = match gpu.views.get(&entity) {
-            Some(prev) if prev.output_generation == output_generation => prev.bind_group.clone(),
-            _ => {
+        if !uniform_unchanged {
+            upload_bytes += VIEW_UNIFORM_SIZE;
+            write_calls += 1;
+            queue.write_buffer(&uniform_buffer, 0, &uniform);
+        }
+        let existing_bind_group = gpu
+            .views
+            .get(&entity)
+            .and_then(|prev| prev.slot_bind_groups[slot_index].as_ref())
+            .filter(|entry| entry.output_generation == output_generation)
+            .map(|entry| entry.bind_group.clone());
+        let bind_group = match existing_bind_group {
+            Some(bind_group) => bind_group,
+            None => {
+                let layout = gpu.render_bind_layout.as_ref().expect("render bind layout");
                 let entries = [
                     BindGroupEntry {
                         binding: 0,
@@ -687,17 +744,32 @@ fn prepare_gpu_expand(
                 device.create_bind_group("gpu_expand_render_bind_group", layout, &entries)
             }
         };
-        gpu.views.insert(
-            entity,
-            ExpandPreparedView {
-                uniform_buffer,
-                bind_group,
-                pipeline: pipeline_id,
-                output_generation,
-            },
-        );
+        let slot_bind_group = ExpandViewSlotBindGroup {
+            output_generation,
+            bind_group,
+        };
+        match gpu.views.entry(entity) {
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                let prepared = occupied.get_mut();
+                prepared.uniform_buffer = uniform_buffer;
+                prepared.uniform_cache = uniform;
+                prepared.slot_bind_groups[slot_index] = Some(slot_bind_group);
+                prepared.pipeline = pipeline_id;
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let mut slot_bind_groups = std::array::from_fn(|_| None);
+                slot_bind_groups[slot_index] = Some(slot_bind_group);
+                vacant.insert(ExpandPreparedView {
+                    uniform_buffer,
+                    uniform_cache: uniform,
+                    slot_bind_groups,
+                    pipeline: pipeline_id,
+                });
+            }
+        }
     }
     gpu.views.retain(|entity, _| seen.contains(entity));
+    gpu.seen_views = seen;
     if let (Some(handle), Some(start)) = (profile.as_ref(), prepare_start) {
         let prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
         if let Ok(mut acc) = handle.lock() {
@@ -738,6 +810,7 @@ pub(crate) fn draw_gpu_expanded_units(
     if draw_count == 0 {
         return;
     }
+    let active_slot = gpu.active_slot;
     let frame = gpu.frame_counter;
     let should_dispatch = gpu.dispatched_frame != frame;
     let mut timestamp_sample: Option<wgpu::QuerySet> = None;
@@ -764,7 +837,10 @@ pub(crate) fn draw_gpu_expanded_units(
         let Some(compute_pipeline) = pipeline_cache.get_compute_pipeline(compute_id) else {
             return;
         };
-        let Some(compute_bind_group) = gpu.compute_bind_group.as_ref() else {
+        let Some(compute_bind_group) = gpu.slots[active_slot]
+            .as_ref()
+            .and_then(|slot| slot.compute_bind_group.clone())
+        else {
             return;
         };
         {
@@ -781,7 +857,7 @@ pub(crate) fn draw_gpu_expanded_units(
                 timestamp_writes,
             });
             pass.set_pipeline(compute_pipeline);
-            pass.set_bind_group(0, compute_bind_group, &[]);
+            pass.set_bind_group(0, &compute_bind_group, &[]);
             pass.dispatch_workgroups(data.unit_count.div_ceil(UNIT_EXPAND_WORKGROUP), 1, 1);
         }
         gpu.dispatched_frame = frame;
@@ -790,8 +866,21 @@ pub(crate) fn draw_gpu_expanded_units(
     if ablate == GpuAblation::Draw {
         return;
     }
-    let Some(prepared) = gpu.views.get(&view.entity()) else {
-        return;
+    let (pipeline_id, view_bind_group) = {
+        let Some(slot) = gpu.slots[active_slot].as_ref() else {
+            return;
+        };
+        let output_generation = slot.output_generation;
+        let Some(prepared) = gpu.views.get(&view.entity()) else {
+            return;
+        };
+        let Some(entry) = prepared.slot_bind_groups[active_slot]
+            .as_ref()
+            .filter(|entry| entry.output_generation == output_generation)
+        else {
+            return;
+        };
+        (prepared.pipeline, entry.bind_group.clone())
     };
     if data.unit_count > 0 && ablate != GpuAblation::Compute {
         let Some(compute_id) = gpu.compute_pipeline else {
@@ -801,7 +890,7 @@ pub(crate) fn draw_gpu_expanded_units(
             return;
         }
     }
-    let Some(pipeline) = pipeline_cache.get_render_pipeline(prepared.pipeline) else {
+    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id) else {
         return;
     };
     let (camera, _extracted_view, target, depth, resolution_override) = view.into_inner();
@@ -827,7 +916,7 @@ pub(crate) fn draw_gpu_expanded_units(
         pass.set_camera_viewport(&viewport);
     }
     pass.set_render_pipeline(pipeline);
-    pass.set_bind_group(0, &prepared.bind_group, &[]);
+    pass.set_bind_group(0, &view_bind_group, &[]);
     pass.draw(0..CUBE_VERTEX_COUNT, 0..draw_count);
     drop(pass);
     if let Some(query_set) = timestamp_sample
