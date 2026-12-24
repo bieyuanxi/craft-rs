@@ -1,7 +1,7 @@
-//! GPU Compute 部件展开渲染路径（实验性）。
+//! GPU Compute 部件展开渲染路径（默认）。
 //!
 //! 主线程只打包紧凑单位状态（80B/单位）与少量非单位实例（投射物/阵亡/爆炸）；
-//! GPU compute 根据静态模型模板把单位展开为 64B 部件实例，主通道用间接绘制读取。
+//! GPU compute 根据静态模型模板把单位展开为 64B 部件实例，主通道直接按实例数绘制。
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
