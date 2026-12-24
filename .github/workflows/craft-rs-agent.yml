@@ -210,8 +210,9 @@ jobs:
               const serverUrl = process.env.GITHUB_SERVER_URL || "https://github.com";
               const runUrl = `${serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
               const targetText = machines.map((m) => `\`${m}\``).join("、");
-              const actionText = command === "agent" ? "本地 OpenCode agent" : command === "reset" ? "会话重置" : command;
-              await reply(`已收到 \`${command}\` 请求，目标：${targetText}，正在该机器的 craft-rs-agent runner 上执行 ${actionText}：${runUrl}`);
+              if (command === "check" || command === "perf") {
+                await reply(`已收到 \`${command}\` 请求，目标：${targetText}，正在该机器的 craft-rs-agent runner 上执行：${runUrl}`);
+              }
             } else {
               return;
             }
@@ -345,22 +346,17 @@ jobs:
           CRAFT_AGENT_SESSION: ${{ needs.parse.outputs.session_prefix }}-${{ matrix.machine }}
         run: |
           set +e
-          : > agent-run.log
-          echo "session=$CRAFT_AGENT_SESSION" >> agent-run.log
+          : > agent-output.jsonl
+          : > agent-error.log
           if ! command -v opencode >/dev/null 2>&1; then
-            echo "opencode not found in PATH" >> agent-run.log
+            echo "opencode not found in PATH" > agent-error.log
             status=127
           else
-            opencode run --session "$CRAFT_AGENT_SESSION" --auto "$CRAFT_AGENT_PROMPT" >> agent-run.log 2>&1
+            opencode run --format json --session "$CRAFT_AGENT_SESSION" --auto "$CRAFT_AGENT_PROMPT" > agent-output.jsonl 2> agent-error.log
             status=$?
           fi
           printf '%s' "$status" > agent-status.txt
-          {
-            echo
-            echo '### git status --short'
-            git status --short
-          } >> agent-run.log
-          tail -n 80 agent-run.log
+          echo "opencode finished with exit code $status (session=$CRAFT_AGENT_SESSION)"
 
       - name: Reset agent session
         if: needs.parse.outputs.command == 'reset'
@@ -398,6 +394,7 @@ jobs:
           AGENT_COMMAND: ${{ needs.parse.outputs.command }}
           AGENT_MACHINE: ${{ matrix.machine }}
           PR_NUMBER: ${{ needs.parse.outputs.pr_number }}
+          AGENT_SESSION: ${{ needs.parse.outputs.session_prefix }}-${{ matrix.machine }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
@@ -410,7 +407,71 @@ jobs:
               status = fs.readFileSync("agent-status.txt", "utf8").trim() || "unknown";
             } catch (e) {}
             const ok = status === "0";
-            let body = `### ${ok ? "✅" : "❌"} craft-rs-agent \`${command}\` on \`${machine}\`\n\n退出码：\`${status}\`\n`;
+
+            async function post(body) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number,
+                body,
+              });
+            }
+
+            if (command === "agent") {
+              let finalText = "";
+              try {
+                const raw = fs.readFileSync("agent-output.jsonl", "utf8");
+                const events = [];
+                for (const line of raw.split(/\r?\n/)) {
+                  if (!line.trim()) continue;
+                  try {
+                    events.push(JSON.parse(line));
+                  } catch (e) {}
+                }
+                const textEvents = events.filter(
+                  (e) => e && e.type === "text" && e.part && typeof e.part.text === "string" && e.part.text.trim()
+                );
+                if (textEvents.length > 0) {
+                  const lastMessageID = textEvents[textEvents.length - 1].part.messageID;
+                  finalText = textEvents
+                    .filter((e) => e.part.messageID === lastMessageID)
+                    .map((e) => e.part.text)
+                    .join("");
+                }
+              } catch (e) {}
+
+              if (finalText.trim()) {
+                const max = 60000;
+                const answer = finalText.trim();
+                await post(answer.length > max ? `${answer.slice(0, max)}\n\n...(已截断)` : answer);
+                return;
+              }
+
+              let err = "";
+              try {
+                err = fs.readFileSync("agent-error.log", "utf8").replace(/\u001b\[[0-9;]*m/g, "").trim();
+              } catch (e) {}
+              if (err) {
+                err = err.split(/\r?\n/).filter((l) => l.trim()).slice(-3).join("\n");
+              }
+              await post(
+                ok
+                  ? "agent 已完成，但没有返回文本回答。"
+                  : `agent 执行失败（退出码 \`${status}\`）${err ? `：\n${err}` : ""}`
+              );
+              return;
+            }
+
+            if (command === "reset") {
+              await post(
+                ok
+                  ? `已清除本 PR 在 \`${machine}\` 上的 agent 会话上下文（\`${process.env.AGENT_SESSION}\`）。`
+                  : `会话重置失败（\`${machine}\`，退出码 \`${status}\`）。`
+              );
+              return;
+            }
+
+            let body = `${ok ? "✅" : "❌"} craft-rs-agent \`${command}\` on \`${machine}\`（退出码 \`${status}\`）\n`;
 
             if (command === "perf") {
               try {
@@ -426,24 +487,9 @@ jobs:
               }
             }
 
-            let log = "";
-            try {
-              log = fs.readFileSync("agent-run.log", "utf8");
-            } catch (e) {}
-            if (log.trim()) {
-              const max = 45000;
-              const tail = log.length > max ? log.slice(-max) : log;
-              body += `\n<details><summary>日志末尾${log.length > max ? "（已截断）" : ""}</summary>\n\n\`\`\`text\n${tail.replace(/```/g, "`\u200b``")}\n\`\`\`\n</details>\n`;
-            }
-
             const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
             body += `\n[查看 Actions 运行](${runUrl})`;
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number,
-              body,
-            });
+            await post(body);
 
       - name: Fail job when command failed
         if: always()
