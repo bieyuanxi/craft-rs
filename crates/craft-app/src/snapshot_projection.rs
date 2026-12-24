@@ -74,23 +74,14 @@ impl SnapshotProjector {
         Self::default()
     }
 
-    /// 用当前 tick 的权威快照、投射物快照与事件更新投影，并覆盖写入 `out`。
-    ///
-    /// `tick` 为已完成的模拟步数（与 `SimWorld::tick` 内部递增后的 tick 计数一致）。
-    pub(crate) fn project(
-        &mut self,
-        tick: u64,
-        sim: &[SimSnapshot],
-        projectiles: &[ProjectileSnapshot],
-        events: &[SimEvent],
-        out: &mut Vec<UnitSnapshot>,
-    ) {
-        if let Some(max_id) = sim.iter().map(|s| s.id.0 as usize).max()
-            && self.states.len() <= max_id
-        {
+    fn ensure_states(&mut self, max_id: usize) {
+        if self.states.len() <= max_id {
             self.states
                 .resize_with(max_id + 1, ProjectedUnitState::default);
         }
+    }
+
+    fn update_aim_pitch(&mut self, projectiles: &[ProjectileSnapshot], events: &[SimEvent]) {
         // 1) 投射物快照直接携带权威发射仰角（含下射负号），不依赖从飞行速度反推。
         for p in projectiles {
             let idx = p.owner.0 as usize;
@@ -115,82 +106,136 @@ impl SnapshotProjector {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn project_snapshot(
+        &mut self,
+        tick: u64,
+        processed_tick: u64,
+        s: &SimSnapshot,
+        out: &mut Vec<UnitSnapshot>,
+    ) {
+        let idx = s.id.0 as usize;
+        let st = &mut self.states[idx];
+        let stride = s.lod_stride.max(1);
+        let phase = s.lod_phase;
+        if !st.initialized {
+            st.initialized = true;
+            st.lod_stride = stride;
+            st.lod_phase = phase;
+            st.prev_pos = s.pos;
+            st.cur_pos = s.pos;
+            st.prev_yaw = s.yaw;
+            st.cur_yaw = s.yaw;
+        } else if st.lod_stride != stride || st.lod_phase != phase {
+            // LOD 重平衡：与旧实现保持一致，直接重置到当前权威位置，
+            // 避免沿用旧 LOD 插值出的过期 cur_pos 造成短暂停顿或回退。
+            st.prev_pos = s.pos;
+            st.cur_pos = s.pos;
+            st.prev_yaw = s.yaw;
+            st.cur_yaw = s.yaw;
+            st.lod_stride = stride;
+            st.lod_phase = phase;
+        }
+        let (pos, yaw) = if stride <= 1 {
+            // stride=1 单位直接使用权威位置，无需每 tick 写回 prev/cur 插值状态。
+            (s.pos, s.yaw)
+        } else {
+            // 模拟 LOD 步长恒为 2 的幂（1/2/4），位掩码判断本 tick 是否为该单位的更新边界。
+            if (processed_tick & (stride as u64 - 1)) == phase as u64 {
+                st.prev_pos = st.cur_pos;
+                st.prev_yaw = st.cur_yaw;
+                st.cur_pos = s.pos;
+                st.cur_yaw = s.yaw;
+            }
+            let first_update = phase as u64 + 1;
+            if tick < first_update {
+                (st.cur_pos, st.cur_yaw)
+            } else {
+                // stride 为 2/4 的幂，直接掩码取余避免逐单位整数除法。
+                let age = (tick - first_update) & (stride as u64 - 1);
+                let t = age as f32 / stride as f32;
+                (
+                    st.prev_pos.lerp(st.cur_pos, t),
+                    lerp_angle(st.prev_yaw, st.cur_yaw, t),
+                )
+            }
+        };
+        let hints = project_hints(s, st.aim_pitch);
+        out.push(UnitSnapshot {
+            id: s.id,
+            team: s.team,
+            kind: s.kind,
+            pos,
+            yaw,
+            hp_ratio: s.hp_ratio,
+            morale: s.morale,
+            state: s.state,
+            attack_elapsed: hints.attack_elapsed,
+            charge: hints.charge,
+            aim_pitch: hints.aim_pitch,
+            spin_progress: hints.spin_progress,
+            weapon_mode: s.weapon_mode,
+            weapon_swap_progress: if s.weapon_swap_progress.is_finite() {
+                s.weapon_swap_progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            burn_ratio: if s.burn_ratio.is_finite() {
+                s.burn_ratio.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        });
+    }
+
+    /// 用当前 tick 的权威快照切片更新投影并覆盖写入 `out`。
+    ///
+    /// 保留为投影单测/非 worker 路径的切片入口；GUI worker 走 `project_world` 流式路径。
+    /// `tick` 为已完成的模拟步数（与 `SimWorld::tick` 内部递增后的 tick 计数一致）。
+    #[cfg(test)]
+    pub(crate) fn project(
+        &mut self,
+        tick: u64,
+        sim: &[SimSnapshot],
+        projectiles: &[ProjectileSnapshot],
+        events: &[SimEvent],
+        out: &mut Vec<UnitSnapshot>,
+    ) {
+        // 模拟快照按 UnitId 升序（SimWorld::units_snapshot 保证），末项即最大 id。
+        if let Some(last) = sim.last() {
+            self.ensure_states(last.id.0 as usize);
+        }
+        self.update_aim_pitch(projectiles, events);
         out.clear();
         out.reserve(sim.len());
         let processed_tick = tick.saturating_sub(1);
         for s in sim {
-            let idx = s.id.0 as usize;
-            let st = &mut self.states[idx];
-            let stride = s.lod_stride.max(1);
-            let phase = s.lod_phase;
-            if !st.initialized {
-                st.initialized = true;
-                st.lod_stride = stride;
-                st.lod_phase = phase;
-                st.prev_pos = s.pos;
-                st.cur_pos = s.pos;
-                st.prev_yaw = s.yaw;
-                st.cur_yaw = s.yaw;
-            } else if st.lod_stride != stride || st.lod_phase != phase {
-                // LOD 重平衡：与旧实现保持一致，直接重置到当前权威位置，
-                // 避免沿用旧 LOD 插值出的过期 cur_pos 造成短暂停顿或回退。
-                st.prev_pos = s.pos;
-                st.cur_pos = s.pos;
-                st.prev_yaw = s.yaw;
-                st.cur_yaw = s.yaw;
-                st.lod_stride = stride;
-                st.lod_phase = phase;
-            }
-            let (pos, yaw) = if stride <= 1 {
-                // stride=1 单位直接使用权威位置，无需每 tick 写回 prev/cur 插值状态。
-                (s.pos, s.yaw)
-            } else {
-                // 模拟 LOD 步长恒为 2 的幂（1/2/4），位掩码判断本 tick 是否为该单位的更新边界。
-                if (processed_tick & (stride as u64 - 1)) == phase as u64 {
-                    st.prev_pos = st.cur_pos;
-                    st.prev_yaw = st.cur_yaw;
-                    st.cur_pos = s.pos;
-                    st.cur_yaw = s.yaw;
-                }
-                let first_update = phase as u64 + 1;
-                if tick < first_update {
-                    (st.cur_pos, st.cur_yaw)
-                } else {
-                    let age = (tick - first_update) % stride as u64;
-                    let t = age as f32 / stride as f32;
-                    (
-                        st.prev_pos.lerp(st.cur_pos, t),
-                        lerp_angle(st.prev_yaw, st.cur_yaw, t),
-                    )
-                }
-            };
-            let hints = project_hints(s, st.aim_pitch);
-            out.push(UnitSnapshot {
-                id: s.id,
-                team: s.team,
-                kind: s.kind,
-                pos,
-                yaw,
-                hp_ratio: s.hp_ratio,
-                morale: s.morale,
-                state: s.state,
-                attack_elapsed: hints.attack_elapsed,
-                charge: hints.charge,
-                aim_pitch: hints.aim_pitch,
-                spin_progress: hints.spin_progress,
-                weapon_mode: s.weapon_mode,
-                weapon_swap_progress: if s.weapon_swap_progress.is_finite() {
-                    s.weapon_swap_progress.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                },
-                burn_ratio: if s.burn_ratio.is_finite() {
-                    s.burn_ratio.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                },
-            });
+            self.project_snapshot(tick, processed_tick, s, out);
         }
+    }
+
+    /// 直接从模拟世界流式消费权威快照并投影，避免 worker 构造/读取整块 `Vec<SimSnapshot>`。
+    pub(crate) fn project_world(
+        &mut self,
+        tick: u64,
+        sim: &SimWorld,
+        projectiles: &[ProjectileSnapshot],
+        events: &[SimEvent],
+        out: &mut Vec<UnitSnapshot>,
+    ) {
+        let slots = sim.slot_counts().unit_slots;
+        if slots > 0 {
+            self.ensure_states(slots - 1);
+        }
+        self.update_aim_pitch(projectiles, events);
+        out.clear();
+        out.reserve(slots);
+        let processed_tick = tick.saturating_sub(1);
+        sim.for_each_unit_snapshot(|s| {
+            self.project_snapshot(tick, processed_tick, &s, out);
+        });
     }
 }
 
@@ -244,7 +289,18 @@ fn wrap_angle(angle: f32) -> f32 {
         return 0.0;
     }
     let tau = std::f32::consts::TAU;
-    (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+    let shifted = angle + std::f32::consts::PI;
+    // 与 craft-sim::util::wrap_angle 同款逐位等价快速折叠，避开热路径 fmodf。
+    let wrapped = if shifted >= 0.0 && shifted < tau {
+        shifted
+    } else if shifted >= tau && shifted < tau * 2.0 {
+        shifted - tau
+    } else if shifted >= -tau && shifted < 0.0 {
+        shifted + tau
+    } else {
+        shifted.rem_euclid(tau)
+    };
+    wrapped - std::f32::consts::PI
 }
 
 fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
@@ -253,10 +309,8 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 
 /// 场景初始化时把初始模拟快照投影为渲染快照。
 pub(crate) fn project_initial_snapshot(sim: &SimWorld, out: &mut Vec<UnitSnapshot>) {
-    let mut sim_snapshots = Vec::new();
-    sim.units_snapshot(&mut sim_snapshots);
     let mut projector = SnapshotProjector::new();
-    projector.project(0, &sim_snapshots, &[], &[], out);
+    projector.project_world(0, sim, &[], &[], out);
 }
 
 #[cfg(test)]
@@ -749,6 +803,132 @@ mod tests {
         assert_eq!(out.len(), 1, "stale UnitSnapshot entries must be cleared");
         assert_eq!(out[0].id, UnitId(0));
         assert_eq!(out[0].pos, Vec3::new(5.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn projection_wrap_angle_fast_path_matches_rem_euclid_bitwise() {
+        let old = |angle: f32| {
+            if !angle.is_finite() {
+                return 0.0;
+            }
+            let tau = std::f32::consts::TAU;
+            (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+        };
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            std::f32::consts::PI,
+            -std::f32::consts::PI,
+            std::f32::consts::TAU,
+            -std::f32::consts::TAU,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::FRAC_PI_2 * 3.0,
+            -std::f32::consts::FRAC_PI_2 * 3.0,
+            100.0,
+            -100.0,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for &value in &values {
+            assert_eq!(
+                wrap_angle(value).to_bits(),
+                old(value).to_bits(),
+                "angle={value:?}"
+            );
+        }
+        let mut bits = 0u32;
+        loop {
+            let value = f32::from_bits(bits);
+            if value.is_finite() && value.abs() <= 16.0 {
+                assert_eq!(
+                    wrap_angle(value).to_bits(),
+                    old(value).to_bits(),
+                    "bits={bits:#x}"
+                );
+            }
+            bits = bits.wrapping_add(0x10001);
+            if bits < 0x10001 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn project_world_matches_snapshot_projection_and_clears_output() {
+        let cfg = SimConfig {
+            l0_quota: 0,
+            l1_quota: 0,
+            separation_strength: 0.0,
+            ..SimConfig::default()
+        };
+        let mut w = SimWorld::new(flat_grid(), cfg);
+        for i in 0..4 {
+            let sq = w.spawn_squad(
+                UnitKind::Swordsman,
+                TeamId(0),
+                Vec2::new(10.0 + i as f32 * 3.0, 10.0),
+                1,
+                Formation::Line,
+            );
+            w.issue_squad_order(
+                sq,
+                Order::Move {
+                    target: Vec2::new(10.0 + i as f32 * 3.0, 58.0),
+                },
+            );
+        }
+        let archer = w.spawn_unit(UnitKind::Archer, TeamId(1), Vec2::new(32.0, 40.0));
+        let target = w.spawn_unit(UnitKind::Swordsman, TeamId(0), Vec2::new(32.0, 48.0));
+        w.issue_order(&[archer], Order::Hold);
+        w.issue_order(&[target], Order::Hold);
+        w.assign_simulation_lod();
+
+        let terrain = FlatTerrain;
+        let mut p_snap = SnapshotProjector::new();
+        let mut p_world = SnapshotProjector::new();
+        let mut sim = Vec::new();
+        let mut proj = Vec::new();
+        let mut events = Vec::new();
+        let mut out_snap = Vec::new();
+        // 预先塞入旧条目，验证流式入口同样先清空复用输出缓冲。
+        let mut out_world = vec![UnitSnapshot {
+            id: UnitId(999),
+            team: TeamId(9),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            yaw: 0.0,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: UnitState::Idle,
+            attack_elapsed: f32::INFINITY,
+            charge: 0.0,
+            aim_pitch: 0.0,
+            spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
+        }];
+
+        for tick in 0..=16u64 {
+            if tick > 0 {
+                w.tick(&terrain);
+                w.drain_events(&mut events);
+            }
+            w.units_snapshot(&mut sim);
+            w.projectiles_snapshot(&mut proj);
+            p_snap.project(tick, &sim, &proj, &events, &mut out_snap);
+            p_world.project_world(tick, &w, &proj, &events, &mut out_world);
+            assert_eq!(
+                out_snap, out_world,
+                "流式投影输出必须逐字段等于快照投影 (tick {tick})"
+            );
+        }
+        assert!(out_world.iter().all(|u| u.id != UnitId(999)));
     }
 
 }
