@@ -177,5 +177,113 @@
       "500k": "0x34f5a66f9d2facc3"
     }
   },
-  "tests": "cargo test --offline --workspace passed; added shared_pack_scratch_matches_fresh_pack_across_camera_changes and lod2_fast_pose_matches_full_pose_rendering"
+  "tests": "cargo test --offline --workspace passed; added shared_pack_scratch_matches_fresh_pack_across_camera_changes and lod2_fast_pose_matches_full_pose_rendering",
+  "windows": {
+    "environment": "Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H (8c16t) / 15.2 GiB / RTX 3060 Laptop (driver 617.42, Vulkan default) / release lto=thin codegen-units=1",
+    "baseline": "main@1210dda",
+    "optimized": "perf/gui-render-pack@52449a9 (code aead5c8)",
+    "official_smoke": {
+      "passed": true,
+      "failures": [],
+      "headless_avg_ms": {
+        "10k": 1.83,
+        "100k": 7.97,
+        "300k": 24.16,
+        "500k": 40.1
+      },
+      "gui_default": {
+        "fps": 87.9,
+        "sim_ms": 17.57,
+        "pack_ms": 4.54,
+        "instances": 101099
+      },
+      "gui_closeup": {
+        "fps": 78.3,
+        "sim_ms": 22.62,
+        "pack_ms": 4.45,
+        "instances": 234897
+      }
+    },
+    "gui_ab": {
+      "100k_default": {
+        "base_pack_median": 5.48,
+        "base_pack_iqr": [
+          5.38,
+          5.99
+        ],
+        "opt_pack_median": 2.45,
+        "opt_pack_iqr": [
+          2.11,
+          3.67
+        ],
+        "pack_median_delta_pct": -55.4,
+        "base_pack_mean": 5.78,
+        "opt_pack_mean": 3.29,
+        "pack_mean_delta_pct": -43.1,
+        "base_fps_median": 93.7,
+        "opt_fps_median": 115.8,
+        "fps_delta_pct": 23.6,
+        "base_sim_median": 17.69,
+        "opt_sim_median": 18.37,
+        "sim_delta_pct": 3.8,
+        "base_instances": 104875,
+        "opt_instances": 104856
+      },
+      "100k_closeup": {
+        "base_pack_median": 8.27,
+        "base_pack_iqr": [
+          7.86,
+          9.27
+        ],
+        "opt_pack_median": 4.74,
+        "opt_pack_iqr": [
+          4.13,
+          5.55
+        ],
+        "pack_median_delta_pct": -42.7,
+        "base_pack_mean": 8.53,
+        "opt_pack_mean": 4.86,
+        "pack_mean_delta_pct": -43.0,
+        "base_fps_median": 77.1,
+        "opt_fps_median": 109.7,
+        "fps_delta_pct": 42.3,
+        "base_sim_median": 19.25,
+        "opt_sim_median": 20.47,
+        "sim_delta_pct": 6.3,
+        "base_instances": 233345,
+        "opt_instances": 233345
+      },
+      "300k_closeup": {
+        "base_pack_median": 11.61,
+        "base_pack_iqr": [
+          11.17,
+          12.19
+        ],
+        "opt_pack_median": 6.49,
+        "opt_pack_iqr": [
+          6.48,
+          7.45
+        ],
+        "pack_median_delta_pct": -44.1,
+        "base_pack_mean": 11.71,
+        "opt_pack_mean": 6.88,
+        "pack_mean_delta_pct": -41.3,
+        "base_fps_median": 40.8,
+        "opt_fps_median": 64.4,
+        "fps_delta_pct": 57.8,
+        "base_sim_median": 47.13,
+        "opt_sim_median": 60.63,
+        "sim_delta_pct": 28.6,
+        "base_instances": 238492,
+        "opt_instances": 238815
+      }
+    },
+    "hashes": {
+      "10k": "0xda20d345ebd98766",
+      "100k": "0x2e45cc977bdcfc98",
+      "300k": "0x0c46b16abd0d11eb",
+      "500k": "0xdbd22f3293bfd4f6"
+    },
+    "notes": "High FPS + persistent 8-thread pack pool competes with sim worker; 300k sim_ms +28.6% as follow-up item."
+  }
 }

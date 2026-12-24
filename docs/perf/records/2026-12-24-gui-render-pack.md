@@ -5,10 +5,10 @@
 | 记录 ID | `2026-12-24-gui-render-pack` |
 | 类型 | 性能优化 |
 | 日期 | 2026-12-24 |
-| 关联 | PR #116 / 分支 `perf/gui-render-pack` / commit `aead5c8` / 基线 `main@1210dda` |
-| 平台 | macOS 27.0.1（Build 26A434）/ Apple M4（10 核，4P+6E）/ 16 GB / release（`lto="thin"` + `codegen-units=1`）；Windows 复测待 PR 评论补充 |
+| 关联 | PR #116 / 分支 `perf/gui-render-pack` / commit `aead5c8`（记录 `52449a9`）/ 基线 `main@1210dda` |
+| 平台 | macOS 27.0.1（Build 26A434）/ Apple M4（10 核，4P+6E）/ 16 GB / release；Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan）/ release（均为 `lto="thin"` + `codegen-units=1`） |
 | 基线 | `main@1210dda`（含 PR #114）；[2026-12-24 主线基线](2026-12-24-mainline-baseline.md)、[GUI 快照投影优化（PR #114）](2026-12-24-gui-projection-streaming.md) |
-| 结论 | macOS GUI `pack_ms`：100k 默认远景 **-30.7%**（均值 -33.7%）、100k 固定近景 **-13.0%**（均值 -18.5%）、300k 固定近景 **-17.6%**（均值 -16.6%）；复用临时缓冲/LOD2 快姿态与旧公式逐字节一致；官方烟测与四档哈希通过，Windows 复测待补 |
+| 结论 | macOS GUI `pack_ms`：100k 默认远景 **-30.7%**（均值 -33.7%）、100k 固定近景 **-13.0%**（均值 -18.5%）、300k 固定近景 **-17.6%**（均值 -16.6%）。Windows 复测（`52449a9`）：`pack_ms` 中位 **-55.4% / -42.7% / -44.1%**，FPS 中位 **+23.6% / +42.3% / +57.8%**（300k 40.8→64.4），战斗期 `sim_ms` 升高时 FPS 仍稳定；需留意 300k 高帧率下 worker `sim_ms` +28.6%（CPU 争抢，后续独立评估）；双平台四档及额外场景哈希通过 |
 
 ## 背景与发现
 
@@ -85,6 +85,31 @@ git diff --check
 - 复用缓冲、未初始化直接写入、LOD2/LOD0 快路径进一步降低近景/300k 的每帧打包 CPU；`draw_markers`/HUD/火场预留扫描降低非打包主线程成本（未包含在 `pack_ms` 指标内）；
 - 本轮不改模拟、快照或 GPU 绘制管线，模拟哈希与 LOD/实例语义保持不变；后续若 Windows 复测显示战斗期 FPS 仍受 `sim_ms` 上升拖累，需要继续针对战斗期模拟阶段（separation/acquire/combat）或 worker 调度做独立优化。
 
+## Windows 复测（PR #116 评论，提交 `52449a9`）
+
+- 环境：Windows 10 Home 10.0.19045（Build 19045）/ AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop GPU（驱动 617.42，Vulkan，默认后端）；rustc/cargo 1.100.1；release `lto="thin"` + `codegen-units=1`；基线 `main@1210dda`，PR `perf/gui-render-pack @ 52449a9`（代码 `aead5c8`）；
+- 基础检查：
+  - `cargo check --offline --workspace --all-targets` 通过；
+  - `cargo test --offline --workspace`：**292 passed / 0 failed / 1 ignored doc-test**（新增 `shared_pack_scratch_matches_fresh_pack_across_camera_changes`、`lod2_fast_pose_matches_full_pose_rendering` 通过）；
+  - `cargo clippy --offline -p craft-sim -p craft-app --all-targets` exit 0（无新增告警）；
+  - `python scripts/perf_records.py check`：**PASS**（20 条记录，5 个基线 JSON 快照）；
+  - 官方 `scripts/perf_bench.ps1 -SkipBuild -Ticks 200 -HighScales -VerifyHash`：**PASS**（`passed=true`、`failures=[]`）；headless 四档 10k/100k/300k/500k avg `1.83 / 7.97 / 24.16 / 40.10 ms`（四档 `-VerifyHash` 通过）；GUI default `fps=87.9 sim_ms=17.57 pack_ms=4.54 inst=101,099`、closeup `fps=78.3 sim_ms=22.62 pack_ms=4.45 inst=234,897`，截图 2880×1800 正常。
+- GUI A/B 口径：基线与 PR release 二进制同机交替，每次启动 10 秒并丢弃首条瞬态 `[perf]` 采样；100k 默认/近景每侧 5 轮，合并稳态样本 `n=10` / `n=11`；300k 固定近景每侧 5 轮，`n=5`；固定近景参数同 PR。
+
+| 场景 | `pack_ms` 中位（IQR）基线→PR | `pack_ms` 均值 | `fps` 中位 基线→PR | `sim_ms` 中位 基线→PR | 实例数中位 基线→PR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100k 默认远景 | 5.48（5.38～5.99）→ **2.45（2.11～3.67）ms，-55.4%** | 5.78 → **3.29 ms（-43.1%）** | 93.7 → **115.8（+23.6%）** | 17.69 → 18.37 ms（+3.8%） | 104,875 → 104,856 |
+| 100k 固定近景 | 8.27（7.86～9.27）→ **4.74（4.13～5.55）ms，-42.7%** | 8.53 → **4.86 ms（-43.0%）** | 77.1 → **109.7（+42.3%）** | 19.25 → 20.47 ms（+6.3%） | 233,345 → 233,345 |
+| 300k 固定近景 | 11.61（11.17～12.19）→ **6.49（6.48～7.45）ms，-44.1%** | 11.71 → **6.88 ms（-41.3%）** | 40.8 → **64.4（+57.8%）** | 47.13 → 60.63 ms（+28.6%） | 238,492 → 238,815（+0.1%） |
+
+- 逐轮配对 5/5 轮均为 PR `pack_ms` 更低、`fps` 更高（各轮 pack 降幅约 -21%～-65%）；LOD 分布与实例数基本一致（默认约 0/2.7万/5.0万、近景约 1.45万/2.5万/2.2万、300k 约 1.5万/2.2万/3.0万），收益来自打包/帧开销而非改变渲染内容；
+- **战斗期 FPS**：100k 默认 PR 在 `sim_ms` 多次升到 20～33.92ms 时 fps 仍 111.7～119.9（`sim_ms=33.92` 样本 fps=116.2）；100k 近景 `sim_ms` 最高 27.77ms 时 fps 仍 102.7～114.9；基线同场景 fps 分别 84.2～102.1 / 71.6～84.5，此前“sim_ms 上升→FPS 掉到 60/随镜头缩放变化”在 Windows 明显改善；
+- **主线程帧开销**（按 fps 中位换算）：100k 默认 10.67→8.64ms（-2.03ms，pack 中位省 3.03ms）、100k 近景 12.97→9.12ms（-3.85ms，pack 省 3.53ms）、300k 近景 24.51→15.53ms（-8.98ms，pack 省 5.12ms）；帧时间下降与 `pack_ms` 同量级，300k 额外收益与 `draw_markers`/HUD/`pack_fire_fx` 主线程优化方向一致（端到端无法严格拆分单项）；
+- **CPU 争抢注意事项**：300k 近景在帧率 40.8→64.4 后 `sim_ms` 中位 47.13→60.63ms（+28.6%，IQR 不重叠），100k +3.8%/+6.3%（噪声内）；PR 未改模拟逻辑（headless 与哈希正常），主因为常驻 8 线程打包池与模拟 worker 在高帧率下争抢 CPU；300k worker 仍高于 31.25ms 预算，后续单独评估 worker 侧优化/打包池线程数或优先级；
+- Windows 确定性：四档 `state_hash` 与基线一致（10k `0xda20d345ebd98766`、100k `0x2e45cc977bdcfc98`、300k `0x0c46b16abd0d11eb`、500k `0xdbd22f3293bfd4f6`）；`CRAFT_SIM_WORKERS=1/4/8` 100k/300k `--expect-hash` 全部 exit 0；额外场景一致：`alpha_100k_all_kinds` 400t `0x226c28e0aa335923`、`fire_pot_demo` `0x43bf4d999a228651`、`horse_archer_demo` `0x905408cdf93ea07d`、`rose_knight_spin_demo` `0x4523dd2fc2efca70`、`alpha_100k` 1000t `0x6514761da1cf8c84`；
+- 截图检查：官方默认/近景与额外 300k 固定近景截图均 2880×1800、地形/单位/HUD 正常，无实例错位/缺失/花屏；A/B 日志无 ERROR/WARN/panic/Validation；
+- 结论：Windows 侧复测通过，渲染打包收益显著（`pack_ms` 中位 -42.7%～-55.4%，FPS +23.6%～+57.8%），战斗期 FPS 稳定；需关注 300k 高帧率下 worker `sim_ms` CPU 争抢上升，作为后续独立优化项。
+
 ## 确定性与注意事项
 
 - 四档 200 tick `state_hash` 与基线一致：10k `0x30e917f82dc33578`、100k `0x4dafb9161cf16962`、300k `0x21b1c221c5283507`、500k `0x34f5a66f9d2facc3`；官方脚本四档独立进程 `--expect-hash` 通过；
@@ -93,4 +118,4 @@ git diff --check
   - `lod2_fast_pose_matches_full_pose_rendering`：LOD2 快姿态在移动/冲锋/攻击/旋转/溃逃等状态与完整 `compute_unit_pose` 输出逐字节一致；
   - 既有 `parallel_pack_matches_sequential_output` 继续保证并行与串行输出逐字节一致；
 - `cargo clippy --offline -p craft-sim --lib -- -D warnings` 通过；`craft-app` clippy 无新增告警；
-- GUI 数值受同机后台负载影响，已用交替采样与原始样本留档；Windows 侧复测待按 PR 评论补充（重点 `pack_ms`/`fps`/战斗期 `sim_ms` 影响与全部哈希）。
+- GUI 数值受同机后台负载影响，已用交替采样与原始样本留档；Windows 复测已在 `52449a9` 完成并通过（见上），跨平台数值/哈希仅作平台内比较。
