@@ -32,6 +32,7 @@
 @craft-rs-agent check <macos|windows|all>
 @craft-rs-agent perf <macos|windows|all>
 @craft-rs-agent agent <macos|windows|linux> <提示词>
+@craft-rs-agent reset <macos|windows|all>
 ```
 
 | 命令 | 行为 |
@@ -39,9 +40,20 @@
 | `help` | bot 回复命令帮助 |
 | `check` | 在目标机器检出 PR head，运行 `cargo test --offline --workspace`、`python3 scripts/perf_records.py check`（Windows 自动回退 `python`）与 `git diff --check`，回评状态与日志末尾 |
 | `perf` | 在目标机器运行无头性能基准（200 tick，10k/100k/300k/500k，`--expect-hash` 校验），上传 `target/perf-bench` artifact，回评关键指标表与阈值结果 |
-| `agent` | 在目标机器 PR 检出目录运行 `opencode run --auto "<提示词>"`，回评输出日志末尾与 `git status --short`；不自动 commit/push |
+| `agent` | 在目标机器 PR 检出目录运行 `opencode run --session <PR+机器会话ID> --auto "<提示词>"`，回评输出日志末尾与 `git status --short`；不自动 commit/push |
+| `reset` | 删除对应机器上本 PR 的 OpenCode 持久会话，清空后续 agent 上下文 |
 
 `all` 当前展开为 `macos` + `windows`。每次评论触发会由 bot 回复一条受理评论，任务完成后回复结果评论并给出 Actions 运行链接。
+
+### Agent 会话上下文
+
+`agent` 命令使用确定性会话 ID：`ses-craft-rs-pr-<PR号>-<机器>`（`workflow_dispatch` 为 `ses-craft-rs-manual-<机器>`），并持久化在对应 runner 所在机器的 OpenCode 数据库（`~/.local/share/opencode/opencode.db`）。因此：
+
+- 同一个 PR、同一台机器上的后续 `@craft-rs-agent agent ...` 评论会延续之前的对话上下文，可引用前一问的结论与修改；
+- 不同 PR 的会话相互隔离；不同机器（`macos` / `windows`）使用各自独立会话，不会自动同步上下文；
+- 会话上下文不会与你在本机 TUI 或其他 OpenCode 客户端的会话共享；
+- 评论 `@craft-rs-agent reset <机器>` 可清空该 PR 在该机器上的会话，重新开始；
+- 重装 runner、清理 OpenCode 数据目录或更换机器后会话会丢失；需要跨机器/跨客户端的长期记忆应写入仓库文档或使用中央 OpenCode 服务方案。
 
 也可以手动触发（无需评论）：
 
