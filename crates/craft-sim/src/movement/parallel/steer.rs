@@ -11,6 +11,8 @@ struct MoveStep {
     cell: Option<(i32, i32)>,
 }
 
+type FallbackStep = (Vec2, Option<(i32, i32)>, Vec2);
+
 impl<'a> MoveView<'a> {
     #[inline]
     pub(super) fn clamp_to_map(&self, p: Vec2) -> Vec2 {
@@ -176,7 +178,7 @@ impl<'a> MoveView<'a> {
                 cell: cur_cell,
             };
         }
-        let Some(mut cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
+        let Some(cell) = cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)) else {
             return MoveStep {
                 pos: cur,
                 cell: None,
@@ -200,7 +202,20 @@ impl<'a> MoveView<'a> {
         if dist <= max_seg {
             return self.try_move_xz_segment(cur, cell, desired);
         }
-        let dir = delta / dist;
+        self.try_move_xz_long(cur, cell, desired, delta / dist, dist, max_seg)
+    }
+
+    /// 大步长（LOD 倍乘 dt 或高速骑兵）多段推进的冷路径。
+    #[inline(never)]
+    fn try_move_xz_long(
+        &self,
+        cur: Vec2,
+        mut cell: (i32, i32),
+        desired: Vec2,
+        dir: Vec2,
+        dist: f32,
+        max_seg: f32,
+    ) -> MoveStep {
         let steps = ((dist / max_seg).ceil() as usize).clamp(2, 64);
         let seg_len = dist / steps as f32;
         let mut pos = cur;
@@ -228,6 +243,35 @@ impl<'a> MoveView<'a> {
 
     #[inline]
     fn try_move_xz_segment(&self, cur: Vec2, cur_cell: (i32, i32), desired: Vec2) -> MoveStep {
+        match self.nav_grid.world_to_cell(desired) {
+            Some(cell) if cell == cur_cell => {
+                return MoveStep {
+                    pos: desired,
+                    cell: Some(cell),
+                };
+            }
+            Some(cell)
+                if self.nav_grid.is_walkable(cell.0, cell.1)
+                    && self.nav_grid.can_step(cur_cell, cell) =>
+            {
+                return MoveStep {
+                    pos: desired,
+                    cell: Some(cell),
+                };
+            }
+            _ => {}
+        }
+        self.try_move_xz_segment_slide(cur, cur_cell, desired)
+    }
+
+    /// 直接目标被阻挡时的 X/Z 轴滑动与滞留冷路径。
+    #[inline(never)]
+    fn try_move_xz_segment_slide(
+        &self,
+        cur: Vec2,
+        cur_cell: (i32, i32),
+        desired: Vec2,
+    ) -> MoveStep {
         let legal = |cand: Vec2| -> Option<(i32, i32)> {
             match self.nav_grid.world_to_cell(cand) {
                 Some(cell) if cell == cur_cell => Some(cell),
@@ -240,12 +284,6 @@ impl<'a> MoveView<'a> {
                 _ => None,
             }
         };
-        if let Some(cell) = legal(desired) {
-            return MoveStep {
-                pos: desired,
-                cell: Some(cell),
-            };
-        }
         let slide_x = Vec2::new(desired.x, cur.y);
         if (slide_x.x - cur.x).abs() > 1e-6
             && let Some(cell) = legal(slide_x)
@@ -442,6 +480,76 @@ impl<'a> MoveView<'a> {
         SteerOutcome::Moved
     }
 
+    /// 初始移动被阻挡/极短时的流场重试与垂直滑动冷路径。
+    /// 返回 None 表示流场判定不可达（已记录 stuck）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn steer_blocked_fallback(
+        &self,
+        state: &mut MoveState,
+        flow: &mut OptFlow<'_>,
+        cur: Vec2,
+        cur_cell: Option<(i32, i32)>,
+        cur_known_walkable: bool,
+        dir: Vec2,
+        step: f32,
+        mut flow_dir: Vec2,
+        flow_cell: Option<(i32, i32)>,
+        flow_probe_cell: Option<(i32, i32)>,
+    ) -> Option<FallbackStep> {
+        if flow_dir.length_squared() <= 1e-8
+            && let Some(cell) = flow_cell
+        {
+            let Some(step_cell) = flow_probe_cell
+                .or_else(|| cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)))
+            else {
+                Self::bump_stuck(state);
+                return None;
+            };
+            if let Some((reachable, fdir)) = flow.step_at(cell, step_cell) {
+                if !reachable {
+                    Self::bump_stuck(state);
+                    return None;
+                }
+                flow_dir = fdir;
+            }
+        }
+        let mut new_xz = cur;
+        let mut new_cell = cur_cell;
+        let mut moved_vec = Vec2::ZERO;
+        if flow_dir.length_squared() > 1e-8 && (dir - flow_dir).length() > 1e-3 {
+            let cand = self.try_move_xz_cached(
+                cur,
+                cur_cell,
+                cur + flow_dir * step,
+                cur_known_walkable,
+            );
+            let mv = cand.pos - cur;
+            if mv.length() > 1e-6 {
+                new_xz = cand.pos;
+                new_cell = cand.cell;
+                moved_vec = mv;
+            }
+        }
+        if moved_vec.length() <= 1e-6 {
+            let (s, c) = std::f32::consts::FRAC_PI_2.sin_cos();
+            for sign in [1.0f32, -1.0f32] {
+                let (ss, cc) = (s * sign, c);
+                let perp = Vec2::new(dir.x * cc - dir.y * ss, dir.x * ss + dir.y * cc);
+                let cand =
+                    self.try_move_xz_cached(cur, cur_cell, cur + perp * step, cur_known_walkable);
+                let mv = cand.pos - cur;
+                if mv.length() > 1e-6 {
+                    new_xz = cand.pos;
+                    new_cell = cand.cell;
+                    moved_vec = mv;
+                    break;
+                }
+            }
+        }
+        Some((new_xz, new_cell, moved_vec))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn steer_unit_internal(
@@ -589,53 +697,23 @@ impl<'a> MoveView<'a> {
         let mut new_cell = initial.cell;
         let mut moved_vec = initial.pos - cur;
         if moved_vec.length() <= 1e-6 {
-            if flow_dir.length_squared() <= 1e-8
-                && let Some(cell) = flow_cell
-            {
-                let Some(step_cell) = flow_probe_cell
-                    .or_else(|| cur_cell.or_else(|| self.nav_grid.world_to_cell(cur)))
-                else {
-                    Self::bump_stuck(state);
-                    return SteerOutcome::Unreachable;
-                };
-                if let Some((reachable, fdir)) = flow.step_at(cell, step_cell) {
-                    if !reachable {
-                        Self::bump_stuck(state);
-                        return SteerOutcome::Unreachable;
-                    }
-                    flow_dir = fdir;
-                }
-            }
-            if flow_dir.length_squared() > 1e-8 && (dir - flow_dir).length() > 1e-3 {
-                let cand = self.try_move_xz_cached(
-                    cur,
-                    cur_cell,
-                    cur + flow_dir * step,
-                    cur_known_walkable,
-                );
-                let mv = cand.pos - cur;
-                if mv.length() > 1e-6 {
-                    new_xz = cand.pos;
-                    new_cell = cand.cell;
-                    moved_vec = mv;
-                }
-            }
-        }
-        if moved_vec.length() <= 1e-6 {
-            let (s, c) = std::f32::consts::FRAC_PI_2.sin_cos();
-            for sign in [1.0f32, -1.0f32] {
-                let (ss, cc) = (s * sign, c);
-                let perp = Vec2::new(dir.x * cc - dir.y * ss, dir.x * ss + dir.y * cc);
-                let cand =
-                    self.try_move_xz_cached(cur, cur_cell, cur + perp * step, cur_known_walkable);
-                let mv = cand.pos - cur;
-                if mv.length() > 1e-6 {
-                    new_xz = cand.pos;
-                    new_cell = cand.cell;
-                    moved_vec = mv;
-                    break;
-                }
-            }
+            let Some(fallback) = self.steer_blocked_fallback(
+                state,
+                flow,
+                cur,
+                cur_cell,
+                cur_known_walkable,
+                dir,
+                step,
+                flow_dir,
+                flow_cell,
+                flow_probe_cell,
+            ) else {
+                return SteerOutcome::Unreachable;
+            };
+            new_xz = fallback.0;
+            new_cell = fallback.1;
+            moved_vec = fallback.2;
         }
         let moved_len = moved_vec.length();
         if !moved_len.is_finite() || moved_len <= 1e-6 {
