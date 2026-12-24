@@ -1011,3 +1011,200 @@
         let sun_y = f32::from_le_bytes(bytes[17 * 4..17 * 4 + 4].try_into().unwrap());
         assert!(sun_y > 0.0, "太阳方向应朝上照亮顶面");
     }
+
+    #[test]
+    fn shared_pack_scratch_matches_fresh_pack_across_camera_changes() {
+        let make_unit = |i: u32, prev: bool| UnitSnapshot {
+            id: UnitId(i),
+            team: TeamId((i % 2) as u8),
+            kind: [UnitKind::Swordsman, UnitKind::Archer, UnitKind::Cavalry]
+                [(i as usize) % 3],
+            pos: Vec3::new(
+                (i % 200) as f32 * 0.4 - 40.0 + if prev { 0.2 } else { 0.0 },
+                10.0,
+                (i / 200) as f32 * 0.4 + if prev { 0.1 } else { 0.0 },
+            ),
+            yaw: (i as f32) * 0.03 + if prev { 0.05 } else { 0.0 },
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: match i % 5 {
+                0 => UnitState::Idle,
+                1 | 2 => UnitState::Moving,
+                3 => UnitState::Attacking,
+                _ => UnitState::Routing,
+            },
+            attack_elapsed: if i % 5 == 3 { 0.12 } else { f32::INFINITY },
+            charge: if i % 3 == 2 { 0.4 } else { 0.0 },
+            aim_pitch: 0.2,
+            spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
+        };
+        let units: Vec<UnitSnapshot> = (0..25000).map(|i| make_unit(i, false)).collect();
+        let prev: Vec<UnitSnapshot> = (0..25000).map(|i| make_unit(i, true)).collect();
+        let cameras = [
+            RenderCamera {
+                eye: Vec3::new(0.0, 10.0, -40.0),
+                forward: Vec3::Z,
+                right: Vec3::X,
+                up: Vec3::Y,
+                tan_half_v: 1.0,
+                tan_half_h: 1.6,
+                lod0_depth: 120.0,
+                lod1_depth: 240.0,
+            },
+            RenderCamera {
+                eye: Vec3::new(0.0, 20.0, -40.0),
+                forward: Vec3::Z,
+                right: Vec3::X,
+                up: Vec3::Y,
+                tan_half_v: 1.2,
+                tan_half_h: 0.2,
+                lod0_depth: 60.0,
+                lod1_depth: 180.0,
+            },
+        ];
+        let mut scratch = PackScratch::default();
+        let mut shared_bytes = Vec::new();
+        for (round, camera) in cameras.iter().enumerate() {
+            let mut shared_counts = [0usize; 3];
+            let shared = pack_scene_into_lod_inner_with_scratch(
+                &units,
+                &prev,
+                0.4,
+                &[],
+                0.0,
+                &VecDeque::new(),
+                1.5 + round as f32,
+                Some(*camera),
+                &mut shared_counts,
+                &mut shared_bytes,
+                &VecDeque::new(),
+                Some(4),
+                &mut scratch,
+            );
+            let mut fresh_counts = [0usize; 3];
+            let mut fresh_bytes = Vec::new();
+            let fresh = pack_scene_into_lod_inner_with_scratch(
+                &units,
+                &prev,
+                0.4,
+                &[],
+                0.0,
+                &VecDeque::new(),
+                1.5 + round as f32,
+                Some(*camera),
+                &mut fresh_counts,
+                &mut fresh_bytes,
+                &VecDeque::new(),
+                Some(4),
+                &mut PackScratch::default(),
+            );
+            assert_eq!(shared, fresh);
+            assert_eq!(shared_counts, fresh_counts);
+            assert_eq!(shared_bytes, fresh_bytes, "复用临时缓冲必须与新建缓冲逐字节一致");
+        }
+    }
+
+    #[test]
+    fn lod2_fast_pose_matches_full_pose_rendering() {
+        let camera = RenderCamera {
+            eye: Vec3::new(0.0, 10.0, -50.0),
+            forward: Vec3::Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            tan_half_v: 1.0,
+            tan_half_h: 1.6,
+            lod0_depth: 100.0,
+            lod1_depth: 200.0,
+        };
+        let base = UnitSnapshot {
+            id: UnitId(7),
+            team: TeamId(1),
+            kind: UnitKind::Cavalry,
+            pos: Vec3::new(3.0, 4.0, 300.0),
+            yaw: 0.8,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: UnitState::Moving,
+            attack_elapsed: f32::INFINITY,
+            charge: 0.9,
+            aim_pitch: 0.0,
+            spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
+            burn_ratio: 0.0,
+        };
+        let mut prev = base;
+        prev.pos = Vec3::new(2.4, 4.0, 299.2);
+        prev.yaw = 0.5;
+        let cases = [
+            base,
+            UnitSnapshot {
+                state: UnitState::Attacking,
+                attack_elapsed: 0.12,
+                ..base
+            },
+            UnitSnapshot {
+                state: UnitState::Routing,
+                charge: 0.35,
+                ..base
+            },
+            UnitSnapshot {
+                kind: UnitKind::Archer,
+                state: UnitState::Attacking,
+                attack_elapsed: 0.22,
+                aim_pitch: 0.4,
+                ..base
+            },
+            UnitSnapshot {
+                kind: UnitKind::RoseKnight,
+                spin_progress: 0.4,
+                ..base
+            },
+        ];
+        let alpha = 0.35;
+        let elapsed = 1.7;
+        let palette = color_palette();
+        for unit in cases {
+            let mut counts = [0usize; 3];
+            let mut bytes = Vec::new();
+            let n = pack_scene_into_lod(
+                &[unit],
+                &[prev],
+                alpha,
+                &[],
+                0.0,
+                &VecDeque::new(),
+                elapsed,
+                Some(camera),
+                &mut counts,
+                &mut bytes,
+            );
+            assert_eq!(n, 1);
+            assert_eq!(counts, [0, 0, 1], "应走 LOD2 单盒代理路径");
+            // 旧完整姿态公式的参考结果。
+            let pose = crate::render::animation::pose::compute_unit_pose(
+                &unit,
+                Some(&prev),
+                alpha,
+                elapsed,
+            );
+            let yaw_q = Quat::from_rotation_y(pose.yaw);
+            let origin = pose.pos
+                + Vec3::new(0.0, pose.bob, 0.0)
+                + yaw_q * Vec3::new(0.0, 0.0, pose.lunge);
+            let (shape, offset) = unit_lod2_shape(unit.kind);
+            let c = palette[unit.team.0.min(1) as usize][0];
+            let mut expected = [0u8; INSTANCE_STRIDE];
+            encode_instance(
+                &mut expected,
+                origin + yaw_q * offset,
+                yaw_q,
+                [c[0], c[1], c[2], 0.0],
+                shape,
+            );
+            assert_eq!(bytes, expected, "LOD2 快姿态必须与完整姿态逐字节一致");
+        }
+    }

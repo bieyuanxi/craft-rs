@@ -18,6 +18,7 @@ mod pack;
 pub use gpu::InstancedRenderPlugin;
 pub(crate) use gpu::draw_instanced_units;
 pub use pack::{RenderCamera, pack_instances, pack_scene_into_lod};
+use pack::PackScratch;
 
 /// 单实例字节数：4 × vec4<f32>（位置、四元数、颜色、尺寸）。
 pub const INSTANCE_STRIDE: usize = 64;
@@ -69,12 +70,19 @@ pub struct InstancedRenderData {
     pub lod_counts: [usize; 3],
     /// 本帧实例打包耗时（毫秒）。
     pub pack_ms: f32,
+    /// 跨帧复用的可见单位/LOD 排名临时缓冲。
+    pub(crate) scratch: PackScratch,
 }
 
 impl InstancedRenderData {
     /// 取得下一帧可写缓冲（与当前 `bytes` 交替）；若旧缓冲仍被渲染世界持有则自动回退克隆。
     pub(crate) fn writable_spare(&mut self) -> &mut Vec<u8> {
         Arc::make_mut(&mut self.spare)
+    }
+
+    /// 同时取得下一帧可写缓冲与复用打包临时缓冲（两个字段互不重叠）。
+    pub(crate) fn writable_spare_with_scratch(&mut self) -> (&mut Vec<u8>, &mut PackScratch) {
+        (Arc::make_mut(&mut self.spare), &mut self.scratch)
     }
 
     /// 打包完成后交换前后缓冲，使 `bytes` 指向最新实例数据。

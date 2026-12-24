@@ -31,32 +31,30 @@ fn active_action(kind: UnitKind, weapon_mode: WeaponMode) -> UnitActionDef {
     kind.active_weapon(weapon_mode).action
 }
 
-/// 各兵种攻击动作周期（秒）：弓手与真实攻击间隔对齐，放箭时刻正好在周期回绕处。
-fn attack_duration(kind: UnitKind, weapon_mode: WeaponMode) -> f32 {
-    let action = active_action(kind, weapon_mode);
-    if let Some(duration) = action.fixed_attack_duration {
-        return duration;
-    }
-    let interval = kind.active_weapon(weapon_mode).interval;
-    if interval.is_finite() && interval > 0.0 {
-        interval
-    } else {
-        2.2
-    }
-}
-
 /// 攻击动作：不在攻击动作时间内返回 None。
 pub(crate) fn attack_anim(
     kind: UnitKind,
     weapon_mode: WeaponMode,
     attack_elapsed: f32,
 ) -> Option<AttackAnim> {
-    let duration = attack_duration(kind, weapon_mode);
-    if !attack_elapsed.is_finite() || attack_elapsed < 0.0 || attack_elapsed >= duration {
+    // 绝大多数待机单位 attack_elapsed 为 +∞，先做无目录查询的早退。
+    if !attack_elapsed.is_finite() || attack_elapsed < 0.0 {
+        return None;
+    }
+    let weapon = kind.active_weapon(weapon_mode);
+    let action = weapon.action;
+    let duration = if let Some(duration) = action.fixed_attack_duration {
+        duration
+    } else if weapon.interval.is_finite() && weapon.interval > 0.0 {
+        weapon.interval
+    } else {
+        2.2
+    };
+    if attack_elapsed >= duration {
         return None;
     }
     let progress = (attack_elapsed / duration).clamp(0.0, 1.0);
-    let envelope = if active_action(kind, weapon_mode).envelope == AttackEnvelope::Decay {
+    let envelope = if action.envelope == AttackEnvelope::Decay {
         (1.0 - progress).powi(2)
     } else {
         (std::f32::consts::PI * progress).sin()
@@ -96,6 +94,85 @@ pub(crate) struct UnitPose {
     pub spin_progress: f32,
 }
 
+#[inline]
+fn interpolate_pos_yaw(
+    s: &UnitSnapshot,
+    prev: Option<&UnitSnapshot>,
+    alpha: f32,
+) -> (Vec3, f32) {
+    match prev {
+        Some(p) => (p.pos.lerp(s.pos, alpha), lerp_yaw(p.yaw, s.yaw, alpha)),
+        None => (s.pos, s.yaw),
+    }
+}
+
+#[inline]
+fn unit_spin_progress(s: &UnitSnapshot) -> f32 {
+    if s.spin_progress.is_finite() {
+        s.spin_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn unit_charge(s: &UnitSnapshot, moving: bool) -> f32 {
+    if s.kind.def().can_charge && moving {
+        s.charge.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn unit_bob(s: &UnitSnapshot, moving: bool, charge: f32, elapsed: f32) -> f32 {
+    if moving {
+        let phase = elapsed * (9.0 + 2.5 * charge) + s.id.0 as f32 * 0.37;
+        phase.sin() * (0.06 + 0.05 * charge)
+    } else {
+        0.0
+    }
+}
+
+/// 远景 LOD2 单盒代理所需的最小姿态：跳过 LOD0 才需要的攻击包络/躯干倾斜计算。
+pub(crate) struct Lod2Pose {
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub bob: f32,
+    pub lunge: f32,
+}
+
+pub(crate) fn compute_unit_lod2_pose(
+    s: &UnitSnapshot,
+    prev: Option<&UnitSnapshot>,
+    alpha: f32,
+    elapsed: f32,
+) -> Lod2Pose {
+    let (pos, mut yaw) = interpolate_pos_yaw(s, prev, alpha);
+    let spin_progress = unit_spin_progress(s);
+    if spin_progress > 0.0 {
+        yaw += spin_progress * std::f32::consts::TAU * 2.0;
+    }
+    let moving = spin_progress <= 0.0 && matches!(s.state, UnitState::Moving | UnitState::Routing);
+    let charge = unit_charge(s, moving);
+    let bob = unit_bob(s, moving, charge, elapsed);
+    let attack = if spin_progress > 0.0 {
+        None
+    } else {
+        attack_anim(s.kind, s.weapon_mode, s.attack_elapsed)
+    };
+    let (mut lunge, _) = attack_body_pose_from_anim(s.kind, s.weapon_mode, attack);
+    if charge > 0.0 {
+        lunge += 0.14 * charge;
+    }
+    Lod2Pose {
+        pos,
+        yaw,
+        bob,
+        lunge,
+    }
+}
+
 /// 根据当前快照与上一 tick 快照计算单位渲染姿态。
 pub(crate) fn compute_unit_pose(
     s: &UnitSnapshot,
@@ -103,15 +180,8 @@ pub(crate) fn compute_unit_pose(
     alpha: f32,
     elapsed: f32,
 ) -> UnitPose {
-    let (pos, mut yaw) = match prev {
-        Some(p) => (p.pos.lerp(s.pos, alpha), lerp_yaw(p.yaw, s.yaw, alpha)),
-        None => (s.pos, s.yaw),
-    };
-    let spin_progress = if s.spin_progress.is_finite() {
-        s.spin_progress.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let (pos, mut yaw) = interpolate_pos_yaw(s, prev, alpha);
+    let spin_progress = unit_spin_progress(s);
     // 旋转大剑：角色整体随技能进度绕竖轴旋转两周（首尾均回到原朝向，衔接无跳变）。
     if spin_progress > 0.0 {
         yaw += spin_progress * std::f32::consts::TAU * 2.0;
@@ -119,11 +189,7 @@ pub(crate) fn compute_unit_pose(
     // 溃逃单位同样在持续移动，应继续播放行走/奔跑摆动动画；旋转大剑期间原地不动。
     let moving = spin_progress <= 0.0 && matches!(s.state, UnitState::Moving | UnitState::Routing);
     // 骑兵/长矛兵移动时按冲锋值额外前倾/前冲，形成“提速冲锋”的视觉姿态。
-    let charge = if s.kind.def().can_charge && moving {
-        s.charge.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let charge = unit_charge(s, moving);
     // 冲锋时步频加快、起伏加大，表现战马加速奔跑；静止单位无需计算三角摆动。
     let (walk_sin, walk_swing, bob) = if moving {
         let phase = elapsed * (9.0 + 2.5 * charge) + s.id.0 as f32 * 0.37;

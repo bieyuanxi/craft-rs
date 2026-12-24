@@ -10,3 +10,4 @@ craft-voxel.workspace = true
 craft-nav.workspace = true
 craft-sim.workspace = true
 craft-game.workspace = true
+rayon.workspace = true
