@@ -265,5 +265,256 @@
       "500k": "0x34f5a66f9d2facc3"
     }
   },
-  "parity_test": "gpu_compute_matches_cpu_packed_units: 9 kinds x 4 states + charge/aim/swap/spin + LOD0 and mixed LOD camera; max error < 2e-4; skipped when no GPU adapter"
+  "parity_test": "gpu_compute_matches_cpu_packed_units: 9 kinds x 4 states + charge/aim/swap/spin + LOD0 and mixed LOD camera; max error < 2e-4; skipped when no GPU adapter",
+  "windows": {
+    "environment": "Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H (8c16t) / 15.2 GiB / RTX 3060 Laptop (Vulkan 617.42, DX12 32.0.16.1742, default Vulkan) / release lto=thin codegen-units=1",
+    "baseline": "main@1210dda",
+    "report_commit": "75b89b8 (code 9eb9995)",
+    "followup_dx12_fix": "9f13a7a pending Windows retest",
+    "checks": {
+      "tests": "291 passed, 0 failed, 1 ignored; GPU parity test ran on real GPU and passed",
+      "smoke": "perf_bench.ps1 compute PASS",
+      "headless_avg_ms": {
+        "10k": 1.84,
+        "100k": 7.82,
+        "300k": 25.58,
+        "500k": 43.64
+      }
+    },
+    "vulkan_gui_ab": {
+      "100k_closeup": {
+        "gpu": {
+          "fps": {
+            "median": 152.9,
+            "values": [
+              152.2,
+              153.4,
+              152.9,
+              148.9,
+              153.7
+            ]
+          },
+          "pack_ms": {
+            "median": 1.59,
+            "values": [
+              1.56,
+              1.59,
+              2.25,
+              1.43,
+              2.56
+            ]
+          },
+          "sim_ms": {
+            "median": 5.95,
+            "values": [
+              5.04,
+              6.33,
+              5.95,
+              7.77,
+              5.35
+            ]
+          },
+          "instances": 231945,
+          "lod": "13976, 29204, 19695"
+        },
+        "compute": {
+          "fps": {
+            "median": 159.4,
+            "values": [
+              158.3,
+              159.4,
+              159.4,
+              158.2,
+              161.7,
+              159.4
+            ]
+          },
+          "pack_ms": {
+            "median": 0.8,
+            "values": [
+              0.81,
+              0.77,
+              0.79,
+              1.64,
+              0.97,
+              0.7
+            ]
+          },
+          "sim_ms": {
+            "median": 5.75,
+            "values": [
+              5.09,
+              4.9,
+              6.41,
+              6.66,
+              4.5,
+              6.83
+            ]
+          },
+          "instances": 231907,
+          "lod": "13966, 29256, 19663"
+        }
+      },
+      "100k_default": {
+        "gpu": {
+          "fps": {
+            "median": 197.6,
+            "values": [
+              200.1,
+              193.8,
+              196.5,
+              198.6,
+              204.7,
+              194.3
+            ]
+          },
+          "pack_ms": {
+            "median": 2.165,
+            "values": [
+              2.04,
+              1.98,
+              2.08,
+              2.66,
+              2.25,
+              2.28
+            ]
+          },
+          "sim_ms": {
+            "median": 6.31,
+            "values": [
+              4.19,
+              6.06,
+              6.69,
+              6.51,
+              6.12,
+              6.65
+            ]
+          },
+          "instances": 107314,
+          "lod": "0, 27044, 53158"
+        },
+        "compute": {
+          "fps": {
+            "median": 197.2,
+            "values": [
+              192.0,
+              205.0,
+              198.8,
+              199.7,
+              194.4,
+              195.7
+            ]
+          },
+          "pack_ms": {
+            "median": 1.365,
+            "values": [
+              1.13,
+              1.35,
+              1.39,
+              1.38,
+              1.0,
+              1.79
+            ]
+          },
+          "sim_ms": {
+            "median": 6.8,
+            "values": [
+              6.76,
+              6.84,
+              6.38,
+              7.07,
+              7.29,
+              6.45
+            ]
+          },
+          "instances": 107314,
+          "lod": "0, 27044, 53158"
+        }
+      },
+      "300k_closeup": {
+        "gpu": {
+          "fps": {
+            "median": 136.9,
+            "values": [
+              135.7,
+              137.9,
+              136.0,
+              136.2,
+              138.6,
+              137.6
+            ]
+          },
+          "pack_ms": {
+            "median": 3.085,
+            "values": [
+              3.74,
+              3.02,
+              3.11,
+              3.55,
+              2.2,
+              3.06
+            ]
+          },
+          "sim_ms": {
+            "median": 17.0,
+            "values": [
+              13.97,
+              15.32,
+              15.48,
+              18.52,
+              21.08,
+              19.58
+            ]
+          },
+          "instances": 235150,
+          "lod": "13948, 28971, 23694"
+        },
+        "compute": {
+          "fps": {
+            "median": 151.2,
+            "values": [
+              150.7,
+              151.9,
+              152.9,
+              149.8,
+              151.4,
+              151.0
+            ]
+          },
+          "pack_ms": {
+            "median": 2.065,
+            "values": [
+              1.99,
+              1.37,
+              2.14,
+              3.01,
+              2.62,
+              1.37
+            ]
+          },
+          "sim_ms": {
+            "median": 18.57,
+            "values": [
+              14.72,
+              18.54,
+              17.25,
+              18.81,
+              18.62,
+              18.6
+            ]
+          },
+          "instances": 235271,
+          "lod": "13966, 28917, 23725"
+        }
+      }
+    },
+    "vulkan_screenshots": "100k default/closeup, 300k closeup, fire_pot_demo, horse_archer_demo, rose_knight_spin_demo, alpha_100k_all_kinds all normal; old/new consistent; no validation errors",
+    "dx12": "CRAFT_RENDER=compute silently renders only HUD/sky (3D world missing) at 75b89b8; old GPU path already has known terrain missing (#115); fix 9f13a7a removes indirect draw + dispatches compute in same encoder as draw, pending retest",
+    "hashes": {
+      "10k": "0xda20d345ebd98766",
+      "100k": "0x2e45cc977bdcfc98",
+      "300k": "0x0c46b16abd0d11eb",
+      "500k": "0xdbd22f3293bfd4f6"
+    }
+  }
 }
