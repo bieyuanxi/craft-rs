@@ -8,14 +8,20 @@
 use craft_core::Vec2;
 use craft_nav::NavGrid;
 
+use crate::parallel::{StagePool, shard_range};
+use crate::unit::Unit;
 use crate::{TeamId, UnitId};
+
+type AcquireEntry = (u32, Vec2);
+type AcquireBuckets = Vec<Vec<AcquireEntry>>;
+const ACQUIRE_PARALLEL_SHARDS: usize = 4;
 
 /// 粗粒度索敌单元边长（m）。
 const COARSE_CELL_SIZE: f32 = 32.0;
 /// 最大单元总数；超大世界自动放大单元边长，避免分配巨量空单元。
 const MAX_COARSE_CELLS: usize = 16 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct TeamCells {
     team: TeamId,
     cells: Vec<Vec<(u32, Vec2)>>,
@@ -32,6 +38,8 @@ pub(crate) struct AcquireGrid {
     rows: usize,
     teams: Vec<TeamCells>,
     total: usize,
+    /// 并行重建分片缓冲：每分片按 `team_idx * cell_count + cell_idx` 展平存放桶。
+    shard_buckets: Vec<AcquireBuckets>,
 }
 
 impl AcquireGrid {
@@ -71,6 +79,7 @@ impl AcquireGrid {
             rows,
             teams: Vec::new(),
             total: 0,
+            shard_buckets: Vec::new(),
         }
     }
 
@@ -105,6 +114,14 @@ impl AcquireGrid {
                 clamp_cell_index(max_z, self.rows),
             ),
         )
+    }
+
+    pub(crate) fn team_count(&self) -> usize {
+        self.teams.len()
+    }
+
+    pub(crate) fn team_ids(&self) -> impl Iterator<Item = TeamId> + '_ {
+        self.teams.iter().map(|team| team.team)
     }
 
     fn team_index(&mut self, team: TeamId) -> usize {
@@ -183,6 +200,127 @@ impl AcquireGrid {
                 }
             }
         }
+    }
+
+    fn rebuild_prefix_sums(&mut self) {
+        let cols = self.cols.max(1);
+        let rows = self.rows.max(1);
+        let stride = cols + 1;
+        for team in &mut self.teams {
+            team.prefix.clear();
+            team.prefix.resize(stride * (rows + 1), 0);
+            for z in 0..rows {
+                let mut row_sum = 0u32;
+                for x in 0..cols {
+                    row_sum += team.cells[z * cols + x].len() as u32;
+                    let up = team.prefix[z * stride + (x + 1)];
+                    team.prefix[(z + 1) * stride + (x + 1)] = up + row_sum;
+                }
+            }
+        }
+    }
+
+    /// 并行重建索敌网格（分片延迟合并）。要求 `self.teams` 与当前存活单位的阵营集合一致
+    /// （常规稳态由首次串行 build 建立）；分片按连续 UnitId 区间产生桶，归并后每格条目顺序
+    /// 仍是 UnitId 升序，与串行 `rebuild` 完全相同。
+    ///
+    /// 保持 out-of-line，避免把此大函数内联进 `rebuild_acquire_grid` 后挤占寄存器/指令缓存，
+    /// 导致 10k 与单 worker 串行路径的桶扫描 codegen 回退。
+    #[inline(never)]
+    pub(crate) fn rebuild_from_units_parallel(&mut self, units: &[Unit], pool: &StagePool) {
+        if self.teams.is_empty() || units.is_empty() {
+            return;
+        }
+        let team_count = self.teams.len();
+        let cell_count = self.cols.max(1).saturating_mul(self.rows.max(1));
+        let flat_len = team_count.saturating_mul(cell_count);
+        let shards = ACQUIRE_PARALLEL_SHARDS.min(units.len().max(1));
+        self.shard_buckets
+            .resize_with(shards, || vec![Vec::new(); flat_len]);
+        for buckets in &mut self.shard_buckets[..shards] {
+            if buckets.len() != flat_len {
+                buckets.clear();
+                buckets.resize_with(flat_len, Vec::new);
+            }
+            for cell in buckets.iter_mut() {
+                cell.clear();
+            }
+        }
+        let mut team_map = [u16::MAX; 256];
+        for (idx, team) in self.teams.iter().enumerate() {
+            if idx <= u16::MAX as usize {
+                team_map[team.team.0 as usize] = idx as u16;
+            }
+        }
+        let cols = self.cols.max(1);
+        let rows = self.rows.max(1);
+        let cols_i = cols;
+        let inv = 1.0 / self.cell_size;
+        let ox = self.origin.x;
+        let oz = self.origin.y;
+        let max_cx = (cols_i - 1) as f32;
+        let max_cz = (rows - 1) as f32;
+        let shard_buckets = &mut self.shard_buckets[..shards];
+        pool.run_shards(shard_buckets, |shard, buckets| {
+            for idx in shard_range(units.len(), shards, shard) {
+                let u = &units[idx];
+                if !u.alive {
+                    continue;
+                }
+                let pos = Vec2::new(u.pos.x, u.pos.z);
+                if !pos.is_finite() {
+                    continue;
+                }
+                let team_idx = team_map[u.team.0 as usize];
+                if team_idx == u16::MAX {
+                    continue;
+                }
+                let fx = ((pos.x - ox) * inv).floor();
+                let fz = ((pos.y - oz) * inv).floor();
+                let cx = if fx.is_nan() || fx <= 0.0 {
+                    0
+                } else if fx >= max_cx {
+                    cols_i - 1
+                } else {
+                    fx as usize
+                };
+                let cz = if fz.is_nan() || fz <= 0.0 {
+                    0
+                } else if fz >= max_cz {
+                    rows - 1
+                } else {
+                    fz as usize
+                };
+                buckets[team_idx as usize * cell_count + cz * cols_i + cx]
+                    .push((idx as u32, pos));
+            }
+        });
+
+        let Self {
+            teams,
+            shard_buckets,
+            ..
+        } = self;
+        for team in teams.iter_mut() {
+            for cell in &mut team.cells {
+                cell.clear();
+            }
+        }
+        let mut total = 0usize;
+        for buckets in &shard_buckets[..shards] {
+            for (team_idx, team) in teams.iter_mut().enumerate() {
+                let base = team_idx * cell_count;
+                for (cell_idx, target) in team.cells.iter_mut().enumerate() {
+                    let src = &buckets[base + cell_idx];
+                    if !src.is_empty() {
+                        target.extend_from_slice(src);
+                        total += src.len();
+                    }
+                }
+            }
+        }
+        self.total = total;
+        self.rebuild_prefix_sums();
     }
 
     /// 矩形单元范围内是否存在非 `own_team` 的单位（O(1)/阵营）。
@@ -537,4 +675,65 @@ mod tests {
         assert_eq!(id, 3);
         assert!((dist - 10.0).abs() < 1e-3);
     }
+    #[test]
+    fn parallel_rebuild_matches_serial_bit_for_bit() {
+        let nav = NavGrid::from_surface_heights(
+            200,
+            160,
+            1.0,
+            Vec2::new(-10.0, 5.0),
+            1.0,
+            vec![Some(0.0); 200 * 160],
+        );
+        let mut world = crate::SimWorld::new(nav.clone(), crate::SimConfig::default());
+        let mut rng = Rng(987654);
+        for i in 0..9000u32 {
+            let team = TeamId((i % 3) as u8);
+            let pos = if i % 997 == 0 {
+                Vec2::new(f32::NAN, 4.0)
+            } else if i % 17 == 0 {
+                Vec2::new(rng.f32(-400.0, 400.0), rng.f32(-400.0, 400.0))
+            } else {
+                Vec2::new(rng.f32(-10.0, 190.0), rng.f32(5.0, 165.0))
+            };
+            world.spawn_unit(crate::UnitKind::Swordsman, team, pos);
+            if i % 23 == 0 {
+                world.units[i as usize].alive = false;
+            }
+        }
+        let mut serial = AcquireGrid::from_nav_grid(&nav);
+        let mut serial_shadow = AcquireGrid::from_nav_grid(&nav);
+        // 先用一小批单位建立与串行首次构建相同的 teams 顺序。
+        let seed_items: Vec<_> = world
+            .units
+            .iter()
+            .enumerate()
+            .take(64)
+            .filter(|(_, u)| u.alive)
+            .map(|(idx, u)| (idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
+            .collect();
+        serial.rebuild(seed_items.iter().copied());
+        serial_shadow.rebuild(seed_items.iter().copied());
+        let items: Vec<_> = world
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u.alive)
+            .map(|(idx, u)| (idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
+            .collect();
+        serial.rebuild(items.iter().copied());
+        serial_shadow.rebuild(items.iter().copied());
+        for workers in [1usize, 2, 4, 8] {
+            let pool = StagePool::new(Some(workers));
+            serial_shadow.rebuild_from_units_parallel(&world.units, &pool);
+            assert_eq!(
+                serial_shadow.teams, serial.teams,
+                "parallel rebuild must equal serial teams for workers={workers}"
+            );
+            assert_eq!(serial_shadow.total, serial.total);
+            assert_eq!(serial_shadow.cols, serial.cols);
+            assert_eq!(serial_shadow.rows, serial.rows);
+        }
+    }
+
 }
