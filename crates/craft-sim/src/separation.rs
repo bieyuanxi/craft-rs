@@ -289,50 +289,28 @@ const SEP_NEIGHBOR_DIRS: [(i32, i32); 12] = [
 /// (common on large maps where `MAX_SEP_CELLS` forces cell size up).
 const SEP_NEIGHBOR_DIRS_COMPACT: [(i32, i32); 4] = [(0, 1), (1, -1), (1, 0), (1, 1)];
 
-/// 在指定 touched 单元分片上累积单位分离位移与动量碰撞结果（同时服务于单线程与并行分片路径）。
-/// `sep_units` 为按存活单位构造的紧凑快照，`cells` 中的 bucket 为稠密下标升序链表。
-pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
+/// Dispatch compact (4-neighbor) vs wide (12-neighbor) at the whole-chunk level, and
+/// monomorphize each loop body with a compile-time neighbor count so the wide path keeps
+/// the original fixed-array code generation on all platforms.
+#[inline(always)]
+fn accumulate_separation_chunk_n<const N: usize, S: SepAccumSink>(
     sep_units: &[SepUnit],
     sep_grid: &SepGrid,
     cells: &[u32],
     strength: f32,
+    dirs: &'static [(i32, i32); N],
     out: &mut S,
 ) {
     let cols = sep_grid.cols as i32;
     let rows = sep_grid.rows as i32;
-    if cols == 0 || rows == 0 {
-        return;
-    }
     let cols_usize = cols as usize;
     let heads = &sep_grid.heads;
     let next = &sep_grid.next;
-    let compact = sep_grid.cell_size >= 2.0 * sep_grid.grid_max_radius;
-    let neighbor_dirs: &[(i32, i32)] = if compact {
-        &SEP_NEIGHBOR_DIRS_COMPACT
-    } else {
-        &SEP_NEIGHBOR_DIRS
-    };
-    // 与 dirs 顺序一一对应的线性下标偏移 (dz * cols + dx)。
-    let compact_offsets = [cols as isize, -cols as isize + 1, 1, cols as isize + 1];
-    let wide_offsets = [
-        cols as isize,
-        2 * cols as isize,
-        -2 * cols as isize + 1,
-        -cols as isize + 1,
-        1,
-        cols as isize + 1,
-        2 * cols as isize + 1,
-        -2 * cols as isize + 2,
-        -cols as isize + 2,
-        2,
-        cols as isize + 2,
-        2 * cols as isize + 2,
-    ];
-    let neighbor_offsets: &[isize] = if compact {
-        &compact_offsets
-    } else {
-        &wide_offsets
-    };
+    let neighbor_offsets: [isize; N] = std::array::from_fn(|i| {
+        let (dx, dz) = dirs[i];
+        dz as isize * cols as isize + dx as isize
+    });
+    let border = if N == 4 { 1 } else { 2 };
     for &cell_idx in cells {
         let cell_usize = cell_idx as usize;
         let head = heads[cell_usize];
@@ -341,14 +319,14 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
         }
         let cx = (cell_idx as i32) % cols;
         let cz = (cell_idx as i32) / cols;
-        // 内部单元（距边界 ≥2 格）直接使用线性偏移，跳过逐邻格边界判断。
-        let interior = cx >= 2 && cx + 2 < cols && cz >= 2 && cz + 2 < rows;
+        // 内部单元（距边界 ≥border 格）直接使用线性偏移，跳过逐邻格边界判断。
+        let interior = cx >= border && cx + border < cols && cz >= border && cz + border < rows;
         // 大多数占用格仅 1 个单位：单格快路径预取 i/ui，避免每个邻格重复解引用/循环。
         if next[head as usize] == SEP_CELL_EMPTY {
             let i = head as usize;
             let ui = &sep_units[i];
             if interior {
-                for &off in neighbor_offsets {
+                for &off in &neighbor_offsets {
                     let nidx = (cell_idx as isize + off) as usize;
                     let mut j_raw = heads[nidx];
                     while j_raw != SEP_CELL_EMPTY {
@@ -358,7 +336,7 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
                     }
                 }
             } else {
-                for &(dx, dz) in neighbor_dirs {
+                for &(dx, dz) in dirs {
                     let nx = cx + dx;
                     let nz = cz + dz;
                     if nx < 0 || nz < 0 || nx >= cols || nz >= rows {
@@ -389,7 +367,7 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
             i_raw = next[i];
         }
         if interior {
-            for &off in neighbor_offsets {
+            for &off in &neighbor_offsets {
                 let nidx = (cell_idx as isize + off) as usize;
                 let nhead = heads[nidx];
                 if nhead == SEP_CELL_EMPTY {
@@ -409,7 +387,7 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
                 }
             }
         } else {
-            for &(dx, dz) in neighbor_dirs {
+            for &(dx, dz) in dirs {
                 let nx = cx + dx;
                 let nz = cz + dz;
                 if nx < 0 || nz < 0 || nx >= cols || nz >= rows {
@@ -434,6 +412,39 @@ pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
                 }
             }
         }
+    }
+}
+
+/// 在指定 touched 单元分片上累积单位分离位移与动量碰撞结果（同时服务于单线程与并行分片路径）。
+/// `sep_units` 为按存活单位构造的紧凑快照，`cells` 中的 bucket 为稠密下标升序链表。
+pub(crate) fn accumulate_separation_chunk<S: SepAccumSink>(
+    sep_units: &[SepUnit],
+    sep_grid: &SepGrid,
+    cells: &[u32],
+    strength: f32,
+    out: &mut S,
+) {
+    if sep_grid.cols == 0 || sep_grid.rows == 0 {
+        return;
+    }
+    if sep_grid.cell_size >= 2.0 * sep_grid.grid_max_radius {
+        accumulate_separation_chunk_n::<4, S>(
+            sep_units,
+            sep_grid,
+            cells,
+            strength,
+            &SEP_NEIGHBOR_DIRS_COMPACT,
+            out,
+        );
+    } else {
+        accumulate_separation_chunk_n::<12, S>(
+            sep_units,
+            sep_grid,
+            cells,
+            strength,
+            &SEP_NEIGHBOR_DIRS,
+            out,
+        );
     }
 }
 
