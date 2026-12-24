@@ -26,9 +26,7 @@ use bevy::render::render_resource::{
         storage_buffer_read_only_sized, storage_buffer_sized, uniform_buffer_sized,
     },
 };
-use bevy::render::renderer::{
-    RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue, ViewQuery,
-};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::{
     ExtractedView, Msaa, ViewDepthStencilTexture, ViewTarget,
 };
@@ -52,7 +50,6 @@ const UNIT_EXPAND_WORKGROUP: u32 = 64;
 const MODEL_KIND_COUNT: u32 = 9;
 const MODEL_LOD_COUNT: u32 = 3;
 const PARAMS_STRIDE: usize = 32;
-const INDIRECT_STRIDE: usize = 16;
 
 #[derive(Resource)]
 pub(crate) struct GpuExpandAssets {
@@ -101,7 +98,6 @@ struct ExpandStaticBuffers {
     ranges: Buffer,
     palette: Buffer,
     actions: Buffer,
-    indirect: Buffer,
     params: Buffer,
 }
 
@@ -122,6 +118,9 @@ pub(crate) struct GpuExpandGpu {
     render_pipelines: HashMap<ExpandPipelineKey, CachedRenderPipelineId>,
     views: HashMap<Entity, ExpandPreparedView>,
     has_work: bool,
+    draw_count: u32,
+    frame_counter: u64,
+    dispatched_frame: u64,
 }
 
 fn write_f32(out: &mut Vec<u8>, value: f32) {
@@ -374,12 +373,6 @@ fn prepare_gpu_expand(
             contents: &action_bytes,
             usage: BufferUsages::STORAGE,
         });
-        let indirect = device.create_buffer(&BufferDescriptor {
-            label: Some("gpu_expand_indirect"),
-            size: INDIRECT_STRIDE as u64,
-            usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let params = device.create_buffer(&BufferDescriptor {
             label: Some("gpu_expand_params"),
             size: PARAMS_STRIDE as u64,
@@ -391,7 +384,6 @@ fn prepare_gpu_expand(
             ranges,
             palette,
             actions,
-            indirect,
             params,
         });
     }
@@ -450,29 +442,16 @@ fn prepare_gpu_expand(
         let extra_len = extra_count as usize * INSTANCE_STRIDE;
         queue.write_buffer(&output_buffer, 0, &data.extra_bytes[..extra_len]);
     }
-    let (parts_buffer, ranges_buffer, palette_buffer, actions_buffer, indirect_buffer, params_buffer) = {
+    let (parts_buffer, ranges_buffer, palette_buffer, actions_buffer, params_buffer) = {
         let sb = gpu.static_buffers.as_ref().expect("static buffers");
         (
             sb.parts.clone(),
             sb.ranges.clone(),
             sb.palette.clone(),
             sb.actions.clone(),
-            sb.indirect.clone(),
             sb.params.clone(),
         )
     };
-    queue.write_buffer(
-        &indirect_buffer,
-        0,
-        &{
-            let mut bytes = Vec::with_capacity(INDIRECT_STRIDE);
-            write_u32(&mut bytes, CUBE_VERTEX_COUNT);
-            write_u32(&mut bytes, extra_count + data.unit_part_count);
-            write_u32(&mut bytes, 0);
-            write_u32(&mut bytes, 0);
-            bytes
-        },
-    );
     queue.write_buffer(
         &params_buffer,
         0,
@@ -491,6 +470,8 @@ fn prepare_gpu_expand(
     );
     let output_generation = gpu.output_generation;
     gpu.has_work = total_needed > 0;
+    gpu.draw_count = total_needed;
+    gpu.frame_counter = gpu.frame_counter.wrapping_add(1);
 
     let bind_key = (gpu.unit_generation, output_generation);
     if gpu.compute_bind_group.is_none() || gpu.compute_bind_group_key != bind_key {
@@ -595,34 +576,6 @@ fn prepare_gpu_expand(
     gpu.views.retain(|entity, _| seen.contains(entity));
 }
 
-fn dispatch_gpu_expand(
-    data: Res<ExtractedGpuExpand>,
-    gpu: Res<GpuExpandGpu>,
-    pipeline_cache: Res<PipelineCache>,
-    mut ctx: RenderContext,
-) {
-    if data.backend != RenderBackend::GpuCompute || data.unit_count == 0 || !gpu.has_work {
-        return;
-    }
-    let Some(pipeline_id) = gpu.compute_pipeline else {
-        return;
-    };
-    let Some(pipeline) = pipeline_cache.get_compute_pipeline(pipeline_id) else {
-        return;
-    };
-    let Some(bind_group) = gpu.compute_bind_group.as_ref() else {
-        return;
-    };
-    let encoder = ctx.command_encoder();
-    let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some("gpu_unit_expand_compute_pass"),
-        timestamp_writes: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
-    pass.dispatch_workgroups(data.unit_count.div_ceil(UNIT_EXPAND_WORKGROUP), 1, 1);
-}
-
 pub(crate) fn draw_gpu_expanded_units(
     view: ViewQuery<(
         &ExtractedCamera,
@@ -632,12 +585,40 @@ pub(crate) fn draw_gpu_expanded_units(
         Option<&MainPassResolutionOverride>,
     )>,
     data: Res<ExtractedGpuExpand>,
-    gpu: Res<GpuExpandGpu>,
+    mut gpu: ResMut<GpuExpandGpu>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
     if data.backend != RenderBackend::GpuCompute || !gpu.has_work {
         return;
+    }
+    let draw_count = gpu.draw_count;
+    if draw_count == 0 {
+        return;
+    }
+    // 在同一命令编码器内先执行 compute（每帧一次）再绘制，避免跨命令缓冲区
+    // 写后读同步问题（DX12 对 storage buffer UAV barrier 更敏感）。
+    if data.unit_count > 0 && gpu.dispatched_frame != gpu.frame_counter {
+        let Some(compute_id) = gpu.compute_pipeline else {
+            return;
+        };
+        let Some(compute_pipeline) = pipeline_cache.get_compute_pipeline(compute_id) else {
+            return;
+        };
+        let Some(compute_bind_group) = gpu.compute_bind_group.as_ref() else {
+            return;
+        };
+        {
+            let encoder = ctx.command_encoder();
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("gpu_unit_expand_compute_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(compute_pipeline);
+            pass.set_bind_group(0, compute_bind_group, &[]);
+            pass.dispatch_workgroups(data.unit_count.div_ceil(UNIT_EXPAND_WORKGROUP), 1, 1);
+        }
+        gpu.dispatched_frame = gpu.frame_counter;
     }
     let Some(prepared) = gpu.views.get(&view.entity()) else {
         return;
@@ -651,9 +632,6 @@ pub(crate) fn draw_gpu_expanded_units(
         }
     }
     let Some(pipeline) = pipeline_cache.get_render_pipeline(prepared.pipeline) else {
-        return;
-    };
-    let Some(static_buffers) = gpu.static_buffers.as_ref() else {
         return;
     };
     let (camera, _extracted_view, target, depth, resolution_override) = view.into_inner();
@@ -674,7 +652,7 @@ pub(crate) fn draw_gpu_expanded_units(
     }
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &prepared.bind_group, &[]);
-    pass.draw_indirect(&static_buffers.indirect, 0);
+    pass.draw(0..CUBE_VERTEX_COUNT, 0..draw_count);
 }
 
 pub(crate) fn register_gpu_expand(app: &mut App) {
@@ -690,10 +668,6 @@ pub(crate) fn register_gpu_expand(app: &mut App) {
             .add_systems(
                 Render,
                 prepare_gpu_expand.in_set(RenderSystems::PrepareBindGroups),
-            )
-            .add_systems(
-                RenderGraph,
-                dispatch_gpu_expand.in_set(RenderGraphSystems::Begin),
             )
             .add_systems(
                 Core3d,
@@ -957,14 +931,6 @@ mod tests {
             write_f32(&mut b, 0.0);
             b
         };
-        let indirect_bytes = {
-            let mut b = Vec::with_capacity(INDIRECT_STRIDE);
-            write_u32(&mut b, CUBE_VERTEX_COUNT);
-            write_u32(&mut b, unit_parts);
-            write_u32(&mut b, 0);
-            write_u32(&mut b, 0);
-            b
-        };
         let params = make_buffer("params", &params_bytes, wgpu::BufferUsages::UNIFORM);
         let unit_buffer = make_buffer("units", &unit_bytes, wgpu::BufferUsages::STORAGE);
         let parts = make_buffer("parts", &parts_bytes, wgpu::BufferUsages::STORAGE);
@@ -974,11 +940,6 @@ mod tests {
         let output = make_buffer(
             "output",
             &vec![0u8; unit_parts as usize * INSTANCE_STRIDE],
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        );
-        let indirect = make_buffer(
-            "indirect",
-            &indirect_bytes,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -997,12 +958,6 @@ mod tests {
         let output_readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("output_readback"),
             size: unit_parts as u64 * INSTANCE_STRIDE as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let indirect_readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("indirect_readback"),
-            size: INDIRECT_STRIDE as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1025,7 +980,6 @@ mod tests {
             0,
             unit_parts as u64 * INSTANCE_STRIDE as u64,
         );
-        encoder.copy_buffer_to_buffer(&indirect, 0, &indirect_readback, 0, INDIRECT_STRIDE as u64);
         queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();
         output_readback
@@ -1033,19 +987,9 @@ mod tests {
             .map_async(wgpu::MapMode::Read, move |r| {
                 tx.send(r).unwrap();
             });
-        let (tx_i, rx_i) = std::sync::mpsc::channel();
-        indirect_readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |r| {
-                tx_i.send(r).unwrap();
-            });
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         rx.recv().unwrap().unwrap();
-        rx_i.recv().unwrap().unwrap();
         let gpu_bytes = output_readback.slice(..).get_mapped_range().unwrap().to_vec();
-        let indirect_bytes = indirect_readback.slice(..).get_mapped_range().unwrap().to_vec();
-        let gpu_count = u32::from_le_bytes(indirect_bytes[4..8].try_into().unwrap());
-        assert_eq!(gpu_count, unit_parts, "GPU 写入的实例总数应与 CPU 预估一致");
 
         // GPU 用 atomicAdd 追加，顺序不固定；按实例内容做集合匹配并允许浮点微小差异。
         let parse = |bytes: &[u8], index: usize| -> [f32; 16] {
