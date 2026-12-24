@@ -460,5 +460,116 @@
     },
     "workers_1_4_8_alpha_100k_300k": "all matched baseline",
     "extra_scenes": "alpha_100k_all_kinds 400t 0xa11cd4058168a32a; fire_pot_demo 400t 0x43bf4d999a228651; horse_archer_demo 400t 0x8a96262553b5d3b4; rose_knight_spin_demo 400t 0x4523dd2fc2efca70; alpha_100k 1000t 0x1027a2b79e1ee9a8"
+  },
+  "windows": {
+    "environment": "Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H (8c16t) / 15.2 GiB / RTX 3060 Laptop (Vulkan) / release lto=thin codegen-units=1",
+    "baseline": "main@64a91c6",
+    "optimized": "perf/gui-projection@19e452e",
+    "official_smoke": {
+      "passed": true,
+      "failures": [],
+      "headless_avg_ms": {
+        "10k": 1.89,
+        "100k": 8.68,
+        "300k": 24.99,
+        "500k": 40.72
+      },
+      "gui_default": {
+        "fps": 97.5,
+        "sim_ms": 17.73,
+        "pack_ms": 6.12
+      },
+      "gui_closeup": {
+        "fps": 86.3,
+        "sim_ms": 22.46,
+        "pack_ms": 9.59
+      }
+    },
+    "gui_ab": {
+      "100k_default": {
+        "base_sim_median": 18.95,
+        "base_sim_iqr": [
+          18.7,
+          21.43
+        ],
+        "opt_sim_median": 16.55,
+        "opt_sim_iqr": [
+          16.0,
+          17.59
+        ],
+        "sim_median_delta_pct": -12.7,
+        "base_sim_mean": 20.41,
+        "opt_sim_mean": 17.09,
+        "sim_mean_delta_pct": -16.2,
+        "base_pack_median": 7.02,
+        "opt_pack_median": 6.61,
+        "base_fps_median": 83.8,
+        "opt_fps_median": 86.8
+      },
+      "100k_closeup": {
+        "base_sim_median": 21.97,
+        "base_sim_iqr": [
+          21.37,
+          25.59
+        ],
+        "opt_sim_median": 19.79,
+        "opt_sim_iqr": [
+          19.2,
+          22.18
+        ],
+        "sim_median_delta_pct": -9.9,
+        "base_sim_mean": 23.81,
+        "opt_sim_mean": 20.91,
+        "sim_mean_delta_pct": -12.2,
+        "base_pack_median": 8.81,
+        "opt_pack_median": 9.36,
+        "base_fps_median": 70.6,
+        "opt_fps_median": 70.9
+      },
+      "300k_closeup": {
+        "base_sim_median": 54.64,
+        "base_sim_iqr": [
+          49.64,
+          62.59
+        ],
+        "opt_sim_median": 50.86,
+        "opt_sim_iqr": [
+          47.98,
+          55.86
+        ],
+        "sim_median_delta_pct": -6.9,
+        "base_sim_mean": 57.75,
+        "opt_sim_mean": 52.63,
+        "sim_mean_delta_pct": -8.9,
+        "base_pack_median": 12.0,
+        "opt_pack_median": 12.85,
+        "base_fps_median": 37.2,
+        "opt_fps_median": 37.0
+      }
+    },
+    "hashes": {
+      "10k": "0xda20d345ebd98766",
+      "100k": "0x2e45cc977bdcfc98",
+      "300k": "0x0c46b16abd0d11eb",
+      "500k": "0xdbd22f3293bfd4f6"
+    },
+    "headless_ab_tick_avg_ms": {
+      "10k": [
+        1.855,
+        1.878
+      ],
+      "100k": [
+        7.976,
+        8.032
+      ],
+      "300k": [
+        23.075,
+        23.101
+      ],
+      "500k": [
+        38.39,
+        38.606
+      ]
+    }
   }
 }

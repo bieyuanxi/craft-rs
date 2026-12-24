@@ -5,10 +5,10 @@
 | 记录 ID | `2026-12-24-gui-projection-streaming` |
 | 类型 | 性能优化 |
 | 日期 | 2026-12-24 |
-| 关联 | 分支 `perf/gui-projection` / commit `e53c124` / 基线 `main@64a91c6` |
-| 平台 | macOS 27.0.1（Build 26A434）/ Apple M4（10 核，4P+6E）/ 16 GB / release（`lto="thin"` + `codegen-units=1`）；Windows 复测待按 PR 流程补充 |
+| 关联 | PR #114 / 分支 `perf/gui-projection` / commit `e53c124`（记录 `19e452e`）/ 基线 `main@64a91c6` |
+| 平台 | macOS 27.0.1（Build 26A434）/ Apple M4（10 核，4P+6E）/ 16 GB / release；Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop（Vulkan）/ release（均为 `lto="thin"` + `codegen-units=1`，200 tick） |
 | 基线 | `main@64a91c6`；[2026-12-24 主线基线](2026-12-24-mainline-baseline.md) |
-| 结论 | macOS GUI worker：100k 固定近景 `sim_ms` 中位数 **-11.6%**、100k 默认远景 **-10.0%**、300k 固定近景 **-11.4%**（均值 -13.6%，max -26%）；worker 采样中快照+投影耗时占 step 比例约 **38%～40% → 20%～21%**；`pack_ms`/渲染实例数不变，四档及额外场景 `state_hash` 全部不变 |
+| 结论 | macOS GUI worker：100k 固定近景 `sim_ms` 中位数 **-11.6%**、100k 默认远景 **-10.0%**、300k 固定近景 **-11.4%**（均值 -13.6%，max -26%）；worker 采样中快照+投影耗时占 step 比例约 **38%～40% → 20%～21%**。Windows 复测（`19e452e`）：100k 默认/近景、300k 近景 `sim_ms` 中位数 **-12.7% / -9.9% / -6.9%**（均值 -16.2% / -12.2% / -8.9%），pack/fps 基本持平，headless 与 RSS 无回退；双平台四档及额外场景 `state_hash` 全部不变 |
 
 ## 背景与发现
 
@@ -96,10 +96,34 @@ git diff --check
 - 收益分解：角度折叠移除 `fmodf` + 流式快照去掉 300k 单位中间数组，使 worker 栈采样中快照+投影相对 step 的占比从约 38%～40% 降至约 20%～21%；100k/300k 收益方向一致；
 - 后续仍可在渲染侧继续评估 `pack_instances`/主线程可见性与实例打包（本轮未改）；模拟侧 backlog 保持独立。
 
+## Windows 复测（PR #114 评论，提交 `19e452e`）
+
+- 环境：Windows 10 Home 10.0.19045（Build 19045）/ AMD Ryzen 7 6800H（8 核 16 线程）/ 15.2 GiB / RTX 3060 Laptop GPU（Vulkan）；rustc/cargo 1.100.1；release `lto="thin"` + `codegen-units=1`；基线 `main@64a91c6`，PR `perf/gui-projection @ 19e452e`；200 tick；
+- 基础检查：
+  - `cargo check --offline --workspace --all-targets` 通过；
+  - `cargo test --offline --workspace`：**290 passed / 0 failed / 1 ignored doc-test**（含新增 `project_world_matches_snapshot_projection_and_clears_output`、`projection_wrap_angle_fast_path_matches_rem_euclid_bitwise`）；
+  - `cargo clippy --offline -p craft-sim -p craft-app --all-targets` exit 0（告警均在既有未改动文件，无新增告警）；`cargo clippy --offline -p craft-sim --lib -- -D warnings` 通过；
+  - `python scripts/perf_records.py check`：**PASS**（19 条记录，4 个基线 JSON 快照）；
+  - 官方 `scripts/perf_bench.ps1 -SkipBuild -Ticks 200 -HighScales -VerifyHash`：**PASS**（`passed=true`、`failures=[]`）；headless 四档 10k/100k/300k/500k avg `1.89 / 8.68 / 24.99 / 40.72 ms`（四档 `-VerifyHash` 通过）；GUI default `fps=97.5 sim_ms=17.73 pack_ms=6.12`、closeup `fps=86.3 sim_ms=22.46 pack_ms=9.59`，截图 2880×1800 正常。
+- A/B 口径：基线与 PR release 二进制同机交替，每次启动 9 秒并丢弃首个瞬态采样；100k 默认/近景每侧 5 轮共 10 条稳态样本，300k 固定近景每侧 12 轮共 12 条稳态样本（固定近景参数同 PR：`FOCUS_Z=110`、`YAW=3.14159265`、`PITCH=0.45`、`DIST=70`，100k `FOCUS_X=256`、300k `FOCUS_X=768`）。
+
+| 场景 | `sim_ms` 中位数（IQR）基线→PR | `sim_ms` 均值 基线→PR | `pack_ms` 中位 基线→PR | fps 中位 基线→PR |
+| --- | ---: | ---: | ---: | ---: |
+| 100k 默认远景 | 18.95（18.70～21.43）→ **16.55（16.00～17.59）ms，-12.7%** | 20.41 → **17.09 ms（-16.2%）** | 7.02 → 6.61 ms（-5.8%） | 83.8 → 86.8（+3.6%） |
+| 100k 固定近景 | 21.97（21.37～25.59）→ **19.79（19.20～22.18）ms，-9.9%** | 23.81 → **20.91 ms（-12.2%）** | 8.81 → 9.36 ms（+6.2%） | 70.6 → 70.9（+0.4%） |
+| 300k 固定近景 | 54.64（49.64～62.59）→ **50.86（47.98～55.86）ms，-6.9%** | 57.75 → **52.63 ms（-8.9%）** | 12.00 → 12.85 ms（+7.1%） | 37.2 → 37.0（-0.5%） |
+
+- Windows 收益方向与 macOS 一致，三组 IQR 均向低值移动；绝对耗时高于 macOS，相对改善稳定在 `-6.9%～-12.7%`（中位数）/ `-8.9%～-16.2%`（均值）；
+- 实例数/LOD：100k 默认 `104,856→104,856`、100k 近景 `233,574→233,574`、300k 近景 `239,287→238,530`（-0.3%，帧时机/LOD 采样差异）；
+- `pack_ms` 中位变化 `-5.8%～+7.1%`（各场景 IQR 重叠；PR 未改实例打包/渲染路径），fps 中位变化 `-0.5%～+3.6%`；采样期间存在后台负载抖动，未见系统性渲染回退；
+- headless 四档 5 次交替 A/B：tick avg 变化 `+1.3% / +0.7% / +0.1% / +0.6%`（`1.855→1.878 / 7.976→8.032 / 23.075→23.101 / 38.390→38.606 ms`），tick p95 变化 `+1.5% / +1.6% / +0.9% / -0.5%`，RSS 基本不变（PR 未修改模拟热路径，噪声内无回退）；
+- Windows 确定性：四档 `state_hash` 与基线一致（10k `0xda20d345ebd98766`、100k `0x2e45cc977bdcfc98`、300k `0x0c46b16abd0d11eb`、500k `0xdbd22f3293bfd4f6`）；`CRAFT_SIM_WORKERS=1/4/8` 100k/300k `--expect-hash` 全部 exit 0；额外场景一致：`alpha_100k_all_kinds` 400t `0x226c28e0aa335923`、`fire_pot_demo` `0x43bf4d999a228651`、`horse_archer_demo` `0x905408cdf93ea07d`、`rose_knight_spin_demo` `0x4523dd2fc2efca70`、`alpha_100k` 1000t `0x6514761da1cf8c84`；
+- 结论：Windows 侧复测通过，`sim_ms` 中位数稳定下降 `6.9%～12.7%`，实例数/fps 基本持平，`pack_ms` 波动未构成系统性回退，headless 与 RSS 无回退。
+
 ## 确定性与注意事项
 
 - 四档 200 tick `state_hash` 与基线一致：10k `0x30e917f82dc33578`、100k `0x4dafb9161cf16962`、300k `0x21b1c221c5283507`、500k `0x34f5a66f9d2facc3`；官方脚本四档 `--expect-hash` 独立进程复跑通过；
 - `CRAFT_SIM_WORKERS=1/4/8` 下 alpha_100k/alpha_300k 200t 哈希全部一致；
 - 额外场景通过：`alpha_100k_all_kinds` 400t `0xa11cd4058168a32a`、`fire_pot_demo` 400t `0x43bf4d999a228651`、`horse_archer_demo` 400t `0x8a96262553b5d3b4`、`rose_knight_spin_demo` 400t `0x4523dd2fc2efca70`、`alpha_100k` 1000t `0x1027a2b79e1ee9a8`；
 - 投影输出不变式由 `project_world_matches_snapshot_projection_and_clears_output` 逐字段对照验证；`wrap_angle` 由位级遍历测试验证与旧公式逐位一致；复用的旧输出条目清空由既有/新增测试共同覆盖；
-- GUI 数值受同机后台负载影响明显（本轮存在 StorageManagementService 等占用），已以交替采样、中位数/IQR 与原始样本记录；Windows 侧需按 PR 流程在同机 release profile 复测并补充记录。
+- GUI 数值受同机后台负载影响明显（macOS 本轮存在 StorageManagementService 等占用），已以交替采样、中位数/IQR 与原始样本记录；Windows 复测已在 `19e452e` 完成并通过（见上），跨平台数值/哈希仅作平台内比较。
