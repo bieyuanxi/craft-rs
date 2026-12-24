@@ -1,0 +1,424 @@
+name: craft-rs-agent
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "Command to execute"
+        required: true
+        default: check
+        type: choice
+        options:
+          - check
+          - perf
+          - agent
+      machine:
+        description: "Target runner: macos, windows, linux or all"
+        required: true
+        default: macos
+        type: choice
+        options:
+          - macos
+          - windows
+          - all
+      prompt:
+        description: "Prompt (only for agent command)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  parse:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.parse.outputs.run }}
+      command: ${{ steps.parse.outputs.command }}
+      prompt: ${{ steps.parse.outputs.prompt }}
+      matrix: ${{ steps.parse.outputs.matrix }}
+      ref: ${{ steps.parse.outputs.ref }}
+      pr_number: ${{ steps.parse.outputs.pr_number }}
+      machine_list: ${{ steps.parse.outputs.machine_list }}
+    steps:
+      - name: Create craft-rs-agent token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.CRAFT_AGENT_APP_ID }}
+          private-key: ${{ secrets.CRAFT_AGENT_PRIVATE_KEY }}
+
+      - name: Parse command
+        id: parse
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const { owner, repo } = context.repo;
+            const labels = {
+              macos: ["self-hosted", "craft-rs", "mac"],
+              windows: ["self-hosted", "craft-rs", "win"],
+              linux: ["self-hosted", "craft-rs", "linux"],
+            };
+            const usage = [
+              "### craft-rs-agent 可用命令",
+              "",
+              "- `@craft-rs-agent help`：显示本帮助",
+              "- `@craft-rs-agent check <macos|windows|all>`：运行 `cargo test --offline --workspace`、性能记录校验与 `git diff --check`",
+              "- `@craft-rs-agent perf <macos|windows|all>`：运行对应平台无头性能基准（10k/100k/300k/500k + `state_hash` 校验），上传 `summary.json` 等产物",
+              "- `@craft-rs-agent agent <macos|windows|linux> <提示词>`：在该机器当前 PR 检出目录执行本地 `opencode run --auto` 并回评摘要（不会自动 push）",
+              "",
+              "仅仓库 OWNER / MEMBER / COLLABORATOR 可触发；仅支持同仓库分支的 PR。",
+            ].join("\n");
+
+            core.setOutput("run", "false");
+            core.setOutput("command", "");
+            core.setOutput("prompt", "");
+            core.setOutput("matrix", JSON.stringify({ include: [] }));
+            core.setOutput("ref", "");
+            core.setOutput("pr_number", "");
+            core.setOutput("machine_list", "");
+
+            const issueComment = context.eventName === "issue_comment";
+            const issueNumber = issueComment ? context.payload.issue.number : null;
+            const commentBody = issueComment ? (context.payload.comment.body || "") : "";
+
+            async function reply(body) {
+              if (!issueComment) return;
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body,
+              });
+            }
+
+            function fail(message) {
+              core.notice(message);
+              return { message };
+            }
+
+            let error = null;
+            let command = "";
+            let machines = [];
+            let prompt = "";
+            let ref = "";
+            let machineList = "";
+
+            if (context.eventName === "workflow_dispatch") {
+              const inputs = context.payload.inputs || {};
+              command = String(inputs.command || "").toLowerCase();
+              const target = String(inputs.machine || "").toLowerCase();
+              prompt = String(inputs.prompt || "").trim();
+              ref = context.sha;
+              machines = target === "all" ? ["macos", "windows"] : [target];
+              if (command === "agent") {
+                if (machines.length !== 1 || !labels[machines[0]]) {
+                  error = fail("workflow_dispatch 的 agent 命令需要单一机器（macos/windows/linux）");
+                } else if (!prompt) {
+                  error = fail("workflow_dispatch 的 agent 命令需要 prompt");
+                }
+              } else if (!["check", "perf"].includes(command)) {
+                error = fail("workflow_dispatch 仅支持 check / perf / agent");
+              } else if (target === "all") {
+                machines = ["macos", "windows"];
+              } else if (!labels[target]) {
+                error = fail(`未知目标机器：${target}`);
+              }
+            } else if (issueComment) {
+              const issue = context.payload.issue;
+              const comment = context.payload.comment;
+              const mention = "@craft-rs-agent";
+              if (!issue.pull_request) {
+                core.info("忽略非 PR 评论");
+                return;
+              }
+              if (!commentBody.toLowerCase().includes(mention)) return;
+              if ((context.payload.sender && context.payload.sender.type) === "Bot") return;
+              const association = comment.author_association;
+              if (!["OWNER", "MEMBER", "COLLABORATOR"].includes(association)) {
+                core.info(`忽略非受信作者评论（${association}）`);
+                return;
+              }
+
+              const pr = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: issue.number,
+              });
+              const headRepo = pr.data.head.repo && pr.data.head.repo.full_name;
+              if (headRepo !== `${owner}/${repo}`) {
+                await reply(`仅支持同仓库分支的 PR（当前 head 仓库：\`${headRepo || "unknown"}\`），出于自托管 runner 安全考虑已拒绝执行。`);
+                return;
+              }
+
+              const idx = commentBody.toLowerCase().indexOf(mention);
+              const rest = commentBody.slice(idx + mention.length).trim();
+              const match = rest.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+              command = match ? match[1].toLowerCase() : "";
+              const args = match && match[2] ? match[2].trim() : "";
+
+              if (command === "help") {
+                await reply(usage);
+                return;
+              }
+              if (!["check", "perf", "agent"].includes(command)) {
+                await reply(`未知命令 \`${command || "(空)"}\`。\n\n${usage}`);
+                return;
+              }
+              if (command === "agent") {
+                const m = args.match(/^(macos|windows|linux)\s+([\s\S]+)$/i);
+                if (!m) {
+                  await reply(`\`agent\` 用法：\`@craft-rs-agent agent <macos|windows|linux> <提示词>\`\n\n${usage}`);
+                  return;
+                }
+                const target = m[1].toLowerCase();
+                machines = [target];
+                prompt = m[2].trim();
+                if (!prompt) {
+                  await reply("`agent` 提示词不能为空。");
+                  return;
+                }
+                if (prompt.length > 8000) {
+                  await reply("`agent` 提示词过长（上限 8000 字符）。");
+                  return;
+                }
+              } else {
+                const target = (args.split(/\s+/)[0] || "all").toLowerCase();
+                if (target === "all") {
+                  machines = ["macos", "windows"];
+                } else if (labels[target]) {
+                  machines = [target];
+                } else {
+                  await reply(`未知目标机器 \`${target}\`，可选：\`macos\`、\`windows\`、\`all\`（及已配置 runner 的 \`linux\`）。`);
+                  return;
+                }
+              }
+
+              ref = pr.data.head.sha;
+              machineList = machines.join(", ");
+              const serverUrl = process.env.GITHUB_SERVER_URL || "https://github.com";
+              const runUrl = `${serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+              const targetText = machines.map((m) => `\`${m}\``).join("、");
+              const actionText = command === "agent" ? "本地 OpenCode agent" : command;
+              await reply(`已收到 \`${command}\` 请求，目标：${targetText}，正在该机器的 craft-rs-agent runner 上执行 ${actionText}：${runUrl}`);
+            } else {
+              return;
+            }
+
+            if (error) {
+              core.setFailed(error.message);
+              return;
+            }
+
+            core.setOutput("run", "true");
+            core.setOutput("command", command);
+            core.setOutput("prompt", prompt);
+            core.setOutput("matrix", JSON.stringify({
+              include: machines.map((machine) => ({ machine, labels: labels[machine] })),
+            }));
+            core.setOutput("ref", ref);
+            core.setOutput("pr_number", issueNumber ? String(issueNumber) : "");
+            core.setOutput("machine_list", machineList);
+
+  run:
+    needs: parse
+    if: needs.parse.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.parse.outputs.matrix) }}
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 120
+    steps:
+      - name: Create craft-rs-agent token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.CRAFT_AGENT_APP_ID }}
+          private-key: ${{ secrets.CRAFT_AGENT_PRIVATE_KEY }}
+
+      - name: Checkout PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.parse.outputs.ref }}
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Run workspace check (Unix)
+        if: needs.parse.outputs.command == 'check' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          set +e
+          : > agent-run.log
+          echo '$ cargo test --offline --workspace' >> agent-run.log
+          cargo test --offline --workspace >> agent-run.log 2>&1
+          s=$?
+          echo '$ python3 scripts/perf_records.py check' >> agent-run.log
+          python3 scripts/perf_records.py check >> agent-run.log 2>&1
+          p=$?
+          echo '$ git diff --check' >> agent-run.log
+          git diff --check >> agent-run.log 2>&1
+          g=$?
+          status=0
+          for code in "$s" "$p" "$g"; do
+            if [ "$code" -ne 0 ]; then status="$code"; fi
+          done
+          printf '%s' "$status" > agent-status.txt
+          tail -n 80 agent-run.log
+
+      - name: Run workspace check (Windows)
+        if: needs.parse.outputs.command == 'check' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $status = 0
+          "" | Out-File agent-run.log -Encoding utf8
+          "`$ cargo test --offline --workspace" | Out-File agent-run.log -Append -Encoding utf8
+          cargo test --offline --workspace *>> agent-run.log
+          if ($LASTEXITCODE -ne 0) { $status = $LASTEXITCODE }
+          $py = Get-Command python3 -ErrorAction SilentlyContinue
+          if (-not $py) { $py = Get-Command python -ErrorAction SilentlyContinue }
+          if ($py) {
+            "`$ python scripts/perf_records.py check" | Out-File agent-run.log -Append -Encoding utf8
+            & $py.Source scripts/perf_records.py check *>> agent-run.log
+            if ($LASTEXITCODE -ne 0) { $status = $LASTEXITCODE }
+          } else {
+            "python not found; skipped perf_records.py check" | Out-File agent-run.log -Append -Encoding utf8
+          }
+          "`$ git diff --check" | Out-File agent-run.log -Append -Encoding utf8
+          git diff --check *>> agent-run.log
+          if ($LASTEXITCODE -ne 0) { $status = $LASTEXITCODE }
+          Set-Content -Path agent-status.txt -Value $status -Encoding ascii -NoNewline
+          Get-Content agent-run.log -Tail 80
+
+      - name: Run perf benchmark (Unix)
+        if: needs.parse.outputs.command == 'perf' && runner.os != 'Windows'
+        shell: bash
+        env:
+          TICKS: "200"
+          SKIP_BUILD: "0"
+          SKIP_GUI: "1"
+          HIGH_SCALES: "1"
+          VERIFY_HASH: "1"
+        run: |
+          set +e
+          scripts/perf_bench.sh > agent-run.log 2>&1
+          status=$?
+          printf '%s' "$status" > agent-status.txt
+          tail -n 80 agent-run.log
+
+      - name: Run perf benchmark (Windows)
+        if: needs.parse.outputs.command == 'perf' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -ExecutionPolicy Bypass -File scripts/perf_bench.ps1 -Ticks 200 -SkipGui -HighScales -VerifyHash *> agent-run.log
+          $status = $LASTEXITCODE
+          Set-Content -Path agent-status.txt -Value $status -Encoding ascii -NoNewline
+          Get-Content agent-run.log -Tail 80
+
+      - name: Upload perf artifacts
+        if: needs.parse.outputs.command == 'perf' && always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-${{ matrix.machine }}-${{ github.run_id }}
+          path: target/perf-bench
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Run OpenCode agent
+        if: needs.parse.outputs.command == 'agent'
+        shell: bash
+        env:
+          CRAFT_AGENT_PROMPT: ${{ needs.parse.outputs.prompt }}
+        run: |
+          set +e
+          : > agent-run.log
+          if ! command -v opencode >/dev/null 2>&1; then
+            echo "opencode not found in PATH" >> agent-run.log
+            status=127
+          else
+            opencode run --auto "$CRAFT_AGENT_PROMPT" >> agent-run.log 2>&1
+            status=$?
+          fi
+          printf '%s' "$status" > agent-status.txt
+          {
+            echo
+            echo '### git status --short'
+            git status --short
+          } >> agent-run.log
+          tail -n 80 agent-run.log
+
+      - name: Post result comment
+        if: always() && needs.parse.outputs.pr_number != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          AGENT_COMMAND: ${{ needs.parse.outputs.command }}
+          AGENT_MACHINE: ${{ matrix.machine }}
+          PR_NUMBER: ${{ needs.parse.outputs.pr_number }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const fs = require("fs");
+            const command = process.env.AGENT_COMMAND;
+            const machine = process.env.AGENT_MACHINE;
+            const issue_number = Number(process.env.PR_NUMBER);
+            let status = "unknown";
+            try {
+              status = fs.readFileSync("agent-status.txt", "utf8").trim() || "unknown";
+            } catch (e) {}
+            const ok = status === "0";
+            let body = `### ${ok ? "✅" : "❌"} craft-rs-agent \`${command}\` on \`${machine}\`\n\n退出码：\`${status}\`\n`;
+
+            if (command === "perf") {
+              try {
+                const summary = JSON.parse(fs.readFileSync("target/perf-bench/summary.json", "utf8"));
+                const scenes = summary.scenes || {};
+                body += "\n| 场景 | tick avg (ms) | tick p95 (ms) | state_hash |\n| --- | ---: | ---: | --- |\n";
+                for (const [name, s] of Object.entries(scenes)) {
+                  body += `| ${name} | ${s.tick_avg_ms ?? ""} | ${s.tick_p95_ms ?? ""} | \`${s.state_hash ?? ""}\` |\n`;
+                }
+                body += `\n阈值校验：\`passed=${summary.passed}\`，\`failures=${JSON.stringify(summary.failures || [])}\`\n`;
+              } catch (e) {
+                body += "\n未找到可解析的 `target/perf-bench/summary.json`。\n";
+              }
+            }
+
+            let log = "";
+            try {
+              log = fs.readFileSync("agent-run.log", "utf8");
+            } catch (e) {}
+            if (log.trim()) {
+              const max = 45000;
+              const tail = log.length > max ? log.slice(-max) : log;
+              body += `\n<details><summary>日志末尾${log.length > max ? "（已截断）" : ""}</summary>\n\n\`\`\`text\n${tail.replace(/```/g, "`\u200b``")}\n\`\`\`\n</details>\n`;
+            }
+
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            body += `\n[查看 Actions 运行](${runUrl})`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number,
+              body,
+            });
+
+      - name: Fail job when command failed
+        if: always()
+        shell: bash
+        run: |
+          if [ -f agent-status.txt ]; then
+            status=$(cat agent-status.txt)
+            if [ "$status" != "0" ]; then
+              echo "命令执行失败，退出码：$status"
+              exit "$status"
+            fi
+          else
+            echo "未找到 agent-status.txt，任务未正常执行"
+            exit 1
+          fi
