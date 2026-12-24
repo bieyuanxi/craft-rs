@@ -90,4 +90,4 @@ CRAFT_RENDER=compute SKIP_BUILD=1 HIGH_SCALES=1 VERIFY_HASH=1 TICKS=200 GUI_FRAM
 
 - [2026-12-24 主线 macOS/Windows 复测基线](2026-12-24-mainline-baseline.md)
 - [GUI 快照投影流式化（PR #114）](2026-12-24-gui-projection-streaming.md)
-- [GUI 实例打包常驻线程池与渲染帧开销优化（PR #116）](2026-12-24-gui-render-pack.md)
+- PR #116（`perf/gui-render-pack`，未合入）：旧 CPU 实例打包路径优化，记录位于该分支。

@@ -233,8 +233,8 @@
     }
   },
   "screenshots": {
-    "default": "旧路径与 compute 路径 1440x900 截图一致，像素平均差异 0.08/0.33? default diff mean 0.08, closeup diff mean 0.33 (0..255)",
-    "closeup": "compute 路径截图地形/单位/HUD 正常，diff mean RGB 0.33/0.29/0.26"
+    "default": "旧路径与 compute 路径 1440x900 截图一致，像素平均绝对差异 0.08/255",
+    "closeup": "compute 路径截图地形/单位/HUD 正常，像素平均绝对差异 RGB 0.33/0.29/0.26 每 255（主要来自运行时机/动画相位）"
   },
   "smoke": {
     "command": "CRAFT_RENDER=compute SKIP_BUILD=1 HIGH_SCALES=1 VERIFY_HASH=1 TICKS=200 GUI_FRAMES=360 OUT_DIR=target/perf-bench/gpu-expand-smoke bash scripts/perf_bench.sh",
