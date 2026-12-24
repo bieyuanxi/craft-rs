@@ -139,6 +139,25 @@ pub const DEATH_FX_LIFE: f32 = 1.15;
 /// 同时播放的死亡动画上限：超限丢弃最早触发者，保证极端伤亡下开销有界。
 pub const MAX_DEATH_FX: usize = 1024;
 
+/// 收集当前快照中灼烧单位（保持 UnitId 顺序；上限与 `fire_fx` GPU 元数据上限一致）。
+pub(crate) fn collect_burning_units(units: &[UnitSnapshot]) -> Vec<UnitSnapshot> {
+    let mut dst = Vec::new();
+    refresh_burning_units(&mut dst, units);
+    dst
+}
+
+fn refresh_burning_units(dst: &mut Vec<UnitSnapshot>, units: &[UnitSnapshot]) {
+    dst.clear();
+    for unit in units {
+        if unit.burn_ratio > 0.0 {
+            dst.push(*unit);
+            if dst.len() >= crate::render::fire_fx::MAX_BURN_SPRITES {
+                break;
+            }
+        }
+    }
+}
+
 fn death_seed(id: UnitId, team: TeamId, pos: Vec3) -> u32 {
     let mut h = id.0.wrapping_mul(0x9E37_79B9);
     h ^= u32::from(team.0).wrapping_mul(0x85EB_CA6B);
@@ -161,6 +180,8 @@ pub struct GameState {
     pub units: Vec<UnitSnapshot>,
     /// 上一模拟 tick 的单位快照，用于相邻 tick 间渲染插值（消除固定步进卡顿）。
     pub prev_units: Vec<UnitSnapshot>,
+    /// 当前快照中的灼烧单位子集（仅在应用新模拟快照时更新，避免每帧扫描全部单位）。
+    pub burning_units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
     /// 当前活跃地面火场（来自权威快照，仅渲染表现使用）。
     pub fire_patches: Vec<craft_sim::FirePatchSnapshot>,
@@ -278,6 +299,7 @@ impl GameState {
         let mut units = Vec::new();
         crate::snapshot_projection::project_initial_snapshot(&sim, &mut units);
         let prev_units = units.clone();
+        let burning_units = collect_burning_units(&units);
         let tick_hz = sim.config().tick_hz.max(1);
         let cached_ai_stats = sim.ai_stats();
         let cached_battle_groups = sim.battle_groups().len();
@@ -295,6 +317,7 @@ impl GameState {
             worker,
             units,
             prev_units,
+            burning_units,
             projectiles: Vec::new(),
             fire_patches: Vec::new(),
             selection: BTreeSet::new(),
@@ -674,6 +697,7 @@ impl GameState {
         // 旧快照转为 prev_units，供渲染插值使用；最旧的一份 prev_units 与旧投射物/事件
         // 缓冲归还后台线程复用，避免每 tick 重新分配整块 Vec。
         self.fire_patches = new_fire_patches;
+        refresh_burning_units(&mut self.burning_units, &new_units);
         let old_units = std::mem::replace(&mut self.units, new_units);
         let recycled_units = std::mem::replace(&mut self.prev_units, old_units);
         let recycled_projectiles = std::mem::replace(&mut self.projectiles, new_projectiles);

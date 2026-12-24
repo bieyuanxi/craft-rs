@@ -43,7 +43,7 @@ pub const FIRE_FX_MAX_CARDS: u32 = 26;
 /// 每卡片 2 个三角形 = 6 顶点。
 pub const FIRE_FX_VERTEX_COUNT: u32 = FIRE_FX_MAX_CARDS * 6;
 /// 同时渲染的灼烧单位上限（火焰动画在 GPU 展开，元数据上限保护极端场景）。
-const MAX_BURN_SPRITES: usize = 4096;
+pub(crate) const MAX_BURN_SPRITES: usize = 4096;
 /// 视图 uniform：mat4 + 3 × vec4。
 const FIRE_VIEW_UNIFORM_SIZE: u64 = 112;
 
@@ -105,9 +105,10 @@ fn encode_fire_instance(
 }
 
 /// 把活跃火场与灼烧单位打包为轻量元数据实例；具体像素火舌与余烬动画由 GPU 展开与驱动。
+/// `burning_units` 由 `GameState` 在模拟快照更新时预过滤，避免渲染帧扫描全部单位。
 pub fn pack_fire_fx(
     patches: &[FirePatchSnapshot],
-    units: &[UnitSnapshot],
+    burning_units: &[UnitSnapshot],
     elapsed: f32,
     camera_right: Vec3,
     camera_up: Vec3,
@@ -120,7 +121,10 @@ pub fn pack_fire_fx(
     dst.clear();
     dst.reserve(
         patches.len() * 2 * FIRE_FX_STRIDE
-            + units.iter().filter(|u| u.burn_ratio > 0.0).count().min(MAX_BURN_SPRITES)
+            + burning_units
+                .iter()
+                .take(MAX_BURN_SPRITES)
+                .count()
                 * FIRE_FX_STRIDE,
     );
     // 视觉合并：同一点被多枚火油罐重叠覆盖时，合并为一个更完整的火场集群，
@@ -183,7 +187,7 @@ pub fn pack_fire_fx(
         count += 2;
     }
     let mut burning = 0usize;
-    for s in units {
+    for s in burning_units {
         if s.burn_ratio <= 0.0 || burning >= MAX_BURN_SPRITES {
             continue;
         }

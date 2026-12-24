@@ -1409,7 +1409,7 @@ pub fn pack_instances(
     let fire_start = profile_enabled.then(std::time::Instant::now);
     crate::render::fire_fx::pack_fire_fx(
         &game.fire_patches,
-        &game.units,
+        &game.burning_units,
         elapsed,
         camera_right,
         camera_up,

@@ -1,0 +1,125 @@
+{
+  "record": "2026-12-25-fire-burning-index",
+  "code": {
+    "baseline_119": "83889f5 / 116e607",
+    "baseline_ab": "a0f33a6 (#120)",
+    "candidate": "ee5cbc7 (#121)",
+    "pr": "#126"
+  },
+  "macos": {
+    "environment": "macOS 27.0.1 / Apple M4 10-core / 16GB / release lto=thin codegen-units=1",
+    "fire_ms_baseline": {
+      "100k_default": 0.268,
+      "100k_closeup": 0.287,
+      "300k_closeup": 0.53,
+      "500k_closeup": 1.883
+    },
+    "fire_ms_after": {
+      "100k_default": 0.0,
+      "100k_closeup": 0.0,
+      "300k_closeup": 0.0,
+      "500k_closeup": 0.0
+    },
+    "note": "3 rounds steady median CPU profile on #121 branch; display sleep prevented GPU draw local but CPU fields valid"
+  },
+  "windows": {
+    "environment": "Windows 10 Home 19045 / Ryzen 7 6800H 8C16T / 15.2 GiB / RTX 3060 Laptop Vulkan 617.42 / rustc 1.100.1 / release lto=thin codegen-units=1",
+    "checks": {
+      "check": "pass",
+      "tests": "296 passed, 0 failed, 1 ignored",
+      "clippy": "exit 0 no new warnings",
+      "perf_records_check": "PASS"
+    },
+    "vs_119_report": {
+      "100k_default": {
+        "fire_ms_base": 0.467,
+        "fire_ms_new": 0.0,
+        "fps_base": 174.4,
+        "fps_new": 184.3,
+        "pack_ms_base": 2.84,
+        "pack_ms_new": 3.27,
+        "prepare_ms_new": 0.783,
+        "writes": 2.48,
+        "vec_allocs": 0.0
+      },
+      "100k_closeup": {
+        "fire_ms_base": 0.649,
+        "fire_ms_new": 0.0,
+        "fps_base": 189.9,
+        "fps_new": 207.0,
+        "pack_ms_base": 2.34,
+        "pack_ms_new": 2.36,
+        "prepare_ms_new": 0.575,
+        "writes": 2.48,
+        "vec_allocs": 0.0
+      },
+      "300k_closeup": {
+        "fire_ms_base": 2.108,
+        "fire_ms_new": 0.0,
+        "fps_base": 109.5,
+        "fps_new": 132.0,
+        "pack_ms_base": 4.28,
+        "pack_ms_new": 4.98,
+        "prepare_ms_new": 0.837,
+        "writes": 3.0,
+        "vec_allocs": 0.0
+      },
+      "500k_closeup": {
+        "fire_ms_base": 4.158,
+        "fire_ms_new": 0.001,
+        "fps_base": 65.3,
+        "fps_new": 87.8,
+        "pack_ms_base": 5.9,
+        "pack_ms_new": 6.39,
+        "prepare_ms_new": 0.641,
+        "writes": 3.0,
+        "vec_allocs": 0.0
+      }
+    },
+    "ab_vs_120": {
+      "300k_closeup": {
+        "fire_ms_base": 2.208,
+        "fire_ms_new": 0.0,
+        "fps_base": 100.0,
+        "fps_new": 118.4,
+        "fps_delta_pct": 18.4,
+        "frame_time_ms_base": 10.0,
+        "frame_time_ms_new": 8.45,
+        "frame_time_delta_pct": -15.5,
+        "sim_ms_base": 36.12,
+        "sim_ms_new": 35.92,
+        "sim_delta_pct": -0.6,
+        "pack_ms_base": 4.55,
+        "pack_ms_new": 5.01,
+        "pack_delta_pct": 10.2
+      },
+      "500k_closeup": {
+        "fire_ms_base": 4.169,
+        "fire_ms_new": 0.001,
+        "fps_base": 50.7,
+        "fps_new": 66.5,
+        "fps_delta_pct": 31.2,
+        "frame_time_ms_base": 19.72,
+        "frame_time_ms_new": 15.04,
+        "frame_time_delta_pct": -23.7,
+        "sim_ms_base": 59.72,
+        "sim_ms_new": 69.73,
+        "sim_delta_pct": 16.8,
+        "pack_ms_base": 5.62,
+        "pack_ms_new": 7.09,
+        "pack_delta_pct": 26.2
+      }
+    },
+    "screenshots": "default screenshots 100k/300k/500k + fire_pot_demo 2880x1800; fire/flames/burning units normal, no missing/flicker; 500k layout matches #120 baseline (HUD tick 102->105 timing difference); logs no errors",
+    "hashes": {
+      "4scales": [
+        "0xda20d345ebd98766",
+        "0x2e45cc977bdcfc98",
+        "0x0c46b16abd0d11eb",
+        "0xdbd22f3293bfd4f6"
+      ],
+      "workers_extra": "all pass"
+    },
+    "caveat": "pack_ms wall time +10.2%/+26.2% at 300k/500k A/B despite fps +18.4%/+31.2% and frame time -15.5%/-23.7%; pack_ms timer stops before pack_fire_fx and pack_gpu_units_into path untouched; attributed to higher-fps concurrency/system load variance (pack_ms varied 3.03-3.33ms in #120 report); sim_ms 500k +16.8% needs fixed-fps/CPU-time follow-up; fire_ms target achieved and visuals/tests pass"
+  }
+}

@@ -309,6 +309,42 @@
     }
 
     #[test]
+    fn burning_units_index_filters_preserves_order_and_caps() {
+        let snapshot = |id: u32, burn_ratio: f32| UnitSnapshot {
+            id: UnitId(id),
+            team: TeamId(0),
+            kind: UnitKind::Swordsman,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            hp_ratio: 1.0,
+            morale: 1.0,
+            state: craft_sim::UnitState::Idle,
+            attack_elapsed: f32::INFINITY,
+            charge: 0.0,
+            aim_pitch: 0.0,
+            spin_progress: 0.0,
+            weapon_mode: craft_sim::WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
+            burn_ratio,
+        };
+        let units: Vec<UnitSnapshot> = (0..15_000u32)
+            .map(|id| snapshot(id, if id % 3 == 0 { 0.5 } else { 0.0 }))
+            .collect();
+        let burning = collect_burning_units(&units);
+        assert_eq!(burning.len(), crate::render::fire_fx::MAX_BURN_SPRITES);
+        assert!(burning.iter().all(|u| u.burn_ratio > 0.0));
+        assert!(burning.windows(2).all(|w| w[0].id < w[1].id));
+        assert_eq!(burning[0].id, UnitId(0));
+        assert_eq!(burning[1].id, UnitId(3));
+
+        let mut reused = vec![snapshot(9999, 1.0)];
+        refresh_burning_units(&mut reused, &units[..10]);
+        assert_eq!(reused.len(), 4);
+        assert_eq!(reused[0].id, UnitId(0));
+        assert_eq!(reused[3].id, UnitId(9));
+    }
+
+    #[test]
     fn large_selection_filter_keeps_only_alive_units() {
         let snapshot = |id: u32| UnitSnapshot {
             id: UnitId(id),
