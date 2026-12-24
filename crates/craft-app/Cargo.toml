@@ -10,6 +10,4 @@ craft-voxel.workspace = true
 craft-nav.workspace = true
 craft-sim.workspace = true
 craft-game.workspace = true
-
-[dev-dependencies]
 wgpu = { version = "30", default-features = false, features = ["metal", "vulkan", "dx12", "wgsl"] }

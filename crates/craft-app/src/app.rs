@@ -11,8 +11,8 @@ use crate::camera::{RtsCamera, camera_controls, fit_camera_to_scene, setup_camer
 use crate::game::{GameState, StartupScene, advance_simulation, setup_battle};
 use crate::input::{InputState, handle_battle_input};
 use crate::render::{
-    InstancedRenderData, InstancedRenderPlugin, draw_markers, pack_instances, setup_visuals,
-    sync_projectiles, sync_units, sync_voxel,
+    InstancedRenderData, InstancedRenderPlugin, RenderProfile, draw_markers, pack_instances,
+    setup_visuals, sync_projectiles, sync_units, sync_voxel,
 };
 use crate::ui::{UiFps, setup_hud, setup_ui_font, update_hud};
 
@@ -91,6 +91,7 @@ pub fn run_gui(scene: Option<PathBuf>, replay: Option<PathBuf>, record_replay: O
                 draw_markers,
                 update_hud.after(pack_instances),
                 perf_log.after(pack_instances),
+                profile_log.after(pack_instances),
                 dev_screenshot,
             )
                 .in_set(BattleUpdateSet::Render),
@@ -165,6 +166,45 @@ fn perf_log(
         *elapsed = 0.0;
         *frames = 0;
     }
+}
+
+/// 设置 `CRAFT_PROFILE=1` 时每 2 秒输出一行 `[profile]` 细粒度剖析（不改变 `[perf]` 格式）。
+fn profile_log(time: Res<Time>, profile: Res<RenderProfile>, mut elapsed: Local<f32>) {
+    if !profile.enabled() {
+        return;
+    }
+    *elapsed += time.delta_secs();
+    if *elapsed < 2.0 {
+        return;
+    }
+    let secs = *elapsed;
+    *elapsed = 0.0;
+    let report = profile.take_report();
+    if report.main_frames == 0 && report.render_frames == 0 {
+        return;
+    }
+    eprintln!(
+        "[profile] secs={:.2} ablate={} main_n={} vis_ms={:.3} lod_ms={:.3} encode_ms={:.3} extras_ms={:.3} fire_ms={:.3} render_n={} prepare_ms={:.3} upload_kb={:.1} writes={:.2} vec_allocs={:.2} buf_rebuilds={} bg_rebuilds={} gpu_ts={} gpu_n={} gpu_compute_ms={:.3} gpu_draw_ms={:.3}",
+        secs,
+        profile.ablate().label(),
+        report.main_frames,
+        report.visibility_ms,
+        report.lod_ms,
+        report.encode_ms,
+        report.extras_ms,
+        report.fire_fx_ms,
+        report.render_frames,
+        report.prepare_ms,
+        report.upload_kb,
+        report.writes_per_frame,
+        report.vec_allocs_per_frame,
+        report.buffer_rebuilds,
+        report.bind_group_rebuilds,
+        u8::from(report.gpu_timestamps),
+        report.gpu_samples,
+        report.gpu_compute_ms,
+        report.gpu_draw_ms,
+    );
 }
 
 /// F12 手动截图；设置环境变量 `CRAFT_SCREENSHOT=<path>` 可在指定帧自动截图并退出（用于验收）。

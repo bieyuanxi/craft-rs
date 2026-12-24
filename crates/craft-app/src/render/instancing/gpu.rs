@@ -354,6 +354,7 @@ impl Plugin for InstancedRenderPlugin {
         app.init_resource::<RenderBackend>();
         app.init_resource::<InstancedRenderData>();
         app.init_resource::<GpuUnitRenderData>();
+        app.init_resource::<crate::render::profile::RenderProfile>();
         if !app.world().contains_resource::<InstancedAssets>() {
             let assets = InstancedAssets::from_world(app.world_mut());
             app.insert_resource(assets);

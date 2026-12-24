@@ -45,11 +45,14 @@ use super::{
     GpuUnitRenderData, INSTANCE_STRIDE, InstancedAssets, InstancedRenderData, RenderBackend,
     VIEW_UNIFORM_SIZE,
 };
+use crate::render::profile::{GpuAblation, ProfileHandle, RenderProfile, gpu_profile_stride};
 
 const UNIT_EXPAND_WORKGROUP: u32 = 64;
 const MODEL_KIND_COUNT: u32 = 9;
 const MODEL_LOD_COUNT: u32 = 3;
 const PARAMS_STRIDE: usize = 32;
+const GPU_QUERY_COUNT: u32 = 4;
+const GPU_QUERY_BYTES: u64 = (GPU_QUERY_COUNT * wgpu::QUERY_SIZE) as u64;
 
 #[derive(Resource)]
 pub(crate) struct GpuExpandAssets {
@@ -78,6 +81,8 @@ pub(crate) struct ExtractedGpuExpand {
     extra_bytes: Arc<Vec<u8>>,
     render_shader: Option<Handle<Shader>>,
     compute_shader: Option<Handle<Shader>>,
+    profile: Option<ProfileHandle>,
+    ablate: GpuAblation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,6 +106,88 @@ struct ExpandStaticBuffers {
     params: Buffer,
 }
 
+struct GpuTimestampProfiler {
+    query_set: wgpu::QuerySet,
+    resolve_buffer: wgpu::Buffer,
+    readback_buffer: wgpu::Buffer,
+    timestamp_period_ns: f32,
+    stride: u64,
+    pending_frame: Option<u64>,
+}
+
+impl GpuTimestampProfiler {
+    fn new(device: &RenderDevice, timestamp_period_ns: f32) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let wgpu_device = device.wgpu_device();
+        let query_set = wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("profile_gpu_timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: GPU_QUERY_COUNT,
+        });
+        let resolve_buffer = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("profile_gpu_timestamp_resolve"),
+            size: GPU_QUERY_BYTES,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback_buffer = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("profile_gpu_timestamp_readback"),
+            size: GPU_QUERY_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Some(Self {
+            query_set,
+            resolve_buffer,
+            readback_buffer,
+            timestamp_period_ns,
+            stride: gpu_profile_stride(),
+            pending_frame: None,
+        })
+    }
+
+    fn poll_previous(&mut self, device: &RenderDevice, profile: &ProfileHandle, current_frame: u64) {
+        let Some(pending) = self.pending_frame else {
+            return;
+        };
+        if pending >= current_frame {
+            return;
+        }
+        self.pending_frame = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.readback_buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if matches!(
+            rx.recv_timeout(std::time::Duration::from_millis(100)),
+            Ok(Ok(()))
+        ) {
+            if let Ok(view) = self.readback_buffer.slice(..).get_mapped_range() {
+                if view.len() >= GPU_QUERY_BYTES as usize {
+                    let ts = |i: usize| -> u64 {
+                        u64::from_le_bytes(view[i * 8..i * 8 + 8].try_into().unwrap())
+                    };
+                    let compute_ms = ts(1).saturating_sub(ts(0)) as f64
+                        * self.timestamp_period_ns as f64
+                        / 1.0e6;
+                    let draw_ms =
+                        ts(3).saturating_sub(ts(2)) as f64 * self.timestamp_period_ns as f64 / 1.0e6;
+                    if let Ok(mut acc) = profile.lock() {
+                        acc.record_gpu(compute_ms, draw_ms);
+                    }
+                }
+                drop(view);
+            }
+            self.readback_buffer.unmap();
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct GpuExpandGpu {
     static_buffers: Option<ExpandStaticBuffers>,
@@ -121,6 +208,8 @@ pub(crate) struct GpuExpandGpu {
     draw_count: u32,
     frame_counter: u64,
     dispatched_frame: u64,
+    timestamp_profiler: Option<GpuTimestampProfiler>,
+    timestamp_checked: bool,
 }
 
 fn write_f32(out: &mut Vec<u8>, value: f32) {
@@ -318,6 +407,7 @@ fn extract_gpu_expand(
     assets: Extract<Option<Res<InstancedAssets>>>,
     expand_assets: Extract<Option<Res<GpuExpandAssets>>>,
     backend: Extract<Res<RenderBackend>>,
+    profile: Extract<Res<RenderProfile>>,
 ) {
     out.backend = **backend;
     out.unit_bytes = units.bytes.clone();
@@ -328,6 +418,8 @@ fn extract_gpu_expand(
     out.extra_bytes = instanced.bytes.clone();
     out.render_shader = assets.as_ref().map(|a| a.shader.clone());
     out.compute_shader = expand_assets.as_ref().map(|a| a.compute_shader.clone());
+    out.profile = profile.handle();
+    out.ablate = profile.ablate();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -350,6 +442,24 @@ fn prepare_gpu_expand(
         gpu.has_work = false;
         return;
     };
+    let profile = data.profile.clone();
+    let profile_enabled = profile.is_some();
+    let prepare_start = profile_enabled.then(std::time::Instant::now);
+    let mut upload_bytes = 0u64;
+    let mut write_calls = 0u64;
+    let mut vec_allocs = 0u64;
+    let mut buffer_rebuilds = 0u64;
+    let mut bind_group_rebuilds = 0u64;
+
+    if profile_enabled && !gpu.timestamp_checked {
+        gpu.timestamp_checked = true;
+        gpu.timestamp_profiler = GpuTimestampProfiler::new(&device, queue.get_timestamp_period());
+        if let Some(handle) = profile.as_ref()
+            && let Ok(mut acc) = handle.lock()
+        {
+            acc.set_gpu_timestamps(gpu.timestamp_profiler.is_some());
+        }
+    }
 
     if gpu.static_buffers.is_none() {
         let (parts_bytes, ranges_bytes, palette_bytes, action_bytes) = build_model_buffers();
@@ -416,10 +526,13 @@ fn prepare_gpu_expand(
         gpu.unit_buffer = Some(buffer);
         gpu.unit_capacity = capacity;
         gpu.unit_generation = gpu.unit_generation.wrapping_add(1);
+        buffer_rebuilds += 1;
     }
     let unit_buffer = gpu.unit_buffer.as_ref().expect("unit buffer").clone();
     let unit_bytes_len = (data.unit_count as usize * GPU_UNIT_STRIDE).min(data.unit_bytes.len());
     if unit_bytes_len > 0 {
+        upload_bytes += unit_bytes_len as u64;
+        write_calls += 1;
         queue.write_buffer(&unit_buffer, 0, &data.unit_bytes[..unit_bytes_len]);
     }
 
@@ -436,10 +549,13 @@ fn prepare_gpu_expand(
         gpu.output_buffer = Some(buffer);
         gpu.output_capacity = capacity;
         gpu.output_generation = gpu.output_generation.wrapping_add(1);
+        buffer_rebuilds += 1;
     }
     let output_buffer = gpu.output_buffer.as_ref().expect("output buffer").clone();
     if extra_count > 0 {
         let extra_len = extra_count as usize * INSTANCE_STRIDE;
+        upload_bytes += extra_len as u64;
+        write_calls += 1;
         queue.write_buffer(&output_buffer, 0, &data.extra_bytes[..extra_len]);
     }
     let (parts_buffer, ranges_buffer, palette_buffer, actions_buffer, params_buffer) = {
@@ -452,6 +568,9 @@ fn prepare_gpu_expand(
             sb.params.clone(),
         )
     };
+    vec_allocs += 1;
+    upload_bytes += PARAMS_STRIDE as u64;
+    write_calls += 1;
     queue.write_buffer(
         &params_buffer,
         0,
@@ -512,8 +631,10 @@ fn prepare_gpu_expand(
             &entries,
         ));
         gpu.compute_bind_group_key = bind_key;
+        bind_group_rebuilds += 1;
     }
 
+    vec_allocs += 1;
     let mut seen: Vec<Entity> = Vec::with_capacity(views.iter().len());
     for (entity, view, _camera, msaa) in views.iter() {
         seen.push(entity);
@@ -545,6 +666,8 @@ fn prepare_gpu_expand(
                 mapped_at_creation: false,
             }),
         };
+        upload_bytes += VIEW_UNIFORM_SIZE;
+        write_calls += 1;
         queue.write_buffer(&uniform_buffer, 0, &uniform);
         let layout = gpu.render_bind_layout.as_ref().expect("render bind layout");
         let bind_group = match gpu.views.get(&entity) {
@@ -560,6 +683,7 @@ fn prepare_gpu_expand(
                         resource: output_buffer.as_entire_binding(),
                     },
                 ];
+                bind_group_rebuilds += 1;
                 device.create_bind_group("gpu_expand_render_bind_group", layout, &entries)
             }
         };
@@ -574,6 +698,19 @@ fn prepare_gpu_expand(
         );
     }
     gpu.views.retain(|entity, _| seen.contains(entity));
+    if let (Some(handle), Some(start)) = (profile.as_ref(), prepare_start) {
+        let prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut acc) = handle.lock() {
+            acc.record_prepare(
+                prepare_ms,
+                upload_bytes,
+                write_calls,
+                vec_allocs,
+                buffer_rebuilds,
+                bind_group_rebuilds,
+            );
+        }
+    }
 }
 
 pub(crate) fn draw_gpu_expanded_units(
@@ -587,18 +724,40 @@ pub(crate) fn draw_gpu_expanded_units(
     data: Res<ExtractedGpuExpand>,
     mut gpu: ResMut<GpuExpandGpu>,
     pipeline_cache: Res<PipelineCache>,
+    device: Res<RenderDevice>,
     mut ctx: RenderContext,
 ) {
     if data.backend != RenderBackend::GpuCompute || !gpu.has_work {
+        return;
+    }
+    let ablate = data.ablate;
+    if ablate == GpuAblation::Units {
         return;
     }
     let draw_count = gpu.draw_count;
     if draw_count == 0 {
         return;
     }
+    let frame = gpu.frame_counter;
+    let should_dispatch = gpu.dispatched_frame != frame;
+    let mut timestamp_sample: Option<wgpu::QuerySet> = None;
+    if let Some(profile) = data.profile.as_ref()
+        && let Some(profiler) = gpu.timestamp_profiler.as_mut()
+    {
+        profiler.poll_previous(&device, profile, frame);
+        if ablate == GpuAblation::None
+            && data.unit_count > 0
+            && should_dispatch
+            && frame.is_multiple_of(profiler.stride)
+            && profiler.pending_frame.is_none()
+        {
+            timestamp_sample = Some(profiler.query_set.clone());
+        }
+    }
     // 在同一命令编码器内先执行 compute（每帧一次）再绘制，避免跨命令缓冲区
     // 写后读同步问题（DX12 对 storage buffer UAV barrier 更敏感）。
-    if data.unit_count > 0 && gpu.dispatched_frame != gpu.frame_counter {
+    let mut compute_dispatched = false;
+    if ablate != GpuAblation::Compute && data.unit_count > 0 && should_dispatch {
         let Some(compute_id) = gpu.compute_pipeline else {
             return;
         };
@@ -610,20 +769,31 @@ pub(crate) fn draw_gpu_expanded_units(
         };
         {
             let encoder = ctx.command_encoder();
+            let timestamp_writes = timestamp_sample
+                .as_ref()
+                .map(|query_set| wgpu::ComputePassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                });
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                 label: Some("gpu_unit_expand_compute_pass"),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             pass.set_pipeline(compute_pipeline);
             pass.set_bind_group(0, compute_bind_group, &[]);
             pass.dispatch_workgroups(data.unit_count.div_ceil(UNIT_EXPAND_WORKGROUP), 1, 1);
         }
-        gpu.dispatched_frame = gpu.frame_counter;
+        gpu.dispatched_frame = frame;
+        compute_dispatched = true;
+    }
+    if ablate == GpuAblation::Draw {
+        return;
     }
     let Some(prepared) = gpu.views.get(&view.entity()) else {
         return;
     };
-    if data.unit_count > 0 {
+    if data.unit_count > 0 && ablate != GpuAblation::Compute {
         let Some(compute_id) = gpu.compute_pipeline else {
             return;
         };
@@ -641,7 +811,13 @@ pub(crate) fn draw_gpu_expanded_units(
         label: Some("gpu_expand_units_pass"),
         color_attachments: &color_attachments,
         depth_stencil_attachment,
-        timestamp_writes: None,
+        timestamp_writes: timestamp_sample
+            .as_ref()
+            .map(|query_set| wgpu::RenderPassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: Some(3),
+            }),
         occlusion_query_set: None,
         multiview_mask: None,
     });
@@ -653,6 +829,22 @@ pub(crate) fn draw_gpu_expanded_units(
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &prepared.bind_group, &[]);
     pass.draw(0..CUBE_VERTEX_COUNT, 0..draw_count);
+    drop(pass);
+    if let Some(query_set) = timestamp_sample
+        && compute_dispatched
+        && let Some(profiler) = gpu.timestamp_profiler.as_mut()
+    {
+        let encoder = ctx.command_encoder();
+        encoder.resolve_query_set(&query_set, 0..GPU_QUERY_COUNT, &profiler.resolve_buffer, 0);
+        encoder.copy_buffer_to_buffer(
+            &profiler.resolve_buffer,
+            0,
+            &profiler.readback_buffer,
+            0,
+            Some(GPU_QUERY_BYTES),
+        );
+        profiler.pending_frame = Some(frame);
+    }
 }
 
 pub(crate) fn register_gpu_expand(app: &mut App) {
@@ -783,6 +975,7 @@ mod tests {
             &mut unit_bytes,
             &mut gpu_counts,
             &mut scratch,
+            None,
         );
         assert_eq!(unit_count as usize, units.len());
         let mut cpu_counts = [0usize; 3];
