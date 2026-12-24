@@ -36,6 +36,8 @@ pub(super) fn compute_shard(
     out.sides.clear();
     out.any_replan = false;
     out.first_miss = None;
+    out.state.clear_steer_caches();
+    let mut flow = OptFlow::new(view.flow_cache, budget_available);
     let len = block_end - block_start;
     let range = shard_range(len, shards, shard);
     for off in range {
@@ -50,11 +52,12 @@ pub(super) fn compute_shard(
             continue;
         }
         out.state.load(view, idx);
+        flow.begin_unit();
         compute_unit(
             view,
             &mut out.state,
             &mut out.scratch,
-            budget_available,
+            &mut flow,
             momentum_steps,
             dt,
             tick_index,
@@ -88,21 +91,12 @@ fn compute_unit(
     view: &MoveView<'_>,
     state: &mut MoveState,
     scratch: &mut Vec<u32>,
-    budget_available: bool,
+    flow: &mut OptFlow<'_>,
     momentum_steps: [MomentumStep; 3],
     dt: f32,
     tick_index: u64,
 ) {
-    let mut flow = OptFlow::new(view.flow_cache, budget_available);
-    compute_unit_inner(
-        view,
-        state,
-        scratch,
-        &mut flow,
-        momentum_steps,
-        dt,
-        tick_index,
-    );
+    compute_unit_inner(view, state, scratch, flow, momentum_steps, dt, tick_index);
     state.first_miss_cell = flow.first_miss;
     state.replan_requested = flow.replanned;
 }
@@ -122,6 +116,14 @@ fn compute_unit_inner(
     let momentum_step = momentum_steps[((stride as usize).saturating_sub(1)).min(2)];
     let start_pos = state.pos;
     let start_xz = Vec2::new(start_pos.x, start_pos.z);
+    // 每个活跃单位本 tick 只做一次世界->导航格映射；后续脱困/流场/移动/高度采样复用。
+    let nav_cell = start_xz
+        .is_finite()
+        .then(|| view.nav_grid.world_to_cell(start_xz))
+        .flatten();
+    let nav_height = nav_cell.and_then(|c| view.nav_grid.height(c.0, c.1));
+    state.nav_cell = nav_cell;
+    state.nav_height = nav_height;
     if view.escape_unwalkable(state, dt) {
         view.update_unit_momentum(state, start_xz, momentum_step);
         state.state = UnitState::Moving;
@@ -136,30 +138,39 @@ fn compute_unit_inner(
         return;
     }
 
-    let MoveUnitCtx {
-        order,
-        stance,
-        formation_radius,
-        routing,
-        rout_target,
-        order_offset,
-        reached_dest,
-        slot,
-        team,
-        mut stats,
-        cur_target,
-        attack_cooldown,
-        charge,
-        stagger,
-        impact_cooldown,
-        kind,
-        solo_control,
-        charge_arrived,
-        weapon_mode,
-    } = {
+    let (
+        MoveUnitCtx {
+            order,
+            stance,
+            formation_radius,
+            routing,
+            rout_target,
+            order_offset,
+            reached_dest,
+            slot,
+            team,
+            mut stats,
+            cur_target,
+            attack_cooldown,
+            charge,
+            stagger,
+            impact_cooldown,
+            kind,
+            solo_control,
+            charge_arrived,
+            weapon_mode,
+        },
+        squad_cleanup,
+    ) = {
         let u = &view.units[idx];
         let squad = u.squad.and_then(|sid| view.squads.get(sid.0 as usize));
-        let stance = u.effective_stance(view.squads);
+        let stance = if let Some(stance) = u.manual_stance {
+            stance
+        } else if let Some(sq) = squad {
+            sq.stance
+        } else {
+            u.stance
+        };
         let solo_control = u.uses_solo_order();
         let (order, formation_radius, routing, rout_target, order_offset, reached_dest) =
             if solo_control {
@@ -181,30 +192,47 @@ fn compute_unit_inner(
         } else {
             u.slot_offset
         };
-        MoveUnitCtx {
-            order,
-            stance,
-            formation_radius,
-            routing,
-            rout_target,
-            order_offset,
-            reached_dest,
-            slot,
-            team: u.team,
-            stats: u.stats(),
-            cur_target: u.target,
-            attack_cooldown: u.attack_cooldown,
-            charge: u.charge,
-            stagger: u.stagger,
-            impact_cooldown: u.impact_cooldown,
-            kind: u.kind,
-            solo_control,
-            charge_arrived: u.charge_arrived,
-            weapon_mode: state
-                .horse
-                .as_ref()
-                .map_or(WeaponMode::Bow, |h| h.weapon_mode),
-        }
+        // 非单兵控制的小队成员：把清剿判定所需上下文一次性带出，避免每 tick 重复查小队/单位。
+        let squad_cleanup = if solo_control {
+            None
+        } else {
+            squad.map(|sq| {
+                (
+                    sq.stance,
+                    sq.routing,
+                    sq.manual_control,
+                    sq.cleanup_sweep,
+                    sq.cleanup_target,
+                )
+            })
+        };
+        (
+            MoveUnitCtx {
+                order,
+                stance,
+                formation_radius,
+                routing,
+                rout_target,
+                order_offset,
+                reached_dest,
+                slot,
+                team: u.team,
+                stats: u.stats(),
+                cur_target: u.target,
+                attack_cooldown: u.attack_cooldown,
+                charge: u.charge,
+                stagger: u.stagger,
+                impact_cooldown: u.impact_cooldown,
+                kind: u.kind,
+                solo_control,
+                charge_arrived: u.charge_arrived,
+                weapon_mode: state
+                    .horse
+                    .as_ref()
+                    .map_or(WeaponMode::Bow, |h| h.weapon_mode),
+            },
+            squad_cleanup,
+        )
     };
     let skirmisher = kind.def().skirmisher;
     let shock_cavalry = kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY);
@@ -355,14 +383,33 @@ fn compute_unit_inner(
             }
             Some(Order::AttackMove { target: dest }) => {
                 let dest_slot = *dest + slot_total;
-                let at_dest = (((pos2 - slot_total) - *dest).length()) <= DIRECT_NEAR;
+                // 小队成员使用 AI 维护的 reached_dest；仅单兵控制才需要每 tick 计算距离。
                 let still_marching = if solo_control {
-                    !at_dest
+                    (((pos2 - slot_total) - *dest).length()) > DIRECT_NEAR
                 } else {
                     !reached_dest
                 };
-                let in_cleanup = view.cleanup_sweep_for(idx).is_some()
-                    || view.cleanup_target_for(state, tick_index).is_some();
+                let cleanup_eligible = squad_cleanup.is_some_and(
+                    |(sq_stance, sq_routing, sq_manual_control, _, _)| {
+                        sq_stance == Stance::Aggressive && !sq_routing && !sq_manual_control
+                    },
+                );
+                let cleanup_sweep = if cleanup_eligible {
+                    squad_cleanup.and_then(|(_, _, _, sweep, _)| sweep)
+                } else {
+                    None
+                };
+                let cleanup_target = if cleanup_eligible {
+                    squad_cleanup
+                        .and_then(|(_, _, _, _, target)| target)
+                        .filter(|&target| {
+                            is_valid_enemy_target(view.units, team, target)
+                                && !avoid_unreachable(state.avoid_targets(), target, tick_index)
+                        })
+                } else {
+                    None
+                };
+                let in_cleanup = cleanup_sweep.is_some() || cleanup_target.is_some();
                 if stance == Stance::Aggressive && still_marching && !in_cleanup {
                     let enemy = view.acquire_auto(
                         state,
@@ -483,7 +530,7 @@ fn compute_unit_inner(
                             );
                             moved |= acquire::resolve_order_steer(state, flow, outcome, *dest);
                         }
-                    } else if let Some(point) = view.cleanup_sweep_for(idx) {
+                    } else if let Some(point) = cleanup_sweep {
                         let outcome =
                             view.steer_unit(state, flow, point, None, 0.0, stats.speed, dt);
                         moved |= acquire::resolve_order_steer(state, flow, outcome, point);

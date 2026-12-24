@@ -50,6 +50,8 @@ pub(super) struct MoveView<'a> {
 pub(super) struct OptFlow<'a> {
     cache: &'a FlowCacheMap,
     budget_available: bool,
+    /// 分片内连续单位（通常同小队同目标）复用的最近一次流场查询。
+    last_field: Option<((i32, i32), &'a FlowField)>,
     pub(super) first_miss: Option<(i32, i32)>,
     pub(super) replanned: bool,
 }
@@ -60,9 +62,16 @@ impl<'a> OptFlow<'a> {
         Self {
             cache,
             budget_available,
+            last_field: None,
             first_miss: None,
             replanned: false,
         }
+    }
+
+    #[inline]
+    pub(super) fn begin_unit(&mut self) {
+        self.first_miss = None;
+        self.replanned = false;
     }
 
     #[inline]
@@ -71,7 +80,21 @@ impl<'a> OptFlow<'a> {
         cell: (i32, i32),
         cur_cell: (i32, i32),
     ) -> Option<(bool, Vec2)> {
-        match self.cache.get(&cell) {
+        let field = if let Some((last_cell, field)) = self.last_field
+            && last_cell == cell
+        {
+            Some(field)
+        } else {
+            let cache = self.cache;
+            match cache.get(&cell) {
+                Some(field) => {
+                    self.last_field = Some((cell, field));
+                    Some(field)
+                }
+                None => None,
+            }
+        };
+        match field {
             Some(field) => Some(flow_step_from_field(field, cur_cell)),
             None => {
                 if self.budget_available && self.first_miss.is_none() {
@@ -87,6 +110,11 @@ impl<'a> OptFlow<'a> {
         self.replanned = true;
     }
 }
+
+/// 流场目标解析缓存：(目标点 x/y bits, 解析结果)。
+pub(super) type FlowTargetCache = Option<((u64, u64), Option<(i32, i32)>)>;
+/// 目标单元 NavReach 标签缓存：(目标单元, 连通标签)。
+pub(super) type TargetLabelCache = Option<((i32, i32), u32)>;
 
 /// 单个单位并行计算期间的可变状态（与权威 `Unit` 解耦，便于按分片复用）。
 pub(super) struct MoveState {
@@ -110,6 +138,13 @@ pub(super) struct MoveState {
     pub(super) horse_dirty: bool,
     pub(super) first_miss_cell: Option<(i32, i32)>,
     pub(super) replan_requested: bool,
+    /// 分片内复用：最近一次流场目标点 bits -> 解析出的目标单元。
+    pub(super) flow_target_cache: FlowTargetCache,
+    /// 分片内复用：最近一次目标流场单元的 NavReach 标签。
+    pub(super) target_label_cache: TargetLabelCache,
+    /// 当前单位位置的导航格与高度缓存（load 时清空，移动后更新）。
+    pub(super) nav_cell: Option<(i32, i32)>,
+    pub(super) nav_height: Option<f32>,
 }
 
 impl Default for MoveState {
@@ -133,6 +168,10 @@ impl Default for MoveState {
             horse_dirty: false,
             first_miss_cell: None,
             replan_requested: false,
+            flow_target_cache: None,
+            target_label_cache: None,
+            nav_cell: None,
+            nav_height: None,
         }
     }
 }
@@ -168,6 +207,15 @@ impl MoveState {
         self.horse_dirty = false;
         self.first_miss_cell = None;
         self.replan_requested = false;
+        self.nav_cell = None;
+        self.nav_height = None;
+    }
+
+    /// 每次逻辑分片计算前清空仅依赖当前阶段只读视图的缓存。
+    #[inline]
+    pub(super) fn clear_steer_caches(&mut self) {
+        self.flow_target_cache = None;
+        self.target_label_cache = None;
     }
 }
 

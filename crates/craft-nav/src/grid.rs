@@ -29,6 +29,9 @@ pub struct NavGrid {
     width: usize,
     depth: usize,
     cell_size: f32,
+    /// `cell_size` 的倒数仅当其为精确 2 的幂（乘/除逐位等价）时启用，
+    /// 用于热路径 world_to_cell 避免每次做浮点除法。
+    exact_inv_cell_size: Option<f32>,
     origin: Vec2,
     max_step: f32,
     heights: Vec<Option<f32>>,
@@ -141,6 +144,14 @@ impl NavGrid {
         } else {
             Vec2::ZERO
         };
+        let inv = 1.0 / cell_size;
+        let inv_bits = inv.to_bits();
+        let inv_is_exact_pow2 = inv.is_finite()
+            && inv > 0.0
+            && (inv_bits & 0x007f_ffff) == 0
+            && (inv_bits >> 23) & 0xff != 0
+            && (inv_bits >> 23) & 0xff != 0xff;
+        let exact_inv_cell_size = (inv_is_exact_pow2 && inv * cell_size == 1.0).then_some(inv);
         let max_step = if max_step.is_nan() || max_step < 0.0 {
             0.0
         } else {
@@ -188,6 +199,7 @@ impl NavGrid {
             width,
             depth,
             cell_size,
+            exact_inv_cell_size,
             origin,
             max_step,
             heights,
@@ -204,10 +216,12 @@ impl NavGrid {
         self.depth
     }
 
+    #[inline]
     pub fn cell_size(&self) -> f32 {
         self.cell_size
     }
 
+    #[inline]
     pub fn origin(&self) -> Vec2 {
         self.origin
     }
@@ -249,21 +263,33 @@ impl NavGrid {
         (x as i32, z as i32)
     }
 
+    #[inline]
     pub fn height(&self, cx: i32, cz: i32) -> Option<f32> {
         let idx = self.index_of(cx, cz)?;
         self.heights[idx]
     }
 
+    #[inline]
     pub fn is_walkable(&self, cx: i32, cz: i32) -> bool {
         self.height(cx, cz).is_some()
     }
 
+    #[inline]
     pub fn world_to_cell(&self, pos: Vec2) -> Option<(i32, i32)> {
         if !pos.is_finite() {
             return None;
         }
-        let fx = ((pos.x - self.origin.x) / self.cell_size).floor();
-        let fz = ((pos.y - self.origin.y) / self.cell_size).floor();
+        let (fx, fz) = if let Some(inv) = self.exact_inv_cell_size {
+            (
+                ((pos.x - self.origin.x) * inv).floor(),
+                ((pos.y - self.origin.y) * inv).floor(),
+            )
+        } else {
+            (
+                ((pos.x - self.origin.x) / self.cell_size).floor(),
+                ((pos.y - self.origin.y) / self.cell_size).floor(),
+            )
+        };
         if !fx.is_finite() || !fz.is_finite() {
             return None;
         }
@@ -284,11 +310,21 @@ impl NavGrid {
         )
     }
 
+    #[inline]
     pub fn surface_height_at_world(&self, pos: Vec2) -> Option<f32> {
         let (cx, cz) = self.world_to_cell(pos)?;
-        self.height(cx, cz)
+        // `world_to_cell` 已保证非负且在网格范围内，直接索引避免重复边界检查。
+        self.heights[cz as usize * self.width + cx as usize]
     }
 
+    /// 世界坐标所在且可行走的单元（一次映射 + 高度存在性检查）。
+    #[inline]
+    pub fn walkable_cell_at_world(&self, pos: Vec2) -> Option<(i32, i32)> {
+        let (cx, cz) = self.world_to_cell(pos)?;
+        self.heights[cz as usize * self.width + cx as usize].map(|_| (cx, cz))
+    }
+
+    #[inline]
     pub fn can_step(&self, from: (i32, i32), to: (i32, i32)) -> bool {
         can_step_impl(&self.heights, self.width, self.depth, from, to, self.max_step)
     }

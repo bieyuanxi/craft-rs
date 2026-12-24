@@ -643,6 +643,63 @@ fn planner_large_map_above_fallback_limit_matches_grid_astar() {
 }
 
 #[test]
+fn world_to_cell_exact_reciprocal_matches_division_bitwise() {
+    fn legacy(grid: &NavGrid, pos: Vec2) -> Option<(i32, i32)> {
+        if !pos.is_finite() {
+            return None;
+        }
+        let fx = ((pos.x - grid.origin().x) / grid.cell_size()).floor();
+        let fz = ((pos.y - grid.origin().y) / grid.cell_size()).floor();
+        if !fx.is_finite() || !fz.is_finite() {
+            return None;
+        }
+        if fx < 0.0 || fz < 0.0 {
+            return None;
+        }
+        if fx as f64 >= grid.width() as f64 || fz as f64 >= grid.depth() as f64 {
+            return None;
+        }
+        Some((fx as i32, fz as i32))
+    }
+
+    let mut rng = TestRng::new(0x10CA7);
+    for &cs in &[0.25_f32, 0.5, 1.0, 2.0, 4.0, 0.1, 0.65, 1.5] {
+        for &origin in &[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(-7.5, 3.25),
+            Vec2::new(123.4, -45.6),
+        ] {
+            let grid = flat_grid(48, 37, cs, origin, 1.0);
+            for _ in 0..2000 {
+                let x = origin.x + (rng.next_u64() as f32 / u64::MAX as f32) * 55.0 * cs;
+                let z = origin.y + (rng.next_u64() as f32 / u64::MAX as f32) * 42.0 * cs;
+                let p = Vec2::new(x, z);
+                assert_eq!(grid.world_to_cell(p), legacy(&grid, p), "cs={cs} p={p:?}");
+            }
+            // 单元边界附近（含上下相邻 f32 位模式）必须与除法旧公式逐位一致。
+            for cz in -1..=4 {
+                for cx in -1..=4 {
+                    let bx = origin.x + cx as f32 * cs;
+                    let bz = origin.y + cz as f32 * cs;
+                    for &dx in &[-1i32, 0, 1, 2] {
+                        for &dz in &[-1i32, 0, 1, 2] {
+                            let px = f32::from_bits(bx.to_bits().wrapping_add_signed(dx));
+                            let pz = f32::from_bits(bz.to_bits().wrapping_add_signed(dz));
+                            let p = Vec2::new(px, pz);
+                            assert_eq!(
+                                grid.world_to_cell(p),
+                                legacy(&grid, p),
+                                "boundary cs={cs} p={p:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn planner_smoke_large_map() {
     let mut rng = TestRng::new(99);
     let w = 80;
