@@ -103,6 +103,19 @@ TICKS=200 SKIP_BUILD=1 SKIP_GUI=1 VERIFY_HASH=1 scripts/perf_bench.sh
 
 可用脚本参数（PowerShell）或环境变量（bash）覆盖，例如 `-Max100kAvgMs 35`、`MAX_100K_AVG_MS=35`。脚本失败时返回非零退出码并打印 `[perf][FAIL]` 原因，可直接接入本地预检或 CI 烟测。未显式跳过 GUI 采样时，若未采集到任何 `[perf]` 日志会直接判定失败，避免 GUI 阈值被静默跳过；GUI 通过 `CRAFT_SCREENSHOT_MIN_SECONDS=2.5` 保证至少运行 2.5 秒（覆盖 `perf_log` 的 2 秒输出周期）。
 
+### GPU Compute 细粒度剖析（opt-in）
+
+默认关闭，不改变 `[perf]` 行与脚本解析；排查 GPU Compute 路径瓶颈时使用：
+
+```bash
+CRAFT_PROFILE=1 CRAFT_PERF_LOG=1 CRAFT_NO_VSYNC=1 \
+  target/release/craft-app --scene scenes/alpha_100k.ron
+```
+
+- 每 2 秒除 `[perf]` 外输出一行 `[profile]`：主世界 `vis_ms`/`lod_ms`/`encode_ms`/`extras_ms`/`fire_ms`，RenderWorld `prepare_ms`/`upload_kb`/`writes`/`vec_allocs`/`buf_rebuilds`/`bg_rebuilds`，以及 GPU `gpu_ts`/`gpu_n`/`gpu_compute_ms`/`gpu_draw_ms`（毫秒，主世界为每帧均值，GPU 为每次 timestamp 采样均值）；
+- `gpu_ts=1` 表示 wgpu timestamp query 可用并已采样（`CRAFT_PROFILE_GPU_STRIDE` 控制采样间隔帧数，默认 60，降低采样的阻塞开销）；`gpu_ts=0` 时使用 `CRAFT_PROFILE_ABLATE=compute|draw|units` 做对照，日志会标注 `ablate=...`，不要与正常帧混用；
+- `CRAFT_PROFILE=1` 仅影响渲染观测，不写入模拟状态；`CRAFT_RENDER=gpu/cpu` 回退路径不产生 compute 剖析样本。
+
 ---
 
 ## 3. Release profile 评估

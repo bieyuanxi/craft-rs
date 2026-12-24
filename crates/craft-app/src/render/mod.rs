@@ -121,12 +121,14 @@ pub(crate) mod fallback;
 pub(crate) mod fire_fx;
 pub(crate) mod instancing;
 pub(crate) mod models;
+pub(crate) mod profile;
 
 pub(crate) use fallback::{sync_projectiles, sync_units};
 pub(crate) use instancing::{
     InstancedRenderData, InstancedRenderPlugin, RenderBackend, RenderCamera, pack_instances,
     pack_scene_into_lod,
 };
+pub(crate) use profile::RenderProfile;
 
 fn build_mesh(data: MeshData) -> Mesh {
     Mesh::new(

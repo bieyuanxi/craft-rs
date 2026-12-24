@@ -210,6 +210,9 @@ CRAFT_FULL_SOAK=1 scripts/m2_acceptance.sh
 | --- | --- |
 | `CRAFT_UI_FONT` | 指定界面中文字体文件路径 |
 | `CRAFT_PERF_LOG=1` | GUI 每 2 秒输出一行 `[perf]` 性能日志 |
+| `CRAFT_PROFILE=1` | GUI 每 2 秒额外输出一行 `[profile]` CPU/GPU 细粒度剖析（不改变 `[perf]` 格式） |
+| `CRAFT_PROFILE_ABLATE=compute\|draw\|units` | 配合 `CRAFT_PROFILE=1` 的 GPU 对照消融，仅用于定位成本 |
+| `CRAFT_PROFILE_GPU_STRIDE=N` | GPU timestamp 采样间隔帧数（默认 60） |
 | `CRAFT_RENDER=compute` | 显式启用 GPU Compute 部件展开（默认路径，等价未设置） |
 | `CRAFT_RENDER=gpu` | 回退旧 GPU 实例化打包路径 |
 | `CRAFT_RENDER=cpu` / `CRAFT_CPU_RENDER=1` | 关闭 GPU 实例化，走逐实体 CPU 回退渲染路径 |

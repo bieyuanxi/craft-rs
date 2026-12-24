@@ -12,6 +12,7 @@ use crate::game::{DeathFx, ExplosionFx, GameState};
 use crate::presentation::UnitSnapshot;
 use crate::render::animation::*;
 use crate::render::models::*;
+use crate::render::profile::{GpuPackTimings, RenderProfile};
 
 use super::{
     GPU_UNIT_STRIDE, GpuUnitRenderData, INSTANCE_STRIDE, InstancedRenderData, RenderBackend,
@@ -1097,7 +1098,10 @@ pub(crate) fn pack_gpu_units_into(
     out: &mut Vec<u8>,
     lod_counts: &mut [usize; 3],
     scratch: &mut PackGpuScratch,
+    timings: Option<&mut GpuPackTimings>,
 ) -> (u32, u32) {
+    let profiling = timings.is_some();
+    let t0 = profiling.then(std::time::Instant::now);
     lod_counts[0] = 0;
     lod_counts[1] = 0;
     lod_counts[2] = 0;
@@ -1122,6 +1126,7 @@ pub(crate) fn pack_gpu_units_into(
             part_offset: 0,
         });
     }
+    let t1 = profiling.then(std::time::Instant::now);
     let (full_cut, mid_cut) = match camera {
         None => (LodCut::All, LodCut::All),
         Some(cam) => {
@@ -1162,6 +1167,7 @@ pub(crate) fn pack_gpu_units_into(
         v.part_offset = unit_parts;
         unit_parts += unit_instance_count_for_kind(s.kind, v.lod as usize) as u32;
     }
+    let t2 = profiling.then(std::time::Instant::now);
     out.clear();
     out.reserve(visible.len() * GPU_UNIT_STRIDE);
     let mut prev_ptr = 0usize;
@@ -1242,6 +1248,14 @@ pub(crate) fn pack_gpu_units_into(
             }
         }
     }
+    if let Some(out_timings) = timings {
+        let t3 = std::time::Instant::now();
+        if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+            out_timings.visibility_ms = (t1 - t0).as_secs_f64() * 1000.0;
+            out_timings.lod_ms = (t2 - t1).as_secs_f64() * 1000.0;
+            out_timings.encode_ms = (t3 - t2).as_secs_f64() * 1000.0;
+        }
+    }
     (visible.len() as u32, unit_parts)
 }
 
@@ -1285,6 +1299,7 @@ pub fn pack_instances(
     camera: Res<crate::camera::RtsCamera>,
     windows: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
+    profile: Res<RenderProfile>,
     mut data: ResMut<InstancedRenderData>,
     mut gpu_units: ResMut<GpuUnitRenderData>,
     mut fire: ResMut<crate::render::fire_fx::FireFxRenderData>,
@@ -1296,6 +1311,9 @@ pub fn pack_instances(
         fire.count = 0;
         return;
     }
+    let profile_enabled = profile.enabled();
+    let mut pack_timings = GpuPackTimings::default();
+    let mut extras_ms = 0.0_f64;
     let start = std::time::Instant::now();
     let elapsed = time.elapsed_secs();
     let tick_dt = 1.0 / game.tick_hz().max(1) as f32;
@@ -1329,6 +1347,7 @@ pub fn pack_instances(
                 target,
                 &mut counts,
                 scratch,
+                profile_enabled.then_some(&mut pack_timings),
             )
         };
         gpu_units.swap_buffers();
@@ -1336,6 +1355,7 @@ pub fn pack_instances(
         gpu_units.unit_part_count = unit_part_count;
         gpu_units.alpha = alpha.clamp(0.0, 1.0);
         gpu_units.elapsed = elapsed;
+        let extras_start = profile_enabled.then(std::time::Instant::now);
         let mut extra_counts = [0usize; 3];
         let extra_count = {
             let target = data.writable_spare();
@@ -1353,6 +1373,9 @@ pub fn pack_instances(
                 target,
             )
         };
+        extras_ms = extras_start
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         data.swap_buffers();
         data.count = extra_count + unit_part_count;
         data.lod_counts = counts;
@@ -1383,6 +1406,7 @@ pub fn pack_instances(
     let rotation = transform.rotation;
     let camera_right = rotation * Vec3::X;
     let camera_up = rotation * Vec3::Y;
+    let fire_start = profile_enabled.then(std::time::Instant::now);
     crate::render::fire_fx::pack_fire_fx(
         &game.fire_patches,
         &game.units,
@@ -1391,6 +1415,12 @@ pub fn pack_instances(
         camera_up,
         &mut fire,
     );
+    if profile_enabled {
+        let fire_ms = fire_start
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        profile.record_main(pack_timings, extras_ms, fire_ms);
+    }
 }
 
 #[cfg(test)]
