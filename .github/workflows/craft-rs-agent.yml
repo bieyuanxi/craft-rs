@@ -47,6 +47,8 @@ jobs:
       pr_number: ${{ steps.parse.outputs.pr_number }}
       machine_list: ${{ steps.parse.outputs.machine_list }}
       session_prefix: ${{ steps.parse.outputs.session_prefix }}
+      comment_id: ${{ steps.parse.outputs.comment_id }}
+      reaction_id: ${{ steps.parse.outputs.reaction_id }}
     steps:
       - name: Create craft-rs-agent token
         id: app-token
@@ -88,6 +90,8 @@ jobs:
             core.setOutput("pr_number", "");
             core.setOutput("machine_list", "");
             core.setOutput("session_prefix", "ses-craft-rs-manual");
+            core.setOutput("comment_id", "");
+            core.setOutput("reaction_id", "");
 
             const issueComment = context.eventName === "issue_comment";
             const issueNumber = issueComment ? context.payload.issue.number : null;
@@ -106,12 +110,16 @@ jobs:
             async function react(content = "eyes") {
               if (!issueComment) return;
               try {
-                await github.rest.reactions.createForIssueComment({
+                const { data } = await github.rest.reactions.createForIssueComment({
                   owner,
                   repo,
                   comment_id: context.payload.comment.id,
                   content,
                 });
+                if (data && data.id) {
+                  core.setOutput("comment_id", String(context.payload.comment.id));
+                  core.setOutput("reaction_id", String(data.id));
+                }
               } catch (e) {
                 core.warning(`添加受理表情失败：${e.message}`);
               }
@@ -515,3 +523,34 @@ jobs:
             echo "未找到 agent-status.txt，任务未正常执行"
             exit 1
           fi
+
+  cleanup:
+    needs: [parse, run]
+    if: always() && needs.parse.outputs.comment_id != '' && needs.parse.outputs.reaction_id != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create craft-rs-agent token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.CRAFT_AGENT_APP_ID }}
+          private-key: ${{ secrets.CRAFT_AGENT_PRIVATE_KEY }}
+
+      - name: Remove processing reaction
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          AGENT_COMMENT_ID: ${{ needs.parse.outputs.comment_id }}
+          AGENT_REACTION_ID: ${{ needs.parse.outputs.reaction_id }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            try {
+              await github.rest.reactions.deleteForIssueComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: Number(process.env.AGENT_COMMENT_ID),
+                reaction_id: Number(process.env.AGENT_REACTION_ID),
+              });
+            } catch (e) {
+              core.warning(`取消受理表情失败：${e.message}`);
+            }
