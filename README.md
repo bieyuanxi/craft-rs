@@ -8,6 +8,7 @@ Craft-rs 使用 Rust 2024 + Bevy 0.20（当前锁定 0.20.1）+ wgpu，采用“
 - 模拟内核与共享契约边界：[docs/architecture.md](docs/architecture.md)
 - 性能验证方法：[docs/performance.md](docs/performance.md)
 - 性能基线记录规范与目录：[docs/perf/README.md](docs/perf/README.md)
+- GitHub 评论触发与多平台自托管 Runner：[docs/agent-automation.md](docs/agent-automation.md)
 
 ## 核心特性
 
@@ -237,3 +238,4 @@ git diff --check
 - [docs/requirements.md](docs/requirements.md)：项目需求文档（PRD），含功能需求、性能预算、架构约束、验收场景与风险
 - [docs/performance.md](docs/performance.md)：性能验证方法、基准脚本、默认阈值、release profile 评估与 Windows 排查步骤
 - [docs/perf/README.md](docs/perf/README.md)：性能基线记录规范（`docs/perf/records/` 逐条独立记录、`docs/perf/baselines/` 机器可读 JSON 快照、模板 `docs/perf/TEMPLATE.md` 与校验脚本）
+- [docs/agent-automation.md](docs/agent-automation.md)：`craft-rs-agent` GitHub App、PR 评论命令与自托管 Actions Runner 配置说明

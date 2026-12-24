@@ -1,0 +1,140 @@
+# craft-rs-agent GitHub 自动化
+
+本仓库通过 GitHub App **`craft-rs-agent`**（bot 登录名 `craft-rs-agent[bot]`）和 GitHub Actions 自托管 Runner，实现：
+
+- 在 PR 评论中 `@craft-rs-agent` 触发指定物理机器上的检查、性能基准或本地 OpenCode agent 任务；
+- 多平台任务由对应机器的 self-hosted runner 执行，结果由 bot 评论回 PR 并上传构建/基准产物；
+- bot 使用 GitHub App installation token（每次任务自动签发），不使用个人账号或长期 PAT。
+
+## GitHub App 配置
+
+| 项 | 值 |
+| --- | --- |
+| App slug / bot | `craft-rs-agent` / `craft-rs-agent[bot]` |
+| App ID | `6374933` |
+| 安装范围 | 仅 `bieyuanxi/craft-rs` |
+| 权限 | `contents: read`、`issues: write`、`pull_requests: write`、`checks: write`、`metadata: read` |
+| Webhook | 暂未启用（当前由 Actions `issue_comment` 事件驱动） |
+
+仓库 Secrets：
+
+- `CRAFT_AGENT_APP_ID`：`6374933`
+- `CRAFT_AGENT_PRIVATE_KEY`：GitHub App 私钥 PEM
+
+本地凭据默认在 `~/.config/craft-rs-agent/github-app/`（权限 `600`）；不要提交到仓库或放进任务日志。
+
+## 评论区命令
+
+仅仓库 `OWNER` / `MEMBER` / `COLLABORATOR` 可触发，且仅支持 **同仓库分支** 的 PR（避免 fork PR 代码在自托管机器执行）。
+
+```text
+@craft-rs-agent help
+@craft-rs-agent check <macos|windows|all>
+@craft-rs-agent perf <macos|windows|all>
+@craft-rs-agent agent <macos|windows|linux> <提示词>
+```
+
+| 命令 | 行为 |
+| --- | --- |
+| `help` | bot 回复命令帮助 |
+| `check` | 在目标机器检出 PR head，运行 `cargo test --offline --workspace`、`python3 scripts/perf_records.py check`（Windows 自动回退 `python`）与 `git diff --check`，回评状态与日志末尾 |
+| `perf` | 在目标机器运行无头性能基准（200 tick，10k/100k/300k/500k，`--expect-hash` 校验），上传 `target/perf-bench` artifact，回评关键指标表与阈值结果 |
+| `agent` | 在目标机器 PR 检出目录运行 `opencode run --auto "<提示词>"`，回评输出日志末尾与 `git status --short`；不自动 commit/push |
+
+`all` 当前展开为 `macos` + `windows`。每次评论触发会由 bot 回复一条受理评论，任务完成后回复结果评论并给出 Actions 运行链接。
+
+也可以手动触发（无需评论）：
+
+```bash
+gh workflow run craft-rs-agent.yml -f command=check -f machine=macos
+gh workflow run craft-rs-agent.yml -f command=perf -f machine=windows
+gh workflow run craft-rs-agent.yml -f command=agent -f machine=macos -f prompt="检查 tests 失败原因"
+```
+
+## 自托管 Runner 约定
+
+每台参与机器需要安装一个 GitHub Actions self-hosted runner，并带上统一定制标签：
+
+| 平台 | Runner 标签（`--labels`） | 工作流匹配标签 |
+| --- | --- | --- |
+| macOS | `craft-rs,mac`（可再加 `m4`） | `self-hosted` + `craft-rs` + `mac` |
+| Windows | `craft-rs,win` | `self-hosted` + `craft-rs` + `win` |
+| Linux | `craft-rs,linux` | `self-hosted` + `craft-rs` + `linux` |
+
+runner 需保证以下命令在非交互 PATH 中可用：
+
+- `cargo` / `rustc`（项目依赖可离线构建：`cargo test --offline`）
+- `git`
+- `python3`（Linux/macOS；Windows 可为 `python`）
+- `opencode`（仅 `agent` 命令需要；已登录配置好模型）
+- `pwsh` / `powershell`（仅 Windows `check`/`perf` 需要）
+
+### macOS 安装示例
+
+```bash
+# 1. 获取最新 runner 并解压到独立目录
+mkdir -p ~/actions-runner-craft-rs && cd ~/actions-runner-craft-rs
+# 从 https://github.com/actions/runner/releases 下载 actions-runner-osx-arm64-<version>.tar.gz 后：
+tar xzf ../actions-runner-osx-arm64-*.tar.gz
+
+# 2. 生成一次性注册 token（仓库管理员）
+TOKEN=$(gh api -X POST repos/bieyuanxi/craft-rs/actions/runners/registration-token --jq .token)
+
+# 3. 配置 runner（自带 self-hosted/macOS/ARM64 标签，另加自定义标签）
+./config.sh --unattended \
+  --url https://github.com/bieyuanxi/craft-rs \
+  --token "$TOKEN" \
+  --name mac-m4 \
+  --labels craft-rs,mac,m4 \
+  --work _work
+
+# 4. 注册为当前用户后台服务并启动
+./svc.sh install
+./svc.sh start
+./svc.sh status
+```
+
+若通过 launchd/后台服务启动后找不到 Homebrew/Cargo 路径，可在 runner 根目录创建 `.env`（启动时加载），例如：
+
+```dotenv
+PATH=/Users/<you>/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+```
+
+修改 `.env` 后重启服务：`./svc.sh stop && ./svc.sh start`。
+
+### Windows 安装示例（PowerShell）
+
+```powershell
+# 1. 解压 actions-runner-win-x64-<version>.zip 到例如 C:\actions-runner-craft-rs
+cd C:\actions-runner-craft-rs
+
+# 2. 管理员/仓库管理员生成注册 token（GitHub CLI 已登录）
+$token = gh api -X POST repos/bieyuanxi/craft-rs/actions/runners/registration-token --jq .token
+
+# 3. 配置 runner（自带 self-hosted/Windows/X64 标签，另加自定义标签）
+.\config.cmd --unattended `
+  --url https://github.com/bieyuanxi/craft-rs `
+  --token $token `
+  --name win-rtx3060 `
+  --labels craft-rs,win `
+  --work _work
+
+# 4. 安装并启动后台服务（Windows 下需管理员 PowerShell）
+.\svc.cmd install
+.\svc.cmd start
+.\svc.cmd status
+```
+
+Windows 机器需将 `cargo`、`python`（或 `python3`）、`opencode`（若使用 agent 命令）加入系统/服务账号 PATH。若 GUI 性能采样无法在服务会话中运行，`perf` 命令当前固定使用 `-SkipGui` 的无头口径。
+
+### 其他机器
+
+在对应机器上做同样的 runner 注册，仅需替换 `--name` 与 `--labels`（Linux 使用 `craft-rs,linux`）。runner 运行后可在仓库 Settings → Actions → Runners 查看在线状态。
+
+## 安全与限制
+
+- `issue_comment` 触发时，解析任务运行在 GitHub 托管 runner；只有通过作者权限和同仓库 PR 检查后才会把任务发往自托管 runner。
+- 自托管 runner 会执行 PR 代码和 `opencode run --auto`；不要把它开放给不受信任的用户或 fork PR 的自动触发。
+- `agent` 命令可执行本地命令与修改工作区，但工作流不会自动 `git push`/创建提交；结果和 `git status` 只作为评论返回。
+- `perf` 目前不会自动写入 `docs/perf/records/`，需要人工按 `docs/perf/README.md` 规范归档。
+- GitHub App 私钥只保存在仓库 Secrets 与本机受保护配置目录；更换密钥后同步更新 `CRAFT_AGENT_PRIVATE_KEY`。
