@@ -14,6 +14,7 @@ on:
           - check
           - perf
           - agent
+          - reset
       machine:
         description: "Target runner: macos, windows, linux or all"
         required: true
@@ -45,6 +46,7 @@ jobs:
       ref: ${{ steps.parse.outputs.ref }}
       pr_number: ${{ steps.parse.outputs.pr_number }}
       machine_list: ${{ steps.parse.outputs.machine_list }}
+      session_prefix: ${{ steps.parse.outputs.session_prefix }}
     steps:
       - name: Create craft-rs-agent token
         id: app-token
@@ -72,7 +74,9 @@ jobs:
               "- `@craft-rs-agent check <macos|windows|all>`：运行 `cargo test --offline --workspace`、性能记录校验与 `git diff --check`",
               "- `@craft-rs-agent perf <macos|windows|all>`：运行对应平台无头性能基准（10k/100k/300k/500k + `state_hash` 校验），上传 `summary.json` 等产物",
               "- `@craft-rs-agent agent <macos|windows|linux> <提示词>`：在该机器当前 PR 检出目录执行本地 `opencode run --auto` 并回评摘要（不会自动 push）",
+              "- `@craft-rs-agent reset <macos|windows|all>`：清除对应机器上本 PR 的 agent 持久会话上下文",
               "",
+              "agent 会话按 PR + 机器持久保存在对应 runner 的本机 OpenCode 数据库中，同一 PR 在同一机器的后续评论会延续上下文。",
               "仅仓库 OWNER / MEMBER / COLLABORATOR 可触发；仅支持同仓库分支的 PR。",
             ].join("\n");
 
@@ -83,6 +87,7 @@ jobs:
             core.setOutput("ref", "");
             core.setOutput("pr_number", "");
             core.setOutput("machine_list", "");
+            core.setOutput("session_prefix", "ses-craft-rs-manual");
 
             const issueComment = context.eventName === "issue_comment";
             const issueNumber = issueComment ? context.payload.issue.number : null;
@@ -123,8 +128,8 @@ jobs:
                 } else if (!prompt) {
                   error = fail("workflow_dispatch 的 agent 命令需要 prompt");
                 }
-              } else if (!["check", "perf"].includes(command)) {
-                error = fail("workflow_dispatch 仅支持 check / perf / agent");
+              } else if (!["check", "perf", "reset"].includes(command)) {
+                error = fail("workflow_dispatch 仅支持 check / perf / agent / reset");
               } else if (target === "all") {
                 machines = ["macos", "windows"];
               } else if (!labels[target]) {
@@ -167,7 +172,7 @@ jobs:
                 await reply(usage);
                 return;
               }
-              if (!["check", "perf", "agent"].includes(command)) {
+              if (!["check", "perf", "agent", "reset"].includes(command)) {
                 await reply(`未知命令 \`${command || "(空)"}\`。\n\n${usage}`);
                 return;
               }
@@ -205,7 +210,7 @@ jobs:
               const serverUrl = process.env.GITHUB_SERVER_URL || "https://github.com";
               const runUrl = `${serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
               const targetText = machines.map((m) => `\`${m}\``).join("、");
-              const actionText = command === "agent" ? "本地 OpenCode agent" : command;
+              const actionText = command === "agent" ? "本地 OpenCode agent" : command === "reset" ? "会话重置" : command;
               await reply(`已收到 \`${command}\` 请求，目标：${targetText}，正在该机器的 craft-rs-agent runner 上执行 ${actionText}：${runUrl}`);
             } else {
               return;
@@ -225,6 +230,7 @@ jobs:
             core.setOutput("ref", ref);
             core.setOutput("pr_number", issueNumber ? String(issueNumber) : "");
             core.setOutput("machine_list", machineList);
+            core.setOutput("session_prefix", issueNumber ? `ses-craft-rs-pr-${issueNumber}` : "ses-craft-rs-manual");
 
   run:
     needs: parse
@@ -336,14 +342,16 @@ jobs:
         shell: bash
         env:
           CRAFT_AGENT_PROMPT: ${{ needs.parse.outputs.prompt }}
+          CRAFT_AGENT_SESSION: ${{ needs.parse.outputs.session_prefix }}-${{ matrix.machine }}
         run: |
           set +e
           : > agent-run.log
+          echo "session=$CRAFT_AGENT_SESSION" >> agent-run.log
           if ! command -v opencode >/dev/null 2>&1; then
             echo "opencode not found in PATH" >> agent-run.log
             status=127
           else
-            opencode run --auto "$CRAFT_AGENT_PROMPT" >> agent-run.log 2>&1
+            opencode run --session "$CRAFT_AGENT_SESSION" --auto "$CRAFT_AGENT_PROMPT" >> agent-run.log 2>&1
             status=$?
           fi
           printf '%s' "$status" > agent-status.txt
@@ -352,6 +360,35 @@ jobs:
             echo '### git status --short'
             git status --short
           } >> agent-run.log
+          tail -n 80 agent-run.log
+
+      - name: Reset agent session
+        if: needs.parse.outputs.command == 'reset'
+        shell: bash
+        env:
+          CRAFT_AGENT_SESSION: ${{ needs.parse.outputs.session_prefix }}-${{ matrix.machine }}
+        run: |
+          set +e
+          : > agent-run.log
+          echo "session=$CRAFT_AGENT_SESSION" >> agent-run.log
+          if ! command -v opencode >/dev/null 2>&1; then
+            echo "opencode not found in PATH" >> agent-run.log
+            status=127
+          else
+            opencode session list -n 1000 --format json > session-list.json 2>> agent-run.log
+            if grep -q "\"id\": \"$CRAFT_AGENT_SESSION\"" session-list.json; then
+              opencode session delete "$CRAFT_AGENT_SESSION" >> agent-run.log 2>&1
+              status=$?
+              if [ "$status" -eq 0 ]; then
+                echo "已删除会话 $CRAFT_AGENT_SESSION" >> agent-run.log
+              fi
+            else
+              echo "会话 $CRAFT_AGENT_SESSION 不存在，无需重置" >> agent-run.log
+              status=0
+            fi
+            rm -f session-list.json
+          fi
+          printf '%s' "$status" > agent-status.txt
           tail -n 80 agent-run.log
 
       - name: Post result comment
