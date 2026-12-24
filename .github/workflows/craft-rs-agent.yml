@@ -103,6 +103,20 @@ jobs:
               });
             }
 
+            async function react(content = "eyes") {
+              if (!issueComment) return;
+              try {
+                await github.rest.reactions.createForIssueComment({
+                  owner,
+                  repo,
+                  comment_id: context.payload.comment.id,
+                  content,
+                });
+              } catch (e) {
+                core.warning(`添加受理表情失败：${e.message}`);
+              }
+            }
+
             function fail(message) {
               core.notice(message);
               return { message };
@@ -169,6 +183,7 @@ jobs:
               const args = match && match[2] ? match[2].trim() : "";
 
               if (command === "help") {
+                await react();
                 await reply(usage);
                 return;
               }
@@ -207,12 +222,7 @@ jobs:
 
               ref = pr.data.head.sha;
               machineList = machines.join(", ");
-              const serverUrl = process.env.GITHUB_SERVER_URL || "https://github.com";
-              const runUrl = `${serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-              const targetText = machines.map((m) => `\`${m}\``).join("、");
-              if (command === "check" || command === "perf") {
-                await reply(`已收到 \`${command}\` 请求，目标：${targetText}，正在该机器的 craft-rs-agent runner 上执行：${runUrl}`);
-              }
+              await react();
             } else {
               return;
             }

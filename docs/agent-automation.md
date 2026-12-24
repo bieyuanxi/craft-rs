@@ -43,7 +43,7 @@
 | `agent` | 在目标机器 PR 检出目录运行 `opencode run --format json --session <PR+机器会话ID> --auto "<提示词>"`；只把最终文本回答作为 bot 评论回复（不贴工具日志/执行日志/思维链），不自动 commit/push |
 | `reset` | 删除对应机器上本 PR 的 OpenCode 持久会话，清空后续 agent 上下文 |
 
-`all` 当前展开为 `macos` + `windows`。每次评论触发会由 bot 回复一条受理评论，任务完成后回复结果评论并给出 Actions 运行链接。
+`all` 当前展开为 `macos` + `windows`。有效命令被受理时，bot 会给触发评论添加一个 👀（eyes）表情作为受理反馈，不再发送额外的受理文字评论；`check` / `perf` 完成后回复摘要评论与 Actions 运行链接，`agent` 只回复最终回答正文，`reset` 回复简短确认。
 
 ### Agent 会话上下文
 
