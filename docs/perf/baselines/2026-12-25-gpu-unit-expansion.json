@@ -270,7 +270,7 @@
     "environment": "Windows 10 Home 10.0.19045 / AMD Ryzen 7 6800H (8c16t) / 15.2 GiB / RTX 3060 Laptop (Vulkan 617.42, DX12 32.0.16.1742, default Vulkan) / release lto=thin codegen-units=1",
     "baseline": "main@1210dda",
     "report_commit": "75b89b8 (code 9eb9995)",
-    "followup_dx12_fix": "9f13a7a pending Windows retest",
+    "followup_dx12_fix": "9f13a7a tested on bc9be1a: still fails on DX12 (only HUD); deferred per request",
     "checks": {
       "tests": "291 passed, 0 failed, 1 ignored; GPU parity test ran on real GPU and passed",
       "smoke": "perf_bench.ps1 compute PASS",
@@ -516,5 +516,94 @@
       "300k": "0x0c46b16abd0d11eb",
       "500k": "0xdbd22f3293bfd4f6"
     }
+  },
+  "windows_retest_bc9be1a": {
+    "environment": "same Windows environment",
+    "head": "bc9be1a (includes 9f13a7a)",
+    "checks": {
+      "tests": "291 passed, 0 failed, 1 ignored; parity test passes under both WGPU_BACKEND=vulkan and dx12",
+      "smoke": "perf_bench.ps1 compute PASS",
+      "smoke_gui": {
+        "default": {
+          "fps": 91.2,
+          "sim_ms": 17.22,
+          "pack_ms": 1.98
+        },
+        "closeup": {
+          "fps": 92.8,
+          "sim_ms": 13.84,
+          "pack_ms": 1.61
+        }
+      }
+    },
+    "vulkan_gui_ab": {
+      "100k_default": {
+        "base_pack_median": 6.19,
+        "base_pack_iqr": [
+          5.7,
+          6.52
+        ],
+        "opt_pack_median": 3.59,
+        "opt_pack_iqr": [
+          3.4,
+          3.66
+        ],
+        "pack_median_delta_pct": -42.0,
+        "pack_mean_delta_pct": -42.2,
+        "base_fps_median": 101.6,
+        "opt_fps_median": 132.9,
+        "fps_delta_pct": 30.9,
+        "base_sim_median": 14.72,
+        "opt_sim_median": 18.12,
+        "sim_delta_pct": 23.1,
+        "base_instances": 104875,
+        "opt_instances": 104856
+      },
+      "100k_closeup": {
+        "base_pack_median": 7.79,
+        "base_pack_iqr": [
+          7.63,
+          8.1
+        ],
+        "opt_pack_median": 3.55,
+        "opt_pack_iqr": [
+          2.91,
+          4.04
+        ],
+        "pack_median_delta_pct": -54.4,
+        "pack_mean_delta_pct": -55.6,
+        "base_fps_median": 83.2,
+        "opt_fps_median": 141.4,
+        "fps_delta_pct": 70.0,
+        "base_sim_median": 17.07,
+        "opt_sim_median": 18.15,
+        "sim_delta_pct": 6.3,
+        "base_instances": 233574,
+        "opt_instances": 233574
+      },
+      "300k_closeup": {
+        "base_pack_median": 10.54,
+        "base_pack_iqr": [
+          10.41,
+          11.55
+        ],
+        "opt_pack_median": 5.45,
+        "opt_pack_iqr": [
+          4.94,
+          6.18
+        ],
+        "pack_median_delta_pct": -48.3,
+        "pack_mean_delta_pct": -50.1,
+        "base_fps_median": 43.0,
+        "opt_fps_median": 65.8,
+        "fps_delta_pct": 53.0,
+        "base_sim_median": 44.52,
+        "opt_sim_median": 42.69,
+        "sim_delta_pct": -4.1,
+        "base_instances": 238106,
+        "opt_instances": 238103
+      }
+    },
+    "dx12": "still only HUD/sky with compute; old path shows units/HUD but terrain missing (#115); deferred per user; compute Vulkan-only opt-in, default stays old GPU path"
   }
 }
