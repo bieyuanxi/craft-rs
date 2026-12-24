@@ -1,10 +1,12 @@
 //! 兵种目录（单一事实源）：统一描述属性、克制、名称/定位、场景 id、回放 tag、
 //! 随机流盐值、战斗群角色与表现层动作参数。新增兵种优先只改本文件。
 
-use super::{
-    ActiveWeapon, GroupRole, ProjectileKind, ROSE_SPIN_DURATION, UnitKind, UnitStats, WeaponMode,
+use crate::{
+    ActiveWeapon, GroupRole, ProjectileKind, ROSE_HEAVY_COOLDOWN, ROSE_HEAVY_DAMAGE_MULT,
+    ROSE_HEAVY_MORALE_SHOCK, ROSE_HEAVY_STAGGER, ROSE_SPIN_COOLDOWN, ROSE_SPIN_DAMAGE_MULT,
+    ROSE_SPIN_DURATION, ROSE_SPIN_KNOCKBACK, ROSE_SPIN_MORALE_SHOCK, ROSE_SPIN_RADIUS,
+    ROSE_SPIN_STAGGER, UnitKind, UnitStats, WeaponMode,
 };
-use crate::tuning::*;
 
 /// 表现层动作类型：决定部件动画策略（模型部件索引相关行为仍由表现层按类型实现）。
 ///
@@ -762,7 +764,10 @@ mod tests {
                     .fixed_attack_duration
                     .expect("副武器应有固定动作时长");
                 let windup = sec.action.windup_time.expect("副武器应有前摇");
-                assert!((windup - fixed * 0.5).abs() < 1e-6, "副武器前摇应为动作时长一半");
+                assert!(
+                    (windup - fixed * 0.5).abs() < 1e-6,
+                    "副武器前摇应为动作时长一半"
+                );
                 assert!(
                     fixed <= sec.attack_interval + 1e-6,
                     "副武器动作周期应不超过攻击间隔"
@@ -796,7 +801,8 @@ mod tests {
                 assert!(def.stats.projectile_speed > 0.0, "远程兵种必须有弹丸初速");
                 let _ = proj;
             }
-            let is_ranged = def.stats.projectile_speed.is_finite() && def.stats.projectile_speed > 0.0;
+            let is_ranged =
+                def.stats.projectile_speed.is_finite() && def.stats.projectile_speed > 0.0;
             if is_ranged {
                 assert!(
                     def.action.windup_time.is_none(),
@@ -882,12 +888,7 @@ mod tests {
             1.0
         );
         // 特性分层：重骑同时具备骑乘/冲阵特性，弓骑兵仅骑乘 + 骑射。
-        assert!(
-            UnitKind::Cavalry
-                .def()
-                .traits
-                .contains(UnitTraits::MOUNTED)
-        );
+        assert!(UnitKind::Cavalry.def().traits.contains(UnitTraits::MOUNTED));
         assert!(
             UnitKind::Cavalry
                 .def()

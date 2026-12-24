@@ -11,13 +11,13 @@ use craft_core::{Rng, Vec3};
 /// - g == 0：直线瞄准 `atan2(dy, d)`；
 /// - g > 0：解 `dy = d*tanθ - g*d²/(2*v²*cos²θ)`，取较小仰角（低伸弹道）；
 /// - 无解（目标超出最大射程）：取 45°。
-pub(crate) fn solve_launch_velocity(origin: Vec3, target: Vec3, speed: f32, gravity: f32) -> Vec3 {
+pub fn solve_launch_velocity(origin: Vec3, target: Vec3, speed: f32, gravity: f32) -> Vec3 {
     solve_launch_velocity_arc(origin, target, speed, gravity, false)
 }
 
 /// 弹道求解（可选高抛）：`high_arc = true` 时取二次方程较大仰角根，
 /// 形成高抛物线吊射（用于抛射弓手，可越过前线/障碍覆盖更远目标）。
-pub(crate) fn solve_launch_velocity_arc(
+pub fn solve_launch_velocity_arc(
     origin: Vec3,
     target: Vec3,
     speed: f32,
@@ -76,7 +76,7 @@ pub(crate) fn solve_launch_velocity_arc(
 ///   并取较小根 `u = tanθ <= 1`（低弧兜底）。
 ///
 /// 两支路在 `v45 = v_min` 处角度、速度连续，`d → 0` 时仰角平滑趋近 0°。
-pub(crate) fn solve_high_arc_velocity(
+pub fn solve_high_arc_velocity(
     origin: Vec3,
     target: Vec3,
     min_speed: f32,
@@ -119,11 +119,7 @@ pub(crate) fn solve_high_arc_velocity(
     if d > dy + 1e-4 {
         let v45 = (g * d * d / (d - dy)).sqrt();
         if v45.is_finite() && v45 >= v_min && v45 <= v_max {
-            return Some(launch_velocity_at(
-                std::f32::consts::FRAC_PI_4,
-                v45,
-                hdir,
-            ));
+            return Some(launch_velocity_at(std::f32::consts::FRAC_PI_4, v45, hdir));
         }
     }
     // 2) 近距或所需初速低于下限：固定 v_min，取低弧根（角 ≤ 45°）。
@@ -166,7 +162,7 @@ fn low_arc_at_speed(speed: f32, d: f32, dy: f32, gravity: f32, hdir: Vec3) -> Op
 }
 
 /// 速度向量的发射俯仰角（弧度，向上为正；零向量/非有限值返回 0）。
-pub(crate) fn launch_pitch(velocity: Vec3) -> f32 {
+pub fn launch_pitch(velocity: Vec3) -> f32 {
     if !velocity.is_finite() {
         return 0.0;
     }
@@ -178,19 +174,14 @@ pub(crate) fn launch_pitch(velocity: Vec3) -> f32 {
 }
 
 /// 对初速度叠加水平偏航散布（半角 `spread`，不改变仰角与速度大小）。
-pub(crate) fn apply_spread(vel: Vec3, spread: f32, rng: &mut Rng) -> Vec3 {
+pub fn apply_spread(vel: Vec3, spread: f32, rng: &mut Rng) -> Vec3 {
     apply_spread_with_speed(vel, spread, 0.0, rng)
 }
 
 /// 对初速度叠加箭雨散布：水平偏航（半角 `spread`）与速度相对散布（半幅 `speed_spread`）。
 /// 速度缩放保持仰角不变，45° 下射程 `d ∝ v²` 形成纵向落点覆盖；随机数消耗顺序固定为
 /// 先偏航后速度，保证每单位 `u.rng` 确定性可复现。
-pub(crate) fn apply_spread_with_speed(
-    vel: Vec3,
-    spread: f32,
-    speed_spread: f32,
-    rng: &mut Rng,
-) -> Vec3 {
+pub fn apply_spread_with_speed(vel: Vec3, spread: f32, speed_spread: f32, rng: &mut Rng) -> Vec3 {
     if !vel.is_finite() || vel.length_squared() <= 1e-12 {
         return vel;
     }
@@ -250,12 +241,18 @@ mod tests {
         let target = Vec3::new(0.0, 1.2, 25.0);
         let low = solve_launch_velocity(origin, target, 22.0, 9.8);
         let high = solve_launch_velocity_arc(origin, target, 22.0, 9.8, true);
-        assert!(high.y > low.y * 2.0 && high.y > 12.0, "high={high:?}, low={low:?}");
+        assert!(
+            high.y > low.y * 2.0 && high.y > 12.0,
+            "high={high:?}, low={low:?}"
+        );
         assert!((high.length() - 22.0).abs() < 1e-3);
         let vh = high.z;
         let t = 25.0 / vh;
         let y = origin.y + high.y * t - 0.5 * 9.8 * t * t;
-        assert!((y - target.y).abs() < 0.1, "high arc should land on target: y={y}, t={t}");
+        assert!(
+            (y - target.y).abs() < 0.1,
+            "high arc should land on target: y={y}, t={t}"
+        );
         // 抛物线最高点显著高于目标（高抛吊射）。
         let apex = origin.y + high.y * high.y / (2.0 * 9.8);
         assert!(apex > 15.0, "apex={apex}");

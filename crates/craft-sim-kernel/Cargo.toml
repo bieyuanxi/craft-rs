@@ -1,0 +1,8 @@
+[package]
+name = "craft-sim-kernel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+craft-core.workspace = true
+serde.workspace = true

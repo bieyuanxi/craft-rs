@@ -9,7 +9,6 @@
 
 mod acquire;
 mod ai;
-mod ballistic;
 mod capability;
 mod combat;
 mod fire;
@@ -21,29 +20,25 @@ mod projectile;
 mod separation;
 mod snapshot;
 mod stage_profile;
-mod unit;
-mod unit_def;
 mod tuning;
+mod unit;
 mod util;
 mod world;
 
+pub use ai::{AiStats, BattleGroupId, CampaignOrders, default_group_role};
 use ai::{BattleGroup, CampaignRuntime};
-pub use ai::{AiStats, BattleGroupId, CampaignOrders, GroupRole, default_group_role};
-pub use order::{Formation, Order, Stance, UnitState};
-pub use projectile::ProjectileKind;
-pub use snapshot::{
+pub use craft_sim_kernel::{
+    ActiveWeapon, AttackEnvelope, AttackPhase, CounterRule, GroupRole, HeavyStrikeDef,
+    MeleeWeaponDef, ProjectileKind, ROSE_SPIN_DURATION, SkirmisherDef, SpecialAbilityDef,
+    SpinAttackDef, UNIT_DEFS, UnitActionDef, UnitArchetype, UnitDef, UnitKind, UnitStats,
+    UnitTraits, WeaponMode, effective_damage, typical_launch_pitch,
+};
+pub use order::{Formation, Order, Stance};
+pub use craft_sim_api::{
     FirePatchSnapshot, ProjectileSnapshot, SimConfig, SimEvent, SimSlotCounts, SimSnapshot,
-    TeamStats,
+    TeamStats, TerrainPatch, UnitState,
 };
 pub use stage_profile::StageDurations;
-pub use unit::{
-    ActiveWeapon, AttackPhase, UnitKind, UnitStats, WeaponMode, effective_damage,
-    typical_launch_pitch,
-};
-pub use unit_def::{
-    AttackEnvelope, CounterRule, HeavyStrikeDef, MeleeWeaponDef, SkirmisherDef, SpecialAbilityDef,
-    SpinAttackDef, UNIT_DEFS, UnitActionDef, UnitArchetype, UnitDef, UnitTraits,
-};
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -54,15 +49,15 @@ pub use craft_core::{SquadId, TeamId, UnitId};
 use craft_nav::{FlowField, NavGrid};
 use craft_spatial::SpatialHash;
 
-use ballistic::{
+use capability::{BurningState, HorseArcherState, RoseKnightState};
+use craft_sim_kernel::{
     apply_spread, apply_spread_with_speed, launch_pitch, solve_high_arc_velocity,
     solve_launch_velocity,
 };
-use capability::{BurningState, HorseArcherState, RoseKnightState};
+use fire::FirePatch;
 use formation::formation_offsets;
 use movement::{FlowCacheMap, FlowPrefetch, MoveShardOut, NavReach};
 use parallel::StagePool;
-use fire::FirePatch;
 use projectile::Projectile;
 use separation::{SepGrid, SepSparseAccum, SepUnit, SepUnitAccum};
 use unit::{Squad, Unit};
@@ -73,8 +68,6 @@ use unit::{Squad, Unit};
 
 /// 默认确定性种子（未显式提供 seed 的 `SimWorld::new` 与内置演示场景共用）。
 pub const DEFAULT_SIM_SEED: u64 = 0x00C0_FFEE_5EED_1234;
-/// 玫瑰骑士「旋转大剑」技能持续时间（秒）；跨 crate 表现层动画共用。
-pub const ROSE_SPIN_DURATION: f32 = 0.65;
 
 /// 权威模拟世界。
 pub struct SimWorld {

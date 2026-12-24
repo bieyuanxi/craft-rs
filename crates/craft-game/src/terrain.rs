@@ -9,6 +9,8 @@ use craft_core::{IVec3, Vec2};
 use craft_sim::{SimEvent, SimWorld};
 use craft_voxel::{BlockId, VoxelWorld};
 
+pub use craft_sim::TerrainPatch;
+
 /// 8 邻域偏移，用于检测地形高度变化是否改变可通行关系。
 const NAV_NEIGHBORS: [(i32, i32); 8] = [
     (-1, 0),
@@ -29,19 +31,6 @@ pub const INITIAL_TERRAIN_VERSION: u64 = 0;
 /// 地形破坏半径小于战斗溅射半径，保证坑深可控、不破坏世界底板。
 pub fn explosion_carve_radius(splash_radius: f32) -> f32 {
     (splash_radius * 0.25).clamp(0.6, 1.2)
-}
-
-/// 一步模拟产生的权威地形变更补丁。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TerrainPatch {
-    /// 产生该补丁的模拟 tick。
-    pub tick: u64,
-    /// 应用后的地形版本号（严格递增）。
-    pub version: u64,
-    /// 本步被移除的方块坐标（按 `(x, y, z)` 升序）。
-    pub removed_blocks: Vec<IVec3>,
-    /// 应用补丁后权威世界的实心方块总数（用于检测渲染副本漂移）。
-    pub solid_count: usize,
 }
 
 /// 一步爆炸地形处理的完整结果。
