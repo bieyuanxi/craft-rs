@@ -396,6 +396,7 @@ impl RenderCamera {
     }
 
     /// 返回单位在视锥内的相机空间前向深度；位于屏幕外或相机后方时返回 `None`。
+    #[inline]
     fn visible_depth(&self, pos: Vec3) -> Option<f32> {
         let rel = pos - self.eye;
         let depth = rel.dot(self.forward);
@@ -475,7 +476,6 @@ pub(crate) struct VisibleUnit {
     id: u32,
     idx: u32,
     lod: u8,
-    part_offset: u32,
 }
 
 #[derive(Default)]
@@ -960,7 +960,6 @@ fn pack_scene_into_lod_inner(
             id: s.id.0,
             idx: idx as u32,
             lod: 0,
-            part_offset: 0,
         });
     }
     let (full_cut, mid_cut) = match camera {
@@ -969,7 +968,7 @@ fn pack_scene_into_lod_inner(
             let visible_count = visible.len();
             let l0 = RENDER_L0_MAX_UNITS.min(visible_count);
             let l1 = RENDER_L1_MAX_UNITS.min(visible_count - l0);
-            let mut order: Vec<u32> = (0..visible_count as u32).collect();
+            let mut order: Vec<u32> = Vec::new();
             let full_depth_cut = LodCut::Key(LodKey {
                 depth: cam.lod0_depth,
                 id: u32::MAX,
@@ -978,8 +977,18 @@ fn pack_scene_into_lod_inner(
                 depth: cam.lod1_depth,
                 id: u32::MAX,
             });
-            let full_quota_cut = lod_cut_for_rank_indices(&mut order, l0, &visible);
-            let mid_quota_cut = lod_cut_for_rank_indices(&mut order, l0 + l1, &visible);
+            let mut full_quota_cut = LodCut::All;
+            let mut mid_quota_cut = LodCut::All;
+            let mid_k = l0 + l1;
+            if l0 < visible_count || mid_k < visible_count {
+                order.extend(0..visible_count as u32);
+                if l0 < visible_count {
+                    full_quota_cut = lod_cut_for_rank_indices(&mut order, l0, &visible);
+                }
+                if mid_k < visible_count {
+                    mid_quota_cut = lod_cut_for_rank_indices(&mut order, mid_k, &visible);
+                }
+            }
             (
                 min_cut(full_depth_cut, full_quota_cut),
                 min_cut(mid_depth_cut, mid_quota_cut),
@@ -1107,24 +1116,44 @@ pub(crate) fn pack_gpu_units_into(
     lod_counts[2] = 0;
     let visible = &mut scratch.visible;
     visible.clear();
-    for (idx, s) in units.iter().enumerate() {
-        if s.state == UnitState::Dead {
-            continue;
+    let mut near0_count = 0usize;
+    let mut near1_count = 0usize;
+    match camera {
+        Some(cam) => {
+            for (idx, s) in units.iter().enumerate() {
+                if s.state == UnitState::Dead {
+                    continue;
+                }
+                let Some(depth) = cam.visible_depth(s.pos) else {
+                    continue;
+                };
+                if depth <= cam.lod0_depth {
+                    near0_count += 1;
+                }
+                if depth <= cam.lod1_depth {
+                    near1_count += 1;
+                }
+                visible.push(VisibleUnit {
+                    depth,
+                    id: s.id.0,
+                    idx: idx as u32,
+                    lod: 0,
+                });
+            }
         }
-        let depth = match camera {
-            None => 0.0,
-            Some(cam) => match cam.visible_depth(s.pos) {
-                Some(depth) => depth,
-                None => continue,
-            },
-        };
-        visible.push(VisibleUnit {
-            depth,
-            id: s.id.0,
-            idx: idx as u32,
-            lod: 0,
-            part_offset: 0,
-        });
+        None => {
+            for (idx, s) in units.iter().enumerate() {
+                if s.state == UnitState::Dead {
+                    continue;
+                }
+                visible.push(VisibleUnit {
+                    depth: 0.0,
+                    id: s.id.0,
+                    idx: idx as u32,
+                    lod: 0,
+                });
+            }
+        }
     }
     let t1 = profiling.then(std::time::Instant::now);
     let (full_cut, mid_cut) = match camera {
@@ -1134,8 +1163,6 @@ pub(crate) fn pack_gpu_units_into(
             let l0 = RENDER_L0_MAX_UNITS.min(visible_count);
             let l1 = RENDER_L1_MAX_UNITS.min(visible_count - l0);
             let order = &mut scratch.order;
-            order.clear();
-            order.extend(0..visible_count as u32);
             let full_depth_cut = LodCut::Key(LodKey {
                 depth: cam.lod0_depth,
                 id: u32::MAX,
@@ -1144,35 +1171,47 @@ pub(crate) fn pack_gpu_units_into(
                 depth: cam.lod1_depth,
                 id: u32::MAX,
             });
-            let full_quota_cut = lod_cut_for_rank_indices(order, l0, visible.as_slice());
-            let mid_quota_cut = lod_cut_for_rank_indices(order, l0 + l1, visible.as_slice());
+            let mut full_quota_cut = LodCut::All;
+            let mut mid_quota_cut = LodCut::All;
+            let mid_k = l0 + l1;
+            // 深度阈值已比数量配额更严格时（阈值内单位数不超过配额），配额切点不影响结果，
+            // 跳过临时 order 填充与 quickselect。
+            let need_full_quota = near0_count > l0;
+            let need_mid_quota = near1_count > mid_k;
+            if need_full_quota || need_mid_quota {
+                order.clear();
+                order.extend(0..visible_count as u32);
+                if need_full_quota {
+                    full_quota_cut = lod_cut_for_rank_indices(order, l0, visible.as_slice());
+                }
+                if need_mid_quota {
+                    mid_quota_cut = lod_cut_for_rank_indices(order, mid_k, visible.as_slice());
+                }
+            }
             (
                 min_cut(full_depth_cut, full_quota_cut),
                 min_cut(mid_depth_cut, mid_quota_cut),
             )
         }
     };
+    let t2 = profiling.then(std::time::Instant::now);
+    out.clear();
+    out.reserve(visible.len() * GPU_UNIT_STRIDE);
     let mut unit_parts = 0u32;
-    for v in visible.iter_mut() {
+    let mut prev_ptr = 0usize;
+    for v in visible.iter() {
         let key = v.key();
-        v.lod = if full_cut.allows(key) {
-            0
+        let lod = if full_cut.allows(key) {
+            0u8
         } else if mid_cut.allows(key) {
             1
         } else {
             2
         };
-        lod_counts[v.lod as usize] += 1;
+        lod_counts[lod as usize] += 1;
         let s = &units[v.idx as usize];
-        v.part_offset = unit_parts;
-        unit_parts += unit_instance_count_for_kind(s.kind, v.lod as usize) as u32;
-    }
-    let t2 = profiling.then(std::time::Instant::now);
-    out.clear();
-    out.reserve(visible.len() * GPU_UNIT_STRIDE);
-    let mut prev_ptr = 0usize;
-    for v in visible.iter() {
-        let s = &units[v.idx as usize];
+        let part_offset = unit_parts;
+        unit_parts += unit_instance_count_for_kind(s.kind, lod as usize) as u32;
         while prev_ptr < prev_units.len() && prev_units[prev_ptr].id.0 < s.id.0 {
             prev_ptr += 1;
         }
@@ -1187,12 +1226,12 @@ pub(crate) fn pack_gpu_units_into(
         };
         let moving = matches!(s.state, UnitState::Moving | UnitState::Routing);
         let attack_valid = s.attack_elapsed.is_finite() && s.attack_elapsed >= 0.0;
-        let can_charge = s.kind.def().can_charge;
-        let flags = archetype_tag(s.kind.def().archetype)
+        let def = s.kind.def();
+        let flags = archetype_tag(def.archetype)
             | ((s.weapon_mode.tag() as u32) << 4)
             | ((attack_valid as u32) << 5)
             | ((moving as u32) << 6)
-            | ((can_charge as u32) << 7);
+            | ((def.can_charge as u32) << 7);
         // 5 × vec4 布局，见 unit_expand.wesl 的 GpuUnit；姿态/动画由 GPU 计算。
         #[repr(C)]
         struct GpuUnitRaw {
@@ -1214,14 +1253,14 @@ pub(crate) fn pack_gpu_units_into(
                 s.spin_progress,
                 aim_pitch,
                 s.weapon_swap_progress,
-                v.part_offset as f32,
+                part_offset as f32,
                 0.0,
                 0.0,
             ],
             ints: [
                 s.kind.index() as u32,
                 s.id.0,
-                s.team.0.min(1) as u32 | ((v.lod as u32) << 8),
+                s.team.0.min(1) as u32 | ((lod as u32) << 8),
                 flags,
             ],
         };
