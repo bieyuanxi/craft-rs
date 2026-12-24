@@ -489,6 +489,13 @@ jobs:
         env:
           CRAFT_AGENT_PROMPT: ${{ needs.parse.outputs.prompt }}
           CRAFT_AGENT_SESSION: ${{ needs.parse.outputs.session_prefix }}-${{ matrix.machine }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_CONFIG_DIR: ${{ runner.temp }}/gh-config-agent
+          GIT_AUTHOR_NAME: craft-rs-agent[bot]
+          GIT_AUTHOR_EMAIL: 373056693+craft-rs-agent[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: craft-rs-agent[bot]
+          GIT_COMMITTER_EMAIL: 373056693+craft-rs-agent[bot]@users.noreply.github.com
         run: |
           set +e
           : > agent-output.jsonl
