@@ -140,14 +140,27 @@ impl SimWorld {
             }
             // 攻击冷却/前摇/技能计时对全部存活单位按真实 tick dt 递减（不随 LOD 降频），
             // 保证攻击频率与前摇节奏准确。
-            let kind = {
+            let (kind, idle_no_target) = {
                 let u = &mut self.units[idx];
                 u.attack_cooldown = (u.attack_cooldown - dt).max(0.0);
                 if u.attack_phase == AttackPhase::Recovery && u.attack_cooldown <= 0.0 {
                     u.attack_phase = AttackPhase::Idle;
                 }
-                u.kind
+                let idle_no_target = u.target.is_none()
+                    && u.attack_phase == AttackPhase::Idle
+                    && u.windup_timer == 0.0
+                    && u.windup_total == 0.0
+                    && u.windup_target.is_none()
+                    && u.windup_impact_seq == 0;
+                (u.kind, idle_no_target)
             };
+            // 普通兵种在无目标且处于干净 Idle 状态时本 tick 只消耗冷却；
+            // 跳过小队/姿态/技能上下文加载与后续攻击分支（仅保持原状态不变）。
+            if idle_no_target
+                && !matches!(kind, UnitKind::HorseArcher | UnitKind::RoseKnight)
+            {
+                continue;
+            }
             // 能力计时只访问对应稀疏表；普通兵种不查表。
             match kind {
                 UnitKind::HorseArcher => {

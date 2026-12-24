@@ -370,19 +370,41 @@ impl SimWorld {
     // 索敌网格
     // -----------------------------------------------------------------------
 
-    /// O(N) 重建索敌粗网格（仅存活单位）。
+    /// O(N) 重建索敌粗网格（仅存活单位）；大规模稳态使用固定分片并行重建。
     pub(crate) fn rebuild_acquire_grid(&mut self) {
+        const ACQUIRE_PARALLEL_MIN_UNITS: usize = 32_768;
         let Self {
             units,
             acquire_grid,
+            stage_pool,
+            teams: team_stats,
             ..
         } = self;
-        acquire_grid.rebuild(units.iter().enumerate().filter_map(|(idx, u)| {
-            if u.alive {
-                Some((idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
-            } else {
-                None
-            }
-        }));
+        // 小场景（例如 10k 两个阵营各约 5k）串行扫描已经足够快，避免分片桶与归并固定开销。
+        if units.len() < ACQUIRE_PARALLEL_MIN_UNITS || stage_pool.workers() <= 1 {
+            acquire_grid.rebuild(units.iter().enumerate().filter_map(|(idx, u)| {
+                if u.alive {
+                    Some((idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
+                } else {
+                    None
+                }
+            }));
+            return;
+        }
+        let teams_aligned = acquire_grid.team_count() == team_stats.len()
+            && acquire_grid
+                .team_ids()
+                .all(|team| team_stats.contains_key(&team));
+        if teams_aligned {
+            acquire_grid.rebuild_from_units_parallel(units, stage_pool);
+        } else {
+            acquire_grid.rebuild(units.iter().enumerate().filter_map(|(idx, u)| {
+                if u.alive {
+                    Some((idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
+                } else {
+                    None
+                }
+            }));
+        }
     }
 }
