@@ -1,7 +1,6 @@
 //! 纯数据场景解析与 ECS v3 单位部署（复用现有 `scenes/*.ron`）。
 //!
-//! Phase 1 垂直切片使用平坦 NAV 网格（heights=0）与相同部署块/兵种/数量/初始目标；
-//! 地形高度噪声与完整战术 AI/战斗留待后续阶段。
+//! 已接入体素地形/导航、阵型槽位、初始指令/姿态与 LOD 分配；后续行为由显式 SimTick 驱动。
 
 use std::collections::BTreeMap;
 
@@ -18,6 +17,7 @@ use crate::components::{
     HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod, SimMotion,
     SimOrderState, SimPose,
 };
+use crate::orders::{Formation, OrderMode, Stance, formation_offsets};
 use crate::resources::{
     SimClock, SimDenseIndex, SimIndex, SimNav, SimParams, SimSpecialUnits, SimSquads, SimTerrain,
     SquadEcsState,
@@ -97,11 +97,34 @@ pub enum FormationConfig {
     Loose,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 pub enum StanceConfig {
+    #[default]
     Aggressive,
     Defensive,
     HoldFire,
+}
+
+impl From<FormationConfig> for Formation {
+    fn from(value: FormationConfig) -> Self {
+        match value {
+            FormationConfig::Line => Self::Line,
+            FormationConfig::Column => Self::Column,
+            FormationConfig::Square => Self::Square,
+            FormationConfig::Wedge => Self::Wedge,
+            FormationConfig::Loose => Self::Loose,
+        }
+    }
+}
+
+impl From<StanceConfig> for Stance {
+    fn from(value: StanceConfig) -> Self {
+        match value {
+            StanceConfig::Aggressive => Self::Aggressive,
+            StanceConfig::Defensive => Self::Defensive,
+            StanceConfig::HoldFire => Self::HoldFire,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -140,6 +163,8 @@ pub struct DeploymentConfig {
     pub origin: (f32, f32),
     pub stride: (f32, f32),
     pub order: OrderConfig,
+    #[serde(default)]
+    pub stance: StanceConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -158,70 +183,6 @@ pub fn parse_scene(text: &str) -> Result<SceneConfig, String> {
 pub fn load_scene(path: &str) -> Result<SceneConfig, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
     parse_scene(&text)
-}
-
-/// 与主线 `formation_offsets` 同口径的站位计算（Phase 1 只需几何展开）。
-fn formation_offsets(formation: FormationConfig, count: usize, spacing: f32) -> Vec<Vec2> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let s = if spacing.is_finite() && spacing > 0.0 {
-        spacing
-    } else {
-        1.1
-    };
-    let mut offsets = Vec::with_capacity(count);
-    match formation {
-        FormationConfig::Line => {
-            let half = (count as f32 - 1.0) * 0.5;
-            for i in 0..count {
-                offsets.push(Vec2::new((i as f32 - half) * s, 0.0));
-            }
-        }
-        FormationConfig::Column => {
-            let half = (count as f32 - 1.0) * 0.5;
-            for i in 0..count {
-                offsets.push(Vec2::new(0.0, (i as f32 - half) * s));
-            }
-        }
-        FormationConfig::Square => {
-            let cols = ((count as f32).sqrt().ceil() as usize).max(1);
-            let rows = count.div_ceil(cols);
-            let half_cols = (cols as f32 - 1.0) * 0.5;
-            let half_rows = (rows as f32 - 1.0) * 0.5;
-            for i in 0..count {
-                let col = i % cols;
-                let row = i / cols;
-                let x = (col as f32 - half_cols) * s;
-                let z = (row as f32 - half_rows) * s;
-                offsets.push(Vec2::new(x, z));
-            }
-        }
-        FormationConfig::Wedge => {
-            let mut rank = 0usize;
-            'outer: while offsets.len() < count {
-                for j in 0..=rank {
-                    if offsets.len() >= count {
-                        break 'outer;
-                    }
-                    let x = (j as f32 - rank as f32 * 0.5) * s;
-                    let z = -(rank as f32) * s;
-                    offsets.push(Vec2::new(x, z));
-                }
-                rank += 1;
-            }
-        }
-        FormationConfig::Loose => {
-            let loose_s = s * 1.5;
-            let half = (count as f32 - 1.0) * 0.5;
-            for i in 0..count {
-                let x = (i as f32 - half) * loose_s;
-                let z = if i % 2 == 0 { -0.6 * s } else { 0.6 * s };
-                offsets.push(Vec2::new(x, z));
-            }
-        }
-    }
-    offsets
 }
 
 fn clamp_world_to_map(p: Vec2, width: usize, depth: usize) -> Vec2 {
@@ -322,16 +283,36 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         let stats = dep.kind.default_stats();
         max_radius = max_radius.max(stats.radius);
         let spacing = stats.radius * 2.0 + 0.4;
-        let offsets = formation_offsets(dep.formation, dep.count, spacing);
-        let target = dep
-            .order
-            .target()
-            .map(|p| clamp_world_to_map(p, width, depth));
+        let order = dep.order;
+        let stance = match order {
+            OrderConfig::SetStance(s) => Stance::from(s),
+            _ => Stance::from(dep.stance),
+        };
+        let formation = match order {
+            OrderConfig::SetFormation(f) => Formation::from(f),
+            _ => Formation::from(dep.formation),
+        };
+        let order_mode = match order {
+            OrderConfig::Move(..) => OrderMode::Move,
+            OrderConfig::AttackMove(..) => OrderMode::AttackMove,
+            OrderConfig::Charge(..) => OrderMode::Charge,
+            OrderConfig::Retreat(..) => OrderMode::Retreat,
+            OrderConfig::AttackTarget(..) => OrderMode::AttackTarget,
+            OrderConfig::Hold => OrderMode::Hold,
+            OrderConfig::Stop => OrderMode::Stop,
+            OrderConfig::SetFormation(..) | OrderConfig::SetStance(..) => OrderMode::Auto,
+        };
+        let attack_target = match order {
+            OrderConfig::AttackTarget(id) => Some(UnitId(id)),
+            _ => None,
+        };
+        let offsets = formation_offsets(formation, dep.count, spacing);
+        let target = order.target().map(|p| clamp_world_to_map(p, width, depth));
         let flow_slot = target
             .and_then(|p| grid.world_to_cell(p))
             .and_then(|cell| flow_slots.get(&cell).copied())
             .unwrap_or(0);
-        let state = if target.is_some() {
+        let state = if target.is_some() && order_mode.is_movement_order() {
             UnitState::Moving
         } else {
             UnitState::Idle
@@ -368,8 +349,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                     (ix as f32 - (dep.squads_x.max(1) - 1) as f32 * 0.5) * dep.stride.0,
                     (iz as f32 - (dep.squads_z.max(1) - 1) as f32 * 0.5) * dep.stride.1,
                 );
-                let charge_order = matches!(dep.order, OrderConfig::Charge(..));
-                let attack_move = matches!(dep.order, OrderConfig::AttackMove(..));
+                let attack_move = order_mode.is_attack_move();
                 for offset in &offsets {
                     let slot_offset = *offset;
                     let pos = center + slot_offset;
@@ -395,10 +375,11 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                             order_target: target,
                             flow_slot,
                             slot_offset,
-                            charge_order,
                             target: None,
                             squad: Some(squad_id),
                             manual_order: false,
+                            stance,
+                            order_mode,
                         },
                         SimHealth { hp: stats.max_hp },
                         SimCombat::default(),
@@ -444,7 +425,12 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                     reached_dest: false,
                     cleanup_sweep: None,
                     attack_move,
-                    manual_control: false,
+                    manual_control: !ai_managed,
+                    stance,
+                    order_mode,
+                    formation,
+                    attack_target,
+                    radius: stats.radius,
                 });
                 squad_serial += 1;
             }

@@ -24,6 +24,7 @@ use craft_voxel::VoxelWorld;
 use crate::components::{
     SimCombat, SimHealth, SimIdentity, SimMotion, SimOrderState, SimPose, SkirmisherState,
 };
+use crate::orders::Stance;
 use crate::resources::{
     SimClock, SimDenseIndex, SimIndex, SimParams, SimSquads, SimTerrain, StageTimings,
 };
@@ -524,6 +525,27 @@ fn decide_combat_unit(
         cooldown_changed = true;
     }
     let order = &orders[i];
+    if order.stance == Stance::HoldFire || order.state == UnitState::Routing {
+        let needs_reset = combat.attack_phase != AttackPhase::Idle
+            || combat.windup_timer != 0.0
+            || combat.windup_total != 0.0
+            || combat.windup_target.is_some()
+            || combat.blocked_ticks != 0;
+        if needs_reset {
+            emit_action(
+                actions,
+                dense,
+                SimCombat {
+                    attack_cooldown: combat.attack_cooldown,
+                    ..SimCombat::default()
+                },
+                None,
+                None,
+                false,
+            );
+        }
+        return;
+    }
     let Some(tid) = order.target else {
         if combat.attack_phase == AttackPhase::Windup {
             emit_action(

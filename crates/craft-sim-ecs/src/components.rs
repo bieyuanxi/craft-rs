@@ -10,6 +10,8 @@ use craft_core::{SquadId, TeamId, UnitId, Vec2, Vec3};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
 
+use crate::orders::{OrderMode, Stance};
+
 /// 稳定身份与只读基础属性；`kind` 仅作为数据/表现 tag，逻辑优先使用能力组件。
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct SimIdentity {
@@ -47,11 +49,13 @@ pub struct SimOrderState {
     pub flow_slot: u16,
     /// 单位在所属小队阵型中的局部槽位偏移（XZ，随小队共享目标平移）。
     pub slot_offset: Vec2,
-    /// 初始指令是否为 Charge（追击/冲锋加速语义）。
-    pub charge_order: bool,
     pub target: Option<UnitId>,
     pub squad: Option<SquadId>,
     pub manual_order: bool,
+    /// 当前姿态（HoldFire 禁攻、Defensive 限索敌半径、Aggressive 全视野追击）。
+    pub stance: Stance,
+    /// 当前行为指令模式（与 order_target/charge 语义解耦）。
+    pub order_mode: OrderMode,
 }
 
 impl Default for SimOrderState {
@@ -61,10 +65,11 @@ impl Default for SimOrderState {
             order_target: None,
             flow_slot: 0,
             slot_offset: Vec2::ZERO,
-            charge_order: false,
             target: None,
             squad: None,
             manual_order: false,
+            stance: Stance::Aggressive,
+            order_mode: OrderMode::Auto,
         }
     }
 }

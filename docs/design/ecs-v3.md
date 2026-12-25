@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.7 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/快照 v5/地形爆炸开坑，Phase 2.8 补齐垂直滑动、LOS 避让侧表与按需流场槽位（见第 11–20 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.8 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/快照 v5/地形爆炸开坑/垂直滑动/避让侧表/按需流场，Phase 2.9 补齐指令/姿态/阵型系统与通用手动接管 API（见第 11–21 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -354,3 +354,17 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - alpha 交替 3 轮中位（200t，workers=4）：10k 0.345ms（p95 0.384）、100k 2.100ms（p95 2.317）、300k 5.902ms（p95 6.453）、500k 9.871ms（p95 10.794）；相对主线完整参考 -43.6%/-14.4%/-20.6%/-22.2%，p95 四档均更优；flow_avg=0、terrain 0.002–0.010ms；
 - 确定性：100k 200t w1/2/4/8 一致（`0x92e5cb01b211d553`）；300k/500k 100t w1/w4 分别 `0x4ef8bdf42294b05d` / `0x3c56aa3fd11164ec`；演示/全兵种 w1/w4 一致；
 - 剩余边界：后台流场预取/动态 AI 流场、Movement 受阻触发 `SkirmisherState` 闭环、地形状态纳入哈希、snapshot/combat 单阶段性能、GUI worker 竞争与正式 Go/No-Go（Phase 3）。
+
+## 21. Phase 2.9 指令/姿态/阵型系统与通用手动接管 API（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-9.md`](../perf/records/2026-12-25-ecs-v3-phase2-9.md)：
+
+- 新增 `orders.rs`：`Stance { Aggressive, Defensive, HoldFire }`、`Formation`、`OrderMode { Auto, Hold, Stop, Move, AttackMove, AttackTarget, Charge, Retreat }`、`SquadOrder`、`issue_squad_order` 与主线同口径 `formation_offsets`/`auto_acquire_radius`；`issue_squad_manual_order` 保留兼容包装；
+- `DeploymentConfig.stance`（serde default）与 `OrderConfig` 全部变体接入场景：`Move/AttackMove/AttackTarget/Charge/Retreat/Hold/Stop/SetFormation/SetStance`；
+- Acquire：HoldFire 禁索敌、Defensive 按 `max(attack_range,4).min(vision)` 限索敌半径、Charge 用视野；AttackTarget 每 tick 校验并在目标失效时回落 `Auto` 自动索敌；Retreat 普通兵种不索敌，弓骑兵可在撤退中射击；清剿/集结仅 Aggressive + AttackMove + 非手动；
+- Movement/Skirmish/Combat/Abilities：Move 保持阵型行军；AttackMove 行军保持阵型、Aggressive 抵达后追击；Hold/Stop 原地反击；Auto/Aggressive 追击；AttackTarget/Charge 追击；Retreat 向目标点撤离；HoldFire/Routing 抑制攻击并清理前摇，玫瑰骑士 HoldFire 中断旋转大剑；弓骑兵风筝仅 Auto/AttackMove/AttackTarget 且非 HoldFire；
+- Action 指令取消溃逃并恢复士气 ≥0.55；SetFormation 重排存活成员槽位并保留行动指令；SetStance 更新姿态并刷新目标；
+- 测试 15 passed（新增 HoldFire/恢复、Defensive 半径、AttackTarget 回落/SetFormation/Retreat/workers 1/4 确定性）；
+- alpha 交替 3 轮中位（200t，workers=4）：10k 0.357ms（p95 0.402）、100k 2.117ms（p95 2.327）、300k 5.990ms（p95 6.616）、500k 10.113ms（p95 11.370）；相对主线完整参考 -42.3%/-15.6%/-21.8%/-21.9%，p95 四档均更优；四档 alpha 哈希与 Phase 2.8 一致；
+- 演示哈希因 Hold/Retreat 风筝规则与姿态语义更新而变化（horse_archer 101/7 `0x547b...`、fire_pot `0xd24e...`、all_kinds `0x6260...`），w1/w4 一致；
+- 剩余边界：仅小队级指令/接管 API（未做单兵/部分选中独立指令）、指令/姿态态未纳入 v5 哈希、后台流场预取/动态 AI 流场、Movement 受阻触发避让、地形状态纳入哈希、snapshot/combat 单阶段性能、Phase 3 GUI 竞争与正式 Go/No-Go。

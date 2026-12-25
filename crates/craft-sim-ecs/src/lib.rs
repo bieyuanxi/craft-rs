@@ -13,6 +13,7 @@ pub mod combat;
 pub mod components;
 pub mod fire;
 pub mod movement;
+pub mod orders;
 pub mod projectile;
 pub mod resources;
 pub mod scene;
@@ -35,6 +36,7 @@ pub use components::{
     Burning, HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod,
     SimMotion, SimOrderState, SimPose, SkirmisherState,
 };
+pub use orders::{Formation, OrderMode, SquadOrder, Stance, formation_offsets, issue_squad_order};
 pub use projectile::projectile_system;
 pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
@@ -572,6 +574,7 @@ mod tests {
                     origin: (16.0, 12.0),
                     stride: (8.0, 8.0),
                     order: OrderConfig::AttackMove(16.0, 52.0),
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -583,6 +586,7 @@ mod tests {
                     origin: (16.0, 52.0),
                     stride: (8.0, 8.0),
                     order: OrderConfig::AttackMove(16.0, 12.0),
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -642,6 +646,7 @@ mod tests {
                     origin: (24.0, 20.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::AttackMove(24.0, 40.0),
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -653,6 +658,7 @@ mod tests {
                     origin: (24.0, 36.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::AttackMove(24.0, 20.0),
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -702,6 +708,7 @@ mod tests {
                     origin: (20.0, 20.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -713,6 +720,7 @@ mod tests {
                     origin: (20.0, 37.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -781,6 +789,7 @@ mod tests {
                     origin: (20.0, 20.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -792,6 +801,7 @@ mod tests {
                     origin: (20.0, 22.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -855,6 +865,7 @@ mod tests {
                     origin: (20.0, 20.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -866,6 +877,7 @@ mod tests {
                     origin: (20.0, 22.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -912,7 +924,8 @@ mod tests {
                     squads_z: 1,
                     origin: (20.0, 20.0),
                     stride: (0.0, 0.0),
-                    order: OrderConfig::Hold,
+                    order: OrderConfig::AttackMove(20.0, 30.0),
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -924,6 +937,7 @@ mod tests {
                     origin: (20.0, 28.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -987,6 +1001,7 @@ mod tests {
                     origin: (40.0, 20.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -998,6 +1013,7 @@ mod tests {
                     origin: (60.0, 20.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -1108,6 +1124,7 @@ mod tests {
                     origin: (32.0, 24.0),
                     stride: (8.0, 0.0),
                     order: OrderConfig::AttackMove(64.0, 100.0),
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -1119,6 +1136,7 @@ mod tests {
                     origin: (64.0, 100.0),
                     stride: (8.0, 0.0),
                     order: OrderConfig::AttackMove(64.0, 24.0),
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -1191,6 +1209,7 @@ mod tests {
                 origin: (10.0, 10.0),
                 stride: (0.0, 0.0),
                 order: OrderConfig::Hold,
+                stance: crate::scene::StanceConfig::Aggressive,
             }],
         };
         let mut app = App::new();
@@ -1247,6 +1266,7 @@ mod tests {
                 origin: (10.0, 10.0),
                 stride: (0.0, 0.0),
                 order: OrderConfig::Hold,
+                stance: crate::scene::StanceConfig::Aggressive,
             }],
         };
         let mut app = App::new();
@@ -1322,6 +1342,7 @@ mod tests {
                     origin: (16.0, 16.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
                 DeploymentConfig {
                     team: 1,
@@ -1333,6 +1354,7 @@ mod tests {
                     origin: (24.0, 16.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
+                    stance: crate::scene::StanceConfig::Aggressive,
                 },
             ],
         };
@@ -1378,6 +1400,406 @@ mod tests {
         assert!(
             world.get::<SkirmisherState>(entity).is_none(),
             "避让到期后应移除 SparseSet 组件，保持热 Table 干净"
+        );
+    }
+    #[test]
+    fn phase29_holdfire_suppresses_combat_and_aggressive_resumes() {
+        use crate::orders::{SquadOrder, Stance};
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+            StanceConfig,
+        };
+        use craft_core::SquadId;
+
+        let scene = SceneConfig {
+            name: "v3 phase29 holdfire".into(),
+            seed: 29,
+            tick_hz: 32,
+            map: MapConfig {
+                seed: 11,
+                size_x: 64,
+                size_z: 64,
+                max_height: 48,
+                base_height: 10.0,
+                hill_amplitude: 0.0,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (16.0, 16.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                    stance: StanceConfig::HoldFire,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (17.0, 16.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                    stance: StanceConfig::HoldFire,
+                },
+            ],
+        };
+        let mut app = App::new();
+        app.add_plugins(EcsSimPlugin::new(4));
+        setup_scene(app.world_mut(), &scene);
+        let world = app.world_mut();
+        for _ in 0..20 {
+            step_fixed_tick(world);
+        }
+        let units: Vec<SimOrderState> = world
+            .query_filtered::<&SimOrderState, ()>()
+            .iter(world)
+            .copied()
+            .collect();
+        assert!(
+            units
+                .iter()
+                .all(|o| o.target.is_none() && o.stance == Stance::HoldFire),
+            "HoldFire 不应获取目标"
+        );
+        let enemy = world.resource::<SimIndex>().get(UnitId(1)).expect("enemy");
+        let enemy_hp_before = world.get::<SimHealth>(enemy).expect("enemy hp").hp;
+        assert!(enemy_hp_before > 0.0);
+
+        // 切回 Aggressive 后应恢复索敌并近战攻击相邻敌人。
+        assert!(issue_squad_order(
+            world,
+            SquadId(0),
+            SquadOrder::SetStance(Stance::Aggressive)
+        ));
+        for _ in 0..64 {
+            step_fixed_tick(world);
+        }
+        let enemy_hp_after = world.get::<SimHealth>(enemy).map_or(0.0, |h| h.hp);
+        assert!(
+            enemy_hp_after < enemy_hp_before,
+            "Aggressive 恢复后应攻击敌人: {enemy_hp_before} -> {enemy_hp_after}"
+        );
+    }
+
+    #[test]
+    fn phase29_defensive_stance_limits_acquire_radius() {
+        use crate::orders::Stance;
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+            StanceConfig,
+        };
+
+        let radius = Stance::Defensive.auto_acquire_radius(UnitKind::Swordsman);
+        let run = |distance: f32| -> bool {
+            let scene = SceneConfig {
+                name: "v3 phase29 defensive".into(),
+                seed: 30,
+                tick_hz: 32,
+                map: MapConfig {
+                    seed: 12,
+                    size_x: 128,
+                    size_z: 128,
+                    max_height: 48,
+                    base_height: 10.0,
+                    hill_amplitude: 0.0,
+                },
+                lod: LodConfig::default(),
+                deployments: vec![
+                    DeploymentConfig {
+                        team: 0,
+                        kind: UnitKind::Swordsman,
+                        formation: FormationConfig::Line,
+                        count: 1,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (30.0, 30.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::Defensive,
+                    },
+                    DeploymentConfig {
+                        team: 1,
+                        kind: UnitKind::Swordsman,
+                        formation: FormationConfig::Line,
+                        count: 1,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (30.0 + distance, 30.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::HoldFire,
+                    },
+                ],
+            };
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(4));
+            setup_scene(app.world_mut(), &scene);
+            let world = app.world_mut();
+            for _ in 0..3 {
+                step_fixed_tick(world);
+            }
+            world
+                .resource::<SimSquads>()
+                .states
+                .first()
+                .and_then(|s| s.target)
+                .is_some()
+        };
+        assert!(!run(radius + 3.0), "Defensive 不应索敌半径外目标");
+        assert!(run(1.0), "Defensive 应索敌射程附近目标");
+    }
+
+    #[test]
+    fn phase29_attack_target_fallback_formation_retreat_and_determinism() {
+        use crate::orders::{Formation, OrderMode, SquadOrder, Stance, formation_offsets};
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+            StanceConfig,
+        };
+        use craft_core::SquadId;
+
+        let build = || {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(4));
+            let scene = SceneConfig {
+                name: "v3 phase29 orders".into(),
+                seed: 31,
+                tick_hz: 32,
+                map: MapConfig {
+                    seed: 13,
+                    size_x: 64,
+                    size_z: 64,
+                    max_height: 48,
+                    base_height: 10.0,
+                    hill_amplitude: 0.0,
+                },
+                lod: LodConfig::default(),
+                deployments: vec![
+                    DeploymentConfig {
+                        team: 0,
+                        kind: UnitKind::Swordsman,
+                        formation: FormationConfig::Line,
+                        count: 4,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (12.0, 12.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::HoldFire,
+                    },
+                    DeploymentConfig {
+                        team: 1,
+                        kind: UnitKind::Swordsman,
+                        formation: FormationConfig::Line,
+                        count: 2,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (20.0, 12.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::HoldFire,
+                    },
+                ],
+            };
+            setup_scene(app.world_mut(), &scene);
+            app
+        };
+        let mut app = build();
+        let world = app.world_mut();
+        step_fixed_tick(world);
+        assert!(issue_squad_order(
+            world,
+            SquadId(0),
+            SquadOrder::AttackTarget { target: UnitId(5) }
+        ));
+        assert!(issue_squad_order(
+            world,
+            SquadId(0),
+            SquadOrder::SetStance(Stance::Aggressive)
+        ));
+        {
+            let st = &world.resource::<SimSquads>().states[0];
+            assert_eq!(st.order_mode, OrderMode::AttackTarget);
+            assert_eq!(st.attack_target, Some(UnitId(5)));
+            assert_eq!(st.stance, Stance::Aggressive);
+        }
+        step_fixed_tick(world);
+        let target5 = world
+            .resource::<SimIndex>()
+            .get(UnitId(5))
+            .expect("enemy 5");
+        let entity0 = world.resource::<SimIndex>().get(UnitId(0)).expect("unit 0");
+        assert_eq!(
+            world.get::<SimOrderState>(entity0).and_then(|o| o.target),
+            Some(UnitId(5)),
+            "AttackTarget 应强制锁定指定目标"
+        );
+        // 目标死亡后回落到自动索敌并恢复到 Hold 模式。
+        world.get_mut::<SimHealth>(target5).expect("hp").hp = 0.0;
+        step_fixed_tick(world);
+        {
+            let st = &world.resource::<SimSquads>().states[0];
+            assert_eq!(st.attack_target, None);
+            assert_eq!(st.order_mode, OrderMode::Auto);
+            assert_eq!(st.target, Some(UnitId(4)), "目标死亡后应回落到另一敌人");
+        }
+        assert_eq!(
+            world.get::<SimOrderState>(entity0).map(|o| o.order_mode),
+            Some(OrderMode::Auto)
+        );
+
+        // SetFormation 只更新存活成员槽位偏移，不改变当前指令。
+        assert!(issue_squad_order(
+            world,
+            SquadId(0),
+            SquadOrder::SetFormation(Formation::Column)
+        ));
+        let expected = formation_offsets(
+            Formation::Column,
+            4,
+            UnitKind::Swordsman.default_stats().radius * 2.0 + 0.4,
+        );
+        let offsets: Vec<Vec2> = world
+            .query_filtered::<&SimOrderState, ()>()
+            .iter(world)
+            .filter(|o| o.squad == Some(SquadId(0)))
+            .map(|o| o.slot_offset)
+            .collect();
+        let mut sorted_expected = expected.clone();
+        sorted_expected.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        let mut sorted_offsets = offsets.clone();
+        sorted_offsets.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        assert_eq!(sorted_offsets, sorted_expected);
+        assert_eq!(
+            world.resource::<SimSquads>().states[0].order_mode,
+            OrderMode::Auto
+        );
+
+        // Retreat：非弓骑兵不主动索敌，只向目标点移动。
+        assert!(issue_squad_order(
+            world,
+            SquadId(0),
+            SquadOrder::Retreat {
+                target: Vec2::new(6.0, 6.0)
+            }
+        ));
+        assert_eq!(
+            world.resource::<SimSquads>().states[0].order_mode,
+            OrderMode::Retreat
+        );
+        let start_pos = world
+            .get::<SimPose>(entity0)
+            .map(|p| Vec2::new(p.pos.x, p.pos.z))
+            .expect("pose");
+        let start_dist = (start_pos - Vec2::new(6.0, 6.0)).length();
+        for _ in 0..48 {
+            step_fixed_tick(world);
+        }
+        assert_eq!(
+            world.get::<SimOrderState>(entity0).and_then(|o| o.target),
+            None,
+            "普通兵种 Retreat 不应主动索敌"
+        );
+        let end_pos = world
+            .get::<SimPose>(entity0)
+            .map(|p| Vec2::new(p.pos.x, p.pos.z))
+            .expect("pose");
+        assert!(
+            (end_pos - Vec2::new(6.0, 6.0)).length() < start_dist,
+            "Retreat 应向目标点移动"
+        );
+
+        // 相同指令序列在 workers=1/4 下哈希一致。
+        let run_hash = |workers: usize| -> u64 {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            let scene = SceneConfig {
+                name: "v3 phase29 det".into(),
+                seed: 32,
+                tick_hz: 32,
+                map: MapConfig {
+                    seed: 14,
+                    size_x: 64,
+                    size_z: 64,
+                    max_height: 48,
+                    base_height: 10.0,
+                    hill_amplitude: 0.0,
+                },
+                lod: LodConfig::default(),
+                deployments: vec![
+                    DeploymentConfig {
+                        team: 0,
+                        kind: UnitKind::Swordsman,
+                        formation: FormationConfig::Line,
+                        count: 4,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (16.0, 16.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Move(20.0, 20.0),
+                        stance: StanceConfig::Aggressive,
+                    },
+                    DeploymentConfig {
+                        team: 1,
+                        kind: UnitKind::Archer,
+                        formation: FormationConfig::Line,
+                        count: 4,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (38.0, 16.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::Defensive,
+                    },
+                ],
+            };
+            setup_scene(app.world_mut(), &scene);
+            let world = app.world_mut();
+            for _ in 0..8 {
+                step_fixed_tick(world);
+            }
+            assert!(issue_squad_order(
+                world,
+                SquadId(0),
+                SquadOrder::SetStance(Stance::Defensive)
+            ));
+            assert!(issue_squad_order(
+                world,
+                SquadId(0),
+                SquadOrder::SetFormation(Formation::Wedge)
+            ));
+            assert!(issue_squad_order(
+                world,
+                SquadId(0),
+                SquadOrder::AttackTarget { target: UnitId(4) }
+            ));
+            for _ in 0..24 {
+                step_fixed_tick(world);
+            }
+            assert!(issue_squad_order(
+                world,
+                SquadId(0),
+                SquadOrder::Retreat {
+                    target: Vec2::new(8.0, 8.0)
+                }
+            ));
+            for _ in 0..24 {
+                step_fixed_tick(world);
+            }
+            update_state_hash(world)
+        };
+        assert_eq!(
+            run_hash(1),
+            run_hash(4),
+            "指令序列在 workers=1/4 下哈希一致"
         );
     }
 }

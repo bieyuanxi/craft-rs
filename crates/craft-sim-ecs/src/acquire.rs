@@ -17,6 +17,7 @@ use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
 
 use crate::components::{SimHealth, SimIdentity, SimOrderState, SimPose, SkirmisherState};
+use crate::orders::{OrderMode, Stance};
 use crate::resources::{
     INVALID_DENSE, SimClock, SimDenseIndex, SimNav, SimPool, SimSquads, StageTimings,
 };
@@ -614,17 +615,24 @@ pub fn acquire_targets(world: &mut World) {
                     grid.refresh_leaders(&mut squads);
 
                     // 更新小队士气/溃逃状态并刷新到期或失效的小队共享目标。
-                    let mut changed_ranges: Vec<(u32, u32, Option<UnitId>)> = Vec::new();
+                    let mut changed_ranges: Vec<(u32, u32, Option<UnitId>, Option<OrderMode>)> =
+                        Vec::new();
                     // (first_dense, member_count, order_target, flow_slot, routing)
                     let mut routing_updates: Vec<(u32, u32, Option<Vec2>, u16, bool)> = Vec::new();
                     for sid in 0..squads.states.len() {
                         let old = squads.states[sid];
                         let old_target = old.target;
+                        let mut attack_target_cleared = false;
                         let ld = old.leader_dense as usize;
                         if ld >= grid.dense_alive.len() || grid.dense_alive[ld] == 0 {
                             squads.states[sid].target = None;
                             if old_target.is_some() {
-                                changed_ranges.push((old.first_dense, old.member_count, None));
+                                changed_ranges.push((
+                                    old.first_dense,
+                                    old.member_count,
+                                    None,
+                                    None,
+                                ));
                             }
                             continue;
                         }
@@ -677,6 +685,7 @@ pub fn acquire_targets(world: &mut World) {
                                         state.first_dense,
                                         state.member_count,
                                         state.target,
+                                        None,
                                     ));
                                 }
                                 continue;
@@ -714,12 +723,87 @@ pub fn acquire_targets(world: &mut World) {
                                     state.first_dense,
                                     state.member_count,
                                     state.target,
+                                    None,
                                 ));
                             }
                             continue;
                         }
 
-                        if state.attack_move
+                        let leader_kind = grid.dense_kind[ld];
+                        let stance = state.stance;
+                        if stance == Stance::HoldFire {
+                            state.target = None;
+                            state.cleanup_sweep = None;
+                            state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                            if state.target != old_target {
+                                changed_ranges.push((
+                                    state.first_dense,
+                                    state.member_count,
+                                    state.target,
+                                    None,
+                                ));
+                            }
+                            continue;
+                        }
+                        if state.order_mode == OrderMode::AttackTarget {
+                            if let Some(target_id) = state.attack_target {
+                                if grid.target_valid(leader_team, target_id, &dense_index) {
+                                    state.target = Some(target_id);
+                                    state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                                    if state.target != old_target {
+                                        changed_ranges.push((
+                                            state.first_dense,
+                                            state.member_count,
+                                            state.target,
+                                            None,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                state.attack_target = None;
+                            }
+                            // AttackTarget 目标失效后回到无行动指令（Auto）：
+                            // Aggressive 继续自动追击，Defensive 原地/射程内反击。
+                            state.order_mode = OrderMode::Auto;
+                            state.attack_move = false;
+                            attack_target_cleared = true;
+                            state.target = None;
+                            state.cleanup_sweep = None;
+                            state.next_refresh = tick;
+                            changed_ranges.push((
+                                state.first_dense,
+                                state.member_count,
+                                None,
+                                Some(OrderMode::Auto),
+                            ));
+                        }
+                        if state.order_mode == OrderMode::Retreat {
+                            let target = if leader_kind == UnitKind::HorseArcher {
+                                let radius = stance.auto_acquire_radius(leader_kind);
+                                (radius > 0.0)
+                                    .then(|| {
+                                        grid.nearest_enemy(leader_team, grid.dense_pos[ld], radius)
+                                    })
+                                    .flatten()
+                                    .map(|(id, _)| UnitId(id))
+                            } else {
+                                None
+                            };
+                            state.target = target;
+                            state.cleanup_sweep = None;
+                            state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                            if state.target != old_target {
+                                changed_ranges.push((
+                                    state.first_dense,
+                                    state.member_count,
+                                    state.target,
+                                    None,
+                                ));
+                            }
+                            continue;
+                        }
+
+                        if state.order_mode.is_attack_move()
                             && !state.manual_control
                             && !state.reached_dest
                             && let Some(dest) = state.order_target
@@ -738,11 +822,24 @@ pub fn acquire_targets(world: &mut World) {
                         }
                         if tick >= state.next_refresh {
                             let pos = grid.dense_pos[ld];
-                            let vision = grid.dense_kind[ld].default_stats().vision_range;
-                            let mut target = grid
-                                .nearest_enemy(leader_team, pos, vision)
-                                .map(|(id, _)| UnitId(id));
-                            if target.is_none() && state.attack_move && state.reached_dest {
+                            let stats = leader_kind.default_stats();
+                            let radius = if state.order_mode.is_charge() {
+                                stats.vision_range
+                            } else {
+                                stance.auto_acquire_radius(leader_kind)
+                            };
+                            let mut target = if radius > 0.0 {
+                                grid.nearest_enemy(leader_team, pos, radius)
+                                    .map(|(id, _)| UnitId(id))
+                            } else {
+                                None
+                            };
+                            if target.is_none()
+                                && stance == Stance::Aggressive
+                                && state.order_mode.is_attack_move()
+                                && state.reached_dest
+                                && !state.manual_control
+                            {
                                 target = grid
                                     .nearest_enemy(leader_team, pos, CLEANUP_ENGAGE_RADIUS)
                                     .map(|(id, _)| UnitId(id));
@@ -761,11 +858,12 @@ pub fn acquire_targets(world: &mut World) {
                             state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
                         }
                         let state = squads.states[sid];
-                        if state.target != old_target {
+                        if state.target != old_target || attack_target_cleared {
                             changed_ranges.push((
                                 state.first_dense,
                                 state.member_count,
                                 state.target,
+                                None,
                             ));
                         }
                     }
@@ -811,7 +909,8 @@ pub fn acquire_targets(world: &mut World) {
                                     }
                                 }
                             }
-                            for &(first_dense, member_count, target) in &changed_ranges {
+                            for &(first_dense, member_count, target, mode_update) in &changed_ranges
+                            {
                                 let start = first_dense as usize;
                                 let end = start.saturating_add(member_count as usize);
                                 if end <= base || start >= table_end {
@@ -825,6 +924,9 @@ pub fn acquire_targets(world: &mut World) {
                                         orders[idx].state = UnitState::Dead;
                                     } else if orders[idx].state != UnitState::Routing {
                                         orders[idx].target = target;
+                                        if let Some(mode) = mode_update {
+                                            orders[idx].order_mode = mode;
+                                        }
                                     }
                                 }
                             }
@@ -886,7 +988,10 @@ pub fn apply_skirmisher_avoidance(world: &mut World) {
             removals.push((sim_id, entity, alive));
             continue;
         };
-        if order.target != Some(avoid_target) || order.state == UnitState::Routing {
+        if order.target != Some(avoid_target)
+            || order.state == UnitState::Routing
+            || order.order_mode == OrderMode::AttackTarget
+        {
             continue;
         }
         let (Some(identity), Some(pose)) = (

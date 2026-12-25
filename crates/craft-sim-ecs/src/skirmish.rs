@@ -16,6 +16,7 @@ use crate::components::{
     HorseArcherState, SimHealth, SimIdentity, SimLod, SimMotion, SimOrderState, SimPose,
 };
 use crate::movement::{MoveCtx, TURN_RATE, move_one, try_move_xz, wrap_angle};
+use crate::orders::{OrderMode, Stance};
 use crate::resources::{SimClock, SimDenseIndex, SimNav, SimSpecialUnits, SimSquads, StageTimings};
 
 #[inline]
@@ -102,6 +103,31 @@ pub fn update_skirmishers(
             state.kite_target = None;
             state.kite_retreating = false;
             state.kite_blocked = false;
+            move_one(
+                identity,
+                &mut pose,
+                &mut motion,
+                order,
+                &nav.grid,
+                &nav.flows,
+                &ctx,
+                dt_eff,
+            );
+            continue;
+        }
+
+        // 风筝仅对 Auto/AttackMove/AttackTarget 且非 HoldFire 生效；
+        // Move/Retreat/Hold/Stop/Charge 保持指令路线（与主线骑射规则一致）。
+        let kite_allowed = order.stance != Stance::HoldFire
+            && matches!(
+                order.order_mode,
+                OrderMode::Auto | OrderMode::AttackMove | OrderMode::AttackTarget
+            );
+        if !kite_allowed {
+            state.kite_target = None;
+            state.kite_retreating = false;
+            state.kite_blocked = false;
+            state.kite_anchor = cur;
             move_one(
                 identity,
                 &mut pose,

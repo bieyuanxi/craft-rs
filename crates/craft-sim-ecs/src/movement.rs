@@ -13,6 +13,7 @@ use craft_sim_kernel::{UnitKind, UnitTraits};
 
 use crate::acquire::EcsAcquireGrid;
 use crate::components::{SimHealth, SimIdentity, SimLod, SimMotion, SimOrderState, SimPose};
+use crate::orders::{OrderMode, Stance};
 use crate::resources::{SimClock, SimDenseIndex, SimNav, SimPool, SimSquads, StageTimings};
 
 /// 固定逻辑分片数，与物理 worker 数解耦；仅影响任务切分，不改变每单位结果。
@@ -179,6 +180,8 @@ pub(crate) fn move_one(
     let mut move_dist = 0.0_f32;
     let mut charge_building = false;
 
+    let mode = order.order_mode;
+    let stance = order.stance;
     if routing {
         if let Some(target) = order.order_target {
             speed *= crate::acquire::ROUT_SPEED_MULT;
@@ -189,9 +192,28 @@ pub(crate) fn move_one(
                 move_dist = dist;
             }
         }
+    } else if mode == OrderMode::Retreat {
+        if let Some(target) = order.order_target {
+            let dest = target + slot_total;
+            let delta = dest - cur;
+            let dist = delta.length();
+            if delta.is_finite() && dist > 1e-3 {
+                let direct = delta / dist;
+                let probe = cur - slot_total;
+                let flow_dir = sample_flow_dir(flows, order.flow_slot, probe);
+                let dir = if dist > DIRECT_NEAR && flow_dir.length_squared() > 1e-8 {
+                    flow_dir.normalize()
+                } else {
+                    direct
+                };
+                move_dir = Some(dir);
+                move_dist = dist;
+            }
+        }
     } else if let Some((_target_pos, delta, dist)) = target_info {
         let range = ctx.ranges[kind.index()];
-        if dist <= range {
+        // Move 指令保持阵型行军；其余行动指令进入射程后停步交给 Combat。
+        if dist <= range && mode != OrderMode::Move {
             motion.momentum = Vec2::ZERO;
             motion.stuck_ticks = 0;
             if dist > 1e-4 {
@@ -206,9 +228,17 @@ pub(crate) fn move_one(
             }
             return;
         }
-        let chase = order.charge_order || squad.is_some_and(|s| s.attack_move && s.reached_dest);
+        let chase = match mode {
+            OrderMode::Charge | OrderMode::AttackTarget => true,
+            OrderMode::AttackMove => {
+                stance == Stance::Aggressive
+                    && squad.is_some_and(|s| s.attack_move && s.reached_dest)
+            }
+            OrderMode::Auto => stance == Stance::Aggressive,
+            OrderMode::Hold | OrderMode::Stop | OrderMode::Move | OrderMode::Retreat => false,
+        };
         if chase {
-            if order.charge_order {
+            if mode == OrderMode::Charge {
                 speed *= 1.4;
                 if shock_cavalry {
                     speed *= 1.0 + 0.35 * motion.charge.clamp(0.0, 1.0);
@@ -218,7 +248,7 @@ pub(crate) fn move_one(
                 move_dir = Some(delta / dist);
                 move_dist = (dist - range).max(0.0);
             }
-            charge_building = can_charge || order.charge_order;
+            charge_building = can_charge || mode == OrderMode::Charge;
         } else if let Some(target) = order.order_target {
             let dest = target + slot_total;
             let delta = dest - cur;
@@ -250,7 +280,7 @@ pub(crate) fn move_one(
         }
     } else if let Some(target) = order.order_target {
         let (dest, use_flow) = if let Some(squad) = squad
-            && squad.attack_move
+            && mode.is_attack_move()
             && squad.reached_dest
             && let Some(sweep) = squad.cleanup_sweep
         {

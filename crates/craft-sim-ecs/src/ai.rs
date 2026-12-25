@@ -4,19 +4,20 @@
 //! - 战斗群层：按角色（Assault/RangedSupport/Flank/Reserve/Defend）把战役目标转换为带
 //!   本群车道偏移的攻击移动/坚守目标，仅目标变化超过阈值时才下发指令；
 //! - 小队层：Acquire 的到达判定 + 64m 清剿 + 地图中心集结/溃逃；
-//! - 玩家接管：`issue_squad_manual_order` 设置 `manual_control`，AI 跳过该小队；
-//!   未接管小队由 AI 下发目标后 `flow_slot=u16::MAX`（Movement 回退直线+NavGrid 滑动转向）。
+//! - 玩家接管：`issue_squad_order`（兼容包装 `issue_squad_manual_order`）设置 `manual_control`，
+//!   AI 跳过该小队；未接管小队由 AI 下发目标后 `flow_slot=u16::MAX`（Movement 回退直线+NavGrid 滑动转向）。
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use bevy_ecs::prelude::*;
 use craft_core::{SquadId, TeamId, Vec2};
-use craft_sim_api::UnitState;
 use craft_sim_kernel::{GroupRole, UnitKind};
 
 use crate::acquire::EcsAcquireGrid;
-use crate::components::{SimHealth, SimOrderState};
+use crate::orders::{
+    OrderMode, SquadOrder, Stance, apply_action_order_to_members, issue_squad_order,
+};
 use crate::resources::{SimClock, SimNav, SimSquads, StageTimings};
 
 pub(crate) const AI_DECISION_INTERVAL: u64 = 32;
@@ -122,75 +123,17 @@ pub fn role_for_kind(kind: UnitKind) -> GroupRole {
     kind.def().group_role
 }
 
-/// 玩家手动接管一个小队：显式设置移动目标并禁用 AI 清剿/集结与周期重规划。
+/// 兼容入口：玩家手动接管一个小队并下达 Move/Hold 指令（禁用 AI 清剿/集结与周期重规划）。
 pub fn issue_squad_manual_order(
     world: &mut World,
     squad_id: SquadId,
     target: Option<Vec2>,
 ) -> bool {
-    let tick = world.resource::<SimClock>().tick;
-    let flow_slot = target
-        .filter(|p| p.is_finite())
-        .map(|p| world.resource_mut::<SimNav>().reserve_flow_slot(p))
-        .unwrap_or(u16::MAX);
-    let (first_dense, member_count) = {
-        let mut squads = world.resource_mut::<SimSquads>();
-        let Some(state) = squads.states.get_mut(squad_id.0 as usize) else {
-            return false;
-        };
-        state.manual_control = true;
-        state.order_target = target.filter(|p| p.is_finite());
-        state.flow_slot = flow_slot;
-        state.cleanup_sweep = None;
-        state.reached_dest = false;
-        state.attack_move = false;
-        state.routing = false;
-        state.target = None;
-        state.next_refresh = tick;
-        (state.first_dense, state.member_count)
+    let order = match target.filter(|p| p.is_finite()) {
+        Some(target) => SquadOrder::Move { target },
+        None => SquadOrder::Hold,
     };
-    apply_order_to_members(world, first_dense, member_count, target, false, flow_slot);
-    true
-}
-
-fn apply_order_to_members(
-    world: &mut World,
-    first_dense: u32,
-    member_count: u32,
-    target: Option<Vec2>,
-    attack_move: bool,
-    flow_slot: u16,
-) {
-    let mut query = world.query_filtered::<(&SimHealth, &mut SimOrderState), ()>();
-    let Ok(iter) = query.contiguous_iter_mut(world) else {
-        return;
-    };
-    let mut base = 0usize;
-    for (healths, mut orders) in iter {
-        let orders = orders.bypass_change_detection();
-        let len = orders.len();
-        let table_end = base + len;
-        let start = first_dense as usize;
-        let end = start.saturating_add(member_count as usize);
-        if end > base && start < table_end {
-            let lo = start.max(base) - base;
-            let hi = end.min(table_end) - base;
-            for idx in lo..hi {
-                if healths[idx].hp <= 0.0 {
-                    continue;
-                }
-                orders[idx].order_target = target;
-                orders[idx].flow_slot = flow_slot;
-                orders[idx].target = None;
-                orders[idx].charge_order = false;
-                let _ = attack_move;
-                if orders[idx].state != UnitState::Routing {
-                    orders[idx].state = UnitState::Idle;
-                }
-            }
-        }
-        base = table_end;
-    }
+    issue_squad_order(world, squad_id, order)
 }
 
 fn clamp_to_map(point: Vec2, origin: Vec2, width_m: f32, depth_m: f32) -> Vec2 {
@@ -232,7 +175,7 @@ pub fn update_ai(world: &mut World) {
             nav.grid.depth() as f32 * nav.grid.cell_size(),
         )
     };
-    let mut updates: Vec<(u32, u32, Option<Vec2>, u16)> = Vec::new();
+    let mut updates: Vec<(u32, u32, Option<Vec2>, u16, OrderMode, Stance)> = Vec::new();
     world.resource_scope(|world, mut ai: Mut<SimAiState>| {
         world.resource_scope(|world, mut squads: Mut<SimSquads>| {
             world.resource_scope(|world, grid: Mut<EcsAcquireGrid>| {
@@ -453,14 +396,28 @@ pub fn update_ai(world: &mut World) {
                         // 动态 AI 目标保持直线+NavGrid 滑动转向（大图同步整图流场
                         // 计算成本过高；按需流场槽位保留给显式手动接管目标）。
                         let flow_slot = u16::MAX;
+                        let order_mode = if is_attack {
+                            OrderMode::AttackMove
+                        } else {
+                            OrderMode::Hold
+                        };
                         st.order_target = order_target;
                         st.flow_slot = flow_slot;
+                        st.order_mode = order_mode;
+                        st.attack_target = None;
                         st.attack_move = is_attack;
                         st.reached_dest = false;
                         st.cleanup_sweep = None;
                         st.target = None;
                         st.next_refresh = tick;
-                        updates.push((st.first_dense, st.member_count, order_target, flow_slot));
+                        updates.push((
+                            st.first_dense,
+                            st.member_count,
+                            order_target,
+                            flow_slot,
+                            order_mode,
+                            st.stance,
+                        ));
                         applied += 1;
                     }
                     if applied > 0 {
@@ -468,14 +425,15 @@ pub fn update_ai(world: &mut World) {
                         ai.orders_issued = ai.orders_issued.saturating_add(applied);
                     }
                 }
-                for (first_dense, member_count, target, flow_slot) in updates {
-                    apply_order_to_members(
+                for (first_dense, member_count, target, flow_slot, mode, stance) in updates {
+                    apply_action_order_to_members(
                         world,
                         first_dense,
                         member_count,
                         target,
-                        true,
+                        mode,
                         flow_slot,
+                        stance,
                     );
                 }
             });

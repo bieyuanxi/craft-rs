@@ -12,6 +12,8 @@ use craft_voxel::{BlockRegistry, VoxelWorld};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::orders::{Formation, OrderMode, Stance};
+
 /// v3 状态哈希 schema 版本；旧 v1 hash 不作为兼容目标。
 pub const ECS_STATE_HASH_VERSION: u32 = 5;
 
@@ -410,6 +412,16 @@ pub struct SquadEcsState {
     pub attack_move: bool,
     /// 玩家手动接管标记：为 true 时跳过 AI 清剿/集结重规划，保留显式指令。
     pub manual_control: bool,
+    /// 小队当前姿态（HoldFire/Defensive/Aggressive）。
+    pub stance: Stance,
+    /// 小队当前行为指令模式。
+    pub order_mode: OrderMode,
+    /// 当前阵型（SetFormation 更新槽位偏移）。
+    pub formation: Formation,
+    /// AttackTarget 指令的显式目标；死亡/失效后清空并回到自动索敌。
+    pub attack_target: Option<UnitId>,
+    /// 小队成员兵种半径（SetFormation 重新计算槽位间距）。
+    pub radius: f32,
 }
 
 #[derive(Resource, Default, Debug)]

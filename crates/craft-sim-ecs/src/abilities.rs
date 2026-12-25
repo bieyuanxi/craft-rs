@@ -24,6 +24,7 @@ use crate::components::{
     HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimMotion, SimOrderState,
     SimPose,
 };
+use crate::orders::Stance;
 use crate::resources::{
     SimClock, SimDenseIndex, SimIndex, SimParams, SimSpecialUnits, SimTerrain, StageTimings,
 };
@@ -173,8 +174,26 @@ fn decide_special_unit(
         cooldown_changed = true;
     }
 
-    if orders[i].state == UnitState::Routing {
-        if combat.attack_phase == AttackPhase::Windup {
+    let identity = &identities[i];
+    let kind = identity.kind;
+    let mut rose_state = (kind == UnitKind::RoseKnight).then(|| lookup_rose(rose_entries, dense));
+    let mut horse_state =
+        (kind == UnitKind::HorseArcher).then(|| lookup_horse(horse_entries, dense));
+    let order = &orders[i];
+    if order.state == UnitState::Routing || order.stance == Stance::HoldFire {
+        if let Some(rose) = rose_state.as_mut()
+            && rose.spin_timer > 0.0
+        {
+            rose.spin_timer = 0.0;
+            rose.spin_progress = 0.0;
+            rose_updates.push((identity.sim_id, *rose));
+        }
+        let needs_reset = combat.attack_phase != AttackPhase::Idle
+            || combat.windup_timer != 0.0
+            || combat.windup_total != 0.0
+            || combat.windup_target.is_some()
+            || combat.blocked_ticks != 0;
+        if needs_reset {
             emit_action(
                 actions,
                 dense,
@@ -191,9 +210,6 @@ fn decide_special_unit(
         }
         return;
     }
-    let identity = &identities[i];
-    let kind = identity.kind;
-    let mut rose_state = (kind == UnitKind::RoseKnight).then(|| lookup_rose(rose_entries, dense));
     if rose_state.is_some_and(|r| r.spin_timer > 0.0) {
         // 旋转大剑进行中：保持攻击姿态并跳过普通攻击。
         emit_action(
@@ -206,10 +222,6 @@ fn decide_special_unit(
         );
         return;
     }
-    let mut horse_state =
-        (kind == UnitKind::HorseArcher).then(|| lookup_horse(horse_entries, dense));
-
-    let order = &orders[i];
     let Some(tid) = order.target else {
         if combat.attack_phase == AttackPhase::Windup {
             emit_action(
