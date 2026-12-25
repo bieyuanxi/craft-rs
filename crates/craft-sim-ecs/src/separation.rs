@@ -191,6 +191,35 @@ impl SepScratch {
     }
 }
 
+#[inline]
+pub(crate) fn sep_cell_span(
+    scratch: &SepScratch,
+    lo_x: f32,
+    hi_x: f32,
+    lo_z: f32,
+    hi_z: f32,
+) -> Option<(usize, usize, usize, usize)> {
+    if scratch.cols == 0 || scratch.rows == 0 || scratch.cell_size <= 0.0 {
+        return None;
+    }
+    let inv = 1.0 / scratch.cell_size;
+    let max_cx = (scratch.cols - 1) as f32;
+    let max_cz = (scratch.rows - 1) as f32;
+    let fx0 = ((lo_x - scratch.origin.x) * inv).floor();
+    let fx1 = ((hi_x - scratch.origin.x) * inv).floor();
+    let fz0 = ((lo_z - scratch.origin.y) * inv).floor();
+    let fz1 = ((hi_z - scratch.origin.y) * inv).floor();
+    if !fx0.is_finite() || !fx1.is_finite() || !fz0.is_finite() || !fz1.is_finite() {
+        return None;
+    }
+    Some((
+        fx0.clamp(0.0, max_cx) as usize,
+        fx1.clamp(0.0, max_cx) as usize,
+        fz0.clamp(0.0, max_cz) as usize,
+        fz1.clamp(0.0, max_cz) as usize,
+    ))
+}
+
 /// 对一个无序单位对施加对称质量加权分离推力。
 /// 绝大多数候选对不重叠：筛选强制内联，重叠后的质量/除法结算拆到 out-of-line。
 #[inline(always)]

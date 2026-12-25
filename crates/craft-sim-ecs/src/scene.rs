@@ -381,6 +381,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     {
         let mut params = world.resource_mut::<SimParams>();
         params.seed = scene.seed;
+        params.tick_hz = tick_hz;
     }
     let _ = world.resource::<SimPool>();
     SceneSetupStats {

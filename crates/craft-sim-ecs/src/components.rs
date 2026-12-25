@@ -109,8 +109,16 @@ impl Default for SimLod {
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[component(storage = "SparseSet")]
 pub struct Burning {
+    /// 剩余燃烧时间（秒，便于表现/调试；内部判定使用整数 tick 计数）。
     pub remaining: f32,
+    /// 剩余燃烧比例（0..=1，按余烬时长归一）。
     pub burn_ratio: f32,
+    /// 距离下一次灼烧跳伤的 tick 数（0 表示本 tick 跳伤）。
+    pub tick_timer: u32,
+    /// 剩余燃烧 tick 数。
+    pub ticks_remaining: u32,
+    /// 施加灼烧的兵种（用于 effective_damage 克制/护甲结算）。
+    pub attacker: UnitKind,
 }
 
 /// 玫瑰骑士旋转大剑/重斩技能状态（稀有组件，SparseSet）。

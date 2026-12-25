@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1 热路径优化完成，Phase 2.0 接入 Acquire/Combat/Projectile 基础战斗闭环，Phase 2.1 完成弹丸/战斗/索敌热路径优化（见第 11/12/13 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1 热路径优化完成，Phase 2.0 接入 Acquire/Combat/Projectile，Phase 2.1 完成弹丸/战斗/索敌热路径优化，Phase 2.2 补齐追击/停步交战与火场 Burning SparseSet（见第 11–14 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -245,3 +245,22 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 | 500k | 8.959 | 6.978 | 1.369 | 1.248 | 3.322 | 1.013 | 0.008 | 1.984 | 10.497 | 12.526 | 426/683 |
 
 - 仍需注意：v3 缺少完整 AI/士气/能力/火场/地形/steering，不能据此判定整体玩法收益；100k separation（1.140 vs 0.853ms）与 combat（0.205 vs 0.086ms）仍慢于主线；下一轮继续优化小图 separation/combat 活跃集，并进入 Phase 2.2 补齐完整玩法语义后再做正式 Go/No-Go。
+
+## 14. Phase 2.2 追击/停步交战与火场 Burning（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-2.md`](../perf/records/2026-12-25-ecs-v3-phase2-2.md)：
+
+- **Movement 追击/停步**：读取本 tick Acquire 的 `dense_pos/dense_alive/dense_team` 与 `SimDenseIndex`，有效目标进入 `attack_range` 即停步并面向目标，否则直接朝目标移动（受限 `NavGrid` 滑动约束）；无目标继续使用共享流场移动；不新增位置快照；
+- **火油罐/火场/Burning SparseSet**：`FirePot` 命中生成 1.5m 爆燃 + 2.8m/4s 火场；新增 `SimSet::Fire` 阶段复用分离网格查询候选，每 0.125s 刷新 `Burning`（SparseSet）组件，0.5s 跳 4 点远程伤害、1.5s 余烬，到期/死亡移除组件；`Burning` 字段扩展为整数 tick 状态 + 展示字段；
+- **验证**：新增 `phase22_firepot_ignites_burning_and_is_worker_deterministic` 测试；tests 6 passed；clippy/fmt/perf_records 通过；`fire_pot_demo` 92 单位 120t fire 阶段 0.0053ms；`alpha_100k_all_kinds` 100,784 单位 200t 冒烟无 panic；
+- **性能（同机交替 3 轮中位，200t，workers=4）**：
+
+| 场景 | v3 tick_ms（含 snapshot） | v3 sim_ms | v3 acquire | v3 movement | v3 separation | v3 combat | v3 projectile | v3 snapshot | v1 tick_ms | v1 tick+snap | v3 阵亡/v1 阵亡 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 0.381 | 0.343 | 0.072 | 0.075 | 0.160 | 0.026 | 0.000 | 0.039 | 0.574 | 0.611 | 24/96 |
+| 100k | 2.321 | 1.898 | 0.255 | 0.282 | 1.140 | 0.207 | 0.003 | 0.423 | 2.033 | 2.436 | 74/95 |
+| 300k | 5.425 | 4.263 | 0.795 | 0.764 | 2.089 | 0.595 | 0.005 | 1.161 | 6.169 | 7.382 | 220/589 |
+| 500k | 8.922 | 6.954 | 1.384 | 1.247 | 3.307 | 1.003 | 0.007 | 1.968 | 10.526 | 12.557 | 363/683 |
+
+- 确定性：10k/100k 200t、300k/500k 100t 的 workers 1/4 哈希一致；100k 200t 1/2/4/8 一致；alpha 场景不含 FirePot 故 fire_avg≈0；行为变化导致 v3 哈希进入 Phase 2.2 新基线；
+- 仍缺：玫瑰骑士/弓骑兵/风筝能力（SparseSet 状态组件）、士气/溃逃与 AI 层级、地形高度/视线/raycast、完整阵型/steering/冲锋；`Burning` 暂未纳入快照/哈希 schema；下一步 Phase 2.3 补齐剩余能力与士气/指令后再做正式 Go/No-Go。

@@ -13,7 +13,11 @@ use craft_sim_kernel::{ProjectileKind, UnitKind, effective_damage};
 
 use crate::combat::{DamageQueue, SimProjectile, SimProjectiles, apply_damage_queue};
 use crate::components::{SimHealth, SimIdentity, SimPose};
-use crate::resources::{SimClock, SimParams, StageTimings};
+use crate::fire::{
+    FIRE_IMPACT_DAMAGE, FIRE_IMPACT_RADIUS, FIRE_PATCH_RADIUS, FIRE_PATCH_SECONDS,
+    MAX_FIRE_PATCHES, seconds_to_ticks,
+};
+use crate::resources::{SimClock, SimFirePatch, SimFireState, SimParams, StageTimings};
 use crate::separation::{SEP_MAX_SPEED, SepScratch};
 
 const SEP_CELL_EMPTY: u32 = u32::MAX;
@@ -229,9 +233,53 @@ fn apply_impact(
     impact_pos: Vec3,
     impact_speed: f32,
     slack: f32,
+    tick_hz: u32,
     dmg: &mut DamageQueue,
+    fire: &mut SimFireState,
     splash_buf: &mut Vec<usize>,
 ) {
+    if proj.kind == ProjectileKind::FirePot {
+        // 火油罐：1.5m 初始爆燃（6 远程伤害）+ 2.8m 持续 4s 火场。
+        let center = hit
+            .and_then(|dense| poses.get(dense).map(|p| p.pos))
+            .unwrap_or(impact_pos);
+        splash_candidates(
+            scratch,
+            identities,
+            poses,
+            healths,
+            dmg,
+            Vec2::new(center.x, center.z),
+            FIRE_IMPACT_RADIUS,
+            proj.team,
+            slack,
+            splash_buf,
+        );
+        let base_damage = if proj.damage.is_finite() && proj.damage >= 0.0 {
+            proj.damage
+        } else {
+            FIRE_IMPACT_DAMAGE
+        };
+        for &dense in splash_buf.iter() {
+            let target_kind = identities[dense].kind;
+            let final_damage = effective_damage(proj.attacker, target_kind, base_damage, true);
+            dmg.add(dense, final_damage);
+        }
+        if fire.patches.len() < MAX_FIRE_PATCHES {
+            let seed = fire.next_seed;
+            fire.next_seed = fire.next_seed.wrapping_add(1);
+            fire.patches.push(SimFirePatch {
+                pos: center,
+                radius: FIRE_PATCH_RADIUS,
+                remaining_ticks: seconds_to_ticks(FIRE_PATCH_SECONDS, tick_hz),
+                refresh_countdown: 0,
+                owner_team: proj.team,
+                attacker: proj.attacker,
+                seed,
+            });
+        }
+        return;
+    }
     if proj.splash_radius > 0.0 {
         splash_candidates(
             scratch,
@@ -245,9 +293,14 @@ fn apply_impact(
             slack,
             splash_buf,
         );
+        let base_damage = if proj.damage.is_finite() && proj.damage >= 0.0 {
+            proj.damage
+        } else {
+            FIRE_IMPACT_DAMAGE
+        };
         for &dense in splash_buf.iter() {
             let target_kind = identities[dense].kind;
-            let final_damage = effective_damage(proj.attacker, target_kind, proj.damage, true);
+            let final_damage = effective_damage(proj.attacker, target_kind, base_damage, true);
             dmg.add(dense, final_damage);
         }
         return;
@@ -295,118 +348,124 @@ pub fn projectile_system(world: &mut World) {
     world.resource_scope(|world, mut dmg: Mut<DamageQueue>| {
         world.resource_scope(|world, mut projectiles: Mut<SimProjectiles>| {
             world.resource_scope(|world, params: Mut<SimParams>| {
-                world.resource_scope(|world, scratch: Mut<SepScratch>| {
-                    if scratch.grid_tick != tick {
-                        return;
-                    }
-                    let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
-                    let mut splash_buf: Vec<usize> = Vec::new();
-                    {
-                        let mut query =
-                            world.query_filtered::<(&SimIdentity, &SimPose, &SimHealth), ()>();
-                        let Ok(iter) = query.contiguous_iter(world) else {
-                            return;
-                        };
-                        let tables: Vec<(&[SimIdentity], &[SimPose], &[SimHealth])> =
-                            iter.collect();
-                        if tables.len() != 1 {
+                world.resource_scope(|world, mut fire: Mut<SimFireState>| {
+                    world.resource_scope(|world, scratch: Mut<SepScratch>| {
+                        if scratch.grid_tick != tick {
                             return;
                         }
-                        let (identities, poses, healths) = tables[0];
-                        let dense = identities.len();
-                        if dense == 0 {
-                            projectiles.items.clear();
-                            return;
-                        }
-                        dmg.begin_tick(dense);
-                        for proj in projectiles.items.iter_mut() {
-                            if !proj.alive {
-                                continue;
-                            }
-                            proj.age += dt;
-                            if proj.age > params.max_projectile_time {
-                                proj.alive = false;
-                                continue;
-                            }
-                            let raw_g = params.gravity * proj.gravity_multiplier;
-                            let g = if raw_g.is_finite() { raw_g } else { 0.0 };
-                            let speed = proj.velocity.length();
-                            if !speed.is_finite() {
-                                proj.alive = false;
-                                continue;
-                            }
-                            let total_step = speed * dt;
-                            let sub_count = if total_step.is_finite() && total_step > 0.0 {
-                                ((total_step / MAX_SUBSTEP_DIST).ceil() as usize)
-                                    .clamp(1, MAX_SUBSTEPS)
-                            } else {
-                                1
+                        let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
+                        let mut splash_buf: Vec<usize> = Vec::new();
+                        {
+                            let mut query =
+                                world.query_filtered::<(&SimIdentity, &SimPose, &SimHealth), ()>();
+                            let Ok(iter) = query.contiguous_iter(world) else {
+                                return;
                             };
-                            let sub_dt = dt / sub_count as f32;
-                            let mut resolved = false;
-                            for _ in 0..sub_count {
-                                let prev = proj.pos;
-                                let mut vel = proj.velocity;
-                                vel.y -= g * sub_dt;
-                                let next = prev + vel * sub_dt;
-                                proj.velocity = vel;
-                                if !prev.is_finite() || !next.is_finite() {
-                                    proj.alive = false;
-                                    resolved = true;
-                                    break;
-                                }
-                                let impact_speed = vel.length();
-                                if let Some((hit_dense, hit_pos)) = segment_hit(
-                                    &scratch, identities, poses, healths, &dmg, prev, next,
-                                    proj.team, slack,
-                                ) {
-                                    apply_impact(
-                                        &scratch,
-                                        identities,
-                                        poses,
-                                        healths,
-                                        proj,
-                                        Some(hit_dense),
-                                        hit_pos,
-                                        impact_speed,
-                                        slack,
-                                        &mut dmg,
-                                        &mut splash_buf,
-                                    );
-                                    proj.alive = false;
-                                    resolved = true;
-                                    break;
-                                }
-                                if next.y <= 0.0 && prev.y > 0.0 {
-                                    let t = (prev.y / (prev.y - next.y)).clamp(0.0, 1.0);
-                                    let impact_pos = prev + (next - prev) * t;
-                                    apply_impact(
-                                        &scratch,
-                                        identities,
-                                        poses,
-                                        healths,
-                                        proj,
-                                        None,
-                                        impact_pos,
-                                        impact_speed,
-                                        slack,
-                                        &mut dmg,
-                                        &mut splash_buf,
-                                    );
-                                    proj.alive = false;
-                                    resolved = true;
-                                    break;
-                                }
-                                proj.pos = next;
+                            let tables: Vec<(&[SimIdentity], &[SimPose], &[SimHealth])> =
+                                iter.collect();
+                            if tables.len() != 1 {
+                                return;
                             }
-                            if !resolved && proj.alive && out_of_bounds(&scratch, proj.pos) {
-                                proj.alive = false;
+                            let (identities, poses, healths) = tables[0];
+                            let dense = identities.len();
+                            if dense == 0 {
+                                projectiles.items.clear();
+                                return;
                             }
+                            dmg.begin_tick(dense);
+                            for proj in projectiles.items.iter_mut() {
+                                if !proj.alive {
+                                    continue;
+                                }
+                                proj.age += dt;
+                                if proj.age > params.max_projectile_time {
+                                    proj.alive = false;
+                                    continue;
+                                }
+                                let raw_g = params.gravity * proj.gravity_multiplier;
+                                let g = if raw_g.is_finite() { raw_g } else { 0.0 };
+                                let speed = proj.velocity.length();
+                                if !speed.is_finite() {
+                                    proj.alive = false;
+                                    continue;
+                                }
+                                let total_step = speed * dt;
+                                let sub_count = if total_step.is_finite() && total_step > 0.0 {
+                                    ((total_step / MAX_SUBSTEP_DIST).ceil() as usize)
+                                        .clamp(1, MAX_SUBSTEPS)
+                                } else {
+                                    1
+                                };
+                                let sub_dt = dt / sub_count as f32;
+                                let mut resolved = false;
+                                for _ in 0..sub_count {
+                                    let prev = proj.pos;
+                                    let mut vel = proj.velocity;
+                                    vel.y -= g * sub_dt;
+                                    let next = prev + vel * sub_dt;
+                                    proj.velocity = vel;
+                                    if !prev.is_finite() || !next.is_finite() {
+                                        proj.alive = false;
+                                        resolved = true;
+                                        break;
+                                    }
+                                    let impact_speed = vel.length();
+                                    if let Some((hit_dense, hit_pos)) = segment_hit(
+                                        &scratch, identities, poses, healths, &dmg, prev, next,
+                                        proj.team, slack,
+                                    ) {
+                                        apply_impact(
+                                            &scratch,
+                                            identities,
+                                            poses,
+                                            healths,
+                                            proj,
+                                            Some(hit_dense),
+                                            hit_pos,
+                                            impact_speed,
+                                            slack,
+                                            params.tick_hz,
+                                            &mut dmg,
+                                            &mut fire,
+                                            &mut splash_buf,
+                                        );
+                                        proj.alive = false;
+                                        resolved = true;
+                                        break;
+                                    }
+                                    if next.y <= 0.0 && prev.y > 0.0 {
+                                        let t = (prev.y / (prev.y - next.y)).clamp(0.0, 1.0);
+                                        let impact_pos = prev + (next - prev) * t;
+                                        apply_impact(
+                                            &scratch,
+                                            identities,
+                                            poses,
+                                            healths,
+                                            proj,
+                                            None,
+                                            impact_pos,
+                                            impact_speed,
+                                            slack,
+                                            params.tick_hz,
+                                            &mut dmg,
+                                            &mut fire,
+                                            &mut splash_buf,
+                                        );
+                                        proj.alive = false;
+                                        resolved = true;
+                                        break;
+                                    }
+                                    proj.pos = next;
+                                }
+                                if !resolved && proj.alive && out_of_bounds(&scratch, proj.pos) {
+                                    proj.alive = false;
+                                }
+                            }
+                            drop(tables);
                         }
-                        drop(tables);
-                    }
-                    projectiles.items.retain(|p| p.alive);
-                    apply_damage_queue(world, &dmg);
+                        projectiles.items.retain(|p| p.alive);
+                        apply_damage_queue(world, &dmg);
+                    });
                 });
             });
         });

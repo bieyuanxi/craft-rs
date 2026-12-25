@@ -115,6 +115,7 @@ fn main() {
     let mut combat_decide_ms = 0.0f64;
     let mut combat_apply_ms = 0.0f64;
     let mut projectile_ms = 0.0f64;
+    let mut fire_ms = 0.0f64;
     let mut snapshot_ms = 0.0f64;
     for _ in 0..args.ticks {
         let started = Instant::now();
@@ -136,6 +137,7 @@ fn main() {
         combat_decide_ms += timings.combat_decide_ms;
         combat_apply_ms += timings.combat_apply_ms;
         projectile_ms += timings.projectile_ms;
+        fire_ms += timings.fire_ms;
         snapshot_ms += timings.snapshot_ms;
     }
     let n = args.ticks.max(1) as f64;
@@ -166,6 +168,7 @@ fn main() {
             "combat_decide_avg": combat_decide_ms / n,
             "combat_apply_avg": combat_apply_ms / n,
             "projectile_avg": projectile_ms / n,
+            "fire_avg": fire_ms / n,
             "snapshot_avg": snapshot_ms / n,
         },
         "alive_units": snap.units.len(),

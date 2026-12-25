@@ -42,9 +42,9 @@ pub struct EcsAcquireGrid {
     teams: Vec<TeamCells>,
     total: usize,
     /// 每 tick 由热列提取的稠密存活/阵营/位置/兵种镜像。
-    dense_alive: Vec<u8>,
-    dense_team: Vec<u8>,
-    dense_pos: Vec<Vec2>,
+    pub(crate) dense_alive: Vec<u8>,
+    pub(crate) dense_team: Vec<u8>,
+    pub(crate) dense_pos: Vec<Vec2>,
     dense_kind: Vec<UnitKind>,
     /// 并行重建分片桶：每分片展平为 `team_idx * cell_count + cell_idx`。
     shard_buckets: Vec<Vec<Vec<(u32, Vec2)>>>,

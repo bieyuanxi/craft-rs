@@ -68,6 +68,7 @@ pub struct SimParams {
     pub seed: u64,
     pub gravity: f32,
     pub max_projectile_time: f32,
+    pub tick_hz: u32,
 }
 
 impl Default for SimParams {
@@ -76,6 +77,7 @@ impl Default for SimParams {
             seed: 0,
             gravity: 9.8,
             max_projectile_time: 12.0,
+            tick_hz: craft_core::DEFAULT_TICK_HZ,
         }
     }
 }
@@ -93,6 +95,7 @@ pub struct StageTimings {
     pub combat_decide_ms: f64,
     pub combat_apply_ms: f64,
     pub projectile_ms: f64,
+    pub fire_ms: f64,
     pub snapshot_ms: f64,
 }
 
@@ -186,6 +189,24 @@ pub struct SquadEcsState {
 #[derive(Resource, Default, Debug)]
 pub struct SimSquads {
     pub states: Vec<SquadEcsState>,
+}
+
+/// 地面火场补丁（火油罐命中生成）。
+#[derive(Clone, Copy, Debug)]
+pub struct SimFirePatch {
+    pub pos: Vec3,
+    pub radius: f32,
+    pub remaining_ticks: u32,
+    pub refresh_countdown: u32,
+    pub owner_team: TeamId,
+    pub attacker: UnitKind,
+    pub seed: u32,
+}
+
+#[derive(Resource, Default, Debug)]
+pub struct SimFireState {
+    pub patches: Vec<SimFirePatch>,
+    pub next_seed: u32,
 }
 
 /// 按稳定 `UnitId` 排序的单单位快照（Phase 0 占位契约，不包含 SparseSet 能力字段）。

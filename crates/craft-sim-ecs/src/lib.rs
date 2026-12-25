@@ -9,6 +9,7 @@
 pub mod acquire;
 pub mod combat;
 pub mod components;
+pub mod fire;
 pub mod movement;
 pub mod projectile;
 pub mod resources;
@@ -30,8 +31,9 @@ pub use components::{
 };
 pub use projectile::projectile_system;
 pub use resources::{
-    ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex, SimIndex,
-    SimNav, SimParams, SimPool, SimSquads, SquadEcsState, StageTimings, hash_snapshots,
+    ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
+    SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSquads, SquadEcsState,
+    StageTimings, hash_snapshots,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -68,6 +70,7 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<DamageQueue>()
             .init_resource::<CombatScratch>()
             .init_resource::<SimProjectiles>()
+            .init_resource::<SimFireState>()
             .insert_resource(SimPool::new(self.workers));
         app.init_schedule(SimTick);
         app.configure_sets(
@@ -106,6 +109,7 @@ impl Plugin for EcsSimPlugin {
             SimTick,
             projectile::projectile_system.in_set(SimSet::Projectile),
         );
+        app.add_systems(SimTick, fire::fire_system.in_set(SimSet::Fire));
         app.add_systems(SimTick, snapshot_units.in_set(SimSet::Snapshot));
     }
 }
@@ -305,6 +309,9 @@ mod tests {
             Burning {
                 remaining: 2.0,
                 burn_ratio: 0.5,
+                tick_timer: 0,
+                ticks_remaining: 64,
+                attacker: UnitKind::FirePotThrower,
             },
             RoseKnightSkill {
                 spin_progress: 0.0,
@@ -349,6 +356,9 @@ mod tests {
         world.entity_mut(e0).insert(Burning {
             remaining: 1.0,
             burn_ratio: 1.0,
+            tick_timer: 0,
+            ticks_remaining: 32,
+            attacker: UnitKind::FirePotThrower,
         });
         step_fixed_tick(world);
         let snapshot = world.resource::<EcsSnapshotBuffer>();
@@ -481,5 +491,75 @@ mod tests {
         let b = run(4);
         assert_eq!(a, b, "1/4 worker 战斗/弹丸结果与哈希必须一致");
         assert!(a.1 < 16, "200 tick 远程交战后应出现阵亡，alive={}", a.1);
+    }
+    #[test]
+    fn phase22_firepot_ignites_burning_and_is_worker_deterministic() {
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+
+        let scene = SceneConfig {
+            name: "v3 phase22 firepot".into(),
+            seed: 11,
+            tick_hz: 32,
+            map: MapConfig {
+                size_x: 64,
+                size_z: 64,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::FirePotThrower,
+                    formation: FormationConfig::Square,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 20.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Square,
+                    count: 4,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 37.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+            ],
+        };
+        let run = |workers: usize| -> (u64, usize, usize, f32) {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            setup_scene(app.world_mut(), &scene);
+            let world = app.world_mut();
+            for _ in 0..45 {
+                step_fixed_tick(world);
+            }
+            let hash = update_state_hash(world);
+            let burning = world
+                .query_filtered::<Entity, With<Burning>>()
+                .iter(world)
+                .count();
+            let snap = world.resource::<EcsSnapshotBuffer>();
+            let min_enemy_hp = snap
+                .units
+                .iter()
+                .filter(|u| u.team == TeamId(1))
+                .map(|u| u.hp)
+                .fold(f32::INFINITY, f32::min);
+            let patches = world.resource::<SimFireState>().patches.len();
+            (hash, burning, patches, min_enemy_hp)
+        };
+        let a = run(1);
+        let b = run(4);
+        assert_eq!(a, b, "1/4 worker 火场/Burning 结果与哈希必须一致");
+        assert!(a.1 > 0, "火场应点燃至少一个敌方单位 Burning");
+        assert!(a.2 > 0, "火油罐命中后应存在火场补丁");
+        assert!(a.3 < 100.0, "灼烧/爆燃应降低目标生命，min_hp={}", a.3);
     }
 }
