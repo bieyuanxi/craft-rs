@@ -12,8 +12,6 @@ pub(crate) struct Unit {
     pub(crate) squad: Option<SquadId>,
     /// 相对小队锚点/阵型中心的站位偏移。
     pub(crate) slot_offset: Vec2,
-    /// 独立单位（不属于小队）的当前指令；小队单位使用 Squad.order。
-    pub(crate) order: Option<Order>,
     /// 独立单位的姿态；小队单位使用 Squad.stance。
     pub(crate) stance: Stance,
     pub(crate) target: Option<UnitId>,
@@ -38,14 +36,10 @@ pub(crate) struct Unit {
     pub(crate) lod_phase: u8,
     /// 动量向量（质量 × 速度的等效值）：由实际移动持续跟踪，并在碰撞中按冲量守恒交换。
     pub(crate) momentum: Vec2,
-    /// 撞击后的击退残余速度（m/s）：在分离阶段积分位移并随摩擦衰减。
-    pub(crate) knockback: Vec2,
     /// 撞击失调值（0..=1）：降低移动速度，随时间恢复。
     pub(crate) stagger: f32,
     /// 撞击冷却剩余秒数：冷却期内不再触发新的撞击结算。
     pub(crate) impact_cooldown: f32,
-    /// 本单位的独立随机流（用于武器散布）。
-    pub(crate) rng: Rng,
     /// 连续移动受阻 tick 计数（卡死检测）。
     pub(crate) stuck_ticks: u32,
     /// 是否存在单兵独立指令覆盖：启用后忽略小队指令/阵型槽位/溃逃，按自身 `order` 行动，
@@ -103,7 +97,7 @@ pub(crate) struct UnitHotColumns {
     pub(crate) alive: Vec<u8>,
     /// 碰撞半径（与 `kind.def().stats.radius.max(0.0)` 同步；兵种不变时静态）。
     pub(crate) radius: Vec<f32>,
-    /// 击退残余速度（与 `Unit::knockback` 同步；仅 separation/combat 写入）。
+    /// 击退残余速度（m/s，权威存储；在分离阶段积分位移并随摩擦衰减）。
     pub(crate) knockback: Vec<Vec2>,
 }
 

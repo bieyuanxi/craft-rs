@@ -831,7 +831,7 @@ impl SimWorld {
                 && acc.impulse.length_squared() <= 1e-12
                 && acc.impact <= 0.0
                 && acc.damage <= 0.0
-                && self.units[idx].knockback.length_squared() <= 1e-12
+                && self.hot_units.knockback[idx].length_squared() <= 1e-12
             {
                 continue;
             }
@@ -868,7 +868,7 @@ impl SimWorld {
                     }
                     u.momentum = p;
 
-                    let mut kb = u.knockback + acc.impulse / mass;
+                    let mut kb = self.hot_units.knockback[idx] + acc.impulse / mass;
                     if !kb.is_finite() {
                         kb = Vec2::ZERO;
                     }
@@ -876,7 +876,7 @@ impl SimWorld {
                     if kbl > IMPACT_MAX_KNOCKBACK_SPEED {
                         kb = kb / kbl * IMPACT_MAX_KNOCKBACK_SPEED;
                     }
-                    u.knockback = kb;
+                    self.hot_units.knockback[idx] = kb;
                 }
                 if has_impact {
                     u.impact_seq = u.impact_seq.wrapping_add(1);
@@ -890,13 +890,13 @@ impl SimWorld {
             }
 
             // 击退残余速度积分（与几何分离叠加），受地形合法性约束。
-            let knock_disp = self.units[idx].knockback * dt;
+            let knock_disp = self.hot_units.knockback[idx] * dt;
             let knock_len = knock_disp.length();
             let desired = cur + disp + knock_disp;
             let new_xz = self.try_move_xz(cur, desired);
             let moved = new_xz - cur;
             if !moved.is_finite() {
-                self.units[idx].knockback = Vec2::ZERO;
+                self.hot_units.knockback[idx] = Vec2::ZERO;
             } else if moved.length_squared() > 1e-12 {
                 let old_y = self.units[idx].pos.y;
                 let new_y = match self.nav_grid.surface_height_at_world(new_xz) {
@@ -911,26 +911,23 @@ impl SimWorld {
                 changed = true;
                 // 击退被地形/墙体阻挡时快速衰减，避免持续顶墙。
                 if knock_len > 1e-4 && moved.length() < knock_len * 0.25 {
-                    u.knockback *= 0.3;
+                    self.hot_units.knockback[idx] *= 0.3;
                 }
             } else if knock_len > 1e-4 || disp.length_squared() > 1e-12 {
-                let u = &mut self.units[idx];
                 if knock_len > 0.01 {
-                    u.knockback *= 0.3;
+                    self.hot_units.knockback[idx] *= 0.3;
                 }
             }
             // 击退摩擦衰减。
             {
-                let u = &mut self.units[idx];
-                let kb = u.knockback * knock_decay;
-                u.knockback = if kb.is_finite() && kb.length_squared() > 1e-4 {
-                    kb
-                } else {
-                    Vec2::ZERO
-                };
+                let kb = self.hot_units.knockback[idx] * knock_decay;
+                self.hot_units.knockback[idx] =
+                    if kb.is_finite() && kb.length_squared() > 1e-4 {
+                        kb
+                    } else {
+                        Vec2::ZERO
+                    };
             }
-            let final_knockback = self.units[idx].knockback;
-            self.hot_units.set_knockback(idx, final_knockback);
 
             // 撞击伤害与轻量士气冲击（仅敌方对之间累积；友军为 0）。
             if acc.damage.is_finite() && acc.damage > 0.0 && self.units[idx].alive {
@@ -975,8 +972,8 @@ mod tests {
                 u.hp,
                 u.momentum.x,
                 u.momentum.y,
-                u.knockback.x,
-                u.knockback.y,
+                world.hot_units.knockback[idx].x,
+                world.hot_units.knockback[idx].y,
                 u.stagger,
                 u.charge,
                 u.impact_cooldown,
@@ -1181,7 +1178,7 @@ mod tests {
             world.spawn_unit(kind, team, pos);
             world.units[idx].momentum = momentum;
             world.units[idx].impact_cooldown = cooldown;
-            world.units[idx].knockback = knockback;
+            world.hot_units.knockback[idx] = knockback;
             world.sync_hot_unit(idx);
             units.push(SepUnit {
                 pos,

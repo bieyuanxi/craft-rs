@@ -166,7 +166,7 @@ impl SimWorld {
                 let (order, formation_radius, routing, rout_target, order_offset, reached_dest) =
                     if solo_control {
                         // 独立单位或单兵独立指令：忽略小队阵型/偏移/溃逃状态，按自身指令行动。
-                        (u.order, 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
+                        (self.unit_orders[idx], 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
                     } else if let Some(sq) = squad {
                         (
                             sq.order,
@@ -177,7 +177,7 @@ impl SimWorld {
                             sq.reached_dest,
                         )
                     } else {
-                        (u.order, 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
+                        (self.unit_orders[idx], 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
                     };
                 let slot = if u.manual_order {
                     Vec2::ZERO

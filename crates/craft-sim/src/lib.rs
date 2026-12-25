@@ -156,4 +156,8 @@ pub struct SimWorld {
     combat_active_shards: Vec<Vec<u32>>,
     /// 单位热列（SoA 迁移基础）：位置/阵营/存活/半径/击退紧凑列，与 `units` 同步维护。
     hot_units: UnitHotColumns,
+    /// 单位独立随机流（稀疏移动出 Unit，降低 Unit 扫描步长）。
+    unit_rng: Vec<Rng>,
+    /// 单位独立指令（稀疏列；小队单位通常为 None，降低 Unit 扫描步长）。
+    unit_orders: Vec<Option<Order>>,
 }

@@ -41,6 +41,7 @@ pub(super) struct MoveView<'a> {
     pub(super) horse_archer_states: &'a HashMap<u32, HorseArcherState>,
     pub(super) avoid_targets: &'a HashMap<u32, Vec<(UnitId, u64)>>,
     pub(super) terrain: &'a dyn TerrainQuery,
+    pub(super) orders: &'a [Option<Order>],
 }
 
 /// 并行计算阶段的流场访问器：只读缓存快照。
@@ -314,6 +315,7 @@ impl SimWorld {
                     rose_states,
                     horse_archer_states,
                     avoid_targets,
+                    unit_orders,
                     move_shards,
                     stage_pool,
                     ..
@@ -329,6 +331,7 @@ impl SimWorld {
                     horse_archer_states,
                     avoid_targets,
                     terrain,
+                    orders: unit_orders,
                 };
                 let outputs = &mut move_shards[..shards];
                 stage_pool.run_shards(outputs, |shard, out| {
