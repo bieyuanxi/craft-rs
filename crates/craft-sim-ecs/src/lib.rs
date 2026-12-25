@@ -42,10 +42,11 @@ pub use orders::{
 };
 pub use projectile::projectile_system;
 pub use resources::{
-    ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
-    SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSpecialUnits, SimSquads,
-    SimTerrain, SimTerrainDigest, SimTerrainEvents, SnapshotExtras, SnapshotScratch, SquadEcsState,
-    StageTimings, StateHasher, hash_snapshots, hash_world_state,
+    ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, FlowPrefetchMetrics, SimClock,
+    SimDenseIndex, SimFirePatch, SimFireState, SimFlowPrefetch, SimIndex, SimNav, SimParams,
+    SimPool, SimSpecialUnits, SimSquads, SimTerrain, SimTerrainDigest, SimTerrainEvents,
+    SnapshotExtras, SnapshotScratch, SquadEcsState, StageTimings, StateHasher, hash_snapshots,
+    hash_world_state,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -89,7 +90,7 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<SimTerrain>()
             .init_resource::<SimTerrainEvents>()
             .init_resource::<SimTerrainDigest>()
-            .init_resource::<crate::resources::SimFlowPrefetch>()
+            .init_resource::<SimFlowPrefetch>()
             .init_resource::<SnapshotExtras>()
             .init_resource::<SnapshotScratch>()
             .init_resource::<ai::SimAiState>()
@@ -163,6 +164,15 @@ impl Plugin for EcsSimPlugin {
         );
         app.add_systems(SimTick, snapshot_units.in_set(SimSet::Snapshot));
     }
+}
+
+/// 场景加载收尾预热：预分配快照/分离/伤害队列缓冲并预热私有池任务路径，
+/// 将一次性分配成本移入 build 阶段，避免 GUI 首个模拟 tick 出现分配尖峰。
+pub fn warmup_sim_runtime(world: &mut World) {
+    snapshot_units(world);
+    let dense = world.resource::<SimDenseIndex>().map_len();
+    world.resource_mut::<DamageQueue>().prewarm(dense);
+    *world.resource_mut::<StageTimings>() = StageTimings::default();
 }
 
 /// 固定 tick 开始：推进 tick 计数（不读取墙钟）。
@@ -1439,6 +1449,13 @@ mod tests {
         assert!(
             world.resource::<SimNav>().flow_for_slot(slot).is_some(),
             "到期 tick 应由 Movement 前置系统安装流场（后台就绪则复用暂存结果）"
+        );
+        let metrics = world.resource::<SimFlowPrefetch>().metrics();
+        assert_eq!(metrics.submitted, 1, "应按需提交后台预取任务");
+        assert_eq!(
+            metrics.staged_hits + metrics.sync_fallbacks,
+            1,
+            "到期安装必须来自暂存命中或同步回退之一"
         );
         let entity = world.resource::<SimIndex>().get(UnitId(0)).expect("unit 0");
         assert_eq!(

@@ -417,11 +417,16 @@ fn move_range(
 pub fn prepare_flow_fields(world: &mut World) {
     let started = Instant::now();
     let tick = world.resource::<SimClock>().tick;
-    if world.get_resource::<SimNav>().is_none() {
-        world.resource_mut::<StageTimings>().flow_ms = 0.0;
+    let has_requests = world
+        .get_resource::<SimNav>()
+        .is_some_and(|nav| !nav.flow_requests.is_empty());
+    if !has_requests {
+        let mut timings = world.resource_mut::<StageTimings>();
+        timings.flow_ms = 0.0;
+        timings.flow_sync_ms = 0.0;
         return;
     }
-    let mut computed = 0usize;
+    let mut sync_ms = 0.0f64;
     world.resource_scope(|world, mut nav: Mut<SimNav>| {
         world.resource_scope(|_world, prefetch: Mut<SimFlowPrefetch>| {
             prefetch.sync_epoch(nav.flow_epoch);
@@ -431,20 +436,29 @@ pub fn prepare_flow_fields(world: &mut World) {
                 let Some(request) = nav.first_due_request(tick) else {
                     break;
                 };
-                let field = prefetch
-                    .take_staged(nav.flow_epoch, request.slot, request.cell)
-                    .unwrap_or_else(|| FlowField::compute(&nav.grid, request.cell));
+                let field = match prefetch.take_staged(nav.flow_epoch, request.slot, request.cell) {
+                    Some(field) => {
+                        prefetch.note_staged_hit();
+                        field
+                    }
+                    None => {
+                        prefetch.note_sync_fallback();
+                        let t = Instant::now();
+                        let field = FlowField::compute(&nav.grid, request.cell);
+                        sync_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        field
+                    }
+                };
                 nav.remove_first_request();
-                if nav.install_flow(request.slot, field) {
-                    computed += 1;
-                }
+                nav.install_flow(request.slot, field);
             }
-            if computed > 0 {
-                prefetch.submit_pending(&mut nav);
-            }
+            prefetch.submit_pending(&mut nav);
         });
     });
-    world.resource_mut::<StageTimings>().flow_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut timings = world.resource_mut::<StageTimings>();
+    timings.flow_ms = elapsed_ms;
+    timings.flow_sync_ms = sync_ms;
 }
 
 /// Movement 阶段：独占系统通过 `Query::contiguous_iter_mut` 获取热 Table 列切片，

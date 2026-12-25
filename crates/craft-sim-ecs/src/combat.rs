@@ -106,6 +106,11 @@ pub struct DamageQueue {
 }
 
 impl DamageQueue {
+    /// 场景加载时预分配稀疏队列缓冲，避免首个伤害 tick 的分配尖峰。
+    pub fn prewarm(&mut self, dense: usize) {
+        self.begin_tick(dense);
+    }
+
     pub fn begin_tick(&mut self, dense: usize) {
         if self.values.len() != dense {
             self.values.clear();

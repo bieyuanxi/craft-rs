@@ -1,12 +1,13 @@
-//! ECS v3 Phase 1 headless 基准入口：与 `craft-tools --headless` 对齐的关键 JSON 指标。
+//! ECS v3 headless benchmark：与 `craft-tools --headless` 对齐的关键 JSON 指标，
+//! 并补充 warmup、RSS/CPU、流场预取隐藏成本与各阶段分布，避免只比较主线程平均值。
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use bevy_app::App;
 use craft_sim_ecs::{
-    EcsSimPlugin, EcsSnapshotBuffer, StageTimings, load_scene, setup_scene, step_fixed_tick,
-    update_state_hash,
+    EcsSimPlugin, EcsSnapshotBuffer, SimFlowPrefetch, SimNav, SimProjectiles, StageTimings,
+    load_scene, setup_scene, step_fixed_tick, update_state_hash,
 };
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -23,15 +24,17 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 fn summarize(mut values: Vec<f64>) -> serde_json::Value {
     if values.is_empty() {
         return serde_json::json!({
-            "avg": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0
+            "avg": 0.0, "min": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0
         });
     }
     let sum: f64 = values.iter().sum();
     let avg = sum / values.len() as f64;
     values.sort_by(|a, b| a.total_cmp(b));
+    let min = values[0];
     let max = *values.last().unwrap_or(&0.0);
     serde_json::json!({
         "avg": avg,
+        "min": min,
         "p50": percentile(&values, 0.50),
         "p95": percentile(&values, 0.95),
         "p99": percentile(&values, 0.99),
@@ -39,9 +42,117 @@ fn summarize(mut values: Vec<f64>) -> serde_json::Value {
     })
 }
 
+fn avg_of(samples: &[StageTimings], f: impl Fn(&StageTimings) -> f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.iter().map(f).sum::<f64>() / samples.len() as f64
+}
+
+fn stage_series(samples: &[StageTimings], f: impl Fn(&StageTimings) -> f64) -> Vec<f64> {
+    samples.iter().map(f).collect()
+}
+
+/// 当前进程常驻内存（KB）：Linux 读 /proc/self/status；macOS 用 proc_pidinfo；
+/// 其余平台返回 None（外部脚本可用 /usr/bin/time 或 ps 补充）。
+fn read_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok())
+                {
+                    return Some(kb);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_pidinfo 写入调用方提供的 proc_taskinfo 缓冲区，尺寸与类型一致。
+        let rss = unsafe {
+            let mut info: libc::proc_taskinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+            let ret = libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            );
+            (ret == size).then_some(info.pti_resident_size / 1024)
+        };
+        if rss.is_some() {
+            return rss;
+        }
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage 写入调用方提供的 rusage 结构，RUSAGE_SELF 恒定有效。
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) == 0 {
+                let raw = usage.ru_maxrss.max(0) as u64;
+                #[cfg(target_os = "macos")]
+                {
+                    return Some(raw / 1024);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Some(raw);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn peak_rss_kb() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage 写入调用方提供的 rusage 结构，RUSAGE_SELF 恒定有效。
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) == 0 {
+                let raw = usage.ru_maxrss.max(0) as u64;
+                #[cfg(target_os = "macos")]
+                {
+                    return Some(raw / 1024);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Some(raw);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 进程用户态/内核态 CPU 时间（毫秒）；包含后台流场预取线程与私有池线程。
+fn process_cpu_ms() -> Option<(f64, f64)> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage 写入调用方提供的 rusage 结构，RUSAGE_SELF 恒定有效。
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) == 0 {
+                let user =
+                    usage.ru_utime.tv_sec as f64 * 1000.0 + usage.ru_utime.tv_usec as f64 / 1000.0;
+                let sys =
+                    usage.ru_stime.tv_sec as f64 * 1000.0 + usage.ru_stime.tv_usec as f64 / 1000.0;
+                return Some((user, sys));
+            }
+        }
+    }
+    None
+}
+
 struct Args {
     scene: PathBuf,
     ticks: u64,
+    warmup: u64,
     workers: usize,
     report: Option<PathBuf>,
 }
@@ -50,6 +161,7 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         scene: PathBuf::from("scenes/alpha_10k.ron"),
         ticks: 200,
+        warmup: 0,
         workers: 4,
         report: None,
     };
@@ -64,6 +176,13 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--ticks 非法")?;
             }
+            "--warmup" => {
+                args.warmup = it
+                    .next()
+                    .ok_or("--warmup 缺少取值")?
+                    .parse()
+                    .map_err(|_| "--warmup 非法")?;
+            }
             "--workers" => {
                 args.workers = it
                     .next()
@@ -74,7 +193,7 @@ fn parse_args() -> Result<Args, String> {
             "--report" => args.report = Some(PathBuf::from(it.next().ok_or("--report 缺少路径")?)),
             "-h" | "--help" => {
                 println!(
-                    "craft-ecs-bench --scene <FILE> [--ticks N] [--workers N] [--report FILE]"
+                    "craft-ecs-bench --scene <FILE> [--ticks N] [--warmup N] [--workers N] [--report FILE]"
                 );
                 std::process::exit(0);
             }
@@ -85,6 +204,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() {
+    let program_start = Instant::now();
     let args = match parse_args() {
         Ok(args) => args,
         Err(err) => {
@@ -103,25 +223,14 @@ fn main() {
     app.add_plugins(EcsSimPlugin::new(args.workers));
     let setup = setup_scene(app.world_mut(), &scene);
 
+    for _ in 0..args.warmup {
+        let world = app.world_mut();
+        step_fixed_tick(world);
+    }
+    let run_start = Instant::now();
     let mut tick_ms = Vec::with_capacity(args.ticks as usize);
     let mut sim_ms = Vec::with_capacity(args.ticks as usize);
-    let mut ai_ms = 0.0f64;
-    let mut acquire_ms = 0.0f64;
-    let mut acquire_grid_ms = 0.0f64;
-    let mut acquire_refresh_ms = 0.0f64;
-    let mut acquire_assign_ms = 0.0f64;
-    let mut skirmish_ms = 0.0f64;
-    let mut movement_ms = 0.0f64;
-    let mut separation_ms = 0.0f64;
-    let mut combat_ms = 0.0f64;
-    let mut combat_decide_ms = 0.0f64;
-    let mut combat_apply_ms = 0.0f64;
-    let mut combat_special_ms = 0.0f64;
-    let mut projectile_ms = 0.0f64;
-    let mut flow_ms = 0.0f64;
-    let mut terrain_ms = 0.0f64;
-    let mut fire_ms = 0.0f64;
-    let mut snapshot_ms = 0.0f64;
+    let mut stage_samples: Vec<StageTimings> = Vec::with_capacity(args.ticks as usize);
     for _ in 0..args.ticks {
         let started = Instant::now();
         {
@@ -132,65 +241,92 @@ fn main() {
         tick_ms.push(total_ms);
         let timings = *app.world().resource::<StageTimings>();
         sim_ms.push((total_ms - timings.snapshot_ms).max(0.0));
-        ai_ms += timings.ai_ms;
-        acquire_ms += timings.acquire_ms;
-        acquire_grid_ms += timings.acquire_grid_ms;
-        acquire_refresh_ms += timings.acquire_refresh_ms;
-        acquire_assign_ms += timings.acquire_assign_ms;
-        skirmish_ms += timings.skirmish_ms;
-        movement_ms += timings.movement_ms;
-        separation_ms += timings.separation_ms;
-        combat_ms += timings.combat_ms;
-        combat_decide_ms += timings.combat_decide_ms;
-        combat_apply_ms += timings.combat_apply_ms;
-        combat_special_ms += timings.combat_special_ms;
-        projectile_ms += timings.projectile_ms;
-        flow_ms += timings.flow_ms;
-        terrain_ms += timings.terrain_ms;
-        fire_ms += timings.fire_ms;
-        snapshot_ms += timings.snapshot_ms;
+        stage_samples.push(timings);
     }
-    let n = args.ticks.max(1) as f64;
+    let wall_ms = run_start.elapsed().as_secs_f64() * 1000.0;
     let hash_started = Instant::now();
     let state_hash = update_state_hash(app.world_mut());
     let hash_ms = hash_started.elapsed().as_secs_f64() * 1000.0;
+    let total_wall_ms = program_start.elapsed().as_secs_f64() * 1000.0;
+    let (cpu_user_ms, cpu_sys_ms) =
+        process_cpu_ms().map_or((None, None), |(u, s)| (Some(u), Some(s)));
     let world = app.world();
     let snap = world.resource::<EcsSnapshotBuffer>();
+    let nav = world.resource::<SimNav>();
+    let prefetch = world.resource::<SimFlowPrefetch>().metrics();
+    let stage_ms = serde_json::json!({
+        "ai_avg": avg_of(&stage_samples, |s| s.ai_ms),
+        "acquire_avg": avg_of(&stage_samples, |s| s.acquire_ms),
+        "acquire_grid_avg": avg_of(&stage_samples, |s| s.acquire_grid_ms),
+        "acquire_refresh_avg": avg_of(&stage_samples, |s| s.acquire_refresh_ms),
+        "acquire_assign_avg": avg_of(&stage_samples, |s| s.acquire_assign_ms),
+        "skirmish_avg": avg_of(&stage_samples, |s| s.skirmish_ms),
+        "movement_avg": avg_of(&stage_samples, |s| s.movement_ms),
+        "separation_avg": avg_of(&stage_samples, |s| s.separation_ms),
+        "combat_avg": avg_of(&stage_samples, |s| s.combat_ms),
+        "combat_decide_avg": avg_of(&stage_samples, |s| s.combat_decide_ms),
+        "combat_apply_avg": avg_of(&stage_samples, |s| s.combat_apply_ms),
+        "combat_special_avg": avg_of(&stage_samples, |s| s.combat_special_ms),
+        "projectile_avg": avg_of(&stage_samples, |s| s.projectile_ms),
+        "flow_avg": avg_of(&stage_samples, |s| s.flow_ms),
+        "flow_sync_avg": avg_of(&stage_samples, |s| s.flow_sync_ms),
+        "terrain_avg": avg_of(&stage_samples, |s| s.terrain_ms),
+        "fire_avg": avg_of(&stage_samples, |s| s.fire_ms),
+        "snapshot_avg": avg_of(&stage_samples, |s| s.snapshot_ms),
+    });
+    let stage_stats = serde_json::json!({
+        "ai": summarize(stage_series(&stage_samples, |s| s.ai_ms)),
+        "acquire": summarize(stage_series(&stage_samples, |s| s.acquire_ms)),
+        "acquire_grid": summarize(stage_series(&stage_samples, |s| s.acquire_grid_ms)),
+        "acquire_refresh": summarize(stage_series(&stage_samples, |s| s.acquire_refresh_ms)),
+        "skirmish": summarize(stage_series(&stage_samples, |s| s.skirmish_ms)),
+        "movement": summarize(stage_series(&stage_samples, |s| s.movement_ms)),
+        "separation": summarize(stage_series(&stage_samples, |s| s.separation_ms)),
+        "combat": summarize(stage_series(&stage_samples, |s| s.combat_ms)),
+        "combat_decide": summarize(stage_series(&stage_samples, |s| s.combat_decide_ms)),
+        "combat_apply": summarize(stage_series(&stage_samples, |s| s.combat_apply_ms)),
+        "combat_special": summarize(stage_series(&stage_samples, |s| s.combat_special_ms)),
+        "projectile": summarize(stage_series(&stage_samples, |s| s.projectile_ms)),
+        "flow": summarize(stage_series(&stage_samples, |s| s.flow_ms)),
+        "flow_sync": summarize(stage_series(&stage_samples, |s| s.flow_sync_ms)),
+        "terrain": summarize(stage_series(&stage_samples, |s| s.terrain_ms)),
+        "fire": summarize(stage_series(&stage_samples, |s| s.fire_ms)),
+        "snapshot": summarize(stage_series(&stage_samples, |s| s.snapshot_ms)),
+    });
+    let first_tick_ms = tick_ms.first().copied().unwrap_or(0.0);
     let report = serde_json::json!({
         "scene": scene.name,
         "scene_path": args.scene.to_string_lossy(),
         "workers": args.workers,
+        "warmup_ticks": args.warmup,
         "ticks": args.ticks,
         "build_ms": setup.build_ms,
+        "wall_ms": wall_ms,
+        "total_wall_ms": total_wall_ms,
+        "cpu_user_ms": cpu_user_ms,
+        "cpu_sys_ms": cpu_sys_ms,
+        "rss_kb": read_rss_kb(),
+        "peak_rss_kb": peak_rss_kb(),
         "units": setup.units,
         "squads": setup.squads,
         "unique_flow_targets": setup.unique_flow_targets,
         "tick_ms": summarize(tick_ms),
+        "first_tick_ms": first_tick_ms,
         "sim_ms": summarize(sim_ms),
-        "stage_ms": {
-            "ai_avg": ai_ms / n,
-            "acquire_avg": acquire_ms / n,
-            "acquire_grid_avg": acquire_grid_ms / n,
-            "acquire_refresh_avg": acquire_refresh_ms / n,
-            "acquire_assign_avg": acquire_assign_ms / n,
-            "skirmish_avg": skirmish_ms / n,
-            "movement_avg": movement_ms / n,
-            "separation_avg": separation_ms / n,
-            "combat_avg": combat_ms / n,
-            "combat_decide_avg": combat_decide_ms / n,
-            "combat_apply_avg": combat_apply_ms / n,
-            "combat_special_avg": combat_special_ms / n,
-            "projectile_avg": projectile_ms / n,
-            "flow_avg": flow_ms / n,
-            "terrain_avg": terrain_ms / n,
-            "fire_avg": fire_ms / n,
-            "snapshot_avg": snapshot_ms / n,
-        },
+        "stage_ms": stage_ms,
+        "stage_stats": stage_stats,
         "alive_units": snap.units.len(),
         "deaths": setup.units.saturating_sub(snap.units.len()),
-        "projectiles": world.resource::<craft_sim_ecs::SimProjectiles>().items.len(),
-        "flow_computed_total": world.resource::<craft_sim_ecs::SimNav>().flow_computed_total,
-        "flow_reserved_total": world.resource::<craft_sim_ecs::SimNav>().flow_reserved_total,
+        "projectiles": world.resource::<SimProjectiles>().items.len(),
+        "flow_computed_total": nav.flow_computed_total,
+        "flow_reserved_total": nav.flow_reserved_total,
+        "flow_prefetch": {
+            "submitted": prefetch.submitted,
+            "worker_count": prefetch.worker_count,
+            "worker_ms": prefetch.worker_ns as f64 / 1_000_000.0,
+            "staged_hits": prefetch.staged_hits,
+            "sync_fallbacks": prefetch.sync_fallbacks,
+        },
         "hash_ms": hash_ms,
         "state_hash": format!("0x{:016x}", state_hash),
         "hash_schema": craft_sim_ecs::ECS_STATE_HASH_VERSION,

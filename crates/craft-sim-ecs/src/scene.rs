@@ -432,6 +432,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                     formation,
                     attack_target,
                     radius: stats.radius,
+                    kind: dep.kind,
                 });
                 squad_serial += 1;
             }
@@ -480,6 +481,11 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     // 重新建立索引需按已生成实体登记；为保持 spawn 顺序与 UnitId 一致，这里直接重建。
     // （spawn_unit_bundle 仅负责生成实体，索引由 setup_scene 统一重建，避免每次插入扩容开销。）
     rebuild_index_from_entities(world, next_id);
+    let dense_count = next_id as usize;
+    if let Some(mut sep) = world.get_resource_mut::<SepScratch>() {
+        sep.max_radius = max_radius;
+        sep.prewarm(&grid, dense_count);
+    }
     world.insert_resource(SimNav {
         grid,
         flows,
@@ -492,9 +498,6 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     });
     world.insert_resource(SimTerrain(std::sync::Arc::new(voxel)));
     world.insert_resource(terrain_digest);
-    if let Some(mut sep) = world.get_resource_mut::<SepScratch>() {
-        sep.max_radius = max_radius;
-    }
     rebuild_dense_index(world);
     world.insert_resource(SimSquads {
         states: squad_states,
@@ -532,6 +535,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         params.tick_hz = tick_hz;
     }
     let _ = world.resource::<SimPool>();
+    crate::warmup_sim_runtime(world);
     SceneSetupStats {
         units: next_id as usize,
         squads: squad_serial as usize,

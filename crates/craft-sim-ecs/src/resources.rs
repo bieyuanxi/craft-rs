@@ -10,6 +10,7 @@ use craft_sim_api::UnitState;
 use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
 use craft_voxel::{BlockRegistry, VoxelWorld};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::orders::{Formation, OrderMode, Stance};
@@ -332,6 +333,21 @@ struct FlowPrefetchInner {
     result_rx: Option<mpsc::Receiver<FlowResult>>,
     in_flight: usize,
     staged: BTreeMap<(u16, (i32, i32)), (u64, FlowField)>,
+    submitted: u64,
+    staged_hits: u64,
+    sync_fallbacks: u64,
+    worker_ns: Arc<AtomicU64>,
+    worker_count: Arc<AtomicU64>,
+}
+
+/// 流场预取诊断指标（后台线程耗时单独统计，不计入 tick 主线程阶段但进入进程 CPU 成本）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowPrefetchMetrics {
+    pub submitted: u64,
+    pub worker_count: u64,
+    pub worker_ns: u64,
+    pub staged_hits: u64,
+    pub sync_fallbacks: u64,
 }
 
 /// 流场后台投机预取：最多 2 张流场在途/暂存（控制内存尖峰）。
@@ -388,11 +404,16 @@ impl SimFlowPrefetch {
         if inner.task_tx.is_none() {
             let (task_tx, task_rx) = mpsc::channel::<FlowTask>();
             let (result_tx, result_rx) = mpsc::channel::<FlowResult>();
+            let worker_ns = Arc::clone(&inner.worker_ns);
+            let worker_count = Arc::clone(&inner.worker_count);
             let spawned = std::thread::Builder::new()
                 .name("craft-ecs-flow-prefetch".to_string())
                 .spawn(move || {
                     while let Ok(task) = task_rx.recv() {
+                        let started = std::time::Instant::now();
                         let field = FlowField::compute(&task.grid, task.cell);
+                        worker_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        worker_count.fetch_add(1, Ordering::Relaxed);
                         if result_tx
                             .send(FlowResult {
                                 epoch: task.epoch,
@@ -428,7 +449,7 @@ impl SimFlowPrefetch {
             request.submitted = true;
             inner.in_flight += 1;
         }
-        let Some(tx) = inner.task_tx.as_ref() else {
+        let Some(tx) = inner.task_tx.clone() else {
             for (slot, cell) in pending {
                 for request in &mut nav.flow_requests {
                     if request.slot == slot && request.cell == cell {
@@ -440,6 +461,7 @@ impl SimFlowPrefetch {
             inner.in_flight = 0;
             return;
         };
+        let mut sent = 0u64;
         for (slot, cell) in pending {
             if tx
                 .send(FlowTask {
@@ -448,8 +470,10 @@ impl SimFlowPrefetch {
                     cell,
                     grid: grid.clone(),
                 })
-                .is_err()
+                .is_ok()
             {
+                sent += 1;
+            } else {
                 inner.task_tx = None;
                 inner.result_rx = None;
                 inner.in_flight = 0;
@@ -458,6 +482,28 @@ impl SimFlowPrefetch {
                 }
                 break;
             }
+        }
+        inner.submitted = inner.submitted.saturating_add(sent);
+    }
+
+    pub(crate) fn note_staged_hit(&self) {
+        let mut inner = self.lock();
+        inner.staged_hits = inner.staged_hits.saturating_add(1);
+    }
+
+    pub(crate) fn note_sync_fallback(&self) {
+        let mut inner = self.lock();
+        inner.sync_fallbacks = inner.sync_fallbacks.saturating_add(1);
+    }
+
+    pub fn metrics(&self) -> FlowPrefetchMetrics {
+        let inner = self.lock();
+        FlowPrefetchMetrics {
+            submitted: inner.submitted,
+            worker_count: inner.worker_count.load(Ordering::Relaxed),
+            worker_ns: inner.worker_ns.load(Ordering::Relaxed),
+            staged_hits: inner.staged_hits,
+            sync_fallbacks: inner.sync_fallbacks,
         }
     }
 
@@ -516,6 +562,7 @@ pub struct StageTimings {
     pub combat_special_ms: f64,
     pub projectile_ms: f64,
     pub flow_ms: f64,
+    pub flow_sync_ms: f64,
     pub terrain_ms: f64,
     pub fire_ms: f64,
     pub snapshot_ms: f64,
@@ -641,6 +688,8 @@ pub struct SquadEcsState {
     pub attack_target: Option<UnitId>,
     /// 小队成员兵种半径（SetFormation 重新计算槽位间距）。
     pub radius: f32,
+    /// 小队兵种（同部署块一致；Acquire 直接用其属性，省去逐 tick 兵种镜像）。
+    pub kind: UnitKind,
 }
 
 #[derive(Resource, Default, Debug)]

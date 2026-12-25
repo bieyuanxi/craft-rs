@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.12 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v6/并行快照与战斗过滤，Phase 2.13 补齐确定性流场后台预取、动态 AI 目标流场与状态哈希 v7（见第 11–25 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.13 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v7/流场 due-tick 预取；Phase 2.14 完成基准口径审计、隐藏预取成本计量与性能回归修复（见第 11–26 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -416,3 +416,20 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - alpha 交替 3 轮中位（200t，workers=4）：10k 0.334ms（p95 0.387）、100k 1.857ms（p95 2.113）、300k 5.033ms（p95 5.665）、500k 8.520ms（p95 9.519）；相对主线完整参考 -46.2%/-26.2%/-34.5%/-34.0%，p95 -41.0%/-22.2%/-30.1%/-28.2%；flow_avg 0.001–0.002ms；
 - 确定性：10k 200t `0x314d65295f0f0553`、100k 200t w1/2/4/8 `0x881c18e28f218335`、300k/500k 100t `0x39ce40c8e772db2f`/`0xa03652d21c45f248`；演示/全兵种 w1/w4 一致；
 - 剩余边界：300k/500k 大图流场受内存预算限制仍走直线 fallback；Phase 3 GUI/worker 接入、GUI 渲染与私有池竞争 p95、Windows 对比与正式 Go/No-Go。
+
+## 26. Phase 2.14 性能测试口径审计与实现性能回归修复（2026-12-25）
+
+详细数据与审计见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-14.md`](../perf/records/2026-12-25-ecs-v3-phase2-14.md)：
+
+- **审计更正**：
+  - Phase 2.13 的 `flow_avg` 未统计后台 `craft-ecs-flow-prefetch` 线程的 `FlowField::compute` 与 NavGrid 克隆/线程启动，旧 A/B 未给 v1 显式设置 `CRAFT_SIM_WORKERS`，缺少 RSS/CPU/p99/max/首 tick/方差与逐阶段统计；旧评论“各阶段均更优”不成立——**acquire 四档均慢于主线（+17%～+156%），10k snapshot 略慢，100k combat 持平**；
+  - v3/v1 存活/阵亡全部场景不一致且 hash schema 不同，只是同场景同 tick 各自实现的端到端对比，不是等行为/等工作量 Go/No-Go；
+- **修复**：
+  - 关闭动态 AI 目标流场默认启用（保留手动/部分选中目标的 due-tick 预取并早退无请求路径）；`SimFlowPrefetch::metrics()` 输出 submitted/worker_count/worker_ms/staged_hits/sync_fallbacks，`flow_sync_ms` 单列同步回退，bench 增加整进程 CPU/RSS/首 tick/stage_stats/--warmup；
+  - Acquire 去掉并行重建零填充/重复阵营检查/dense_kind 镜像、分片 4→8；500k acquire 1.62→1.45ms，但仍慢于主线；
+  - `warmup_sim_runtime` 在 setup 预热快照/分离/伤害队列缓冲，500k 冷启动首 tick 15.7→9.79ms（build_ms +约 17ms）；
+  - 新严格 A/B 脚本 `scripts/bench_ecs_v3_ab.py`：v1 显式 CRAFT_SIM_WORKERS、5 轮交替顺序、tick+snapshot 与 sim tick 双口径、p95/p99/max/first/build/RSS/CPU/逐阶段/outcomes_match；
+- **修正后结果（5 轮中位，200t，workers=4，冷启动）**：10k 0.317 vs 0.623ms（-49.2%）、100k 1.653 vs 2.472ms（-33.1%）、300k 4.870 vs 7.510ms（-35.2%）、500k 8.183 vs 12.687ms（-35.5%）；RSS/CPU/tick 与 p95/p99/max 更优；但 acquire 四档慢于主线，行为结局不一致；
+- Worker 曲线（100k）：v3 w1/2/4/8 3.556/1.947/1.661/1.613ms vs v1 4.760/3.127/2.470/2.513ms；v3 snapshot/acquire 扩展弱（任务启动+二次拷贝/AoS 镜像带宽），为后续优化点；
+- 确定性：10k `0xfd9914e652d5c575`、100k w1/2/4/8 `0x1e6979414cca42f7`、300k 100t `0x39ce40c8e772db2f`、500k 100t `0xa03652d21c45f248`；演示/全兵种 w1/w4 一致；19 tests passed；
+- 剩余边界：Acquire 与 snapshot 并行扩展优化、GUI/worker 接入及渲染池竞争 p95、Windows 同机对比、行为对齐后正式 Go/No-Go。

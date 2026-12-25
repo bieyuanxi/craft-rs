@@ -143,6 +143,26 @@ impl Default for SepScratch {
 }
 
 impl SepScratch {
+    /// 场景加载时预分配网格/分片/活动位图缓冲，避免首个模拟 tick 的分配尖峰。
+    pub fn prewarm(&mut self, nav: &NavGrid, dense: usize) {
+        self.configure(nav, self.max_radius);
+        if self.units.len() != dense {
+            self.units.resize(dense, SepUnit::default());
+        }
+        if self.next.len() != dense {
+            self.next.resize(dense, SEP_CELL_EMPTY);
+        }
+        let words = dense.div_ceil(64);
+        if self.active_bits.len() != words {
+            self.active_bits.resize(words, 0);
+        }
+        for shard in &mut self.shards {
+            shard.begin_tick(dense);
+        }
+        self.total.begin_tick(dense);
+        self.touched.clear();
+    }
+
     fn configure(&mut self, nav: &NavGrid, max_radius: f32) {
         self.grid_max_radius = max_radius.max(0.0);
         let nav_cs = if nav.cell_size().is_finite() && nav.cell_size() > 0.0 {

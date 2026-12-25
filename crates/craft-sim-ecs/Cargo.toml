@@ -16,6 +16,9 @@ ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [[bin]]
 name = "craft-ecs-bench"
 path = "src/bin/craft_ecs_bench.rs"

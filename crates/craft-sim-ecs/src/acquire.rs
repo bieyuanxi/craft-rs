@@ -27,7 +27,7 @@ use crate::resources::{
 const COARSE_CELL_SIZE: f32 = 32.0;
 const MAX_COARSE_CELLS: usize = 16 * 1024;
 const SQUAD_ACQUIRE_STRIDE: u64 = 13;
-const ACQUIRE_PARALLEL_SHARDS: usize = 4;
+const ACQUIRE_PARALLEL_SHARDS: usize = 8;
 const ACQUIRE_PARALLEL_MIN_UNITS: usize = 32_768;
 
 pub(crate) const MIN_ROUT_SQUAD_SIZE: u32 = 8;
@@ -58,9 +58,10 @@ pub struct EcsAcquireGrid {
     pub(crate) dense_alive: Vec<u8>,
     pub(crate) dense_team: Vec<u8>,
     pub(crate) dense_pos: Vec<Vec2>,
-    dense_kind: Vec<UnitKind>,
     /// 并行重建分片桶：每分片展平为 `team_idx * cell_count + cell_idx`。
     shard_buckets: Vec<Vec<Vec<(u32, Vec2)>>>,
+    /// 小队阵营集合已初始化（场景部署后固定，避免每 tick 扫描全部小队）。
+    teams_initialized: bool,
 }
 
 impl Default for EcsAcquireGrid {
@@ -75,8 +76,8 @@ impl Default for EcsAcquireGrid {
             dense_alive: Vec::new(),
             dense_team: Vec::new(),
             dense_pos: Vec::new(),
-            dense_kind: Vec::new(),
             shard_buckets: Vec::new(),
+            teams_initialized: false,
         }
     }
 }
@@ -141,7 +142,6 @@ impl EcsAcquireGrid {
         self.dense_alive.clear();
         self.dense_team.clear();
         self.dense_pos.clear();
-        self.dense_kind.clear();
     }
 
     fn ensure_team(&mut self, team: TeamId) {
@@ -174,7 +174,6 @@ impl EcsAcquireGrid {
             self.dense_alive.resize(dense_end, 0);
             self.dense_team.resize(dense_end, 0);
             self.dense_pos.resize(dense_end, Vec2::ZERO);
-            self.dense_kind.resize(dense_end, UnitKind::Swordsman);
         }
         let inv = 1.0 / self.cell_size;
         let ox = self.origin.x;
@@ -192,7 +191,6 @@ impl EcsAcquireGrid {
             self.dense_team[dense] = identity.team.0;
             self.dense_alive[dense] = u8::from(alive);
             self.dense_pos[dense] = pos;
-            self.dense_kind[dense] = identity.kind;
             if !alive || !pos.is_finite() {
                 continue;
             }
@@ -241,11 +239,19 @@ impl EcsAcquireGrid {
         if total == 0 || self.teams.is_empty() {
             return;
         }
-        self.begin_rebuild();
-        self.dense_alive.resize(total, 0);
-        self.dense_team.resize(total, 0);
-        self.dense_pos.resize(total, Vec2::ZERO);
-        self.dense_kind.resize(total, UnitKind::Swordsman);
+        // 并行任务覆盖全部稠密行，无需先清空并零填充 4 个镜像数组；
+        // 仅清空桶并确保数组长度匹配（避免额外数 MB/tick 的零写带宽）。
+        for team in &mut self.teams {
+            for cell in &mut team.cells {
+                cell.clear();
+            }
+        }
+        self.total = 0;
+        if self.dense_alive.len() != total {
+            self.dense_alive.resize(total, 0);
+            self.dense_team.resize(total, 0);
+            self.dense_pos.resize(total, Vec2::ZERO);
+        }
 
         let team_count = self.teams.len();
         let cols = self.cols.max(1);
@@ -280,7 +286,6 @@ impl EcsAcquireGrid {
             dense_alive,
             dense_team,
             dense_pos,
-            dense_kind,
             shard_buckets,
             ..
         } = self;
@@ -288,7 +293,6 @@ impl EcsAcquireGrid {
         let mut da_rest = dense_alive.as_mut_slice();
         let mut dt_rest = dense_team.as_mut_slice();
         let mut dp_rest = dense_pos.as_mut_slice();
-        let mut dk_rest = dense_kind.as_mut_slice();
         let mut sb_rest = shard_buckets.as_mut_slice();
         let mut start = 0usize;
         for shard in 0..shards {
@@ -300,15 +304,13 @@ impl EcsAcquireGrid {
             dt_rest = dt_tail;
             let (dp, dp_tail) = dp_rest.split_at_mut(len);
             dp_rest = dp_tail;
-            let (dk, dk_tail) = dk_rest.split_at_mut(len);
-            dk_rest = dk_tail;
             let (sb, sb_tail) = sb_rest.split_at_mut(1);
             sb_rest = sb_tail;
-            works.push((start, len, da, dt, dp, dk, &mut sb[0]));
+            works.push((start, len, da, dt, dp, &mut sb[0]));
             start = end;
         }
         pool.scope(|scope| {
-            for (start, len, da, dt, dp, dk, buckets) in works {
+            for (start, len, da, dt, dp, buckets) in works {
                 let ids = &identities[start..start + len];
                 let ps = &poses[start..start + len];
                 let hs = &healths[start..start + len];
@@ -321,7 +323,6 @@ impl EcsAcquireGrid {
                         da[i] = u8::from(alive);
                         dt[i] = identity.team.0;
                         dp[i] = pos;
-                        dk[i] = identity.kind;
                         if !alive || !pos.is_finite() {
                             continue;
                         }
@@ -423,9 +424,10 @@ impl EcsAcquireGrid {
         depth_m: f32,
         leader_dense: usize,
         team: TeamId,
+        kind: UnitKind,
     ) -> Vec2 {
         let pos = self.dense_pos[leader_dense];
-        let vision = self.dense_kind[leader_dense].default_stats().vision_range;
+        let vision = kind.default_stats().vision_range;
         let scan_radius = vision.max(24.0) * 1.5;
         let dir = self
             .nearest_enemy(team, pos, scan_radius)
@@ -586,7 +588,10 @@ pub fn acquire_targets(world: &mut World) {
                 world.resource_scope(|world, pool: Mut<SimPool>| {
                     let t0 = Instant::now();
                     grid.configure(origin, nav_cell, width_m, depth_m);
-                    grid.ensure_teams_from_squads(&squads);
+                    if !grid.teams_initialized {
+                        grid.ensure_teams_from_squads(&squads);
+                        grid.teams_initialized = true;
+                    }
                     {
                         let mut query =
                             world.query_filtered::<(&SimIdentity, &SimPose, &SimHealth), ()>();
@@ -667,6 +672,7 @@ pub fn acquire_targets(world: &mut World) {
                                         depth_m,
                                         ld,
                                         leader_team,
+                                        state.kind,
                                     );
                                     state.rout_next_retarget =
                                         tick.saturating_add(ROUT_RETARGET_TICKS);
@@ -705,6 +711,7 @@ pub fn acquire_targets(world: &mut World) {
                                 depth_m,
                                 ld,
                                 leader_team,
+                                state.kind,
                             );
                             state.routing = true;
                             state.cleanup_sweep = None;
@@ -731,7 +738,7 @@ pub fn acquire_targets(world: &mut World) {
                             continue;
                         }
 
-                        let leader_kind = grid.dense_kind[ld];
+                        let leader_kind = state.kind;
                         let stance = state.stance;
                         if stance == Stance::HoldFire {
                             state.target = None;
