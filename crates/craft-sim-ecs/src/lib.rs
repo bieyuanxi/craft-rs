@@ -7,8 +7,11 @@
 //! 与主线的 A/B 留给 Phase 1（详见 `docs/design/ecs-v3.md`）。
 
 pub mod components;
+pub mod movement;
 pub mod resources;
+pub mod scene;
 pub mod schedule;
+pub mod separation;
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
@@ -21,18 +24,38 @@ pub use components::{
     SimMotion, SimOrderState, SimPose, SkirmisherState,
 };
 pub use resources::{
-    ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimIndex, hash_snapshots,
+    ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimIndex, SimNav,
+    SimPool, StageTimings, hash_snapshots,
 };
+pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
+pub use separation::SepScratch;
 
-/// ECS v3 核心插件：注册资源、显式阶段链、歧义检测与 Phase 0 基础系统。
-pub struct EcsSimPlugin;
+/// ECS v3 核心插件：注册资源、显式阶段链、歧义检测与垂直切片系统。
+pub struct EcsSimPlugin {
+    pub workers: usize,
+}
+
+impl EcsSimPlugin {
+    pub fn new(workers: usize) -> Self {
+        Self { workers }
+    }
+}
+
+impl Default for EcsSimPlugin {
+    fn default() -> Self {
+        Self::new(4)
+    }
+}
 
 impl Plugin for EcsSimPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SimClock>()
             .init_resource::<SimIndex>()
-            .init_resource::<EcsSnapshotBuffer>();
+            .init_resource::<EcsSnapshotBuffer>()
+            .init_resource::<StageTimings>()
+            .init_resource::<SepScratch>()
+            .insert_resource(SimPool::new(self.workers));
         app.init_schedule(SimTick);
         app.configure_sets(
             SimTick,
@@ -59,6 +82,11 @@ impl Plugin for EcsSimPlugin {
             });
         }
         app.add_systems(SimTick, tick_begin.in_set(SimSet::TickBegin));
+        app.add_systems(SimTick, movement::move_units.in_set(SimSet::Movement));
+        app.add_systems(
+            SimTick,
+            separation::separate_units.in_set(SimSet::Separation),
+        );
         app.add_systems(SimTick, snapshot_units.in_set(SimSet::Snapshot));
     }
 }
@@ -75,7 +103,9 @@ pub fn tick_begin(mut clock: ResMut<SimClock>) {
 pub fn snapshot_units(
     query: Query<(&SimIdentity, &SimPose, &SimHealth, &SimOrderState, &SimLod)>,
     mut out: ResMut<EcsSnapshotBuffer>,
+    mut timings: ResMut<StageTimings>,
 ) {
+    let started = std::time::Instant::now();
     out.units.clear();
     out.units.reserve(query.iter().len());
     for (identity, pose, health, order, lod) in &query {
@@ -93,6 +123,7 @@ pub fn snapshot_units(
     }
     out.units.sort_unstable_by_key(|s| s.id.0);
     out.state_hash = hash_snapshots(&out.units);
+    timings.snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
 }
 
 /// 创建一个标准热组件组合的单位并登记 `SimId` → `Entity` 索引。
@@ -105,24 +136,42 @@ pub fn spawn_unit(
     yaw: f32,
 ) -> Entity {
     let stats = kind.default_stats();
-    let entity = world
-        .spawn((
-            SimIdentity {
-                sim_id,
-                team,
-                kind,
-                radius: stats.radius,
-            },
-            SimPose { pos, yaw },
-            SimMotion::default(),
-            SimOrderState::default(),
-            SimHealth { hp: stats.max_hp },
-            SimCombat::default(),
-            SimLod::default(),
-        ))
-        .id();
+    let identity = SimIdentity {
+        sim_id,
+        team,
+        kind,
+        radius: stats.radius,
+        speed: stats.speed,
+    };
+    let entity = spawn_unit_bundle(
+        world,
+        identity,
+        SimPose { pos, yaw },
+        SimMotion::default(),
+        SimOrderState::default(),
+        SimHealth { hp: stats.max_hp },
+        SimCombat::default(),
+        SimLod::default(),
+    );
     world.resource_mut::<SimIndex>().insert(sim_id, entity);
     entity
+}
+
+/// 统一生成标准热组件组合的实体（不写索引；调用方负责按需登记 `SimIndex`）。
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_unit_bundle(
+    world: &mut World,
+    identity: SimIdentity,
+    pose: SimPose,
+    motion: SimMotion,
+    order: SimOrderState,
+    health: SimHealth,
+    combat: SimCombat,
+    lod: SimLod,
+) -> Entity {
+    world
+        .spawn((identity, pose, motion, order, health, combat, lod))
+        .id()
 }
 
 /// 手动推进一个固定模拟 tick（Phase 0：运行 `SimTick` Schedule 并生成快照）。
@@ -137,7 +186,7 @@ mod tests {
 
     fn test_app() -> App {
         let mut app = App::new();
-        app.add_plugins(EcsSimPlugin);
+        app.add_plugins(EcsSimPlugin::default());
         app
     }
 
@@ -263,5 +312,65 @@ mod tests {
             .iter(world)
             .count();
         assert_eq!(burning_count, 1);
+    }
+    #[test]
+    fn phase1_scene_movement_separation_is_worker_deterministic() {
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+
+        let scene = SceneConfig {
+            name: "v3 deterministic scene".into(),
+            seed: 42,
+            tick_hz: 32,
+            map: MapConfig {
+                size_x: 64,
+                size_z: 64,
+            },
+            lod: LodConfig {
+                l0_quota: 64,
+                l1_quota: 128,
+            },
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Square,
+                    count: 16,
+                    squads_x: 4,
+                    squads_z: 4,
+                    origin: (16.0, 12.0),
+                    stride: (8.0, 8.0),
+                    order: OrderConfig::AttackMove(16.0, 52.0),
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Archer,
+                    formation: FormationConfig::Square,
+                    count: 16,
+                    squads_x: 4,
+                    squads_z: 4,
+                    origin: (16.0, 52.0),
+                    stride: (8.0, 8.0),
+                    order: OrderConfig::AttackMove(16.0, 12.0),
+                },
+            ],
+        };
+        let run = |workers: usize| -> (u64, usize) {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            let setup = setup_scene(app.world_mut(), &scene);
+            assert_eq!(setup.units, 512);
+            let world = app.world_mut();
+            for _ in 0..20 {
+                step_fixed_tick(world);
+            }
+            let snap = world.resource::<EcsSnapshotBuffer>();
+            (snap.state_hash, snap.units.len())
+        };
+        let a = run(1);
+        let b = run(4);
+        assert_eq!(a, b, "1/4 worker 必须生成相同 v3 状态哈希与单位数");
+        assert_eq!(a.1, 512);
     }
 }

@@ -17,6 +17,7 @@ pub struct SimIdentity {
     pub team: TeamId,
     pub kind: UnitKind,
     pub radius: f32,
+    pub speed: f32,
 }
 
 /// 权威位置与朝向。
@@ -40,6 +41,8 @@ pub struct SimMotion {
 pub struct SimOrderState {
     pub state: UnitState,
     pub order_target: Option<Vec2>,
+    /// 预计算共享流场槽位（由场景目标格映射到 `SimNav::flows`）。
+    pub flow_slot: u16,
     pub target: Option<UnitId>,
     pub squad: Option<SquadId>,
     pub manual_order: bool,
@@ -50,6 +53,7 @@ impl Default for SimOrderState {
         Self {
             state: UnitState::Idle,
             order_target: None,
+            flow_slot: 0,
             target: None,
             squad: None,
             manual_order: false,

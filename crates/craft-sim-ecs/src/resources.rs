@@ -2,7 +2,9 @@
 
 use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::*;
+use bevy_tasks::{TaskPool, TaskPoolBuilder};
 use craft_core::{TeamId, UnitId, Vec3};
+use craft_nav::{FlowField, NavGrid};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
 
@@ -23,6 +25,49 @@ impl Default for SimClock {
             dt: 1.0 / craft_core::DEFAULT_TICK_HZ as f32,
         }
     }
+}
+
+/// 固定 tick 的私有任务池（不占用全局 `ComputeTaskPool`，避免与 GUI 渲染竞争）。
+#[derive(Resource)]
+pub struct SimPool {
+    pool: TaskPool,
+    pub workers: usize,
+}
+
+impl SimPool {
+    pub fn new(workers: usize) -> Self {
+        let workers = workers.max(1);
+        let pool = TaskPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name("craft-ecs-sim".to_string())
+            .build();
+        Self { pool, workers }
+    }
+
+    pub fn pool(&self) -> &TaskPool {
+        &self.pool
+    }
+}
+
+impl Default for SimPool {
+    fn default() -> Self {
+        Self::new(4)
+    }
+}
+
+/// 导航/共享流场资源；每个场景目标格对应一个预计算流场槽位。
+#[derive(Resource)]
+pub struct SimNav {
+    pub grid: NavGrid,
+    pub flows: Vec<FlowField>,
+}
+
+/// 阶段计时（仅诊断；每 tick 覆盖，不参与状态哈希）。
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct StageTimings {
+    pub movement_ms: f64,
+    pub separation_ms: f64,
+    pub snapshot_ms: f64,
 }
 
 /// 稳定 `UnitId` → `Entity` 稠密索引；`Entity` 不进入排序/哈希/回放。
@@ -60,6 +105,10 @@ impl SimIndex {
 
     pub fn slot_len(&self) -> usize {
         self.slots.len()
+    }
+
+    pub fn clear_for_setup(&mut self) {
+        self.slots.clear();
     }
 }
 

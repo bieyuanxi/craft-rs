@@ -3,8 +3,8 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 0 骨架与 RFC；不替换主线模拟，不阻塞 #134/#135
-- 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs`，无渲染/winit/`craft-sim` 依赖）
+- 状态：Phase 1 垂直切片已落地并完成首轮试验（见第 10 节）；不替换主线模拟，不阻塞 #134/#135
+- 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
 
@@ -161,3 +161,29 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - [模拟层数据导向重构 #134](https://github.com/bieyuanxi/craft-rs/issues/134)
 - [主线 Windows 基线 #129](https://github.com/bieyuanxi/craft-rs/issues/129) / [combat 优化 #130](https://github.com/bieyuanxi/craft-rs/issues/130)
 - [Windows 渲染 GPU Compute 剖析 #119](https://github.com/bieyuanxi/craft-rs/issues/119)
+
+## 10. Phase 1 垂直切片首轮试验结果（2026-12-25）
+
+已落地 `crates/craft-sim-ecs/src/{scene,movement,separation}.rs` 与 headless 二进制 `craft-ecs-bench`：
+
+- `scene.rs` 直接解析现有 `alpha_*.ron` 部署（兵种/数量/阵型/目标/地图/LOD 配额），构建平坦 NavGrid 与按唯一目标格预计算的共享 FlowField；
+- `movement.rs` / `separation.rs` 均通过 `Query::contiguous_iter_mut` 取得连续热 Table 列切片，使用私有 `bevy_tasks::TaskPool` + 固定逻辑分片（movement 64 分片、separation 4 分片固定归约顺序）；未使用全局 `ComputeTaskPool`；
+- `craft-ecs-bench` 输出与 `craft-tools --headless` 对齐的 `tick_ms` / `stage_ms` / 新 v3 `state_hash` / `build_ms`。
+
+首轮 macOS M4 release 单次结果（workers=4，200 tick；详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase1.md`](../perf/records/2026-12-25-ecs-v3-phase1.md)）：
+
+| 场景 | tick avg | movement avg | separation avg | snapshot avg |
+| --- | ---: | ---: | ---: | ---: |
+| 10k | 0.489 ms | 0.076 ms | 0.246 ms | 0.152 ms |
+| 100k | 3.574 ms | 0.285 ms | 1.796 ms | 1.476 ms |
+| 300k | 11.383 ms | 0.800 ms | 6.025 ms | 4.539 ms |
+| 500k | 18.406 ms | 1.297 ms | 9.472 ms | 7.615 ms |
+
+- 确定性：10k/100k 1/2/4/8 worker 200 tick 哈希一致；300k/500k 1/4 worker 50 tick 哈希一致；
+- 目前仅简化 movement/separation 内核，无 Acquire/Combat/AI/Projectile/Fire/完整 steering，且 `tick_ms` 包含 snapshot；不能直接与主线完整 tick 做等价对比；
+- 初步发现：
+  1. 连续列切片的简化 movement 很快（100k 0.285ms），证明热 Table 列访问与私有分片路径成立；
+  2. 简化 separation 明显慢于主线（100k 1.80 vs 1.14ms，500k 9.47 vs 4.00ms），需要移植生产 SepGrid 热冷拆分/单态化/稀疏累积优化，而不是停留在首版通用写法；
+  3. 普通 Query 写 `Vec<EcsUnitSnapshot>` 后全量排序的 snapshot 成本过高（500k 7.62ms vs 主线 2.05ms），Phase 1.1 必须改为按 `SimId` 稠密索引/有序列分块输出与并行哈希。
+
+结论：**架构可行，继续推进**；下一轮优先做 separation 生产内核移植与 SimId 有序列快照/哈希，再执行同口径多轮交替 A/B 后评估 Go/No-Go。

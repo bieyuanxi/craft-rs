@@ -1,0 +1,257 @@
+//! Phase 1 Movement 垂直切片：连续热 Table 列切片 + 共享流场 + 私有 TaskPool 分片。
+//!
+//! 该内核复用 `craft-nav` 的 `NavGrid`/`FlowField`（与主线同源的流场采样与移动约束），
+//! 省略完整 AI/战斗/阵型/骑射等冷逻辑，用于验证 ECS 列布局与确定性并行架构的可测收益。
+
+use std::time::Instant;
+
+use bevy_ecs::prelude::*;
+use craft_core::Vec2;
+use craft_nav::{FlowField, NavGrid};
+
+use crate::components::{SimIdentity, SimLod, SimMotion, SimOrderState, SimPose};
+use crate::resources::{SimClock, SimNav, SimPool, StageTimings};
+
+/// 固定逻辑分片数，与物理 worker 数解耦；仅影响任务切分，不改变每单位结果。
+const MOVEMENT_SHARDS: usize = 64;
+const TURN_RATE: f32 = 10.0;
+const DIRECT_NEAR: f32 = 4.0;
+
+#[inline]
+fn wrap_angle(mut a: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    let tau = std::f32::consts::TAU;
+    a = (a + pi).rem_euclid(tau) - pi;
+    if a < -pi { a + tau } else { a }
+}
+
+#[inline]
+fn move_segment(grid: &NavGrid, cur: Vec2, cur_cell: (i32, i32), desired: Vec2) -> Vec2 {
+    let legal = |cand: Vec2| -> bool {
+        match grid.world_to_cell(cand) {
+            Some(cell) if cell == cur_cell => true,
+            Some(cell) => grid.is_walkable(cell.0, cell.1) && grid.can_step(cur_cell, cell),
+            None => false,
+        }
+    };
+    if legal(desired) {
+        return desired;
+    }
+    let slide_x = Vec2::new(desired.x, cur.y);
+    if (slide_x.x - cur.x).abs() > 1e-6 && legal(slide_x) {
+        return slide_x;
+    }
+    let slide_z = Vec2::new(cur.x, desired.y);
+    if (slide_z.y - cur.y).abs() > 1e-6 && legal(slide_z) {
+        return slide_z;
+    }
+    cur
+}
+
+#[inline]
+fn try_move_xz(grid: &NavGrid, cur: Vec2, desired: Vec2) -> Vec2 {
+    if !cur.is_finite() || !desired.is_finite() {
+        return cur;
+    }
+    let Some(cell) = grid.world_to_cell(cur) else {
+        return cur;
+    };
+    if !grid.is_walkable(cell.0, cell.1) {
+        return cur;
+    }
+    let delta = desired - cur;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 1e-9 {
+        return cur;
+    }
+    let max_seg = (grid.cell_size() * 0.5).max(0.25);
+    if dist <= max_seg {
+        return move_segment(grid, cur, cell, desired);
+    }
+    let dir = delta / dist;
+    let steps = ((dist / max_seg).ceil() as usize).clamp(2, 64);
+    let seg_len = dist / steps as f32;
+    let mut pos = cur;
+    let mut c = cell;
+    for step in 0..steps {
+        let target = if step + 1 == steps {
+            desired
+        } else {
+            pos + dir * seg_len
+        };
+        let next = move_segment(grid, pos, c, target);
+        if (next - pos).length() <= 1e-6 {
+            break;
+        }
+        pos = next;
+        let Some(next_cell) = grid.world_to_cell(pos) else {
+            break;
+        };
+        c = next_cell;
+    }
+    pos
+}
+
+#[inline]
+fn move_one(
+    identity: &SimIdentity,
+    pose: &mut SimPose,
+    motion: &mut SimMotion,
+    order: &SimOrderState,
+    grid: &NavGrid,
+    flows: &[FlowField],
+    dt: f32,
+) {
+    let Some(target) = order.order_target else {
+        return;
+    };
+    let cur = Vec2::new(pose.pos.x, pose.pos.z);
+    let delta = target - cur;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 1e-3 {
+        return;
+    }
+    let direct = delta / dist;
+    let dir = if dist > DIRECT_NEAR {
+        let flow_dir = flows
+            .get(order.flow_slot as usize)
+            .map(|flow| flow.sample_world(cur))
+            .unwrap_or(Vec2::ZERO);
+        if flow_dir.length_squared() > 1e-8 {
+            flow_dir.normalize()
+        } else {
+            direct
+        }
+    } else {
+        direct
+    };
+    let speed = if identity.speed.is_finite() && identity.speed > 0.0 {
+        identity.speed
+    } else {
+        0.0
+    };
+    let step = (speed * dt).min(dist);
+    if step <= 0.0 {
+        return;
+    }
+    let desired = cur + dir * step;
+    let next = try_move_xz(grid, cur, desired);
+    let moved = next - cur;
+    pose.pos.x = next.x;
+    pose.pos.z = next.y;
+    motion.momentum = if dt > 0.0 { moved / dt } else { Vec2::ZERO };
+    let target_yaw = dir.x.atan2(dir.y);
+    let max_turn = TURN_RATE * dt;
+    let diff = wrap_angle(target_yaw - pose.yaw);
+    pose.yaw += diff.clamp(-max_turn, max_turn);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_range(
+    identities: &[SimIdentity],
+    poses: &mut [SimPose],
+    motions: &mut [SimMotion],
+    orders: &[SimOrderState],
+    lods: &[SimLod],
+    grid: &NavGrid,
+    flows: &[FlowField],
+    dt: f32,
+    tick: u64,
+) {
+    for i in 0..identities.len() {
+        let lod = &lods[i];
+        let stride = lod.stride.max(1) as u64;
+        if stride > 1 && tick % stride != u64::from(lod.phase) {
+            continue;
+        }
+        let dt = dt * stride as f32;
+        move_one(
+            &identities[i],
+            &mut poses[i],
+            &mut motions[i],
+            &orders[i],
+            grid,
+            flows,
+            dt,
+        );
+    }
+}
+
+/// Movement 阶段：独占系统通过 `Query::contiguous_iter_mut` 获取热 Table 列切片，
+/// 在私有 `bevy_tasks::TaskPool` 上按固定分片并行执行。
+pub fn move_units(world: &mut World) {
+    let started = Instant::now();
+    if world.get_resource::<SimNav>().is_none() {
+        world.resource_mut::<StageTimings>().movement_ms = 0.0;
+        return;
+    }
+    let (dt, tick) = {
+        let clock = world.resource::<SimClock>();
+        (clock.dt, clock.tick)
+    };
+    world.resource_scope(|world, nav: Mut<SimNav>| {
+        world.resource_scope(|world, pool: Mut<SimPool>| {
+            let mut query = world.query_filtered::<(
+                &SimIdentity,
+                &mut SimPose,
+                &mut SimMotion,
+                &SimOrderState,
+                &SimLod,
+            ), ()>();
+            let Ok(iter) = query.contiguous_iter_mut(world) else {
+                return;
+            };
+            for (identities, mut poses, mut motions, orders, lods) in iter {
+                let poses = poses.bypass_change_detection();
+                let motions = motions.bypass_change_detection();
+                let len = identities.len();
+                if len == 0 {
+                    continue;
+                }
+                if pool.workers <= 1 || len < 4096 {
+                    move_range(
+                        identities, poses, motions, orders, lods, &nav.grid, &nav.flows, dt, tick,
+                    );
+                    continue;
+                }
+                let chunk_size = len.div_ceil(MOVEMENT_SHARDS).max(1);
+                let mut works: Vec<(usize, &mut [SimPose], &mut [SimMotion])> = Vec::new();
+                let mut p_iter = poses.chunks_mut(chunk_size);
+                let mut m_iter = motions.chunks_mut(chunk_size);
+                let mut base = 0usize;
+                while let (Some(p_chunk), Some(m_chunk)) = (p_iter.next(), m_iter.next()) {
+                    let chunk_len = p_chunk.len();
+                    works.push((base, p_chunk, m_chunk));
+                    base += chunk_len;
+                }
+                let grid = &nav.grid;
+                let flows = &nav.flows;
+                pool.pool().scope(|scope| {
+                    for (base, p_chunk, m_chunk) in works {
+                        let chunk_len = p_chunk.len();
+                        let id_slice = &identities[base..base + chunk_len];
+                        let order_slice = &orders[base..base + chunk_len];
+                        let lod_slice = &lods[base..base + chunk_len];
+                        scope.spawn(async move {
+                            let slice_len = id_slice.len();
+                            debug_assert_eq!(p_chunk.len(), slice_len);
+                            debug_assert_eq!(m_chunk.len(), slice_len);
+                            move_range(
+                                id_slice,
+                                p_chunk,
+                                m_chunk,
+                                order_slice,
+                                lod_slice,
+                                grid,
+                                flows,
+                                dt,
+                                tick,
+                            );
+                        });
+                    }
+                });
+            }
+        });
+    });
+    world.resource_mut::<StageTimings>().movement_ms = started.elapsed().as_secs_f64() * 1000.0;
+}
