@@ -28,7 +28,7 @@ pub use components::{
     Burning, HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod,
     SimMotion, SimOrderState, SimPose, SkirmisherState,
 };
-pub use projectile::{ProjectileGrid, projectile_system};
+pub use projectile::projectile_system;
 pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex, SimIndex,
     SimNav, SimParams, SimPool, SimSquads, SquadEcsState, StageTimings, hash_snapshots,
@@ -68,7 +68,6 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<DamageQueue>()
             .init_resource::<CombatScratch>()
             .init_resource::<SimProjectiles>()
-            .init_resource::<ProjectileGrid>()
             .insert_resource(SimPool::new(self.workers));
         app.init_schedule(SimTick);
         app.configure_sets(

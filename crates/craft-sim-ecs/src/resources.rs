@@ -90,6 +90,8 @@ pub struct StageTimings {
     pub movement_ms: f64,
     pub separation_ms: f64,
     pub combat_ms: f64,
+    pub combat_decide_ms: f64,
+    pub combat_apply_ms: f64,
     pub projectile_ms: f64,
     pub snapshot_ms: f64,
 }

@@ -544,50 +544,75 @@ pub fn acquire_targets(world: &mut World) {
                     grid.refresh_leaders(&mut squads);
 
                     // 刷新到期或失效的小队共享目标；最近敌人平距由 grid 保证 id 升序。
+                    let mut changed_ranges: Vec<(u32, u32, Option<UnitId>)> = Vec::new();
                     for sid in 0..squads.states.len() {
+                        let old_target = squads.states[sid].target;
                         let ld = squads.states[sid].leader_dense as usize;
                         if ld >= grid.dense_alive.len() || grid.dense_alive[ld] == 0 {
                             squads.states[sid].target = None;
-                            continue;
+                        } else {
+                            let leader_team = TeamId(grid.dense_team[ld]);
+                            let state = &mut squads.states[sid];
+                            if let Some(target) = state.target
+                                && !grid.target_valid(leader_team, target, &dense_index)
+                            {
+                                state.target = None;
+                                state.next_refresh = tick;
+                            }
+                            if tick >= state.next_refresh {
+                                let pos = grid.dense_pos[ld];
+                                let vision = grid.dense_kind[ld].default_stats().vision_range;
+                                state.target = grid
+                                    .nearest_enemy(leader_team, pos, vision)
+                                    .map(|(id, _)| UnitId(id));
+                                state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                            }
                         }
-                        let leader_team = TeamId(grid.dense_team[ld]);
-                        let state = &mut squads.states[sid];
-                        if let Some(target) = state.target
-                            && !grid.target_valid(leader_team, target, &dense_index)
-                        {
-                            state.target = None;
-                            state.next_refresh = tick;
+                        let state = squads.states[sid];
+                        if state.target != old_target {
+                            changed_ranges.push((
+                                state.first_dense,
+                                state.member_count,
+                                state.target,
+                            ));
                         }
-                        if tick < state.next_refresh {
-                            continue;
-                        }
-                        let pos = grid.dense_pos[ld];
-                        let vision = grid.dense_kind[ld].default_stats().vision_range;
-                        state.target = grid
-                            .nearest_enemy(leader_team, pos, vision)
-                            .map(|(id, _)| UnitId(id));
-                        state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
                     }
                     refresh_ms = t1.elapsed().as_secs_f64() * 1000.0;
                     let t2 = Instant::now();
 
-                    // 写回单位目标：小队成员共享目标；死亡单位清空目标并标记 Dead。
-                    let mut query = world.query_filtered::<(&SimHealth, &mut SimOrderState), ()>();
-                    let Ok(iter) = query.contiguous_iter_mut(world) else {
-                        return;
-                    };
-                    for (healths, mut orders) in iter {
-                        let orders = orders.bypass_change_detection();
-                        for i in 0..orders.len() {
-                            if healths[i].hp <= 0.0 {
-                                orders[i].target = None;
-                                orders[i].state = UnitState::Dead;
+                    // 仅向目标发生变化的小队成员稠密区间写回目标（避免每 tick 全量写回）。
+                    if !changed_ranges.is_empty() {
+                        let mut query =
+                            world.query_filtered::<(&SimHealth, &mut SimOrderState), ()>();
+                        let Ok(iter) = query.contiguous_iter_mut(world) else {
+                            return;
+                        };
+                        let mut base = 0usize;
+                        for (healths, mut orders) in iter {
+                            let orders = orders.bypass_change_detection();
+                            let len = orders.len();
+                            if len == 0 {
                                 continue;
                             }
-                            if let Some(squad) = orders[i].squad {
-                                let state = squads.states.get(squad.0 as usize);
-                                orders[i].target = state.and_then(|s| s.target);
+                            let table_end = base + len;
+                            for &(first_dense, member_count, target) in &changed_ranges {
+                                let start = first_dense as usize;
+                                let end = start.saturating_add(member_count as usize);
+                                if end <= base || start >= table_end {
+                                    continue;
+                                }
+                                let lo = start.max(base) - base;
+                                let hi = end.min(table_end) - base;
+                                for idx in lo..hi {
+                                    if healths[idx].hp <= 0.0 {
+                                        orders[idx].target = None;
+                                        orders[idx].state = UnitState::Dead;
+                                    } else {
+                                        orders[idx].target = target;
+                                    }
+                                }
                             }
+                            base = table_end;
                         }
                     }
                     assign_ms = t2.elapsed().as_secs_f64() * 1000.0;

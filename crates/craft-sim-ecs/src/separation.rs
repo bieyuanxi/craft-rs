@@ -20,7 +20,7 @@ use crate::resources::{SimClock, SimNav, SimPool, StageTimings};
 
 const SEP_CELL_EMPTY: u32 = u32::MAX;
 const SEPARATION_FACTOR: f32 = 0.5;
-const SEP_MAX_SPEED: f32 = 4.0;
+pub(crate) const SEP_MAX_SPEED: f32 = 4.0;
 const SEPARATION_SHARDS: usize = 4;
 const MAX_GRID_CELLS: usize = 1_048_576;
 
@@ -104,14 +104,15 @@ impl SparseDisp {
 pub struct SepScratch {
     pub max_radius: f32,
     grid_max_radius: f32,
-    cell_size: f32,
-    origin: Vec2,
-    cols: usize,
-    rows: usize,
-    heads: Vec<u32>,
+    pub(crate) cell_size: f32,
+    pub(crate) origin: Vec2,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) heads: Vec<u32>,
     tails: Vec<u32>,
-    next: Vec<u32>,
+    pub(crate) next: Vec<u32>,
     touched: Vec<u32>,
+    pub(crate) grid_tick: u64,
     /// 紧凑几何数组（每 tick 从 ECS 连续列一次性填充）。
     units: Vec<SepUnit>,
     active_bits: Vec<u64>,
@@ -132,6 +133,7 @@ impl Default for SepScratch {
             tails: Vec::new(),
             next: Vec::new(),
             touched: Vec::new(),
+            grid_tick: 0,
             units: Vec::new(),
             active_bits: Vec::new(),
             shards: std::array::from_fn(|_| SparseDisp::default()),
@@ -438,6 +440,7 @@ pub fn separate_units(world: &mut World) {
                 }
                 let dense: usize = tables.iter().map(|(ids, _, _)| ids.len()).sum();
                 if dense == 0 {
+                    scratch.grid_tick = tick;
                     return;
                 }
                 let (identities, poses, healths) = tables[0];
@@ -492,6 +495,7 @@ pub fn separate_units(world: &mut World) {
                     }
                 }
 
+                scratch.grid_tick = tick;
                 for shard in &mut scratch.shards {
                     shard.begin_tick(dense);
                 }

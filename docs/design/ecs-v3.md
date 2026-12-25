@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1 热路径优化完成，Phase 2.0 已接入 Acquire/Combat/Projectile 基础战斗闭环（见第 11/12 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1 热路径优化完成，Phase 2.0 接入 Acquire/Combat/Projectile 基础战斗闭环，Phase 2.1 完成弹丸/战斗/索敌热路径优化（见第 11/12/13 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -226,3 +226,22 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 
 - 当前缺口：仍未接入完整 AI/士气/溃逃/能力/火场/地形高度与视线/完整 steering；v3 比主线慢的主要阶段已定位为 projectile 网格重建、combat 串行快照、acquire 与 10k/100k separation 小场景启动开销；未通过 Go/No-Go 门槛；
 - 下一步 Phase 2.1：Projectile 复用 Separation 网格（含位移 slack）或增量索引；Combat 列式/活跃集合优化；补齐完整玩法语义后做完整多轮 A/B 与 GUI worker 竞争测试。
+
+## 13. Phase 2.1 热路径优化结果（2026-12-25）
+
+针对 Phase 2.0 定位的 projectile/combat/acquire 开销完成三项语义保持优化（详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-1.md`](../perf/records/2026-12-25-ecs-v3-phase2-1.md)）：
+
+- **Projectile 复用 Separation 网格**：删除每 tick 重建的 500k 稠密 `ProjectileGrid`；`SepScratch` 暴露链式桶网格与 `grid_tick`，弹丸查询按 `SEP_MAX_SPEED*dt + 1e-3` 位移 slack 扩大 AABB，再用当前 `SimIdentity/SimPose/SimHealth` 列切片精确过滤；500k projectile **1.261→0.008ms（-99.3%）**；
+- **Combat 去全量快照 + 惰性冷却 + 动作缓冲**：只读列切片直接决策（目标通过 `SimDenseIndex` 读目标列），`CombatAction` 仅记录变化单位并单遍应用；按 `UnitKind` 缓存攻击距离数组；500k combat **1.647→1.013ms（-38.5%）**，100k **0.351→0.205ms**；
+- **Acquire 仅写回变化小队成员区间**：500k assign 0.42→**0.001ms**，acquire 1.801→**1.369ms**；
+- **结果与确定性**：四档 200t 哈希与 Phase 2.0 逐位相同（10k `0x1d3946...`、100k `0x17064b...`、300k `0x76179a...`、500k `0x358c8b...`）；10k/100k 200t w1/2/4/8、300k/500k 100t w1/4 一致；
+- **同机交替 3 轮中位（200t，workers=4）**：
+
+| 场景 | v3 tick_ms（含 snapshot） | v3 sim_ms | v3 acquire | v3 movement | v3 separation | v3 combat | v3 projectile | v3 snapshot | v1 tick_ms | v1 tick+snap | v3 阵亡/v1 阵亡 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 0.391 | 0.353 | 0.071 | 0.074 | 0.172 | 0.026 | 0.000 | 0.039 | 0.575 | 0.612 | 25/96 |
+| 100k | 2.313 | 1.892 | 0.255 | 0.278 | 1.140 | 0.205 | 0.003 | 0.421 | 2.027 | 2.431 | 88/95 |
+| 300k | 5.406 | 4.250 | 0.787 | 0.755 | 2.094 | 0.594 | 0.005 | 1.164 | 6.179 | 7.396 | 253/589 |
+| 500k | 8.959 | 6.978 | 1.369 | 1.248 | 3.322 | 1.013 | 0.008 | 1.984 | 10.497 | 12.526 | 426/683 |
+
+- 仍需注意：v3 缺少完整 AI/士气/能力/火场/地形/steering，不能据此判定整体玩法收益；100k separation（1.140 vs 0.853ms）与 combat（0.205 vs 0.086ms）仍慢于主线；下一轮继续优化小图 separation/combat 活跃集，并进入 Phase 2.2 补齐完整玩法语义后再做正式 Go/No-Go。

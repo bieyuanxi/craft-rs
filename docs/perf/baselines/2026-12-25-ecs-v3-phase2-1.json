@@ -1,0 +1,143 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units_alive": 9975,
+      "deaths": 25,
+      "tick_avg_ms": 0.391,
+      "sim_avg_ms": 0.353,
+      "tick_p95_ms": 0.517,
+      "acquire_avg_ms": 0.071,
+      "movement_avg_ms": 0.074,
+      "separation_avg_ms": 0.172,
+      "combat_avg_ms": 0.026,
+      "projectile_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.039,
+      "hash_ms_final": 0.107,
+      "state_hash": "0x1d394641ba759184"
+    },
+    "100k": {
+      "units_alive": 99912,
+      "deaths": 88,
+      "tick_avg_ms": 2.313,
+      "sim_avg_ms": 1.892,
+      "tick_p95_ms": 2.81,
+      "acquire_avg_ms": 0.255,
+      "movement_avg_ms": 0.278,
+      "separation_avg_ms": 1.14,
+      "combat_avg_ms": 0.205,
+      "projectile_avg_ms": 0.003,
+      "snapshot_avg_ms": 0.421,
+      "hash_ms_final": 1.09,
+      "state_hash": "0x17064b030c64a5ca"
+    },
+    "300k": {
+      "units_alive": 299747,
+      "deaths": 253,
+      "tick_avg_ms": 5.406,
+      "sim_avg_ms": 4.25,
+      "tick_p95_ms": 5.917,
+      "acquire_avg_ms": 0.787,
+      "movement_avg_ms": 0.755,
+      "separation_avg_ms": 2.094,
+      "combat_avg_ms": 0.594,
+      "projectile_avg_ms": 0.005,
+      "snapshot_avg_ms": 1.164,
+      "hash_ms_final": 3.233,
+      "state_hash": "0x76179a5a614c930e"
+    },
+    "500k": {
+      "units_alive": 499574,
+      "deaths": 426,
+      "tick_avg_ms": 8.959,
+      "sim_avg_ms": 6.978,
+      "tick_p95_ms": 9.422,
+      "acquire_avg_ms": 1.369,
+      "movement_avg_ms": 1.248,
+      "separation_avg_ms": 3.322,
+      "combat_avg_ms": 1.013,
+      "projectile_avg_ms": 0.008,
+      "snapshot_avg_ms": 1.984,
+      "hash_ms_final": 5.371,
+      "state_hash": "0x358c8b9ea67276a2"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.575,
+      "tick_plus_snapshot_ms": 0.612,
+      "tick_p95_ms": 0.65,
+      "ai_avg_ms": 0.004,
+      "acquire_avg_ms": 0.028,
+      "movement_avg_ms": 0.389,
+      "separation_avg_ms": 0.125,
+      "combat_avg_ms": 0.028,
+      "projectile_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.037,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_avg_ms": 2.027,
+      "tick_plus_snapshot_ms": 2.431,
+      "tick_p95_ms": 2.636,
+      "ai_avg_ms": 0.033,
+      "acquire_avg_ms": 0.23,
+      "movement_avg_ms": 0.796,
+      "separation_avg_ms": 0.853,
+      "combat_avg_ms": 0.086,
+      "projectile_avg_ms": 0.007,
+      "snapshot_avg_ms": 0.403,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_avg_ms": 6.179,
+      "tick_plus_snapshot_ms": 7.396,
+      "tick_p95_ms": 7.772,
+      "ai_avg_ms": 0.109,
+      "acquire_avg_ms": 0.712,
+      "movement_avg_ms": 2.537,
+      "separation_avg_ms": 2.306,
+      "combat_avg_ms": 0.398,
+      "projectile_avg_ms": 0.016,
+      "snapshot_avg_ms": 1.217,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_avg_ms": 10.497,
+      "tick_plus_snapshot_ms": 12.526,
+      "tick_p95_ms": 12.875,
+      "ai_avg_ms": 0.184,
+      "acquire_avg_ms": 1.219,
+      "movement_avg_ms": 4.278,
+      "separation_avg_ms": 3.846,
+      "combat_avg_ms": 0.703,
+      "projectile_avg_ms": 0.024,
+      "snapshot_avg_ms": 2.029,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0x1d394641ba759184",
+    "100k_200t_workers_1_2_4_8": "0x17064b030c64a5ca",
+    "300k_100t_workers_1_4": "0x349c77a98ab76721",
+    "500k_100t_workers_1_4": "0xd52b89c71ad8b4a7"
+  },
+  "notes": [
+    "Phase 2.1 hashes are bit-identical to Phase 2.0 across all four scenes, confirming semantics-preserving optimizations",
+    "v3 movement/AI/terrain/morale/abilities/fire are still simplified or absent",
+    "v3 projectile reuses the separation grid with displacement slack; no per-tick projectile grid rebuild",
+    "v1 tick_ms excludes snapshot extraction; tick_plus_snapshot_ms is provided as a full-tick reference"
+  ]
+}
