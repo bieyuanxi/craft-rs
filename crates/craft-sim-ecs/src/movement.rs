@@ -8,6 +8,7 @@ use std::time::Instant;
 use bevy_ecs::prelude::*;
 use craft_core::Vec2;
 use craft_nav::{FlowField, NavGrid};
+use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
 
 use crate::acquire::EcsAcquireGrid;
@@ -178,11 +179,14 @@ pub(crate) fn move_one(
     let Some(dir) = move_dir else {
         return;
     };
-    let speed = if identity.speed.is_finite() && identity.speed > 0.0 {
+    let mut speed = if identity.speed.is_finite() && identity.speed > 0.0 {
         identity.speed
     } else {
         0.0
     };
+    if order.state == UnitState::Routing {
+        speed *= crate::acquire::ROUT_SPEED_MULT;
+    }
     let step = (speed * dt).min(move_dist.max(0.0));
     if step <= 0.0 {
         motion.momentum = Vec2::ZERO;

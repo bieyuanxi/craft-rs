@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1 热路径优化完成，Phase 2.0 接入 Acquire/Combat/Projectile，Phase 2.1 优化弹丸/战斗/索敌，Phase 2.2 补齐追击/停步与火场，Phase 2.3 接入玫瑰骑士/弓骑兵 SparseSet 能力（见第 11–15 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1 热路径优化完成，Phase 2.0 接入 Acquire/Combat/Projectile，Phase 2.1 优化弹丸/战斗/索敌，Phase 2.2 补齐追击/停步与火场，Phase 2.3 接入玫瑰骑士/弓骑兵能力，Phase 2.4 接入小队士气/溃逃/重整（见第 11–16 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -276,3 +276,14 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - **能力演示/全兵种**：`rose_knight_spin_demo` 160t 阵亡 4→22、场均 tick 0.022–0.025ms、w1/w4 哈希一致；`horse_archer_demo` skirmish 0.0039ms、w1/w4 一致；`alpha_100k_all_kinds`（100,784 单位）200t 2.531ms、combat_special 0.052ms、skirmish 0.030ms、w1/w4 哈希一致；
 - **测试**：`cargo test -p craft-sim-ecs` 7 passed（含玫瑰旋转/冷却/阵亡、弓骑兵切剑/风筝后撤与 worker 哈希一致测试）；clippy/fmt/perf_records 通过；
 - 仍缺：玫瑰/重斩击退失调士气、弓骑兵移动射击散布、SkirmisherState 避让侧表、士气/溃逃、AI 层级、地形高度/视线、完整阵型/steering；能力/灼烧未纳入快照/哈希 schema；下一步 Phase 2.4 补齐士气/AI/地形与完整移动后做正式 Go/No-Go。
+
+## 16. Phase 2.4 小队士气/溃逃/重整（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-4.md`](../perf/records/2026-12-25-ecs-v3-phase2-4.md)：
+
+- **Squad 士气状态**：`SquadEcsState` 增加 `morale/routing/rout_target/rout_next_retarget/last_damage_tick/calm_ticks/order_target/flow_slot`；
+- **士气损耗**：`DamageQueue` 增加稀疏额外士气队列；`apply_damage_queue` 结算受击比 `0.08*(dmg/max_hp)/initial_members.max(8)` 与阵亡 `0.5/initial_members.max(1)`；玫瑰旋转/重斩追加 0.05/0.08 士气冲击；火场灼烧追加 0.008（骑兵×1.5）；
+- **溃逃/重整**：Acquire 阶段 `member_count>=8 && morale<=0.30` 触发溃逃：清空目标、远离最近敌人 80m（夹地图 2m 边距）、移速×1.15、64t 重选撤离点；成员 `state=Routing/order_target=rout_target/flow_slot=MAX`；脱离伤害 96t 后重整（士气≥0.55，恢复部署目标并当 tick 可重新索敌）；仅对变化小队成员区间写回；
+- **行为联动**：Movement/弓骑兵风筝/Special 能力系统均识别 Routing；基础 Combat 因 target 清空不再攻击；Snapshot state 包含 Routing；
+- **验证**：alpha 四档 200t 哈希与 Phase 2.3 逐位相同、性能基本持平（500k 9.17ms、100k 2.40ms、300k 5.64ms、10k 0.39ms）；新增 `phase24_squad_morale_routs_and_rallies_deterministically` 与玫瑰士气冲击断言，测试 8 passed；`fire_pot_demo` 因灼烧士气溃逃阵亡 13→4（w1/w4 一致）；
+- 仍缺：侧后攻击/炮兵士气冲击细化、AI 层级指令与清剿/集结、地形高度/视线/raycast、完整阵型/steering/冲锋；能力/灼烧/士气未纳入快照/哈希 schema；下一步 Phase 2.5 补齐地形/完整移动与 AI 层级后做正式 Go/No-Go。

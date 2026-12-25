@@ -3,7 +3,7 @@
 use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::*;
 use bevy_tasks::{TaskPool, TaskPoolBuilder};
-use craft_core::{TeamId, UnitId, Vec3};
+use craft_core::{TeamId, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
@@ -186,6 +186,21 @@ pub struct SquadEcsState {
     /// 本小队成员在稳定热 Table 中的稠密区间（Phase 2.0 无动态增删/重排）。
     pub first_dense: u32,
     pub member_count: u32,
+    /// 小队士气（0..=1）。
+    pub morale: f32,
+    /// 是否处于溃逃状态。
+    pub routing: bool,
+    /// 溃逃撤离目标点。
+    pub rout_target: Vec2,
+    /// 下次允许重选撤离点的 tick。
+    pub rout_next_retarget: u64,
+    /// 最近一次受击/士气打击的 tick（用于脱离交火后的重整）。
+    pub last_damage_tick: u64,
+    /// 溃逃后无威胁累计 tick（诊断/状态用）。
+    pub calm_ticks: u32,
+    /// 部署时的原始移动目标与流场槽位（溃逃结束后恢复）。
+    pub order_target: Option<Vec2>,
+    pub flow_slot: u16,
 }
 
 #[derive(Resource, Default, Debug)]

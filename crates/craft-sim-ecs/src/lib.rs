@@ -641,7 +641,7 @@ mod tests {
                 },
             ],
         };
-        let run_rose = |workers: usize| -> (u64, usize, f32, f32) {
+        let run_rose = |workers: usize| -> (u64, usize, f32, f32, f32) {
             let mut app = App::new();
             app.add_plugins(EcsSimPlugin::new(workers));
             setup_scene(app.world_mut(), &rose_scene);
@@ -657,17 +657,24 @@ mod tests {
                 .iter(world)
                 .next()
                 .map_or(0.0, |s| s.spin_cooldown);
+            let enemy_morale = world
+                .resource::<SimSquads>()
+                .states
+                .iter()
+                .find(|s| s.team == TeamId(1))
+                .map_or(1.0, |s| s.morale);
             for _ in 0..39 {
                 step_fixed_tick(world);
             }
             let hash = update_state_hash(world);
             let alive = world.resource::<EcsSnapshotBuffer>().units.len();
-            (hash, alive, spin_timer, spin_cd)
+            (hash, alive, spin_timer, spin_cd, enemy_morale)
         };
         let rose_a = run_rose(1);
         let rose_b = run_rose(4);
         assert_eq!(rose_a, rose_b, "玫瑰骑士能力结果/哈希必须与 worker 数无关");
         assert!(rose_a.2 > 0.0, "首 tick 应触发旋转大剑 spin_timer>0");
+        assert!(rose_a.4 < 1.0, "旋转大剑应通过额外士气冲击降低敌方小队士气");
         assert!(rose_a.3 > 0.0, "旋转大剑应进入冷却 spin_cooldown>0");
         assert!(rose_a.1 < 5, "旋转大剑+重斩应在 40 tick 内造成阵亡");
 
@@ -794,5 +801,115 @@ mod tests {
         assert_eq!(kite_a, kite_b, "弓骑兵风筝结果/哈希必须与 worker 数无关");
         assert!(kite_a.1, "8m 威胁应开启 kite_retreating");
         assert!(kite_a.2 < 20.0, "弓骑兵应后撤离开威胁，z={}", kite_a.2);
+    }
+    #[test]
+    fn phase24_squad_morale_routs_and_rallies_deterministically() {
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+        use craft_sim_api::UnitState;
+
+        let scene = SceneConfig {
+            name: "v3 phase24 morale".into(),
+            seed: 24,
+            tick_hz: 32,
+            map: MapConfig {
+                size_x: 128,
+                size_z: 128,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Square,
+                    count: 16,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (40.0, 20.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Square,
+                    count: 16,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (60.0, 20.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+            ],
+        };
+        let run = |workers: usize| -> (u64, bool, bool, f32, usize) {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            setup_scene(app.world_mut(), &scene);
+            let world = app.world_mut();
+            step_fixed_tick(world);
+            let tick = world.resource::<SimClock>().tick;
+            {
+                let mut squads = world.resource_mut::<SimSquads>();
+                let sid = squads
+                    .states
+                    .iter()
+                    .position(|s| s.team == TeamId(0))
+                    .expect("team0 squad");
+                squads.states[sid].morale = 0.10;
+                squads.states[sid].last_damage_tick = tick;
+            }
+            step_fixed_tick(world);
+            let routed = world
+                .resource::<SimSquads>()
+                .states
+                .iter()
+                .find(|s| s.team == TeamId(0))
+                .is_some_and(|s| s.routing);
+            let routing_units = world
+                .resource::<EcsSnapshotBuffer>()
+                .units
+                .iter()
+                .filter(|u| u.team == TeamId(0) && u.state == UnitState::Routing)
+                .count();
+            // 无后续伤害：经过 ROUT_CALM_TICKS(96) 后重整。
+            for _ in 0..100 {
+                step_fixed_tick(world);
+            }
+            let rallied = world
+                .resource::<SimSquads>()
+                .states
+                .iter()
+                .find(|s| s.team == TeamId(0))
+                .is_some_and(|s| !s.routing && s.morale >= 0.55);
+            let routing_after = world
+                .resource::<EcsSnapshotBuffer>()
+                .units
+                .iter()
+                .filter(|u| u.team == TeamId(0) && u.state == UnitState::Routing)
+                .count();
+            let hash = update_state_hash(world);
+            (
+                hash,
+                routed,
+                rallied,
+                {
+                    world
+                        .resource::<SimSquads>()
+                        .states
+                        .iter()
+                        .find(|s| s.team == TeamId(0))
+                        .map_or(0.0, |s| s.morale)
+                },
+                routing_units.saturating_sub(routing_after),
+            )
+        };
+        let a = run(1);
+        let b = run(4);
+        assert_eq!(a, b, "士气溃逃/重整结果与哈希必须与 worker 数无关");
+        assert!(a.1, "士气 <=0.30 的大队应进入溃逃");
+        assert!(a.4 > 0, "溃逃成员热状态应变为 Routing（数量 {}）", a.4);
+        assert!(a.2, "脱离交火 96 tick 后应重整且士气 >=0.55");
     }
 }

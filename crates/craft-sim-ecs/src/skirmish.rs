@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use bevy_ecs::prelude::*;
 use craft_core::{UnitId, Vec2};
+use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
 
 use crate::acquire::EcsAcquireGrid;
@@ -95,6 +96,22 @@ pub fn update_skirmishers(
             continue;
         };
         let cur = Vec2::new(pose.pos.x, pose.pos.z);
+        if order.state == UnitState::Routing {
+            state.kite_target = None;
+            state.kite_retreating = false;
+            state.kite_blocked = false;
+            move_one(
+                identity,
+                &mut pose,
+                &mut motion,
+                order,
+                &nav.grid,
+                &nav.flows,
+                &ctx,
+                dt_eff,
+            );
+            continue;
+        }
 
         // 4 tick 错峰刷新最近威胁缓存（粗网格查询半径 = kite_stop）。
         if tick >= state.next_threat_refresh {

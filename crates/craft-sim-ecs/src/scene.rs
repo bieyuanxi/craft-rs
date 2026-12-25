@@ -376,6 +376,14 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                     },
                     first_dense,
                     member_count,
+                    morale: 1.0,
+                    routing: false,
+                    rout_target: Vec2::ZERO,
+                    rout_next_retarget: 0,
+                    last_damage_tick: 0,
+                    calm_ticks: 0,
+                    order_target: target,
+                    flow_slot,
                 });
                 squad_serial += 1;
             }

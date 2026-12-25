@@ -27,6 +27,14 @@ const SQUAD_ACQUIRE_STRIDE: u64 = 13;
 const ACQUIRE_PARALLEL_SHARDS: usize = 4;
 const ACQUIRE_PARALLEL_MIN_UNITS: usize = 32_768;
 
+pub(crate) const MIN_ROUT_SQUAD_SIZE: u32 = 8;
+pub(crate) const MORALE_ROUT_THRESHOLD: f32 = 0.30;
+pub(crate) const MORALE_RALLY_VALUE: f32 = 0.55;
+pub(crate) const ROUT_CALM_TICKS: u64 = 96;
+pub(crate) const ROUT_SPEED_MULT: f32 = 1.15;
+pub(crate) const ROUT_FLEE_DISTANCE: f32 = 80.0;
+pub(crate) const ROUT_RETARGET_TICKS: u64 = 64;
+
 struct TeamCells {
     team: TeamId,
     cells: Vec<Vec<(u32, Vec2)>>,
@@ -394,8 +402,49 @@ impl EcsAcquireGrid {
             state.leader_dense = found;
             if found == INVALID_DENSE {
                 state.target = None;
+                state.routing = false;
+                state.calm_ticks = 0;
             }
         }
+    }
+
+    /// 计算溃逃撤离目标：远离最近敌人 80m，并夹到地图 2m 安全边距内。
+    #[allow(clippy::too_many_arguments)]
+    fn flee_target(
+        &self,
+        dense_index: &SimDenseIndex,
+        origin: Vec2,
+        width_m: f32,
+        depth_m: f32,
+        leader_dense: usize,
+        team: TeamId,
+    ) -> Vec2 {
+        let pos = self.dense_pos[leader_dense];
+        let vision = self.dense_kind[leader_dense].default_stats().vision_range;
+        let scan_radius = vision.max(24.0) * 1.5;
+        let dir = self
+            .nearest_enemy(team, pos, scan_radius)
+            .and_then(|(enemy_sim, _)| {
+                let td = dense_index.get(UnitId(enemy_sim))?;
+                let epos = *self.dense_pos.get(td)?;
+                let d = pos - epos;
+                let len = d.length();
+                (len.is_finite() && len > 1e-4).then(|| d / len)
+            });
+        let target = match dir {
+            Some(dir) => pos + dir * ROUT_FLEE_DISTANCE,
+            None => pos,
+        };
+        if !target.is_finite() || width_m <= 0.0 || depth_m <= 0.0 {
+            return target;
+        }
+        let margin = 2.0_f32;
+        let mx = (width_m * 0.5).min(margin);
+        let mz = (depth_m * 0.5).min(margin);
+        Vec2::new(
+            target.x.clamp(origin.x + mx, origin.x + width_m - mx),
+            target.y.clamp(origin.y + mz, origin.y + depth_m - mz),
+        )
     }
 
     #[inline]
@@ -548,30 +597,123 @@ pub fn acquire_targets(world: &mut World) {
                     let t1 = Instant::now();
                     grid.refresh_leaders(&mut squads);
 
-                    // 刷新到期或失效的小队共享目标；最近敌人平距由 grid 保证 id 升序。
+                    // 更新小队士气/溃逃状态并刷新到期或失效的小队共享目标。
                     let mut changed_ranges: Vec<(u32, u32, Option<UnitId>)> = Vec::new();
+                    // (first_dense, member_count, order_target, flow_slot, routing)
+                    let mut routing_updates: Vec<(u32, u32, Option<Vec2>, u16, bool)> = Vec::new();
                     for sid in 0..squads.states.len() {
-                        let old_target = squads.states[sid].target;
-                        let ld = squads.states[sid].leader_dense as usize;
+                        let old = squads.states[sid];
+                        let old_target = old.target;
+                        let ld = old.leader_dense as usize;
                         if ld >= grid.dense_alive.len() || grid.dense_alive[ld] == 0 {
                             squads.states[sid].target = None;
-                        } else {
-                            let leader_team = TeamId(grid.dense_team[ld]);
-                            let state = &mut squads.states[sid];
-                            if let Some(target) = state.target
-                                && !grid.target_valid(leader_team, target, &dense_index)
-                            {
+                            if old_target.is_some() {
+                                changed_ranges.push((old.first_dense, old.member_count, None));
+                            }
+                            continue;
+                        }
+                        let leader_team = TeamId(grid.dense_team[ld]);
+                        let state = &mut squads.states[sid];
+
+                        if state.routing {
+                            if tick >= state.last_damage_tick.saturating_add(ROUT_CALM_TICKS) {
+                                // 脱离交火足够久：重整并恢复原指令目标。
+                                state.routing = false;
+                                state.morale = state.morale.max(MORALE_RALLY_VALUE);
+                                state.calm_ticks = 0;
                                 state.target = None;
                                 state.next_refresh = tick;
-                            }
-                            if tick >= state.next_refresh {
-                                let pos = grid.dense_pos[ld];
-                                let vision = grid.dense_kind[ld].default_stats().vision_range;
-                                state.target = grid
-                                    .nearest_enemy(leader_team, pos, vision)
-                                    .map(|(id, _)| UnitId(id));
+                                routing_updates.push((
+                                    state.first_dense,
+                                    state.member_count,
+                                    state.order_target,
+                                    state.flow_slot,
+                                    false,
+                                ));
+                                // 落入下方常规索敌，重整当 tick 即可重新获取目标。
+                            } else {
+                                if tick >= state.rout_next_retarget {
+                                    state.rout_target = grid.flee_target(
+                                        &dense_index,
+                                        origin,
+                                        width_m,
+                                        depth_m,
+                                        ld,
+                                        leader_team,
+                                    );
+                                    state.rout_next_retarget =
+                                        tick.saturating_add(ROUT_RETARGET_TICKS);
+                                }
+                                state.target = None;
                                 state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                                if !old.routing || state.rout_target != old.rout_target {
+                                    routing_updates.push((
+                                        state.first_dense,
+                                        state.member_count,
+                                        Some(state.rout_target),
+                                        u16::MAX,
+                                        true,
+                                    ));
+                                }
+                                if state.target != old_target {
+                                    changed_ranges.push((
+                                        state.first_dense,
+                                        state.member_count,
+                                        state.target,
+                                    ));
+                                }
+                                continue;
                             }
+                        }
+
+                        if !state.routing
+                            && state.member_count >= MIN_ROUT_SQUAD_SIZE
+                            && state.morale <= MORALE_ROUT_THRESHOLD
+                        {
+                            let rout_target = grid.flee_target(
+                                &dense_index,
+                                origin,
+                                width_m,
+                                depth_m,
+                                ld,
+                                leader_team,
+                            );
+                            state.routing = true;
+                            state.rout_target = rout_target;
+                            state.rout_next_retarget = tick.saturating_add(ROUT_RETARGET_TICKS);
+                            state.calm_ticks = 0;
+                            state.target = None;
+                            state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
+                            routing_updates.push((
+                                state.first_dense,
+                                state.member_count,
+                                Some(rout_target),
+                                u16::MAX,
+                                true,
+                            ));
+                            if state.target != old_target {
+                                changed_ranges.push((
+                                    state.first_dense,
+                                    state.member_count,
+                                    state.target,
+                                ));
+                            }
+                            continue;
+                        }
+
+                        if let Some(target) = state.target
+                            && !grid.target_valid(leader_team, target, &dense_index)
+                        {
+                            state.target = None;
+                            state.next_refresh = tick;
+                        }
+                        if tick >= state.next_refresh {
+                            let pos = grid.dense_pos[ld];
+                            let vision = grid.dense_kind[ld].default_stats().vision_range;
+                            state.target = grid
+                                .nearest_enemy(leader_team, pos, vision)
+                                .map(|(id, _)| UnitId(id));
+                            state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
                         }
                         let state = squads.states[sid];
                         if state.target != old_target {
@@ -585,8 +727,8 @@ pub fn acquire_targets(world: &mut World) {
                     refresh_ms = t1.elapsed().as_secs_f64() * 1000.0;
                     let t2 = Instant::now();
 
-                    // 仅向目标发生变化的小队成员稠密区间写回目标（避免每 tick 全量写回）。
-                    if !changed_ranges.is_empty() {
+                    // 仅向变化的小队成员稠密区间写回目标/溃逃状态（避免每 tick 全量写回）。
+                    if !changed_ranges.is_empty() || !routing_updates.is_empty() {
                         let mut query =
                             world.query_filtered::<(&SimHealth, &mut SimOrderState), ()>();
                         let Ok(iter) = query.contiguous_iter_mut(world) else {
@@ -600,6 +742,30 @@ pub fn acquire_targets(world: &mut World) {
                                 continue;
                             }
                             let table_end = base + len;
+                            for &(first_dense, member_count, order_target, flow_slot, routing) in
+                                &routing_updates
+                            {
+                                let start = first_dense as usize;
+                                let end = start.saturating_add(member_count as usize);
+                                if end <= base || start >= table_end {
+                                    continue;
+                                }
+                                let lo = start.max(base) - base;
+                                let hi = end.min(table_end) - base;
+                                for idx in lo..hi {
+                                    if healths[idx].hp <= 0.0 {
+                                        continue;
+                                    }
+                                    orders[idx].order_target = order_target;
+                                    orders[idx].flow_slot = flow_slot;
+                                    if routing {
+                                        orders[idx].state = UnitState::Routing;
+                                        orders[idx].target = None;
+                                    } else if orders[idx].state == UnitState::Routing {
+                                        orders[idx].state = UnitState::Idle;
+                                    }
+                                }
+                            }
                             for &(first_dense, member_count, target) in &changed_ranges {
                                 let start = first_dense as usize;
                                 let end = start.saturating_add(member_count as usize);
@@ -612,7 +778,7 @@ pub fn acquire_targets(world: &mut World) {
                                     if healths[idx].hp <= 0.0 {
                                         orders[idx].target = None;
                                         orders[idx].state = UnitState::Dead;
-                                    } else {
+                                    } else if orders[idx].state != UnitState::Routing {
                                         orders[idx].target = target;
                                     }
                                 }

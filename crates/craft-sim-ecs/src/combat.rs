@@ -21,9 +21,13 @@ use craft_sim_kernel::{
 };
 
 use crate::components::{SimCombat, SimHealth, SimIdentity, SimOrderState, SimPose};
-use crate::resources::{SimClock, SimDenseIndex, SimParams, StageTimings};
+use crate::resources::{SimClock, SimDenseIndex, SimParams, SimSquads, StageTimings};
 
 const TURN_RATE: f32 = 10.0;
+/// 每次受击的基础士气损失系数（按伤害/最大生命与小队初始人数归一）。
+pub(crate) const HIT_MORALE_COEF: f32 = 0.08;
+/// 每阵亡一人的额外士气惩罚（按小队初始人数分摊）。
+pub(crate) const DEATH_MORALE_COST: f32 = 0.5;
 
 /// 稀疏伤害队列：每 tick 递增 epoch，仅触碰实际受伤单位槽位。
 #[derive(Resource, Default)]
@@ -31,6 +35,9 @@ pub struct DamageQueue {
     values: Vec<f32>,
     stamps: Vec<u32>,
     touched: Vec<u32>,
+    morale_values: Vec<f32>,
+    morale_stamps: Vec<u32>,
+    morale_touched: Vec<u32>,
     epoch: u32,
 }
 
@@ -41,14 +48,20 @@ impl DamageQueue {
             self.values.resize(dense, 0.0);
             self.stamps.clear();
             self.stamps.resize(dense, 0);
+            self.morale_values.clear();
+            self.morale_values.resize(dense, 0.0);
+            self.morale_stamps.clear();
+            self.morale_stamps.resize(dense, 0);
             self.epoch = 0;
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.stamps.fill(0);
+            self.morale_stamps.fill(0);
             self.epoch = 1;
         }
         self.touched.clear();
+        self.morale_touched.clear();
     }
 
     #[inline]
@@ -76,6 +89,34 @@ impl DamageQueue {
 
     pub fn touched(&self) -> &[u32] {
         &self.touched
+    }
+
+    /// 追加对目标所属小队的额外士气打击（能力/侧后攻击等）。
+    #[inline]
+    pub fn add_morale(&mut self, dense: usize, amount: f32) {
+        if !amount.is_finite() || amount <= 0.0 || dense >= self.morale_values.len() {
+            return;
+        }
+        if self.morale_stamps[dense] != self.epoch {
+            self.morale_stamps[dense] = self.epoch;
+            self.morale_values[dense] = amount;
+            self.morale_touched.push(dense as u32);
+        } else {
+            self.morale_values[dense] += amount;
+        }
+    }
+
+    #[inline]
+    pub fn pending_morale(&self, dense: usize) -> f32 {
+        if self.morale_stamps.get(dense).copied().unwrap_or(0) == self.epoch {
+            self.morale_values[dense]
+        } else {
+            0.0
+        }
+    }
+
+    pub fn morale_touched(&self) -> &[u32] {
+        &self.morale_touched
     }
 }
 
@@ -141,42 +182,88 @@ fn projectile_kind_for(kind: UnitKind, stats: &craft_sim_kernel::UnitStats) -> P
     }
 }
 
-/// 将 `DamageQueue` 应用到单位健康/状态列；单热 Table 设计下保持 O(touched)。
+/// 将 `DamageQueue` 应用到单位健康/状态列，并同步扣减小队士气（受击/阵亡/额外士气打击）。
 pub(crate) fn apply_damage_queue(world: &mut World, dmg: &DamageQueue) {
-    if dmg.touched.is_empty() {
+    if dmg.touched.is_empty() && dmg.morale_touched.is_empty() {
         return;
     }
-    let mut query =
-        world.query_filtered::<(&mut SimHealth, &mut SimCombat, &mut SimOrderState), ()>();
-    let Ok(iter) = query.contiguous_iter_mut(world) else {
-        return;
-    };
-    let mut base = 0usize;
-    for (mut healths, mut combats, mut orders) in iter {
-        let healths = healths.bypass_change_detection();
-        let combats = combats.bypass_change_detection();
-        let orders = orders.bypass_change_detection();
-        let len = healths.len();
-        for &raw in dmg.touched() {
-            let dense = raw as usize;
-            if dense < base || dense >= base + len {
-                continue;
+    let tick = world.resource::<SimClock>().tick;
+    world.resource_scope(|world, mut squads: Mut<SimSquads>| {
+        let mut query = world.query_filtered::<(
+            &SimIdentity,
+            &mut SimHealth,
+            &mut SimCombat,
+            &mut SimOrderState,
+        ), ()>();
+        let Ok(iter) = query.contiguous_iter_mut(world) else {
+            return;
+        };
+        let mut base = 0usize;
+        for (identities, mut healths, mut combats, mut orders) in iter {
+            let healths = healths.bypass_change_detection();
+            let combats = combats.bypass_change_detection();
+            let orders = orders.bypass_change_detection();
+            let len = healths.len();
+            for &raw in dmg.touched() {
+                let dense = raw as usize;
+                if dense < base || dense >= base + len {
+                    continue;
+                }
+                let i = dense - base;
+                let amount = dmg.pending(dense);
+                if amount <= 0.0 {
+                    continue;
+                }
+                let squad_id = orders[i].squad;
+                if let Some(sid) = squad_id
+                    && let Some(sq) = squads.states.get_mut(sid.0 as usize)
+                {
+                    let max_hp = identities[i].kind.default_stats().max_hp;
+                    if max_hp.is_finite() && max_hp > 0.0 {
+                        let ratio = (amount / max_hp).clamp(0.0, 1.0);
+                        let hit_loss = HIT_MORALE_COEF * ratio / sq.member_count.max(8) as f32;
+                        sq.morale = (sq.morale - hit_loss).clamp(0.0, 1.0);
+                        sq.last_damage_tick = sq.last_damage_tick.max(tick);
+                    }
+                }
+                healths[i].hp -= amount;
+                if healths[i].hp <= 0.0 {
+                    healths[i].hp = 0.0;
+                    orders[i].state = UnitState::Dead;
+                    orders[i].target = None;
+                    combats[i] = SimCombat::default();
+                    if let Some(sid) = squad_id
+                        && let Some(sq) = squads.states.get_mut(sid.0 as usize)
+                    {
+                        let share = DEATH_MORALE_COST / sq.member_count.max(1) as f32;
+                        sq.morale = (sq.morale - share).clamp(0.0, 1.0);
+                        sq.last_damage_tick = sq.last_damage_tick.max(tick);
+                    }
+                }
             }
-            let i = dense - base;
-            let amount = dmg.pending(dense);
-            if amount <= 0.0 {
-                continue;
+            for &raw in dmg.morale_touched() {
+                let dense = raw as usize;
+                if dense < base || dense >= base + len {
+                    continue;
+                }
+                let i = dense - base;
+                if healths[i].hp <= 0.0 {
+                    continue;
+                }
+                let amount = dmg.pending_morale(dense);
+                if amount <= 0.0 {
+                    continue;
+                }
+                if let Some(sid) = orders[i].squad
+                    && let Some(sq) = squads.states.get_mut(sid.0 as usize)
+                {
+                    sq.morale = (sq.morale - amount).clamp(0.0, 1.0);
+                    sq.last_damage_tick = sq.last_damage_tick.max(tick);
+                }
             }
-            healths[i].hp -= amount;
-            if healths[i].hp <= 0.0 {
-                healths[i].hp = 0.0;
-                orders[i].state = UnitState::Dead;
-                orders[i].target = None;
-                combats[i] = SimCombat::default();
-            }
+            base += len;
         }
-        base += len;
-    }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

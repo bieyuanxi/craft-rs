@@ -14,8 +14,9 @@ use craft_core::{TeamId, Vec2, Vec3};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::{UnitKind, effective_damage};
 
+use crate::combat::{DEATH_MORALE_COST, HIT_MORALE_COEF};
 use crate::components::{Burning, SimCombat, SimHealth, SimIdentity, SimOrderState, SimPose};
-use crate::resources::{SimClock, SimFireState, SimIndex, SimParams, StageTimings};
+use crate::resources::{SimClock, SimFireState, SimIndex, SimParams, SimSquads, StageTimings};
 use crate::separation::{SEP_MAX_SPEED, SepScratch, sep_cell_span};
 
 pub(crate) const FIRE_PATCH_SECONDS: f32 = 4.0;
@@ -26,6 +27,7 @@ pub(crate) const FIRE_PATCH_RADIUS: f32 = 2.8;
 pub(crate) const FIRE_IMPACT_RADIUS: f32 = 1.5;
 pub(crate) const FIRE_IMPACT_DAMAGE: f32 = 6.0;
 pub(crate) const FIRE_BURN_DAMAGE: f32 = 4.0;
+pub(crate) const FIRE_BURN_MORALE: f32 = 0.008;
 pub(crate) const FIRE_VERTICAL_TOLERANCE: f32 = 2.0;
 pub(crate) const MAX_FIRE_PATCHES: usize = 256;
 
@@ -195,7 +197,7 @@ pub fn fire_system(world: &mut World) {
 
     // 2) 灼烧跳伤与生命周期（所有 Burning 实体按 SparseSet 迭代；死亡/到期移除组件）。
     let mut to_remove: Vec<Entity> = Vec::new();
-    {
+    world.resource_scope(|world, mut squads: Mut<SimSquads>| {
         let mut query = world.query_filtered::<(
             Entity,
             &mut Burning,
@@ -211,15 +213,47 @@ pub fn fire_system(world: &mut World) {
             if should_damage {
                 let damage =
                     effective_damage(burning.attacker, identity.kind, FIRE_BURN_DAMAGE, true);
+                let squad_id = order.squad;
+                if let Some(sid) = squad_id
+                    && let Some(sq) = squads.states.get_mut(sid.0 as usize)
+                {
+                    let max_hp = identity.kind.default_stats().max_hp;
+                    if max_hp.is_finite() && max_hp > 0.0 {
+                        let ratio = (damage / max_hp).clamp(0.0, 1.0);
+                        let hit_loss = HIT_MORALE_COEF * ratio / sq.member_count.max(8) as f32;
+                        sq.morale = (sq.morale - hit_loss).clamp(0.0, 1.0);
+                        sq.last_damage_tick = sq.last_damage_tick.max(tick);
+                    }
+                }
                 health.hp -= damage;
                 if health.hp <= 0.0 {
                     health.hp = 0.0;
                     order.state = UnitState::Dead;
                     order.target = None;
                     *combat = SimCombat::default();
+                    if let Some(sid) = squad_id
+                        && let Some(sq) = squads.states.get_mut(sid.0 as usize)
+                    {
+                        let share = DEATH_MORALE_COST / sq.member_count.max(1) as f32;
+                        sq.morale = (sq.morale - share).clamp(0.0, 1.0);
+                        sq.last_damage_tick = sq.last_damage_tick.max(tick);
+                    }
                     burning.ticks_remaining = 0;
                     to_remove.push(entity);
                     continue;
+                }
+                // 灼烧额外士气冲击（骑兵类 ×1.5）。
+                if let Some(sid) = squad_id
+                    && let Some(sq) = squads.states.get_mut(sid.0 as usize)
+                {
+                    let mult = if matches!(identity.kind, UnitKind::Cavalry | UnitKind::HorseArcher)
+                    {
+                        1.5
+                    } else {
+                        1.0
+                    };
+                    sq.morale = (sq.morale - FIRE_BURN_MORALE * mult).clamp(0.0, 1.0);
+                    sq.last_damage_tick = sq.last_damage_tick.max(tick);
                 }
             }
             if should_damage {
@@ -235,7 +269,7 @@ pub fn fire_system(world: &mut World) {
                 to_remove.push(entity);
             }
         }
-    }
+    });
     for entity in to_remove {
         world.entity_mut(entity).remove::<Burning>();
     }

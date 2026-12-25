@@ -92,20 +92,20 @@ fn heavy_strike(
     rose_state: &mut Option<RoseKnightSkill>,
     rose_updates: &mut Vec<(UnitId, RoseKnightSkill)>,
     unit_id: UnitId,
-) -> f32 {
+) -> (f32, bool) {
     let Some(heavy) = kind.def().special.and_then(|s| s.heavy) else {
-        return 1.0;
+        return (1.0, false);
     };
     let Some(rose) = rose_state.as_mut() else {
-        return 1.0;
+        return (1.0, false);
     };
     if rose.heavy_cooldown > 0.0 {
-        return 1.0;
+        return (1.0, false);
     }
     rose.heavy_cooldown = heavy.cooldown;
     rose.heavy_strike_ready = false;
     rose_updates.push((unit_id, *rose));
-    heavy.damage_mult
+    (heavy.damage_mult, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,6 +166,24 @@ fn decide_special_unit(
         cooldown_changed = true;
     }
 
+    if orders[i].state == UnitState::Routing {
+        if combat.attack_phase == AttackPhase::Windup {
+            emit_action(
+                actions,
+                dense,
+                SimCombat {
+                    attack_cooldown: combat.attack_cooldown,
+                    ..SimCombat::default()
+                },
+                None,
+                None,
+                false,
+            );
+        } else if cooldown_changed {
+            emit_action(actions, dense, combat, None, None, false);
+        }
+        return;
+    }
     let identity = &identities[i];
     let kind = identity.kind;
     let mut rose_state = (kind == UnitKind::RoseKnight).then(|| lookup_rose(rose_entries, dense));
@@ -357,9 +375,13 @@ fn decide_special_unit(
             ..SimCombat::default()
         };
         if dist <= active.range {
-            let mult = heavy_strike(kind, &mut rose_state, rose_updates, identity.sim_id);
+            let (mult, heavy_triggered) =
+                heavy_strike(kind, &mut rose_state, rose_updates, identity.sim_id);
             let final_damage = effective_damage(kind, target_kind, active.damage * mult, false);
             dmg.add(target_dense, final_damage);
+            if heavy_triggered {
+                dmg.add_morale(target_dense, 0.08);
+            }
         }
         emit_action(
             actions,
@@ -411,6 +433,7 @@ fn decide_special_unit(
             }
             let final_damage = effective_damage(kind, victim.kind, raw, false);
             dmg.add(victim_dense, final_damage);
+            dmg.add_morale(victim_dense, 0.05);
         }
         rose.spin_timer = spin.duration;
         rose.spin_cooldown = spin.cooldown;
@@ -472,9 +495,13 @@ fn decide_special_unit(
                 false,
             );
         } else {
-            let mult = heavy_strike(kind, &mut rose_state, rose_updates, identity.sim_id);
+            let (mult, heavy_triggered) =
+                heavy_strike(kind, &mut rose_state, rose_updates, identity.sim_id);
             let final_damage = effective_damage(kind, target_kind, active.damage * mult, false);
             dmg.add(target_dense, final_damage);
+            if heavy_triggered {
+                dmg.add_morale(target_dense, 0.08);
+            }
             emit_action(
                 actions,
                 dense,
