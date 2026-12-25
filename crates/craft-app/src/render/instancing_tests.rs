@@ -871,6 +871,126 @@
     }
 
     #[test]
+    fn projectile_frustum_culling_and_arrow_lod() {
+        let camera = RenderCamera {
+            eye: Vec3::new(0.0, 10.0, -50.0),
+            forward: Vec3::Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            tan_half_v: 1.0,
+            tan_half_h: 1.0,
+            lod0_depth: 170.0,
+            lod1_depth: 300.0,
+        };
+        let arrow = |id: u32, x: f32, z: f32| ProjectileSnapshot {
+            kind: ProjectileKind::Arrow,
+            team: TeamId(0),
+            owner: UnitId(id),
+            attacker: UnitKind::Archer,
+            pos: Vec3::new(x, 10.0, z),
+            velocity: Vec3::new(0.0, 0.0, 5.0),
+            launch_pitch: 0.0,
+        };
+        let projectiles = [
+            arrow(0, 0.0, 0.0),   // 深度 50m：精细 6 部件
+            arrow(1, 0.0, 100.0), // 深度 150m：中距 2 部件
+            arrow(2, 0.0, 350.0), // 深度 400m：远距 1 部件
+            arrow(3, 500.0, 0.0), // 视锥外：剔除
+        ];
+        let mut bytes = Vec::new();
+        let mut counts = [0usize; 3];
+        let n = pack_scene_into_lod(
+            &[],
+            &[],
+            0.0,
+            &projectiles,
+            0.0,
+            &VecDeque::new(),
+            0.0,
+            Some(camera),
+            &mut counts,
+            &mut bytes,
+        );
+        assert_eq!(
+            n as usize,
+            ARROW_MODEL_PARTS + ARROW_MID_MODEL_PARTS + ARROW_FAR_MODEL_PARTS
+        );
+        assert_eq!(bytes.len(), n as usize * INSTANCE_STRIDE);
+        let far = ARROW_MODEL_PARTS + ARROW_MID_MODEL_PARTS;
+        let fletch = projectile_color_linear(ProjectileKind::Arrow);
+        assert!((f32_at(&bytes, far, 8) - fletch[0]).abs() < 1e-6);
+        assert!((f32_at(&bytes, far, 11) - 1.0).abs() < 1e-6);
+
+        // 无相机（单测/静态快照路径）保持原有精细模型，不因 LOD 改变字节基线。
+        let n_full = pack_scene_into_lod(
+            &[],
+            &[],
+            0.0,
+            &projectiles,
+            0.0,
+            &VecDeque::new(),
+            0.0,
+            None,
+            &mut counts,
+            &mut bytes,
+        );
+        assert_eq!(n_full as usize, projectiles.len() * ARROW_MODEL_PARTS);
+    }
+
+    #[test]
+    fn parallel_projectile_pack_matches_sequential_output() {
+        let camera = RenderCamera {
+            eye: Vec3::new(0.0, 10.0, -50.0),
+            forward: Vec3::Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            tan_half_v: 1.0,
+            tan_half_h: 1.0,
+            lod0_depth: 170.0,
+            lod1_depth: 300.0,
+        };
+        let projectiles: Vec<ProjectileSnapshot> = (0..6000)
+            .map(|i| ProjectileSnapshot {
+                kind: ProjectileKind::Arrow,
+                team: TeamId((i % 2) as u8),
+                owner: UnitId(i),
+                attacker: UnitKind::Archer,
+                pos: Vec3::new((i % 80) as f32 - 39.5, 10.0, (i / 80) as f32 * 0.2),
+                velocity: Vec3::new(0.0, 0.0, 5.0),
+                launch_pitch: 0.0,
+            })
+            .collect();
+        let run = |threads: usize| {
+            let mut bytes = Vec::new();
+            let mut counts = [0usize; 3];
+            let n = pack_scene_into_lod_inner(
+                &[],
+                &[],
+                0.0,
+                &projectiles,
+                0.01,
+                &VecDeque::new(),
+                0.0,
+                Some(camera),
+                &mut counts,
+                &mut bytes,
+                &VecDeque::new(),
+                Some(threads),
+            );
+            (n, bytes)
+        };
+        let (seq_n, seq_bytes) = run(1);
+        let (par_n, par_bytes) = run(4);
+        assert!(
+            seq_n as usize >= PARALLEL_PROJECTILE_PACK_MIN_INSTANCES,
+            "测试需覆盖投射物并行打包阈值"
+        );
+        assert_eq!(par_n, seq_n);
+        assert_eq!(par_bytes, seq_bytes, "并行投射物打包必须与串行逐字节一致");
+        assert_eq!(par_bytes.len(), par_n as usize * INSTANCE_STRIDE);
+    }
+
+    #[test]
     fn death_fx_animates_and_respects_age_and_lod() {
         let camera = RenderCamera {
             eye: Vec3::new(0.0, 10.0, -50.0),
