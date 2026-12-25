@@ -55,6 +55,7 @@ impl SimWorld {
             tick_index: 0,
             sep_accum: Vec::new(),
             sep_buffers: Vec::new(),
+            combat_active_shards: Vec::new(),
             sep_accum_dirty: Vec::new(),
             sep_active_bits: Vec::new(),
             sep_active_dense: Vec::new(),
