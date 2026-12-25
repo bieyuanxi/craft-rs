@@ -33,8 +33,8 @@ pub use acquire::{EcsAcquireGrid, acquire_targets};
 pub use ai::{SimAiState, SimBattleGroup, issue_squad_manual_order, role_for_kind};
 pub use combat::{CombatScratch, DamageQueue, SimProjectile, SimProjectiles, combat_system};
 pub use components::{
-    Burning, HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod,
-    SimMotion, SimOrderState, SimPose, SkirmisherState,
+    Burning, HorseArcherState, ManualAttackTarget, RoseKnightSkill, SimCombat, SimHealth,
+    SimIdentity, SimLod, SimMotion, SimOrderState, SimPose, SkirmisherState,
 };
 pub use orders::{Formation, OrderMode, SquadOrder, Stance, formation_offsets, issue_squad_order};
 pub use projectile::projectile_system;
@@ -118,6 +118,7 @@ impl Plugin for EcsSimPlugin {
             SimTick,
             (
                 acquire::acquire_targets,
+                acquire::validate_manual_attack_targets,
                 acquire::apply_skirmisher_avoidance,
             )
                 .chain()
@@ -1801,5 +1802,227 @@ mod tests {
             run_hash(4),
             "指令序列在 workers=1/4 下哈希一致"
         );
+    }
+    #[test]
+    fn phase210_partial_selection_orders_and_manual_attack_target() {
+        use crate::orders::{SquadOrder, Stance, issue_order};
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+            StanceConfig,
+        };
+        use craft_core::SquadId;
+
+        let scene = SceneConfig {
+            name: "v3 phase210 partial".into(),
+            seed: 210,
+            tick_hz: 32,
+            map: MapConfig {
+                seed: 21,
+                size_x: 64,
+                size_z: 64,
+                max_height: 48,
+                base_height: 10.0,
+                hill_amplitude: 0.0,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 4,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (12.0, 12.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                    stance: StanceConfig::HoldFire,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 12.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                    stance: StanceConfig::HoldFire,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 14.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                    stance: StanceConfig::HoldFire,
+                },
+            ],
+        };
+        let mut app = App::new();
+        app.add_plugins(EcsSimPlugin::new(4));
+        setup_scene(app.world_mut(), &scene);
+        let world = app.world_mut();
+        step_fixed_tick(world);
+
+        let applied = issue_order(
+            world,
+            &[UnitId(0), UnitId(1)],
+            SquadOrder::AttackTarget { target: UnitId(5) },
+        );
+        assert_eq!(applied, 2);
+        let e0 = world.resource::<SimIndex>().get(UnitId(0)).expect("u0");
+        let e2 = world.resource::<SimIndex>().get(UnitId(2)).expect("u2");
+        assert_eq!(
+            world.get::<SimOrderState>(e0),
+            Some(&SimOrderState {
+                manual_order: true,
+                order_mode: OrderMode::AttackTarget,
+                target: Some(UnitId(5)),
+                ..world.get::<SimOrderState>(e0).copied().unwrap()
+            })
+        );
+        assert!(
+            world.get::<ManualAttackTarget>(e0).is_some(),
+            "单兵 AttackTarget 应写入 SparseSet 目标标记"
+        );
+        assert!(
+            !world
+                .get::<SimOrderState>(e2)
+                .is_some_and(|o| o.manual_order),
+            "未选中成员应保持非手动覆盖"
+        );
+
+        // 整队切换 Aggressive：非手动成员恢复队共享目标，手动成员仍锁定显式目标。
+        assert!(issue_squad_order(
+            world,
+            SquadId(0),
+            SquadOrder::SetStance(Stance::Aggressive)
+        ));
+        step_fixed_tick(world);
+        assert_eq!(
+            world.get::<SimOrderState>(e0).and_then(|o| o.target),
+            Some(UnitId(5))
+        );
+        assert_eq!(
+            world.get::<SimOrderState>(e2).and_then(|o| o.target),
+            Some(UnitId(4)),
+            "非手动成员应跟随小队共享目标"
+        );
+
+        // 目标死亡：单兵 AttackTarget 回落 Auto，并恢复小队共享目标、移除稀疏标记。
+        let e5 = world.resource::<SimIndex>().get(UnitId(5)).expect("u5");
+        world.get_mut::<SimHealth>(e5).expect("hp").hp = 0.0;
+        step_fixed_tick(world);
+        let o0 = world.get::<SimOrderState>(e0).copied().expect("order");
+        assert!(!o0.manual_order);
+        assert_eq!(o0.order_mode, OrderMode::Auto);
+        assert_eq!(o0.target, Some(UnitId(4)));
+        assert!(world.get::<ManualAttackTarget>(e0).is_none());
+
+        // 全选存活成员应按整队指令生效。
+        let all = issue_order(
+            world,
+            &[UnitId(0), UnitId(1), UnitId(2), UnitId(3)],
+            SquadOrder::SetStance(Stance::HoldFire),
+        );
+        assert_eq!(all, 4);
+        let squad = &world.resource::<SimSquads>().states[0];
+        assert_eq!(squad.stance, Stance::HoldFire);
+        assert!(squad.manual_control);
+        for uid in 0..4 {
+            let entity = world.resource::<SimIndex>().get(UnitId(uid)).expect("unit");
+            assert_eq!(
+                world.get::<SimOrderState>(entity).map(|o| o.stance),
+                Some(Stance::HoldFire)
+            );
+        }
+    }
+
+    #[test]
+    fn phase210_partial_orders_worker_deterministic() {
+        use crate::orders::{SquadOrder, issue_order};
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+            StanceConfig,
+        };
+
+        let run = |workers: usize| -> (u64, usize) {
+            let scene = SceneConfig {
+                name: "v3 phase210 det".into(),
+                seed: 211,
+                tick_hz: 32,
+                map: MapConfig {
+                    seed: 22,
+                    size_x: 64,
+                    size_z: 64,
+                    max_height: 48,
+                    base_height: 10.0,
+                    hill_amplitude: 0.0,
+                },
+                lod: LodConfig::default(),
+                deployments: vec![
+                    DeploymentConfig {
+                        team: 0,
+                        kind: UnitKind::Swordsman,
+                        formation: FormationConfig::Line,
+                        count: 4,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (14.0, 14.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::Aggressive,
+                    },
+                    DeploymentConfig {
+                        team: 1,
+                        kind: UnitKind::Archer,
+                        formation: FormationConfig::Line,
+                        count: 2,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (28.0, 14.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::HoldFire,
+                    },
+                ],
+            };
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            setup_scene(app.world_mut(), &scene);
+            let world = app.world_mut();
+            step_fixed_tick(world);
+            let mut applied = 0usize;
+            applied += issue_order(
+                world,
+                &[UnitId(0), UnitId(1)],
+                SquadOrder::AttackTarget { target: UnitId(4) },
+            );
+            applied += issue_order(
+                world,
+                &[UnitId(2)],
+                SquadOrder::Move {
+                    target: Vec2::new(10.0, 20.0),
+                },
+            );
+            applied += issue_order(
+                world,
+                &[UnitId(3)],
+                SquadOrder::Retreat {
+                    target: Vec2::new(8.0, 8.0),
+                },
+            );
+            for _ in 0..32 {
+                step_fixed_tick(world);
+            }
+            (update_state_hash(world), applied)
+        };
+        assert_eq!(run(1), run(4), "部分选中指令在 workers=1/4 下哈希一致");
     }
 }

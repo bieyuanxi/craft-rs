@@ -6,14 +6,16 @@
 //! - `Formation` 站位计算与主线同口径（X 横向、Z 纵深、确定性整数排布）；
 //! - 玩家/API 下发行动类指令会取消溃逃并恢复基础士气（与主线一致），仅姿态/阵型指令不廉价打断溃逃。
 
+use std::collections::BTreeMap;
+
 use bevy_ecs::prelude::*;
 use craft_core::{SquadId, UnitId, Vec2};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
 
 use crate::acquire::MORALE_RALLY_VALUE;
-use crate::components::{SimHealth, SimOrderState};
-use crate::resources::{SimClock, SimNav, SimSquads};
+use crate::components::{ManualAttackTarget, SimHealth, SimOrderState};
+use crate::resources::{SimClock, SimIndex, SimNav, SimSquads};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stance {
@@ -230,6 +232,7 @@ pub(crate) fn apply_action_order_to_members(
                 orders[idx].order_mode = order_mode;
                 orders[idx].stance = stance;
                 orders[idx].target = None;
+                orders[idx].manual_order = false;
                 orders[idx].state = UnitState::Idle;
             }
         }
@@ -501,4 +504,218 @@ pub fn issue_squad_order(world: &mut World, squad_id: SquadId, order: SquadOrder
         }
     }
     true
+}
+
+#[derive(Clone, Copy)]
+enum IndividualAction {
+    Move {
+        target: Vec2,
+        flow_slot: u16,
+        mode: OrderMode,
+    },
+    AttackTarget(UnitId),
+    Hold(OrderMode),
+    Stance(Stance),
+    Formation,
+}
+
+fn prepare_individual_action(world: &mut World, order: SquadOrder) -> IndividualAction {
+    match order {
+        SquadOrder::SetStance(stance) => IndividualAction::Stance(stance),
+        SquadOrder::SetFormation(_) => IndividualAction::Formation,
+        SquadOrder::AttackTarget { target } => IndividualAction::AttackTarget(target),
+        SquadOrder::Hold | SquadOrder::Stop => {
+            let mode = if matches!(order, SquadOrder::Hold) {
+                OrderMode::Hold
+            } else {
+                OrderMode::Stop
+            };
+            IndividualAction::Hold(mode)
+        }
+        SquadOrder::Move { target }
+        | SquadOrder::AttackMove { target }
+        | SquadOrder::Charge { target }
+        | SquadOrder::Retreat { target } => {
+            let mode = match order {
+                SquadOrder::Move { .. } => OrderMode::Move,
+                SquadOrder::AttackMove { .. } => OrderMode::AttackMove,
+                SquadOrder::Charge { .. } => OrderMode::Charge,
+                SquadOrder::Retreat { .. } => OrderMode::Retreat,
+                _ => unreachable!(),
+            };
+            let target = clamp_order_target(world, target);
+            let flow_slot = if matches!(mode, OrderMode::Retreat) {
+                u16::MAX
+            } else {
+                world.resource_mut::<SimNav>().reserve_flow_slot(target)
+            };
+            IndividualAction::Move {
+                target,
+                flow_slot,
+                mode,
+            }
+        }
+    }
+}
+
+fn apply_individual_action(world: &mut World, unit_id: UnitId, action: IndividualAction) -> bool {
+    let Some(entity) = world.resource::<SimIndex>().get(unit_id) else {
+        return false;
+    };
+    if !world
+        .get::<SimHealth>(entity)
+        .is_some_and(|health| health.hp > 0.0)
+    {
+        return false;
+    }
+    match action {
+        IndividualAction::Formation => {
+            // 单兵没有独立阵型：保留小队阵型，避免误改其他成员槽位。
+            true
+        }
+        IndividualAction::Stance(stance) => {
+            if let Some(mut order) = world.get_mut::<SimOrderState>(entity) {
+                order.stance = stance;
+                if order.state != UnitState::Routing {
+                    order.target = None;
+                    order.state = UnitState::Idle;
+                }
+                true
+            } else {
+                false
+            }
+        }
+        IndividualAction::AttackTarget(target) => {
+            {
+                let Some(mut order) = world.get_mut::<SimOrderState>(entity) else {
+                    return false;
+                };
+                order.manual_order = true;
+                order.order_mode = OrderMode::AttackTarget;
+                order.target = Some(target);
+                order.order_target = None;
+                order.flow_slot = u16::MAX;
+                order.state = UnitState::Idle;
+            }
+            world
+                .entity_mut(entity)
+                .insert(ManualAttackTarget { target });
+            true
+        }
+        IndividualAction::Hold(mode) => {
+            {
+                let Some(mut order) = world.get_mut::<SimOrderState>(entity) else {
+                    return false;
+                };
+                order.manual_order = true;
+                order.order_mode = mode;
+                order.target = None;
+                order.order_target = None;
+                order.flow_slot = u16::MAX;
+                order.state = UnitState::Idle;
+            }
+            world.entity_mut(entity).remove::<ManualAttackTarget>();
+            true
+        }
+        IndividualAction::Move {
+            target,
+            flow_slot,
+            mode,
+        } => {
+            let slot_total = {
+                let Some(order) = world.get::<SimOrderState>(entity).copied() else {
+                    return false;
+                };
+                let squad_offset = order
+                    .squad
+                    .and_then(|sid| {
+                        world
+                            .resource::<SimSquads>()
+                            .states
+                            .get(sid.0 as usize)
+                            .map(|sq| sq.order_offset)
+                    })
+                    .unwrap_or(Vec2::ZERO);
+                squad_offset + order.slot_offset
+            };
+            let adjusted_target = target - slot_total;
+            {
+                let Some(mut order) = world.get_mut::<SimOrderState>(entity) else {
+                    return false;
+                };
+                order.manual_order = true;
+                order.order_mode = mode;
+                order.order_target = Some(adjusted_target);
+                order.flow_slot = flow_slot;
+                order.target = None;
+                order.state = UnitState::Idle;
+            }
+            world.entity_mut(entity).remove::<ManualAttackTarget>();
+            true
+        }
+    }
+}
+
+/// 对选中单位下达指令：整队存活成员全部选中时按整队指令生效（保留阵型并接管 AI）；
+/// 仅部分选中或独立单位时写为单兵覆盖（`manual_order=true`），不移动同队其余成员。
+pub fn issue_order(world: &mut World, units: &[UnitId], order: SquadOrder) -> usize {
+    let mut ids = Vec::with_capacity(units.len());
+    {
+        let index = world.resource::<SimIndex>();
+        for &uid in units {
+            let Some(entity) = index.get(uid) else {
+                continue;
+            };
+            let alive = world
+                .get::<SimHealth>(entity)
+                .is_some_and(|health| health.hp > 0.0);
+            if alive && world.get::<SimOrderState>(entity).is_some() {
+                ids.push(uid);
+            }
+        }
+    }
+    ids.sort_unstable_by_key(|uid| uid.0);
+    ids.dedup();
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut groups: BTreeMap<Option<SquadId>, Vec<UnitId>> = BTreeMap::new();
+    {
+        let index = world.resource::<SimIndex>();
+        for &uid in &ids {
+            let squad = index
+                .get(uid)
+                .and_then(|entity| world.get::<SimOrderState>(entity))
+                .and_then(|order| order.squad);
+            groups.entry(squad).or_default().push(uid);
+        }
+    }
+    let mut applied = 0usize;
+    for (squad, selected) in groups {
+        if let Some(sid) = squad {
+            let members = {
+                let squads = world.resource::<SimSquads>();
+                squads
+                    .states
+                    .get(sid.0 as usize)
+                    .map(|state| (state.first_dense, state.member_count))
+            };
+            if let Some((first_dense, member_count)) = members {
+                let alive = count_alive_members(world, first_dense, member_count);
+                if alive > 0 && selected.len() == alive {
+                    if issue_squad_order(world, sid, order) {
+                        applied += selected.len();
+                    }
+                    continue;
+                }
+            }
+        }
+        let action = prepare_individual_action(world, order);
+        for uid in selected {
+            if apply_individual_action(world, uid, action) {
+                applied += 1;
+            }
+        }
+    }
+    applied
 }

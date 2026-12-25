@@ -16,7 +16,9 @@ use craft_core::{TeamId, UnitId, Vec2};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
 
-use crate::components::{SimHealth, SimIdentity, SimOrderState, SimPose, SkirmisherState};
+use crate::components::{
+    ManualAttackTarget, SimHealth, SimIdentity, SimOrderState, SimPose, SkirmisherState,
+};
 use crate::orders::{OrderMode, Stance};
 use crate::resources::{
     INVALID_DENSE, SimClock, SimDenseIndex, SimNav, SimPool, SimSquads, StageTimings,
@@ -899,6 +901,9 @@ pub fn acquire_targets(world: &mut World) {
                                     if healths[idx].hp <= 0.0 {
                                         continue;
                                     }
+                                    if orders[idx].manual_order {
+                                        continue;
+                                    }
                                     orders[idx].order_target = order_target;
                                     orders[idx].flow_slot = flow_slot;
                                     if routing {
@@ -922,6 +927,8 @@ pub fn acquire_targets(world: &mut World) {
                                     if healths[idx].hp <= 0.0 {
                                         orders[idx].target = None;
                                         orders[idx].state = UnitState::Dead;
+                                    } else if orders[idx].manual_order {
+                                        // 部分选中/单兵指令覆盖：保留玩家目标，不被小队共享目标覆盖。
                                     } else if orders[idx].state != UnitState::Routing {
                                         orders[idx].target = target;
                                         if let Some(mode) = mode_update {
@@ -944,6 +951,90 @@ pub fn acquire_targets(world: &mut World) {
         timings.acquire_grid_ms = grid_ms;
         timings.acquire_refresh_ms = refresh_ms;
         timings.acquire_assign_ms = assign_ms;
+    }
+}
+
+/// Phase 2.10：校验部分选中/单兵 `AttackTarget` 的显式目标。
+/// 目标有效时锁定单位 `target`；目标死亡/失效时清除单兵覆盖并回落 `OrderMode::Auto`，
+/// 同时恢复所属小队共享目标（若有）。
+pub fn validate_manual_attack_targets(world: &mut World) {
+    let has_any = {
+        let mut query = world.query_filtered::<Entity, With<ManualAttackTarget>>();
+        query.iter(world).next().is_some()
+    };
+    if !has_any {
+        return;
+    }
+    let mut entries: Vec<(u32, Entity, UnitId)> = {
+        let mut query = world.query_filtered::<(Entity, &SimIdentity, &ManualAttackTarget), ()>();
+        query
+            .iter(world)
+            .map(|(entity, identity, manual)| (identity.sim_id.0, entity, manual.target))
+            .collect()
+    };
+    entries.sort_unstable_by_key(|entry| entry.0);
+
+    let mut lock_targets: Vec<(u32, Entity, UnitId)> = Vec::new();
+    let mut fallbacks: Vec<(u32, Entity)> = Vec::new();
+    let mut removals: Vec<(u32, Entity)> = Vec::new();
+    for (sim, entity, target) in entries {
+        let alive = world
+            .get::<SimHealth>(entity)
+            .is_some_and(|health| health.hp > 0.0);
+        let Some(order) = world.get::<SimOrderState>(entity).copied() else {
+            removals.push((sim, entity));
+            continue;
+        };
+        if !alive || !order.manual_order || order.order_mode != OrderMode::AttackTarget {
+            removals.push((sim, entity));
+            continue;
+        }
+        let Some(identity) = world.get::<SimIdentity>(entity).copied() else {
+            removals.push((sim, entity));
+            continue;
+        };
+        let valid = {
+            let grid = world.resource::<EcsAcquireGrid>();
+            let dense = world.resource::<SimDenseIndex>();
+            grid.target_valid(identity.team, target, dense)
+        };
+        if valid {
+            if order.target != Some(target) {
+                lock_targets.push((sim, entity, target));
+            }
+        } else {
+            fallbacks.push((sim, entity));
+        }
+    }
+    lock_targets.sort_unstable_by_key(|entry| entry.0);
+    for (_sim, entity, target) in lock_targets {
+        if let Some(mut order) = world.get_mut::<SimOrderState>(entity) {
+            order.target = Some(target);
+        }
+    }
+    fallbacks.sort_unstable_by_key(|entry| entry.0);
+    for (sim, entity) in fallbacks {
+        let restored = world
+            .get::<SimOrderState>(entity)
+            .copied()
+            .and_then(|order| order.squad)
+            .and_then(|sid| {
+                world
+                    .resource::<SimSquads>()
+                    .states
+                    .get(sid.0 as usize)
+                    .and_then(|sq| sq.target)
+            });
+        if let Some(mut order) = world.get_mut::<SimOrderState>(entity) {
+            order.manual_order = false;
+            order.order_mode = OrderMode::Auto;
+            order.target = restored;
+        }
+        removals.push((sim, entity));
+    }
+    removals.sort_unstable_by_key(|entry| entry.0);
+    for (_sim, entity) in removals {
+        world.entity_mut(entity).remove::<ManualAttackTarget>();
     }
 }
 

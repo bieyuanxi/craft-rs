@@ -203,6 +203,14 @@ impl HorseArcherState {
     }
 }
 
+/// 部分选中/单兵 AttackTarget 显式目标标记（稀有组件，SparseSet）。
+/// Acquire 后置校验系统据此锁定目标，目标失效时清除单兵覆盖并回到 Auto。
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[component(storage = "SparseSet")]
+pub struct ManualAttackTarget {
+    pub target: UnitId,
+}
+
 /// 避让/风筝等临时单兵覆盖（稀有组件，SparseSet）。
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(storage = "SparseSet")]

@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.8 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/快照 v5/地形爆炸开坑/垂直滑动/避让侧表/按需流场，Phase 2.9 补齐指令/姿态/阵型系统与通用手动接管 API（见第 11–21 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.9 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/快照 v5/地形爆炸开坑/垂直滑动/避让侧表/按需流场/指令姿态/手动接管，Phase 2.10 补齐部分选中/单兵独立指令与 SparseSet 手动目标覆盖（见第 11–22 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -368,3 +368,14 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - alpha 交替 3 轮中位（200t，workers=4）：10k 0.357ms（p95 0.402）、100k 2.117ms（p95 2.327）、300k 5.990ms（p95 6.616）、500k 10.113ms（p95 11.370）；相对主线完整参考 -42.3%/-15.6%/-21.8%/-21.9%，p95 四档均更优；四档 alpha 哈希与 Phase 2.8 一致；
 - 演示哈希因 Hold/Retreat 风筝规则与姿态语义更新而变化（horse_archer 101/7 `0x547b...`、fire_pot `0xd24e...`、all_kinds `0x6260...`），w1/w4 一致；
 - 剩余边界：仅小队级指令/接管 API（未做单兵/部分选中独立指令）、指令/姿态态未纳入 v5 哈希、后台流场预取/动态 AI 流场、Movement 受阻触发避让、地形状态纳入哈希、snapshot/combat 单阶段性能、Phase 3 GUI 竞争与正式 Go/No-Go。
+
+## 22. Phase 2.10 部分选中/单兵独立指令与 SparseSet 手动目标覆盖（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-10.md`](../perf/records/2026-12-25-ecs-v3-phase2-10.md)：
+
+- 新增 `issue_order(units, order)`：过滤死亡并按 `UnitId` 去重；整队存活成员全选时委托 `issue_squad_order`（保留阵型并接管 AI），部分选中/独立单位写为单兵覆盖：`manual_order=true`、`order_mode/order_target/flow_slot` 逐单位写入；Move/AttackMove/Charge/Retreat 扣减所属小队 `order_offset + slot_offset` 保证个体落点为选中目标点；单兵 SetFormation 忽略、SetStance 仅改该单位姿态；
+- 新增 SparseSet `ManualAttackTarget` 与 Acquire 后置 `validate_manual_attack_targets`：目标有效时每 tick 锁定；死亡/失效时清除单兵覆盖、`order_mode=Auto`、恢复小队共享目标并移除标记；陈旧标记自动清理；
+- Acquire 写回小队目标/模式/溃逃状态跳过 `manual_order` 单位；整队 Action 指令清除单兵覆盖，SetStance/SetFormation 保留单兵覆盖；
+- 测试 17 passed（新增部分选中 AttackTarget/回落、全选委托整队、单兵 Move/Retreat 与 workers 1/4 确定性）；
+- alpha 交替 3 轮中位（200t，workers=4）：10k 0.342ms（p95 0.390）、100k 2.140ms（p95 2.361）、300k 6.311ms（p95 7.160）、500k 10.393ms（p95 11.717）；相对主线完整参考 -44.8%/-17.2%/-22.9%/-24.7%，p95 四档均更优；alpha 四档哈希与 Phase 2.9 完全一致（本轮机器整体同向变慢，主线同步变慢）；
+- 演示/全兵种 w1/w4 一致；剩余边界：指令/姿态/手动覆盖态纳入哈希 v6、后台流场预取/动态 AI 流场、Movement 受阻触发避让、地形状态入哈希、snapshot/combat 单阶段性能、Phase 3 GUI 池竞争与正式 Go/No-Go。
