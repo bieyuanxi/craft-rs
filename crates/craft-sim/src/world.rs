@@ -241,6 +241,10 @@ impl SimWorld {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        if self.tick_index == 0 {
+            self.stage_pool
+                .apply_adaptive_scene_size(self.units.len());
+        }
         let tick_index = self.tick_index;
         self.tick_index = self.tick_index.wrapping_add(1);
         self.flow_budget = FLOW_COMPUTE_BUDGET_PER_TICK;

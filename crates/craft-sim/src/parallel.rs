@@ -37,26 +37,62 @@
 use std::ops::Range;
 use std::sync::OnceLock;
 
-/// 默认阶段并行物理 worker 数（与机器核数无关，保证不同环境调优口径一致）。
-pub(crate) const DEFAULT_PARALLEL_WORKERS: usize = 4;
+/// 无法探测可用并行度时回退的默认物理 worker 数。
+pub(crate) const FALLBACK_PARALLEL_WORKERS: usize = 4;
+/// 自适应默认物理 worker 数上限（避免在超大核数机器上默认线程过多/与其他线程争抢）。
+pub(crate) const ADAPTIVE_PARALLEL_WORKERS_CAP: usize = 8;
+/// 小规模场景的默认并行物理 worker 上限。
+///
+/// 小场景真实工作量低，超过 4 worker 时 rayon 调度/空转固定开销会抵消收益（10k/100k 实测），
+/// 因此未显式配置时仅在单位槽位达到 [`ADAPTIVE_LARGE_SCENE_MIN_UNITS`] 的大场景才放开到最多 8。
+pub(crate) const ADAPTIVE_SMALL_SCENE_WORKERS_CAP: usize = 4;
+/// 自适应默认放开到 8 worker 的大场景单位槽位阈值（128Ki）。
+pub(crate) const ADAPTIVE_LARGE_SCENE_MIN_UNITS: usize = 131_072;
 /// 允许配置的最大物理 worker 数（防止误配置造成线程爆炸）。
 pub(crate) const MAX_PARALLEL_WORKERS: usize = 16;
 /// 物理 worker 数环境变量（未显式配置 `SimConfig::parallel_workers` 时读取；支持 1/2/4/8 等）。
 pub(crate) const PARALLEL_WORKERS_ENV: &str = "CRAFT_SIM_WORKERS";
 
-/// 解析物理 worker 数：显式配置优先；否则读取环境变量；最后回退默认 4。
-pub(crate) fn resolve_parallel_workers(configured: Option<usize>) -> usize {
-    let configured = configured.filter(|&workers| workers > 0);
-    let from_env = || {
+/// 将可用并行度映射为默认物理 worker 数：至少 1，最多 8。
+#[inline]
+pub(crate) fn adaptive_default_workers(available_threads: usize) -> usize {
+    available_threads.clamp(1, ADAPTIVE_PARALLEL_WORKERS_CAP)
+}
+
+/// 按场景规模映射自适应默认 worker 数：小场景最多 4，大场景（>=128Ki 单位槽位）最多 8。
+///
+/// 物理 worker 数只影响调度，不改变逻辑分片/归约顺序，因此不会影响 state_hash。
+#[inline]
+pub(crate) fn adaptive_default_workers_for_scene(
+    available_threads: usize,
+    unit_slots: usize,
+) -> usize {
+    let workers = adaptive_default_workers(available_threads);
+    if unit_slots >= ADAPTIVE_LARGE_SCENE_MIN_UNITS {
+        workers
+    } else {
+        workers.min(ADAPTIVE_SMALL_SCENE_WORKERS_CAP)
+    }
+}
+
+fn available_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(FALLBACK_PARALLEL_WORKERS)
+}
+
+/// 场景规模未知（构造时）的保守默认值：按可用并行度但不超过小场景上限 4。
+fn initial_default_parallel_workers() -> usize {
+    adaptive_default_workers_for_scene(available_threads(), 0)
+}
+
+fn explicit_parallel_workers(configured: Option<usize>) -> Option<usize> {
+    configured.filter(|&workers| workers > 0).or_else(|| {
         std::env::var(PARALLEL_WORKERS_ENV)
             .ok()
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .filter(|&workers| workers > 0)
-    };
-    configured
-        .or_else(from_env)
-        .unwrap_or(DEFAULT_PARALLEL_WORKERS)
-        .min(MAX_PARALLEL_WORKERS)
+    })
 }
 
 /// 将 `len` 个元素划分为 `shards` 个稳定连续区间中的第 `shard` 个。
@@ -75,20 +111,33 @@ pub(crate) fn shard_range(len: usize, shards: usize, shard: usize) -> Range<usiz
 /// 阶段固定工作池：固定物理 worker 数的 Rayon 局部线程池 + 确定性分片执行原语。
 pub(crate) struct StagePool {
     workers: usize,
+    /// 未显式配置 `SimConfig::parallel_workers` / `CRAFT_SIM_WORKERS` 时允许按场景规模调整默认值。
+    adaptive_default: bool,
     pool: OnceLock<rayon::ThreadPool>,
 }
 
 impl StagePool {
     /// 按 `SimConfig::parallel_workers` / 环境变量构造（线程池首次并行执行时惰性初始化）。
     pub(crate) fn new(configured: Option<usize>) -> Self {
-        Self::from_workers(resolve_parallel_workers(configured))
-    }
-
-    fn from_workers(workers: usize) -> Self {
+        let explicit = explicit_parallel_workers(configured);
+        let adaptive_default = explicit.is_none();
+        let workers = explicit
+            .unwrap_or_else(initial_default_parallel_workers)
+            .clamp(1, MAX_PARALLEL_WORKERS);
         Self {
-            workers: workers.clamp(1, MAX_PARALLEL_WORKERS),
+            workers,
+            adaptive_default,
             pool: OnceLock::new(),
         }
+    }
+
+    /// 首次 tick 时按场景单位槽位数收敛未显式配置的默认 worker 数；线程池已初始化后不再改动。
+    pub(crate) fn apply_adaptive_scene_size(&mut self, unit_slots: usize) {
+        if !self.adaptive_default || self.pool.get().is_some() {
+            return;
+        }
+        self.workers = adaptive_default_workers_for_scene(available_threads(), unit_slots)
+            .clamp(1, MAX_PARALLEL_WORKERS);
     }
 
     /// 当前解析后的物理 worker 数（仅用于诊断/测试）。
@@ -138,6 +187,36 @@ impl StagePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_default_workers_tracks_cpus_and_scene_size() {
+        assert_eq!(adaptive_default_workers(0), 1);
+        assert_eq!(adaptive_default_workers(1), 1);
+        assert_eq!(adaptive_default_workers(2), 2);
+        assert_eq!(adaptive_default_workers(4), 4);
+        assert_eq!(adaptive_default_workers(6), 6);
+        assert_eq!(adaptive_default_workers(8), 8);
+        assert_eq!(adaptive_default_workers(10), 8);
+        assert_eq!(adaptive_default_workers(16), 8);
+        assert_eq!(adaptive_default_workers(128), 8);
+
+        let threshold = ADAPTIVE_LARGE_SCENE_MIN_UNITS;
+        for available in [2usize, 4, 10, 16] {
+            let small = adaptive_default_workers_for_scene(available, threshold - 1);
+            assert_eq!(small, adaptive_default_workers(available).min(4));
+            assert_eq!(
+                adaptive_default_workers_for_scene(available, threshold),
+                adaptive_default_workers(available)
+            );
+            assert_eq!(
+                adaptive_default_workers_for_scene(available, 500_000),
+                adaptive_default_workers(available)
+            );
+        }
+        assert_eq!(adaptive_default_workers_for_scene(10, 100_000), 4);
+        assert_eq!(adaptive_default_workers_for_scene(10, 300_000), 8);
+        assert_eq!(adaptive_default_workers_for_scene(10, 500_000), 8);
+    }
 
     #[test]
     fn shard_ranges_cover_input_without_overlap() {

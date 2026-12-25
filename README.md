@@ -216,7 +216,7 @@ CRAFT_FULL_SOAK=1 scripts/m2_acceptance.sh
 | `CRAFT_RENDER=compute` | 显式启用 GPU Compute 部件展开（默认路径，等价未设置） |
 | `CRAFT_RENDER=gpu` | 回退旧 GPU 实例化打包路径 |
 | `CRAFT_RENDER=cpu` / `CRAFT_CPU_RENDER=1` | 关闭 GPU 实例化，走逐实体 CPU 回退渲染路径 |
-| `CRAFT_SIM_WORKERS=1\|2\|4\|8` | 模拟阶段并行物理 worker 数（默认 4，不影响确定性结果） |
+| `CRAFT_SIM_WORKERS=1\|2\|4\|8` | 模拟阶段并行物理 worker 数（默认按可用并行度与场景规模自适应：大场景最多 8、小场景最多 4，探测失败回退 4；不影响确定性结果） |
 | `CRAFT_CAM_FOCUS_X` / `_Y` / `_Z`、`CRAFT_CAM_YAW`、`CRAFT_CAM_PITCH`、`CRAFT_CAM_DIST` | 覆盖初始相机焦点、朝向、俯仰与视距 |
 | `CRAFT_SCREENSHOT`、`CRAFT_SCREENSHOT_FRAME`、`CRAFT_SCREENSHOT_MIN_SECONDS` | 自动截图到指定路径后退出（用于 GUI 采样/验收） |
 | `CRAFT_LAB_KIND` / `CRAFT_LAB_ACTION` / `CRAFT_LAB_WEAPON` / `CRAFT_LAB_SWAP` / `CRAFT_LAB_TIME` / `CRAFT_LAB_CAM_*` | 动作回归台初始状态与相机预设 |
