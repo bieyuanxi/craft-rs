@@ -107,8 +107,6 @@ pub struct SimWorld {
     sep_accum: Vec<SepUnitAccum>,
     /// 复用缓冲：分离阶段各逻辑分片的稀疏累积结果（与物理 worker 数无关）。
     sep_buffers: Vec<SepSparseAccum>,
-    /// 复用缓冲：战斗阶段并行扫描得到的活跃单位下标分片（按 UnitId 升序处理）。
-    combat_active_shards: Vec<Vec<u32>>,
     /// 复用缓冲：上一 tick 写入过 sep_accum 的稠密下标（下一 tick 仅重置这些槽位）。
     sep_accum_dirty: Vec<u32>,
     /// 本 tick 需要进入分离 apply 的活跃稠密下标位图（含累积槽位与击退非零单位）。
@@ -154,4 +152,6 @@ pub struct SimWorld {
     stage_profiling: bool,
     /// 开启分阶段计时后累计的每步耗时样本。
     stage_samples: Vec<StageDurations>,
+    /// 复用缓冲：战斗阶段并行扫描得到的活跃单位下标分片（按 UnitId 升序处理）。
+    combat_active_shards: Vec<Vec<u32>>,
 }

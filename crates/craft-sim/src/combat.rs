@@ -199,6 +199,7 @@ impl SimWorld {
         }
     }
 
+    #[inline(always)]
     fn update_combat_unit(
         &mut self,
         idx: usize,
