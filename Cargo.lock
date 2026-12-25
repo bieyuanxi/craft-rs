@@ -2417,6 +2417,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-sim-ecs"
+version = "0.1.0"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "craft-core",
+ "craft-sim-api",
+ "craft-sim-kernel",
+]
+
+[[package]]
 name = "craft-sim-kernel"
 version = "0.1.0"
 dependencies = [

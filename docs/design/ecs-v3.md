@@ -1,0 +1,163 @@
+# Craft-rs Bevy ECS v3 模拟侧架构 RFC（Phase 0）
+
+- 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
+- 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
+- 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
+- 状态：Phase 0 骨架与 RFC；不替换主线模拟，不阻塞 #134/#135
+- 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs`，无渲染/winit/`craft-sim` 依赖）
+
+## 1. 背景与重新探索的理由
+
+v2 评估已证明“把完整模拟用 Bevy ECS 重写”在旧实现下没有稳定性能优势：Windows 100k/300k 慢于主线，组件 Table/SparseSet 选型敏感，共享 `ComputeTaskPool` 与 GUI 渲染竞争导致 p95 恶化，双实现维护成本高。但 v2 的结论针对旧 PoC 的具体实现，不是对 ECS 数据模型的永久否定。
+
+当前重启有两点新前提：
+
+1. **模拟侧已进入结构性重构阶段**：`Unit` 大结构体中热/冷字段混杂，主线已开始用 `UnitHotColumns`（pos/team/alive/radius/knockback）手写 SoA 镜像并计划逐步迁移权威存储；继续手写热列、镜像与侧表会持续增加维护复杂度。
+2. **允许使用新的稳定 `state_hash`**（#134 起）：不再需要与旧 v1 逐位兼容，可以重新设计组件列布局、遍历/归约顺序与哈希 schema；但仍必须保证同平台、同输入、重复运行、独立进程、不同 worker 数下逐位一致。
+
+Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成原生机制：
+
+- 热组件稳定 Table + 稀有/能力组件 SparseSet/侧表，避免大结构体每次加载冷字段；
+- 组件查询与插件/SystemSet 边界表达阶段依赖，减少 `SimWorld` 单体；
+- `Query::contiguous_iter_mut()` / 稳定 `SimId` 稠密索引提供连续列切片，与纯 Rust 热内核衔接；
+- 未来新兵种/能力按组件 + 插件扩展，避免持续扩散 `match UnitKind`。
+
+## 2. 核心决策
+
+| 编号 | 决策 | 内容 |
+| --- | --- | --- |
+| D1 | 依赖边界 | 新增 `craft-sim-ecs` 原型 crate，只依赖 `bevy_ecs`/`bevy_app`（按需 `bevy_tasks`）与纯 crate `craft-core`/`craft-sim-api`/`craft-sim-kernel`；不依赖 `craft-sim`/`craft-app`/渲染/winit；其他纯算法 crate 保持 Bevy-free |
+| D2 | 固定 tick | 自定义 `SimTick` Schedule，由调用方显式 `world.run_schedule(SimTick)` 或 `step_fixed_tick` 手动驱动；不使用 `FixedUpdate`/墙钟，不依赖 `SubApps::update`/HashMap 迭代顺序 |
+| D3 | 显式阶段链 | `SimSet` 显式 `.chain()`：`TickBegin -> AiDecision -> ValidateTargets -> Acquire -> Movement -> Separation -> Combat -> Projectile -> Fire -> Snapshot -> TickEnd`；Schedule ambiguity/hierarchy detection 设为 Error |
+| D4 | 组件模型 | 稳定热组件全部普通单位共享（单一热 Table archetype）；稀有/能力状态使用 `#[component(storage = "SparseSet")]` 或 `SimId` 侧表；高频状态放字段枚举而非 marker 组件 |
+| D5 | 热内核边界 | `SepGrid`/`AcquireGrid`/`SpatialHash`/`FlowField`/流场预取/弹道/DDA 继续用纯 Rust Resource/函数实现；ECS 只提供连续列切片/稳定 SimId 视图，不把空间算法改写成 Entity Query |
+| D6 | 确定性并行 | 阶段内并行使用私有 `TaskPool` + 固定逻辑分片，或基于 `Query::contiguous_iter_mut()` 的连续列切片内核；禁用共享 `ComputeTaskPool` 上的 `Query::par_iter*` 热路径；`workers=1/2/4/8` 结果必须一致 |
+| D7 | ID 与哈希 | `UnitId`/`SimId` 与 `Entity` 分离，`Entity` 不进入哈希/排序/回放；快照与 v3 哈希按 `SimId` 升序（后续可固定分块并行哈希 + 固定顺序折叠） |
+| D8 | 表现/工具 | 无头工具与 GUI 共用同一 SimApp/Schedule；GUI 仍由独立 worker 线程持有模拟 World，通过通道交换指令与快照，渲染层只读 |
+| D9 | 渐进迁移 | 先做 Movement + Separation + Snapshot 垂直切片与 A/B；未达性能/确定性门槛不替换主线，只回流局部设计 |
+
+## 3. 数据模型（Phase 0 组件表）
+
+### 3.1 稳定热组件（Table）
+
+所有普通单位固定拥有同一组热组件，保持单一热 Table archetype，避免每 tick archetype 迁移。
+
+| 组件 | 字段（Phase 0） | 说明 |
+| --- | --- | --- |
+| `SimIdentity` | `sim_id: UnitId`, `team: TeamId`, `kind: UnitKind`, `radius: f32` | 身份与只读基础属性；`kind` 仅作为数据/表现 tag；最大生命/武器/速度等查 `StaticCatalog` |
+| `SimPose` | `pos: Vec3`, `yaw: f32` | 权威位置/朝向 |
+| `SimMotion` | `momentum: Vec2`, `knockback: Vec2`, `stagger: f32`, `charge: f32` | 运动/冲量/冲锋热状态 |
+| `SimOrderState` | `state: UnitState`, `order_target: Option<Vec2>`, `target: Option<UnitId>`, `squad: Option<SquadId>`, `manual_order: bool` | 指令/目标/状态机；状态用字段而非 marker 组件 |
+| `SimHealth` | `hp: f32` | 当前生命；max_hp 在静态目录 |
+| `SimCombat` | `attack_cooldown`, `attack_phase`, `windup_timer`, `windup_total`, `windup_target` | 普通攻击前摇/冷却状态 |
+| `SimLod` | `stride: u8`, `phase: u8` | 模拟 LOD 步长/错峰相位 |
+
+### 3.2 稀有/能力组件（SparseSet 或侧表）
+
+| 组件 | 存储 | 说明 |
+| --- | --- | --- |
+| `Burning` | SparseSet | 火场灼烧剩余/比例 |
+| `RoseKnightSkill` | SparseSet | 旋转大剑/重斩状态 |
+| `HorseArcherState` | SparseSet | 双武器模式、换武器进度、风筝目标 |
+| `SkirmisherState` | SparseSet | 临时避让/风筝覆盖 |
+| 未来 `Flying` / `Firearm` 等 | SparseSet 或独立 Resource 侧表 | 通过能力插件扩展，不污染热 Table |
+
+实测原则（沿用 v2 经验）：**不要把能力组件批量改成 Table**；v2 探针中仅把 4 个能力组件从 SparseSet 改为 Table 就导致 100k/300k tick 退化 +84%/+92%、separation +142%/+166%。Phase 0 单测 `sparse_ability_components_keep_hot_table_layout` 已验证 `Burning` 等 SparseSet 组件增删不改变热 Table ID。
+
+### 3.3 资源（Resource）
+
+- `SimClock { tick, dt }`：固定 tick 计数，不读墙钟；
+- `SimIndex`：`UnitId -> Entity` 稠密映射，`Entity` 不进入排序/哈希/回放；
+- `EcsSnapshotBuffer { units, state_hash }`：按 `SimId` 升序快照与 v3 哈希；
+- Phase 1 计划加入：`StaticCatalog`、`SimNav`（NavGrid/FlowField/FlowPrefetch）、`SepScratch`、`AcquireScratch`、`SimRngRegistry`（按 SimId 派生独立流）、`StageDurations`（仅诊断、不参与哈希）。
+
+## 4. 组件访问矩阵（初稿）
+
+| 阶段 | 读取组件 | 写入组件 | 备注 |
+| --- | --- | --- | --- |
+| AI / ValidateTargets | `SimIdentity`, `SimOrderState`, `SimPose` | `SimOrderState` | 小队/战斗群可先用 Resource 结构，Phase 2 再评估组件化 |
+| Acquire | `SimIdentity`, `SimPose`, `SimOrderState` + `AcquireGrid` | `SimOrderState.target` | 网格重建用连续列切片/纯内核，不逐 Entity Query 邻居 |
+| Movement | `SimIdentity`, `SimPose`, `SimMotion`, `SimOrderState`, `SimLod` + `FlowField` Resource | `SimPose`, `SimMotion`, `SimLod` | 生产 steering/flow 内核以连续切片运行 |
+| Separation | `SimIdentity`, `SimPose`, `SimMotion` + `SepScratch` | `SimPose`, `SimMotion` | 直接读组件列，不再每 tick 构造 `SepUnit` 大数组 |
+| Combat | `SimIdentity`, `SimPose`, `SimHealth`, `SimCombat`, `SimOrderState` + `Target` | `SimCombat`, `SimHealth` | 能力组件（SparseSet）通过独立 Query/侧表处理 |
+| Projectile | 只读单位查询/空间网格 + 弹丸缓冲 | 弹丸缓冲/事件 | 弹丸是否 ECS 实体留到 Phase 2 实测 |
+| Fire | `Burning`（SparseSet）、`SimHealth`、火场缓冲 | `Burning`, `SimHealth` | 通过 SparseSet 只访问灼烧单位 |
+| Snapshot | 全部只读列 + `SimIndex` | `EcsSnapshotBuffer` | 按 `SimId` 升序，不依赖查询顺序 |
+
+## 5. 确定性、并行与哈希契约
+
+### 5.1 Schedule 与顺序
+
+- `SimTick` Schedule 采用显式 `SimSet` `.chain()`，插件不得依赖插入顺序或 Query 输出顺序；
+- `ScheduleBuildSettings` 的 `ambiguity_detection` 与 `hierarchy_detection` 设为 `Error`，任何并行/顺序歧义在测试/CI 中直接失败；
+- 固定 tick 不依赖渲染帧率、墙钟或 `Time<Fixed>`。
+
+### 5.2 数据并行
+
+- 阶段内数据并行（Movement/Separation）首选 **私有确定性 TaskPool + 固定逻辑分片**，或 `Query::contiguous_iter_mut()` 拿到单一热 Table 的连续列切片后交给纯 Rust 内核；
+- 逻辑分片数与物理 worker 数解耦，分片区间与归约顺序只依赖输入长度和分片编号；
+- 不使用全局 `ComputeTaskPool` 上的 `Query::par_iter*`；如未来使用 Bevy `TaskPool` 必须是私有池并单独做与渲染竞争 p95 测试；
+- `MultiThreadedExecutor` 仅用于访问集确实不相交的独立能力/意图系统，不指望它并行同组件因果阶段。
+
+### 5.3 v3 状态哈希
+
+允许与 v1 不同，但必须版本化并满足同平台确定性：
+
+- Phase 0 占位实现：`ECS_STATE_HASH_VERSION = 3`，对按 `SimId` 升序的 `EcsUnitSnapshot` 字段做 FNV-1a 64；
+- Phase 1 正式契约：按稳定 `SimId` 稠密索引分块计算 per-record 哈希，再固定顺序折叠；并行哈希不得依赖块完成顺序；
+- 诊断/墙钟/统计字段不得进入哈希；`state_hash` schema 变化需更新测试/文档/性能基线；
+- 行为对照优先于旧 hash：用伤亡统计、事件序列、位置分布、胜负、额外场景回归对比 v1。
+
+## 6. 当前主线基线与 Phase 1 A/B 方案
+
+### 6.1 对照基线（2026-12-25 主线记录）
+
+- Windows Ryzen 7 6800H（#130 5 轮交替中位，headless 200 tick）：
+  - 10k ~1.80ms、100k ~7.17ms、300k ~23.51ms、500k ~40.56ms；
+  - 主要阶段：movement/separation 占 75%～80%；acquire ~0.8/2.8/4.7ms，combat ~0.36/1.29/2.08ms；
+- macOS M4（#130 / 历史记录）：100k ~2.25ms、300k ~7.32ms、500k ~12.55ms；
+- GUI Windows 100k 默认/近景 `sim_ms` ~16.95/17.30ms，300k ~37.23ms，500k ~60.23ms；GPU 渲染默认 `GpuCompute`，CPU `pack_ms` ~2～6ms，GPU compute 非瓶颈。
+
+### 6.2 Phase 1 垂直切片范围
+
+1. **接入场景与单位生成**：复用 `craft-sim-api`/`craft-sim-kernel` 的兵种目录、场景配置与 SIB 规则；首版直接使用 `alpha_10k/100k/300k/500k` 场景（可复用/搬运 v2 scene loader 后精简）；
+2. **Movement + Separation + Snapshot**：
+   - Movement：保留现有流场采样/steering/地形约束内核，通过 `SimPose`/`SimMotion`/`SimOrderState`/`SimLod` 连续列切片调用，接入固定分片私有池；
+   - Separation：复用 `SepGrid` 链式桶/稀疏累积确定性内核，输入直接读组件列（不构造 `SepUnit` 临时数组），输出原位写回；
+   - Snapshot：按 `SimId` 升序读取热组件列输出 v3 快照/哈希，不读 SparseSet 能力组件；
+3. **无头 runner**：输出与 `craft-tools` 对齐的 JSON（`tick_ms`、`stage_ms`、`state_hash`、`RSS`、workers 曲线），支持 `--workers 1/2/4/8`；
+4. **A/B 脚本**：同机交替运行 v1（当前主线 release `craft-tools`）与 v3（`craft-sim-ecs` runner），默认 200 tick、多轮中位，覆盖 10k/100k/300k/500k；记录平台/构建配置/场景/声明。
+
+### 6.3 测量指标与门槛
+
+- 主指标：tick avg/p50/p95/p99/max、stage_ms（movement/separation/snapshot）、RSS、worker 扩展曲线；
+- 小场景（10k/100k）禁止回退；300k/500k 目标不低于当前主线，并争取降低 `movement`/`separation` 阶段耗时与 p95；
+- GUI 竞争测试：`CRAFT_PERF_LOG`/worker 并发场景下 `sim_ms` p95 不恶化（Phase 3 完整接入后）；
+- 确定性：`workers=1/2/4/8`、重复运行、独立进程新 hash 逐位一致；额外场景行为/统计对照通过；
+- 依赖：`cargo tree -p craft-sim-ecs -e normal` 不含 `bevy_render`/`bevy_winit`/`bevy_asset`/`bevy_audio`/`wgpu`/`winit`；`craft-tools`/`craft-sim` 不新增 Bevy 依赖。
+
+## 7. 分阶段计划
+
+| 阶段 | 内容 | 出口标准 |
+| --- | --- | --- |
+| Phase 0（本次） | RFC、组件矩阵、`craft-sim-ecs` 骨架（组件/资源/Schedule/快照占位/机制单测） | `cargo test -p craft-sim-ecs` 通过；SparseSet 热 Table 不变量单测通过；无渲染依赖 |
+| Phase 1 | Movement + Separation + Snapshot 垂直切片，复用生产内核；无头 runner 与 v1 A/B | 100k/300k/500k 性能不低于主线（目标改善），10k/100k 无回退，1/2/4/8 确定性通过 |
+| Phase 2 | 补齐 Acquire/Combat/Projectile/Fire/AI/能力组件，完整玩法语义与行为对照 | 四档与额外场景行为/统计一致，新 hash 稳定；组件布局/SparseSet/热点剖析记录 |
+| Phase 3 | GUI worker 接入、池预算/渲染竞争 p95、最终 Go/No-Go | GUI sim_ms/p95 达标；形成继续迁移或仅回流局部设计的结论 |
+
+## 8. 风险与约束
+
+- **不要重蹈 v2 覆辙**：不要用共享 `ComputeTaskPool` 跑热路径 `par_iter`；不要把能力组件批量 Table 化；不要把空间网格改写成 Entity 逐邻居 Query；
+- **热 Table 单一化**：任何每 tick 增删组件（状态 marker/临时效果）都会破坏连续切片；动态死亡也需批量/延迟清理；
+- **大结构体迁移成本**：Phase 1 先用同一批生产内核验证列布局/调度收益，再逐步迁移更多阶段；不追求一次替换 `craft-sim`；
+- **哈希迁移**：新 v3 hash 与旧记录不兼容，需在测试/文档/性能基线中标注版本并保留旧基线对照；不能把墙钟/统计写入哈希；
+- **小场景敏感性**：10k/100k 对线程池/代码布局/内联敏感，所有 PR 必须做小场景无回退验证；
+- **窗口/平台差异**：Windows 是主要压力平台，A/B 需在 macOS 与 Windows 分别同机对比，不跨平台比较绝对数值。
+
+## 9. 参考
+
+- Bevy v2 Go/No-Go 决策：`v2/bevy-poc` 分支 `docs/design/v2-go-no-go-decision.md`
+- Bevy v2 RFC 与共享池/组件布局实测：`v2/bevy-poc` 分支 `docs/design/bevy-v2.md`、`docs/design/bevy-v2-pool-contention.md`
+- [模拟层数据导向重构 #134](https://github.com/bieyuanxi/craft-rs/issues/134)
+- [主线 Windows 基线 #129](https://github.com/bieyuanxi/craft-rs/issues/129) / [combat 优化 #130](https://github.com/bieyuanxi/craft-rs/issues/130)
+- [Windows 渲染 GPU Compute 剖析 #119](https://github.com/bieyuanxi/craft-rs/issues/119)

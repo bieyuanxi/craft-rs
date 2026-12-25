@@ -1,0 +1,11 @@
+[package]
+name = "craft-sim-ecs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bevy_app.workspace = true
+bevy_ecs.workspace = true
+craft-core.workspace = true
+craft-sim-api.workspace = true
+craft-sim-kernel.workspace = true

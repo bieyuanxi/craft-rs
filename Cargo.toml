@@ -9,6 +9,8 @@ edition = "2024"
 [workspace.dependencies]
 glam = "0.33"
 bevy = { version = "0.20.1", features = ["complex_script_segmentation"] }
+bevy_app = "0.20.1"
+bevy_ecs = { version = "0.20.1", features = ["multi_threaded"] }
 libc = "0.2"
 rayon = "1.12"
 serde = { version = "1.0.230", features = ["derive"] }

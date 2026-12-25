@@ -1,0 +1,145 @@
+//! ECS v3 模拟组件定义（Phase 0 骨架）。
+//!
+//! 组件按访问模式而非“状态名”拆分：
+//! - 所有普通单位共享的稳定热组件进入默认 Table 存储，保持单一热 archetype；
+//! - 稀有/能力状态使用 `SparseSet`，动态增删不破坏热 Table 布局；
+//! - 高频状态（Idle/Moving/Attacking/Routing）使用组件字段，不做 marker 组件切换。
+
+use bevy_ecs::prelude::*;
+use craft_core::{SquadId, TeamId, UnitId, Vec2, Vec3};
+use craft_sim_api::UnitState;
+use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
+
+/// 稳定身份与只读基础属性；`kind` 仅作为数据/表现 tag，逻辑优先使用能力组件。
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SimIdentity {
+    pub sim_id: UnitId,
+    pub team: TeamId,
+    pub kind: UnitKind,
+    pub radius: f32,
+}
+
+/// 权威位置与朝向。
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SimPose {
+    pub pos: Vec3,
+    pub yaw: f32,
+}
+
+/// 运动/冲量/冲锋热状态。
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct SimMotion {
+    pub momentum: Vec2,
+    pub knockback: Vec2,
+    pub stagger: f32,
+    pub charge: f32,
+}
+
+/// 指令/目标/状态机；状态使用枚举字段，避免每 tick 切换 marker archetype。
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SimOrderState {
+    pub state: UnitState,
+    pub order_target: Option<Vec2>,
+    pub target: Option<UnitId>,
+    pub squad: Option<SquadId>,
+    pub manual_order: bool,
+}
+
+impl Default for SimOrderState {
+    fn default() -> Self {
+        Self {
+            state: UnitState::Idle,
+            order_target: None,
+            target: None,
+            squad: None,
+            manual_order: false,
+        }
+    }
+}
+
+/// 生命值；最大生命/武器数值查静态目录，不复制到每单位组件。
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SimHealth {
+    pub hp: f32,
+}
+
+/// 普通攻击前摇/冷却状态。
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct SimCombat {
+    pub attack_cooldown: f32,
+    pub attack_phase: AttackPhase,
+    pub windup_timer: f32,
+    pub windup_total: f32,
+    pub windup_target: Option<UnitId>,
+}
+
+impl Default for SimCombat {
+    fn default() -> Self {
+        Self {
+            attack_cooldown: 0.0,
+            attack_phase: AttackPhase::Idle,
+            windup_timer: 0.0,
+            windup_total: 0.0,
+            windup_target: None,
+        }
+    }
+}
+
+/// 模拟 LOD 更新步长（1/2/4）与错峰相位。
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimLod {
+    pub stride: u8,
+    pub phase: u8,
+}
+
+impl Default for SimLod {
+    fn default() -> Self {
+        Self {
+            stride: 1,
+            phase: 0,
+        }
+    }
+}
+
+/// 火场灼烧状态（稀有组件，SparseSet）。
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[component(storage = "SparseSet")]
+pub struct Burning {
+    pub remaining: f32,
+    pub burn_ratio: f32,
+}
+
+/// 玫瑰骑士旋转大剑/重斩技能状态（稀有组件，SparseSet）。
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(storage = "SparseSet")]
+pub struct RoseKnightSkill {
+    pub spin_progress: f32,
+    pub heavy_strike_ready: bool,
+}
+
+/// 弓骑兵双武器/骑射状态（稀有组件，SparseSet）。
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[component(storage = "SparseSet")]
+pub struct HorseArcherState {
+    pub weapon_mode: WeaponMode,
+    pub weapon_swap_progress: f32,
+    pub kite_target: Option<UnitId>,
+}
+
+impl Default for HorseArcherState {
+    fn default() -> Self {
+        Self {
+            weapon_mode: WeaponMode::Bow,
+            weapon_swap_progress: 0.0,
+            kite_target: None,
+        }
+    }
+}
+
+/// 避让/风筝等临时单兵覆盖（稀有组件，SparseSet）。
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(storage = "SparseSet")]
+pub struct SkirmisherState {
+    pub avoid_target: Option<UnitId>,
+    pub avoid_until_tick: u64,
+}
