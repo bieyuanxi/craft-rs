@@ -309,6 +309,7 @@ pub struct CombatScratch {
     cooldown_shards: Vec<Vec<(u32, SimCombat, Option<f32>)>>,
     active: u32,
     in_range: u32,
+    melee_in_range: u32,
 }
 
 /// 弹丸实体（资源内 Vec，按发射顺序确定性推进/结算）。
@@ -865,6 +866,9 @@ fn decide_combat_unit(
     };
     let new_yaw = smooth_yaw(poses[i].yaw, desired_yaw, TURN_RATE * dt);
     let active = kind.active_weapon(WeaponMode::Bow);
+    if !active.is_ranged {
+        scratch.melee_in_range = scratch.melee_in_range.saturating_add(1);
+    }
     let stats = kind.default_stats();
     if !attack_los_clear(
         terrain,
@@ -1013,6 +1017,7 @@ pub fn combat_system(world: &mut World) {
                             scratch.avoid_requests.clear();
                             scratch.active = 0;
                             scratch.in_range = 0;
+                            scratch.melee_in_range = 0;
 
                             // 1) 只读列切片决策（冷却/收招也惰性在决策中推进并随动作写回）。
                             let ranges: [f32; UnitKind::COUNT] = std::array::from_fn(|idx| {
@@ -1307,11 +1312,12 @@ pub fn combat_system(world: &mut World) {
             });
         }
     }
-    let (active_count, in_range_count, action_count) = {
+    let (active_count, in_range_count, melee_in_range_count, action_count) = {
         let scratch = world.resource::<CombatScratch>();
         (
             scratch.active,
             scratch.in_range,
+            scratch.melee_in_range,
             scratch.actions.len() as u32,
         )
     };
@@ -1319,6 +1325,7 @@ pub fn combat_system(world: &mut World) {
         let mut timings = world.resource_mut::<StageTimings>();
         timings.combat_active = active_count;
         timings.combat_in_range = in_range_count;
+        timings.combat_melee_in_range = melee_in_range_count;
         timings.combat_actions = action_count;
         timings.combat_ms = started.elapsed().as_secs_f64() * 1000.0;
         timings.combat_decide_ms = decide_ms;

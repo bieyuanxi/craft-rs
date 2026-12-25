@@ -231,6 +231,8 @@ fn main() {
     let mut tick_ms = Vec::with_capacity(args.ticks as usize);
     let mut sim_ms = Vec::with_capacity(args.ticks as usize);
     let mut stage_samples: Vec<StageTimings> = Vec::with_capacity(args.ticks as usize);
+    let mut alive_per_tick: Vec<usize> = Vec::with_capacity(args.ticks as usize);
+    let mut projectile_per_tick: Vec<usize> = Vec::with_capacity(args.ticks as usize);
     for _ in 0..args.ticks {
         let started = Instant::now();
         {
@@ -242,6 +244,8 @@ fn main() {
         let timings = *app.world().resource::<StageTimings>();
         sim_ms.push((total_ms - timings.snapshot_ms).max(0.0));
         stage_samples.push(timings);
+        alive_per_tick.push(app.world().resource::<EcsSnapshotBuffer>().units.len());
+        projectile_per_tick.push(app.world().resource::<SimProjectiles>().items.len());
     }
     let wall_ms = run_start.elapsed().as_secs_f64() * 1000.0;
     let hash_started = Instant::now();
@@ -306,7 +310,27 @@ fn main() {
     }
     let active_units = avg_of(&stage_samples, |s| f64::from(s.combat_active));
     let in_range_units = avg_of(&stage_samples, |s| f64::from(s.combat_in_range));
+    let melee_in_range_units = avg_of(&stage_samples, |s| f64::from(s.combat_melee_in_range));
     let combat_actions = avg_of(&stage_samples, |s| f64::from(s.combat_actions));
+    let first_tick_with = |pred: &dyn Fn(usize) -> bool| -> Option<u64> {
+        (0..args.ticks as usize)
+            .find(|&i| pred(i))
+            .map(|i| i as u64 + 1)
+    };
+    let first_in_range_tick = first_tick_with(&|i| stage_samples[i].combat_in_range > 0);
+    let first_melee_in_range_tick =
+        first_tick_with(&|i| stage_samples[i].combat_melee_in_range > 0);
+    let first_action_tick = first_tick_with(&|i| stage_samples[i].combat_actions > 0);
+    let first_death_tick = (0..args.ticks as usize)
+        .find(|&i| alive_per_tick[i] < setup.units)
+        .map(|i| i as u64 + 1);
+    let first_projectile_tick = first_tick_with(&|i| projectile_per_tick[i] > 0);
+    let peak_projectiles = projectile_per_tick.iter().copied().max().unwrap_or(0);
+    let avg_projectiles = if projectile_per_tick.is_empty() {
+        0.0
+    } else {
+        projectile_per_tick.iter().sum::<usize>() as f64 / projectile_per_tick.len() as f64
+    };
     let report = serde_json::json!({
         "scene": scene.name,
         "scene_path": args.scene.to_string_lossy(),
@@ -330,7 +354,17 @@ fn main() {
         "stage_stats": stage_stats,
         "combat_active_avg": active_units,
         "combat_in_range_avg": in_range_units,
+        "combat_melee_in_range_avg": melee_in_range_units,
         "combat_actions_avg": combat_actions,
+        "contact": {
+            "first_in_range_tick": first_in_range_tick,
+            "first_melee_in_range_tick": first_melee_in_range_tick,
+            "first_action_tick": first_action_tick,
+            "first_death_tick": first_death_tick,
+            "first_projectile_tick": first_projectile_tick,
+            "peak_projectiles": peak_projectiles,
+            "avg_projectiles": avg_projectiles,
+        },
         "alive_units": snap.units.len(),
         "alive_by_kind": alive_by_kind,
         "alive_by_state": alive_by_state,

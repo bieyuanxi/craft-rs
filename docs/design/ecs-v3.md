@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.14 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v7/流场 due-tick 预取/基准口径审计，Phase 2.15 补齐开局即接触的交战期基准场景与 Combat/Projectile 交战性能修复（见第 11–27 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.14 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v7/流场 due-tick 预取/基准口径审计，Phase 2.15 补齐开局即接触的交战期基准场景与 Combat/Projectile 交战性能修复，Phase 2.16 重排交战场景使近战首 tick 多单位接战并新增弓箭/高抛弓对射专项场景（见第 11–28 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -445,3 +445,12 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - alpha 1500t 单轮接敌后：100k v3 3.123 vs v1 4.215ms（p95 4.884 vs 5.539），500k 15.911 vs 22.713ms（p95 25.438 vs 31.162）；但 projectile 阶段因 v3 活跃弹丸远多（500k 最终 tick 12,608 vs 1）仍慢于主线，acquire 在 battle_10k/100k 仍慢，且存活/阵亡差异大，不是等行为 Go/No-Go；
 - 19 tests passed；新哈希：alpha 10k `0x39c717234f3d45bf`、100k w1/2/4/8 `0x55dabd1a0c4db19e`、300k/500k 100t `0x1b5f7b76e24383e5`/`0xa454f3ed63d0a8c8`、battle 10k/100k `0x4216af30568d1df7`/`0x5ac055a6c8f8e1e1`；演示/全兵种 w1/w4 一致；
 - 剩余：battle acquire 慢于主线（+73%/+27%）、500k 交战期活跃弹丸行为差异/性能、snapshot 10k 略慢、双方行为结果不具等量可比性、GUI/worker 池竞争 p95、Windows 对比与正式 Go/No-Go。
+
+## 28. Phase 2.16 交战场景重排与弓箭对射专项场景（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-16.md`](../perf/records/2026-12-25-ecs-v3-phase2-16.md)：
+
+- 重排 `battle_10k`/`battle_100k` 为平地、近战前排按体型最小非重叠间距贴合（剑/矛 0.72m、骑 1.12m），近战小队缩小/展开增加首 tick 接战单位；`battle_100k` 使用 4096×256 宽正面。首 tick 近战接战单位 55/261（全接战 249/1937），`first_melee_in_range_tick=1`、`first_projectile_tick=1`；5 轮中位 battle_10k 0.660 vs 1.313ms（-49.7%，p95 0.818/1.715），battle_100k 4.707 vs 8.648ms（-45.6%，p95 6.032/10.002）。
+- 新增 `archer_duel_10k`（10,240 弓手）、`archer_duel_100k`（100,224 弓手）、`higharc_duel_10k`（10,240 高抛弓）平地 Hold 对射场景：100k 弓手活跃弹丸峰值 86,534 / 平均 27,572，v3 4.890 vs 18.889ms（-74.7%，p95 8.628/26.266）；10k 弓手 0.637 vs 2.066ms（-69.8%）；10k 高抛 0.888 vs 1.387ms（-38.5%）。
+- 基准新增 `StageTimings.combat_melee_in_range` 与 bench `contact`（首个射程/近战接战/动作/阵亡/弹丸 tick、活跃弹丸均/峰），A/B 脚本输出 `v3_contact`。
+- 所有新场景 workers 1/4 哈希一致；模拟核心行为未改，alpha/demo 哈希保持 Phase 2.15。边界：battle 场景因缩小近战小队改变 squad 粒度（单位数与兵种仍与 alpha 一致）；acquire 在新场景仍慢于主线（10k/100k battle +115%/+28%，弓手场景约 2x），高抛 combat 略慢（0.130/0.122ms），双方阵亡/弹丸结果仍不完全一致，非等行为 Go/No-Go。

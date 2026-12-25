@@ -1,0 +1,47 @@
+// 弓箭对射基准：双方各 5120 名 Archer（共 10240），阵线间距 8m，全员开局在 28m 射程/42m 视野内，Hold 持续对射。
+SceneConfig(
+    name: "Archer Duel 10k",
+    seed: 20261225,
+    tick_hz: 32,
+    map: MapConfig(
+        seed: 20261225,
+        size_x: 720,
+        size_z: 96,
+        max_height: 48,
+        base_height: 10.0,
+        hill_amplitude: 0.0,
+    ),
+    teams: [
+        TeamConfig(id: 0, name: "蓝方", color: (0.20, 0.45, 0.95)),
+        TeamConfig(id: 1, name: "红方", color: (0.92, 0.25, 0.20)),
+    ],
+    lod: LodConfig(
+        l0_quota: 5000,
+        l1_quota: 50000,
+    ),
+    victory: MoraleCollapse,
+    deployments: [
+        DeploymentConfig(
+            team: 0,
+            kind: Archer,
+            formation: Square,
+            count: 32,
+            squads_x: 80,
+            squads_z: 2,
+            origin: (44.00, 33.25),
+            stride: (8.0, 8.0),
+            order: Hold,
+        ),
+        DeploymentConfig(
+            team: 1,
+            kind: Archer,
+            formation: Square,
+            count: 32,
+            squads_x: 80,
+            squads_z: 2,
+            origin: (44.00, 54.75),
+            stride: (8.0, 8.0),
+            order: Hold,
+        ),
+    ],
+)

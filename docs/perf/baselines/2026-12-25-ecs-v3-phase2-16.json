@@ -1,0 +1,217 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "hash_schema_version": 7,
+  "protocol": {
+    "script": "scripts/bench_ecs_v3_ab.py",
+    "rounds": 5,
+    "ticks": 200,
+    "workers": 4,
+    "order": "alternating v3/v1 vs v1/v3 per round",
+    "cold_start": true,
+    "v1_workers_env": "CRAFT_SIM_WORKERS=4",
+    "comparison_caveat": "same scene/tick, each implementation's own behavior; outcomes, projectiles and squad structures differ where noted"
+  },
+  "battle_arranged": {
+    "10k": {
+      "units": 10000,
+      "squads": 412,
+      "map": "640x256 flat",
+      "layout": "melee front gap sword/spear 0.72m, cavalry 1.12m; melee squads count 32/16/12; ranged hold behind melee",
+      "v3": {
+        "tick_plus_snapshot_ms": 0.66,
+        "sim_tick_ms": 0.62,
+        "p95_ms": 0.818,
+        "p99_ms": 0.863,
+        "first_tick_ms": 0.779,
+        "build_ms": 31.1,
+        "rss_kb": 47264,
+        "cpu_per_tick_ms": 1.26,
+        "alive": 8810,
+        "deaths": 1190,
+        "final_projectiles": 1035,
+        "stage_avg_ms": {"ai": 0.002, "acquire": 0.101, "movement": 0.077, "separation": 0.208, "combat": 0.102, "projectile": 0.108, "snapshot": 0.04},
+        "contact": {"first_in_range_tick": 1, "first_melee_in_range_tick": 1, "first_action_tick": 1, "first_death_tick": 20, "first_projectile_tick": 1, "avg_projectiles": 1205.96, "peak_projectiles": 2064},
+        "tick1_melee_in_range": 55,
+        "tick1_all_in_range": 249,
+        "state_hash": "0x7bb88107309211cd"
+      },
+      "v1": {
+        "tick_plus_snapshot_ms": 1.313,
+        "tick_ms": 1.274,
+        "p95_ms": 1.715,
+        "p99_ms": 2.43,
+        "build_ms": 31.6,
+        "rss_kb": 56032,
+        "cpu_per_tick_ms": 1.81,
+        "alive": 8251,
+        "deaths": 1749,
+        "final_projectiles": 851,
+        "stage_avg_ms": {"ai": 0.005, "acquire": 0.047, "movement": 0.496, "separation": 0.278, "combat": 0.253, "projectile": 0.189, "snapshot": 0.039}
+      }
+    },
+    "100k": {
+      "units": 100000,
+      "squads": 3200,
+      "map": "4096x256 flat",
+      "layout": "melee front gap sword 0.72m, cavalry 1.12m; swords count32 344x4, cavalry count20 square 40x1; archers/cannons hold in separate lanes",
+      "v3": {
+        "tick_plus_snapshot_ms": 4.707,
+        "sim_tick_ms": 4.376,
+        "p95_ms": 6.032,
+        "p99_ms": 6.452,
+        "first_tick_ms": 3.939,
+        "build_ms": 211.7,
+        "rss_kb": 235408,
+        "cpu_per_tick_ms": 10.43,
+        "alive": 92503,
+        "deaths": 7497,
+        "final_projectiles": 8,
+        "stage_avg_ms": {"ai": 0.009, "acquire": 0.72, "movement": 0.322, "separation": 2.119, "combat": 0.901, "projectile": 0.284, "snapshot": 0.33},
+        "contact": {"first_in_range_tick": 1, "first_melee_in_range_tick": 1, "first_action_tick": 1, "first_death_tick": 15, "first_projectile_tick": 1, "avg_projectiles": 3475.715, "peak_projectiles": 10336},
+        "tick1_melee_in_range": 261,
+        "tick1_all_in_range": 1937,
+        "state_hash": "0xf0a60368e0ea8da2"
+      },
+      "v1": {
+        "tick_plus_snapshot_ms": 8.648,
+        "tick_ms": 8.245,
+        "p95_ms": 10.002,
+        "p99_ms": 16.086,
+        "build_ms": 216.7,
+        "rss_kb": 295280,
+        "cpu_per_tick_ms": 14.2,
+        "alive": 81914,
+        "deaths": 18086,
+        "final_projectiles": 19,
+        "stage_avg_ms": {"ai": 0.041, "acquire": 0.561, "movement": 1.315, "separation": 3.195, "combat": 2.571, "projectile": 0.547, "snapshot": 0.401}
+      }
+    }
+  },
+  "archer_duel": {
+    "10k": {
+      "units": 10240,
+      "squads": 320,
+      "map": "720x96 flat",
+      "layout": "5120 Archers per team, 80x2 squads, 8m front gap, Hold, all in 28m range",
+      "v3": {
+        "tick_plus_snapshot_ms": 0.637,
+        "sim_tick_ms": 0.602,
+        "p95_ms": 1.068,
+        "p99_ms": 1.195,
+        "first_tick_ms": 1.057,
+        "build_ms": 11.4,
+        "rss_kb": 27328,
+        "cpu_per_tick_ms": 0.9,
+        "alive": 6937,
+        "deaths": 3303,
+        "final_projectiles": 0,
+        "stage_avg_ms": {"ai": 0.0, "acquire": 0.077, "movement": 0.054, "separation": 0.079, "combat": 0.137, "projectile": 0.237, "snapshot": 0.035},
+        "contact": {"first_in_range_tick": 1, "first_melee_in_range_tick": null, "first_action_tick": 1, "first_death_tick": 9, "first_projectile_tick": 1, "avg_projectiles": 2799.48, "peak_projectiles": 9739},
+        "state_hash": "0xf02dc3c725b2e729"
+      },
+      "v1": {
+        "tick_plus_snapshot_ms": 2.066,
+        "tick_ms": 2.066,
+        "p95_ms": 3.103,
+        "p99_ms": 3.43,
+        "build_ms": 10.4,
+        "rss_kb": 18336,
+        "cpu_per_tick_ms": 2.26,
+        "alive": 7029,
+        "deaths": 3211,
+        "final_projectiles": 0,
+        "stage_avg_ms": {"ai": 0.001, "acquire": 0.038, "movement": 0.138, "separation": 0.106, "combat": 1.317, "projectile": 0.466, "snapshot": 0.04}
+      }
+    },
+    "100k": {
+      "units": 100224,
+      "squads": 3132,
+      "map": "4096x96 flat",
+      "layout": "50112 Archers per team, 522x3 squads, 8m front gap, Hold, all in 28m range",
+      "v3": {
+        "tick_plus_snapshot_ms": 4.89,
+        "sim_tick_ms": 4.565,
+        "p95_ms": 8.628,
+        "p99_ms": 10.438,
+        "first_tick_ms": 6.868,
+        "build_ms": 70.8,
+        "rss_kb": 123168,
+        "cpu_per_tick_ms": 8.87,
+        "alive": 74159,
+        "deaths": 26065,
+        "final_projectiles": 87,
+        "stage_avg_ms": {"ai": 0.0, "acquire": 0.484, "movement": 0.169, "separation": 0.441, "combat": 1.463, "projectile": 1.973, "snapshot": 0.331},
+        "contact": {"first_in_range_tick": 1, "first_melee_in_range_tick": null, "first_action_tick": 1, "first_death_tick": 9, "first_projectile_tick": 1, "avg_projectiles": 27572.045, "peak_projectiles": 86534},
+        "state_hash": "0x78db2009fe74db84"
+      },
+      "v1": {
+        "tick_plus_snapshot_ms": 19.308,
+        "tick_ms": 18.889,
+        "p95_ms": 26.266,
+        "p99_ms": 28.502,
+        "build_ms": 63.1,
+        "rss_kb": 97792,
+        "cpu_per_tick_ms": 21.87,
+        "alive": 74285,
+        "deaths": 25939,
+        "final_projectiles": 0,
+        "stage_avg_ms": {"ai": 0.011, "acquire": 0.432, "movement": 0.501, "separation": 0.57, "combat": 13.595, "projectile": 3.762, "snapshot": 0.42}
+      }
+    }
+  },
+  "higharc_duel": {
+    "10k": {
+      "units": 10240,
+      "squads": 320,
+      "map": "720x128 flat",
+      "layout": "5120 HighArcArchers per team, 80x2 squads, 24m front gap, Hold, all in 55m range",
+      "v3": {
+        "tick_plus_snapshot_ms": 0.888,
+        "sim_tick_ms": 0.849,
+        "p95_ms": 1.227,
+        "p99_ms": 1.3,
+        "first_tick_ms": 0.842,
+        "build_ms": 14.7,
+        "rss_kb": 29936,
+        "cpu_per_tick_ms": 1.2,
+        "alive": 9537,
+        "deaths": 703,
+        "final_projectiles": 9636,
+        "stage_avg_ms": {"ai": 0.0, "acquire": 0.092, "movement": 0.059, "separation": 0.083, "combat": 0.13, "projectile": 0.467, "snapshot": 0.039},
+        "contact": {"first_in_range_tick": 1, "first_melee_in_range_tick": null, "first_action_tick": 1, "first_death_tick": 52, "first_projectile_tick": 1, "avg_projectiles": 8856.595, "peak_projectiles": 12300},
+        "state_hash": "0xf6d31513a89eb04c"
+      },
+      "v1": {
+        "tick_plus_snapshot_ms": 1.444,
+        "tick_ms": 1.387,
+        "p95_ms": 2.37,
+        "p99_ms": 2.525,
+        "build_ms": 13.6,
+        "rss_kb": 21968,
+        "cpu_per_tick_ms": 1.7,
+        "alive": 9598,
+        "deaths": 642,
+        "final_projectiles": 9699,
+        "stage_avg_ms": {"ai": 0.001, "acquire": 0.038, "movement": 0.119, "separation": 0.099, "combat": 0.122, "projectile": 1.005, "snapshot": 0.057}
+      }
+    }
+  },
+  "determinism": {
+    "battle_10k_200t_workers_1_4": "0x7bb88107309211cd",
+    "battle_100k_200t_workers_1_4": "0xf0a60368e0ea8da2",
+    "archer_duel_10k_200t_workers_1_4": "0xf02dc3c725b2e729",
+    "archer_duel_100k_200t_workers_1_4": "0x78db2009fe74db84",
+    "higharc_duel_10k_200t_workers_1_4": "0xf6d31513a89eb04c",
+    "alpha_10k_200t_unchanged": "0x39c717234f3d45bf",
+    "alpha_100k_200t_unchanged": "0x55dabd1a0c4db19e"
+  },
+  "notes": [
+    "battle_10k/battle_100k keep alpha unit counts/kinds but intentionally use smaller melee squads and wider frontage to start melee on tick 1 (first_melee_in_range_tick=1; tick1 melee/all in range 55/249 and 261/1937)",
+    "battle maps are flat to keep contact deterministic; battle_100k uses 4096x256 within mainline map limit",
+    "archer_duel_10k/100k and higharc_duel_10k are Hold flat-ground ranged-only stress scenes; all units are in range from tick 1",
+    "Outcomes and active projectile counts still differ from mainline; acquire is slower in all new scenes; higharc combat is slightly slower; not equal-workload parity or Go/No-Go",
+    "Simulation behavior/hash for alpha and demos is unchanged; only benchmark diagnostics/contact reporting were added"
+  ]
+}
