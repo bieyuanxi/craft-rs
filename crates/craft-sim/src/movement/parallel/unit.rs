@@ -190,7 +190,7 @@ fn compute_unit_inner(
         let slot = if u.manual_order {
             Vec2::ZERO
         } else {
-            u.slot_offset
+            view.slot_offsets[idx]
         };
         // 非单兵控制的小队成员：把清剿判定所需上下文一次性带出，避免每 tick 重复查小队/单位。
         let squad_cleanup = if solo_control {

@@ -182,7 +182,7 @@ impl SimWorld {
                 let slot = if u.manual_order {
                     Vec2::ZERO
                 } else {
-                    u.slot_offset
+                    self.unit_slot_offsets[idx]
                 };
                 MoveUnitCtx {
                     order,

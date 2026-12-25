@@ -160,4 +160,6 @@ pub struct SimWorld {
     unit_rng: Vec<Rng>,
     /// 单位独立指令（稀疏列；小队单位通常为 None，降低 Unit 扫描步长）。
     unit_orders: Vec<Option<Order>>,
+    /// 单位阵型站位偏移（权威列，由阵型/指令更新）。
+    unit_slot_offsets: Vec<Vec2>,
 }

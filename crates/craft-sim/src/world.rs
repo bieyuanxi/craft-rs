@@ -82,6 +82,7 @@ impl SimWorld {
             hot_units: UnitHotColumns::default(),
             unit_rng: Vec::new(),
             unit_orders: Vec::new(),
+            unit_slot_offsets: Vec::new(),
         }
     }
 
@@ -744,7 +745,6 @@ impl SimWorld {
             state: UnitState::Idle,
             alive: true,
             squad,
-            slot_offset,
             stance: Stance::Aggressive,
             target: None,
             attack_cooldown: 0.0,
@@ -770,6 +770,7 @@ impl SimWorld {
         self.hot_units.push(spawn_pos, team, true, stats.radius.max(0.0));
         self.unit_rng.push(rng);
         self.unit_orders.push(None);
+        self.unit_slot_offsets.push(slot_offset);
         self.init_unit_capabilities(kind, id, pos);
         self.alive_unit_count += 1;
         if squad.is_none() {
@@ -864,8 +865,8 @@ impl SimWorld {
                 let (offsets, formation_radius) =
                     formation_offsets(*formation, alive_members.len(), spacing);
                 for (uid, offset) in alive_members.into_iter().zip(offsets) {
-                    if let Some(u) = self.units.get_mut(uid.0 as usize) {
-                        u.slot_offset = offset;
+                    if self.units.get(uid.0 as usize).is_some() {
+                        self.unit_slot_offsets[uid.0 as usize] = offset;
                     }
                 }
                 self.squads[idx].formation_radius = formation_radius;

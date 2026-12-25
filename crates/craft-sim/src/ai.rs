@@ -669,8 +669,9 @@ impl SimWorld {
                         continue;
                     }
                     has_alive = true;
-                    slot_x = slot_x.max(u.slot_offset.x.abs());
-                    slot_z = slot_z.max(u.slot_offset.y.abs());
+                    let off = self.unit_slot_offsets[mid.0 as usize];
+                    slot_x = slot_x.max(off.x.abs());
+                    slot_z = slot_z.max(off.y.abs());
                 }
                 if !has_alive {
                     continue;

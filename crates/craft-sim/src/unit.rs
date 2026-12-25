@@ -8,8 +8,6 @@ pub(crate) struct Unit {
     pub(crate) state: UnitState,
     pub(crate) alive: bool,
     pub(crate) squad: Option<SquadId>,
-    /// 相对小队锚点/阵型中心的站位偏移。
-    pub(crate) slot_offset: Vec2,
     /// 独立单位的姿态；小队单位使用 Squad.stance。
     pub(crate) stance: Stance,
     pub(crate) target: Option<UnitId>,

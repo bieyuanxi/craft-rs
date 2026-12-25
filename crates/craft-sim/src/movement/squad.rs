@@ -353,7 +353,7 @@ impl SimWorld {
             // 2) 附近无可达敌人且视野内也没有被墙隔开的敌人时，向地图中心集结，
             //    让双方残兵重新接触，避免远距离追逐移动目标导致永久僵持；
             // 3) 视野内存在被墙/断崖隔开的敌人时保持原驻守语义。
-            let leader_slot = self.units[leader_idx].slot_offset;
+            let leader_slot = self.unit_slot_offsets[leader_idx];
             let leader_anchor = leader_pos2 - order_offset - leader_slot;
             let near_dest = attack_move_dest
                 .is_some_and(|dest| (leader_anchor - dest).length() <= DIRECT_NEAR + 1.0);
