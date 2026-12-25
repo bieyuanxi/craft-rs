@@ -456,6 +456,12 @@ pub struct SimFireState {
     pub burning_active: bool,
 }
 
+/// Snapshots 并行分片输出缓冲（跨 tick 复用容量，避免每 tick 分配）。
+#[derive(Resource, Default)]
+pub struct SnapshotScratch {
+    pub shards: Vec<Vec<EcsUnitSnapshot>>,
+}
+
 /// 按稳定 `UnitId` 排序的单单位快照（Phase 0 占位契约，不包含 SparseSet 能力字段）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EcsUnitSnapshot {

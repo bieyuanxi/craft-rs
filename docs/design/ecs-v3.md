@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.10 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/地形爆炸开坑/垂直滑动/避让侧表/按需流场/指令姿态/手动接管/部分选中单兵指令，Phase 2.11 补齐 Movement 卡死避让闭环、地形摘要与状态哈希 schema v6（见第 11–23 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.11 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v6，Phase 2.12 补齐并行快照写出与并行 Combat 活跃过滤（见第 11–24 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -391,3 +391,15 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - alpha 交替 3 轮中位（200t，workers=4）：10k 0.337ms（p95 0.385）、100k 2.033ms（p95 2.252）、300k 5.758ms（p95 6.412）、500k 9.621ms（p95 10.596）；相对主线完整参考 -45.6%/-19.3%/-25.3%/-25.9%，p95 四档均更优；alpha 存活/阵亡与 Phase 2.10 一致；
 - hash_ms（仅末尾显式计算，不计入 tick/snapshot）：500k 21.91ms（完整 v6 覆盖成本）；新哈希：10k `0xffcf3f70ba04a1e2`、100k `0xacf5ff7b489772ae`、300k 100t `0x7f647494b2ff746a`、500k 100t `0xa611301d4a7b9aaf`；workers 1/2/4/8 一致；演示/全兵种 w1/w4 一致；
 - 剩余边界：后台流场预取/动态 AI 流场、snapshot/combat 单阶段性能、Phase 3 GUI/worker 接入、池竞争 p95、Windows 对比与正式 Go/No-Go。
+
+## 24. Phase 2.12 并行快照写出与并行 Combat 活跃过滤（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-12.md`](../perf/records/2026-12-25-ecs-v3-phase2-12.md)：
+
+- Snapshot：新增 `SnapshotScratch`（复用分片缓冲）；抽取 `snapshot_range`；大场景（单热 Table、workers>1、≥32768 单位）用私有池 64 固定分片并行生成快照，主线程按分片序号顺序合并，检查局部/边界 `SimId` 有序，乱序回退排序；多表/小场景保持串行；
+- Combat：`CombatScratch.active_shards` 可复用；大场景用 8 固定分片并行过滤特殊兵种与 clean-idle 单位，主线程按分片顺序取活跃稠密索引仍串行调用 `decide_combat_unit`，保持 pending 伤害顺序与语义完全一致；
+- 19 tests passed；四档 alpha 与演示/全兵种哈希与 Phase 2.11 完全一致（schema v6 不变）；`issue_order` 补到 crate 根导出；
+- alpha 交替 3 轮中位（200t，workers=4）：10k 0.319ms（p95 0.361）、100k 1.723ms（p95 1.983）、300k 5.129ms（p95 5.796）、500k 8.599ms（p95 9.828）；相对主线完整参考 -48.5%/-31.6%/-34.7%/-33.9%，p95 -45.2%/-27.9%/-27.9%/-26.3%；
+- 单阶段：500k snapshot 1.835 vs 主线 2.056ms、combat 0.666 vs 主线 0.702ms；100k/300k 两阶段也均快于主线；
+- 确定性：100k 200t w1/2/4/8 一致（`0xacf5ff7b489772ae`）；300k/500k 100t w1/w4 一致（`0x7f647494b2ff746a` / `0xa611301d4a7b9aaf`）；演示/全兵种 w1/w4 一致；
+- 剩余边界：后台流场预取/动态 AI 目标流场、Phase 3 GUI/worker 接入、GUI 渲染与私有池竞争 p95、Windows 对比与正式 Go/No-Go。

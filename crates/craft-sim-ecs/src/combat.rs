@@ -26,7 +26,7 @@ use crate::components::{
 };
 use crate::orders::Stance;
 use crate::resources::{
-    SimClock, SimDenseIndex, SimIndex, SimParams, SimSquads, SimTerrain, StageTimings,
+    SimClock, SimDenseIndex, SimIndex, SimParams, SimPool, SimSquads, SimTerrain, StageTimings,
 };
 
 const TURN_RATE: f32 = 10.0;
@@ -37,6 +37,18 @@ const LOS_AVOID_BLOCKED_TICKS: u32 = 16;
 const LOS_AVOID_TTL_TICKS: u64 = 64;
 const LOS_TOLERANCE: f32 = 1e-3;
 const LOS_TARGET_EPS: f32 = 0.05;
+/// Combat 活跃单位并行过滤分片数（与主线一致，小场景走串行）。
+const COMBAT_ACTIVE_SHARDS: usize = 8;
+const COMBAT_PARALLEL_MIN_UNITS: usize = 32_768;
+
+type CombatTable<'a> = (
+    &'a [SimIdentity],
+    &'a [SimPose],
+    &'a [SimHealth],
+    &'a [SimCombat],
+    &'a [SimOrderState],
+    &'a [SimMotion],
+);
 
 /// 攻击视线：高抛远程跳过直线视线；远程眼位 1.2m、近战低位 0.6m。
 pub(crate) fn attack_los_clear(
@@ -287,6 +299,8 @@ struct CombatAction {
 pub struct CombatScratch {
     actions: Vec<CombatAction>,
     avoid_requests: Vec<(UnitId, UnitId)>,
+    /// 并行活跃单位过滤分片缓冲（跨 tick 复用容量）。
+    active_shards: Vec<Vec<u32>>,
 }
 
 /// 弹丸实体（资源内 Vec，按发射顺序确定性推进/结算）。
@@ -865,115 +879,206 @@ pub fn combat_system(world: &mut World) {
             world.resource_scope(|world, mut dmg: Mut<DamageQueue>| {
                 world.resource_scope(|world, mut projectiles: Mut<SimProjectiles>| {
                     world.resource_scope(|world, params: Mut<SimParams>| {
-                        let dense = dense_index.map_len();
-                        dmg.begin_tick(dense);
-                        scratch.actions.clear();
-                        scratch.avoid_requests.clear();
+                        world.resource_scope(|world, pool: Mut<SimPool>| {
+                            let dense = dense_index.map_len();
+                            dmg.begin_tick(dense);
+                            scratch.actions.clear();
+                            scratch.avoid_requests.clear();
 
-                        // 1) 只读列切片决策（冷却/收招也惰性在决策中推进并随动作写回）。
-                        let ranges: [f32; UnitKind::COUNT] = std::array::from_fn(|idx| {
-                            UnitKind::from_index(idx)
-                                .map_or(0.0, |kind| kind.default_stats().attack_range)
-                        });
-                        let t1 = Instant::now();
-                        {
-                            let mut query = world.query_filtered::<(
-                                &SimIdentity,
-                                &SimPose,
-                                &SimHealth,
-                                &SimCombat,
-                                &SimOrderState,
-                                &SimMotion,
-                            ), ()>();
-                            if let Ok(iter) = query.contiguous_iter(world) {
-                                let mut base = 0usize;
-                                for (identities, poses, healths, combats, orders, motions) in iter {
-                                    for i in 0..identities.len() {
-                                        if matches!(
-                                            identities[i].kind,
-                                            UnitKind::RoseKnight | UnitKind::HorseArcher
-                                        ) {
-                                            continue;
+                            // 1) 只读列切片决策（冷却/收招也惰性在决策中推进并随动作写回）。
+                            let ranges: [f32; UnitKind::COUNT] = std::array::from_fn(|idx| {
+                                UnitKind::from_index(idx)
+                                    .map_or(0.0, |kind| kind.default_stats().attack_range)
+                            });
+                            let t1 = Instant::now();
+                            {
+                                let mut query = world.query_filtered::<(
+                                    &SimIdentity,
+                                    &SimPose,
+                                    &SimHealth,
+                                    &SimCombat,
+                                    &SimOrderState,
+                                    &SimMotion,
+                                ), ()>();
+                                if let Ok(iter) = query.contiguous_iter(world) {
+                                    let tables: Vec<CombatTable<'_>> = iter.collect();
+                                    let total_units: usize = tables.iter().map(|t| t.0.len()).sum();
+                                    let parallel = tables.len() == 1
+                                        && pool.workers > 1
+                                        && total_units >= COMBAT_PARALLEL_MIN_UNITS;
+                                    if parallel {
+                                        let (identities, poses, healths, combats, orders, motions) =
+                                            tables[0];
+                                        let len = identities.len();
+                                        let chunk_size = len.div_ceil(COMBAT_ACTIVE_SHARDS).max(1);
+                                        let shard_count = len.div_ceil(chunk_size);
+                                        if scratch.active_shards.len() < shard_count {
+                                            scratch
+                                                .active_shards
+                                                .resize_with(shard_count, Vec::new);
                                         }
-                                        let combat = combats[i];
-                                        if orders[i].target.is_none()
-                                            && combat.attack_cooldown == 0.0
-                                            && combat.attack_phase == AttackPhase::Idle
-                                        {
-                                            continue;
+                                        let active_slices =
+                                            &mut scratch.active_shards[..shard_count];
+                                        for shard in active_slices.iter_mut() {
+                                            shard.clear();
                                         }
-                                        decide_combat_unit(
-                                            base + i,
-                                            i,
+                                        pool.pool().scope(|scope| {
+                                            for (shard_idx, shard_out) in
+                                                active_slices.iter_mut().enumerate()
+                                            {
+                                                let start = shard_idx * chunk_size;
+                                                let end = (start + chunk_size).min(len);
+                                                let ids = &identities[start..end];
+                                                let cs = &combats[start..end];
+                                                let os = &orders[start..end];
+                                                scope.spawn(async move {
+                                                    for i in 0..ids.len() {
+                                                        if matches!(
+                                                            ids[i].kind,
+                                                            UnitKind::RoseKnight
+                                                                | UnitKind::HorseArcher
+                                                        ) {
+                                                            continue;
+                                                        }
+                                                        let combat = cs[i];
+                                                        if os[i].target.is_none()
+                                                            && combat.attack_cooldown == 0.0
+                                                            && combat.attack_phase
+                                                                == AttackPhase::Idle
+                                                        {
+                                                            continue;
+                                                        }
+                                                        shard_out.push((start + i) as u32);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                        let active_shards =
+                                            std::mem::take(&mut scratch.active_shards);
+                                        for shard in &active_shards {
+                                            for &dense_idx in shard {
+                                                let i = dense_idx as usize;
+                                                decide_combat_unit(
+                                                    i,
+                                                    i,
+                                                    identities,
+                                                    poses,
+                                                    healths,
+                                                    combats,
+                                                    orders,
+                                                    motions,
+                                                    &dense_index,
+                                                    &mut dmg,
+                                                    &mut projectiles,
+                                                    &params,
+                                                    &mut scratch,
+                                                    &ranges,
+                                                    &terrain,
+                                                    dt,
+                                                    tick,
+                                                );
+                                            }
+                                        }
+                                        scratch.active_shards = active_shards;
+                                    } else {
+                                        let mut base = 0usize;
+                                        for (
                                             identities,
                                             poses,
                                             healths,
                                             combats,
                                             orders,
                                             motions,
-                                            &dense_index,
-                                            &mut dmg,
-                                            &mut projectiles,
-                                            &params,
-                                            &mut scratch,
-                                            &ranges,
-                                            &terrain,
-                                            dt,
-                                            tick,
-                                        );
+                                        ) in tables
+                                        {
+                                            for i in 0..identities.len() {
+                                                if matches!(
+                                                    identities[i].kind,
+                                                    UnitKind::RoseKnight | UnitKind::HorseArcher
+                                                ) {
+                                                    continue;
+                                                }
+                                                let combat = combats[i];
+                                                if orders[i].target.is_none()
+                                                    && combat.attack_cooldown == 0.0
+                                                    && combat.attack_phase == AttackPhase::Idle
+                                                {
+                                                    continue;
+                                                }
+                                                decide_combat_unit(
+                                                    base + i,
+                                                    i,
+                                                    identities,
+                                                    poses,
+                                                    healths,
+                                                    combats,
+                                                    orders,
+                                                    motions,
+                                                    &dense_index,
+                                                    &mut dmg,
+                                                    &mut projectiles,
+                                                    &params,
+                                                    &mut scratch,
+                                                    &ranges,
+                                                    &terrain,
+                                                    dt,
+                                                    tick,
+                                                );
+                                            }
+                                            base += identities.len();
+                                        }
                                     }
-                                    base += identities.len();
                                 }
                             }
-                        }
-                        decide_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                            decide_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-                        // 3) 应用动作 + 伤害队列。
-                        let t2 = Instant::now();
-                        if !scratch.actions.is_empty() {
-                            let mut query = world.query_filtered::<(
-                                &mut SimPose,
-                                &mut SimCombat,
-                                &mut SimOrderState,
-                                &mut SimMotion,
-                            ), ()>();
-                            if let Ok(iter) = query.contiguous_iter_mut(world) {
-                                let mut action_idx = 0usize;
-                                let mut base = 0usize;
-                                for (mut poses, mut combats, mut orders, mut motions) in iter {
-                                    let poses = poses.bypass_change_detection();
-                                    let combats = combats.bypass_change_detection();
-                                    let orders = orders.bypass_change_detection();
-                                    let motions = motions.bypass_change_detection();
-                                    let table_end = base + poses.len();
-                                    while action_idx < scratch.actions.len() {
-                                        let action = scratch.actions[action_idx];
-                                        let dense_idx = action.dense as usize;
-                                        if dense_idx >= table_end {
-                                            break;
+                            // 3) 应用动作 + 伤害队列。
+                            let t2 = Instant::now();
+                            if !scratch.actions.is_empty() {
+                                let mut query = world.query_filtered::<(
+                                    &mut SimPose,
+                                    &mut SimCombat,
+                                    &mut SimOrderState,
+                                    &mut SimMotion,
+                                ), ()>();
+                                if let Ok(iter) = query.contiguous_iter_mut(world) {
+                                    let mut action_idx = 0usize;
+                                    let mut base = 0usize;
+                                    for (mut poses, mut combats, mut orders, mut motions) in iter {
+                                        let poses = poses.bypass_change_detection();
+                                        let combats = combats.bypass_change_detection();
+                                        let orders = orders.bypass_change_detection();
+                                        let motions = motions.bypass_change_detection();
+                                        let table_end = base + poses.len();
+                                        while action_idx < scratch.actions.len() {
+                                            let action = scratch.actions[action_idx];
+                                            let dense_idx = action.dense as usize;
+                                            if dense_idx >= table_end {
+                                                break;
+                                            }
+                                            let local = dense_idx - base;
+                                            if let Some(yaw) = action.yaw {
+                                                poses[local].yaw = yaw;
+                                            }
+                                            combats[local] = action.combat;
+                                            if let Some(state) = action.state {
+                                                orders[local].state = state;
+                                            }
+                                            if action.clear_target {
+                                                orders[local].target = None;
+                                            }
+                                            if action.reset_charge {
+                                                motions[local].charge = 0.0;
+                                            }
+                                            action_idx += 1;
                                         }
-                                        let local = dense_idx - base;
-                                        if let Some(yaw) = action.yaw {
-                                            poses[local].yaw = yaw;
-                                        }
-                                        combats[local] = action.combat;
-                                        if let Some(state) = action.state {
-                                            orders[local].state = state;
-                                        }
-                                        if action.clear_target {
-                                            orders[local].target = None;
-                                        }
-                                        if action.reset_charge {
-                                            motions[local].charge = 0.0;
-                                        }
-                                        action_idx += 1;
+                                        base = table_end;
                                     }
-                                    base = table_end;
                                 }
                             }
-                        }
-                        apply_damage_queue(world, &dmg);
-                        apply_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                            apply_damage_queue(world, &dmg);
+                            apply_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                        });
                     });
                 });
             });

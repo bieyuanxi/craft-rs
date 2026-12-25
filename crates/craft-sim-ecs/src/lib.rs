@@ -37,13 +37,15 @@ pub use components::{
     Burning, HorseArcherState, ManualAttackTarget, RoseKnightSkill, SimCombat, SimHealth,
     SimIdentity, SimLod, SimMotion, SimOrderState, SimPose, SkirmisherState,
 };
-pub use orders::{Formation, OrderMode, SquadOrder, Stance, formation_offsets, issue_squad_order};
+pub use orders::{
+    Formation, OrderMode, SquadOrder, Stance, formation_offsets, issue_order, issue_squad_order,
+};
 pub use projectile::projectile_system;
 pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
     SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSpecialUnits, SimSquads,
-    SimTerrain, SimTerrainDigest, SimTerrainEvents, SnapshotExtras, SquadEcsState, StageTimings,
-    StateHasher, hash_snapshots, hash_world_state,
+    SimTerrain, SimTerrainDigest, SimTerrainEvents, SnapshotExtras, SnapshotScratch, SquadEcsState,
+    StageTimings, StateHasher, hash_snapshots, hash_world_state,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -88,6 +90,7 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<SimTerrainEvents>()
             .init_resource::<SimTerrainDigest>()
             .init_resource::<SnapshotExtras>()
+            .init_resource::<SnapshotScratch>()
             .init_resource::<ai::SimAiState>()
             .insert_resource(SimPool::new(self.workers));
         app.init_schedule(SimTick);
@@ -166,9 +169,108 @@ pub fn tick_begin(mut clock: ResMut<SimClock>) {
     clock.tick = clock.tick.wrapping_add(1);
 }
 
-/// Snapshots 阶段：独占系统按连续热 Table 列切片顺序写出快照；
-/// 若热 Table 行顺序已按 `SimId` 升序则跳过排序（射击/移除禁用时常态），
-/// 否则回退到 `SimId` 排序，保证输出确定性。
+const SNAPSHOT_SHARDS: usize = 64;
+const SNAPSHOT_PARALLEL_MIN_UNITS: usize = 32_768;
+
+type SnapshotTable<'a> = (
+    &'a [SimIdentity],
+    &'a [SimPose],
+    &'a [SimHealth],
+    &'a [SimOrderState],
+    &'a [SimCombat],
+    &'a [SimLod],
+);
+
+/// 单段快照写出：读取连续热列切片并写入指定输出缓冲；返回该段内 `SimId` 是否升序。
+#[allow(clippy::too_many_arguments)]
+fn snapshot_range(
+    base: usize,
+    identities: &[SimIdentity],
+    poses: &[SimPose],
+    healths: &[SimHealth],
+    orders: &[SimOrderState],
+    combats: &[SimCombat],
+    lods: &[SimLod],
+    squads: &SimSquads,
+    extras: &SnapshotExtras,
+    has_sparse_extras: bool,
+    out: &mut Vec<EcsUnitSnapshot>,
+) -> bool {
+    out.reserve(identities.len());
+    let mut sorted = true;
+    let mut last_id: Option<u32> = None;
+    let mut last_squad: Option<(SquadId, f32)> = None;
+    for i in 0..identities.len() {
+        if healths[i].hp <= 0.0 {
+            continue;
+        }
+        let id = identities[i].sim_id;
+        if let Some(prev) = last_id
+            && id.0 < prev
+        {
+            sorted = false;
+        }
+        last_id = Some(id.0);
+        let morale = match orders[i].squad {
+            Some(sid) => {
+                if let Some((cached_sid, morale)) = last_squad
+                    && cached_sid == sid
+                {
+                    morale
+                } else {
+                    let m = squads
+                        .states
+                        .get(sid.0 as usize)
+                        .map_or(1.0, |s| s.morale.clamp(0.0, 1.0));
+                    last_squad = Some((sid, m));
+                    m
+                }
+            }
+            None => 1.0,
+        };
+        let (burn_ratio, spin_progress, weapon_tag, swap_progress) = if has_sparse_extras {
+            extras.values(base + i)
+        } else {
+            (0.0, 0.0, 0, 0.0)
+        };
+        let weapon_mode = if weapon_tag == 0 {
+            WeaponMode::Bow
+        } else {
+            WeaponMode::Sword
+        };
+        let windup_progress =
+            if combats[i].attack_phase == AttackPhase::Windup && combats[i].windup_total > 0.0 {
+                (1.0 - combats[i].windup_timer / combats[i].windup_total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        out.push(EcsUnitSnapshot {
+            id,
+            team: identities[i].team,
+            kind: identities[i].kind,
+            pos: poses[i].pos,
+            yaw: poses[i].yaw,
+            hp: healths[i].hp,
+            state: orders[i].state,
+            lod_stride: lods[i].stride,
+            lod_phase: lods[i].phase,
+            morale,
+            burn_ratio,
+            attack_cooldown: combats[i].attack_cooldown,
+            attack_phase: combats[i].attack_phase,
+            windup_progress,
+            spin_progress,
+            weapon_mode,
+            weapon_swap_progress: swap_progress,
+        });
+    }
+    sorted
+}
+
+/// Snapshots 阶段：独占系统按连续热 Table 列切片写出快照；
+/// 大场景使用私有 `TaskPool` 固定分片并行生成后按分片顺序合并，
+/// 保持与串行等价的 `SimId` 输出顺序；若热 Table 行顺序已升序则跳过排序，
+/// 否则回退到 `SimId` 排序。
 pub fn snapshot_units(world: &mut World) {
     let started = std::time::Instant::now();
     let (has_burning, has_rose, has_horse) = {
@@ -185,132 +287,168 @@ pub fn snapshot_units(world: &mut World) {
         world.resource_scope(|world, mut extras: Mut<SnapshotExtras>| {
             world.resource_scope(|world, squads: Mut<SimSquads>| {
                 world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
-                    let dense = dense_index.map_len();
-                    if has_sparse_extras {
-                        extras.begin_tick(dense);
-                    }
-                    // 稀疏能力/灼烧组件 → 稠密快照辅助字段；无对应单位时跳过查询。
-                    if has_burning {
-                        let mut query = world.query_filtered::<(&SimIdentity, &Burning), ()>();
-                        for (id, burning) in query.iter(world) {
-                            if let Some(d) = dense_index.get(id.sim_id) {
-                                extras.set_burn_ratio(d, burning.burn_ratio);
+                    world.resource_scope(|world, pool: Mut<SimPool>| {
+                        world.resource_scope(|world, mut scratch: Mut<SnapshotScratch>| {
+                            let dense = dense_index.map_len();
+                            if has_sparse_extras {
+                                extras.begin_tick(dense);
                             }
-                        }
-                    }
-                    if has_rose {
-                        let mut query =
-                            world.query_filtered::<(&SimIdentity, &RoseKnightSkill), ()>();
-                        for (id, skill) in query.iter(world) {
-                            if let Some(d) = dense_index.get(id.sim_id) {
-                                extras.set_spin_progress(d, skill.spin_progress);
-                            }
-                        }
-                    }
-                    if has_horse {
-                        let mut query =
-                            world.query_filtered::<(&SimIdentity, &HorseArcherState), ()>();
-                        for (id, state) in query.iter(world) {
-                            if let Some(d) = dense_index.get(id.sim_id) {
-                                extras.set_weapon(
-                                    d,
-                                    state.weapon_mode.tag(),
-                                    state.weapon_swap_progress,
-                                );
-                            }
-                        }
-                    }
-
-                    let mut query = world.query_filtered::<(
-                        &SimIdentity,
-                        &SimPose,
-                        &SimHealth,
-                        &SimOrderState,
-                        &SimCombat,
-                        &SimLod,
-                    ), ()>();
-                    out.units.clear();
-                    let mut last_id = None;
-                    let mut sorted = true;
-                    let Ok(iter) = query.contiguous_iter(world) else {
-                        return;
-                    };
-                    let mut base = 0usize;
-                    let mut last_squad: Option<(SquadId, f32)> = None;
-                    for (identities, poses, healths, orders, combats, lods) in iter {
-                        out.units.reserve(identities.len());
-                        for i in 0..identities.len() {
-                            if healths[i].hp <= 0.0 {
-                                continue;
-                            }
-                            let id = identities[i].sim_id;
-                            if let Some(prev) = last_id
-                                && id.0 < prev
-                            {
-                                sorted = false;
-                            }
-                            last_id = Some(id.0);
-                            let morale = match orders[i].squad {
-                                Some(sid) => {
-                                    if let Some((cached_sid, morale)) = last_squad
-                                        && cached_sid == sid
-                                    {
-                                        morale
-                                    } else {
-                                        let m = squads
-                                            .states
-                                            .get(sid.0 as usize)
-                                            .map_or(1.0, |s| s.morale.clamp(0.0, 1.0));
-                                        last_squad = Some((sid, m));
-                                        m
+                            // 稀疏能力/灼烧组件 → 稠密快照辅助字段；无对应单位时跳过查询。
+                            if has_burning {
+                                let mut query =
+                                    world.query_filtered::<(&SimIdentity, &Burning), ()>();
+                                for (id, burning) in query.iter(world) {
+                                    if let Some(d) = dense_index.get(id.sim_id) {
+                                        extras.set_burn_ratio(d, burning.burn_ratio);
                                     }
                                 }
-                                None => 1.0,
+                            }
+                            if has_rose {
+                                let mut query =
+                                    world.query_filtered::<(&SimIdentity, &RoseKnightSkill), ()>();
+                                for (id, skill) in query.iter(world) {
+                                    if let Some(d) = dense_index.get(id.sim_id) {
+                                        extras.set_spin_progress(d, skill.spin_progress);
+                                    }
+                                }
+                            }
+                            if has_horse {
+                                let mut query =
+                                    world.query_filtered::<(&SimIdentity, &HorseArcherState), ()>();
+                                for (id, state) in query.iter(world) {
+                                    if let Some(d) = dense_index.get(id.sim_id) {
+                                        extras.set_weapon(
+                                            d,
+                                            state.weapon_mode.tag(),
+                                            state.weapon_swap_progress,
+                                        );
+                                    }
+                                }
+                            }
+
+                            let mut query = world.query_filtered::<(
+                                &SimIdentity,
+                                &SimPose,
+                                &SimHealth,
+                                &SimOrderState,
+                                &SimCombat,
+                                &SimLod,
+                            ), ()>();
+                            out.units.clear();
+                            let Ok(iter) = query.contiguous_iter(world) else {
+                                return;
                             };
-                            let (burn_ratio, spin_progress, weapon_tag, swap_progress) =
-                                if has_sparse_extras {
-                                    extras.values(base + i)
-                                } else {
-                                    (0.0, 0.0, 0, 0.0)
-                                };
-                            let weapon_mode = if weapon_tag == 0 {
-                                WeaponMode::Bow
-                            } else {
-                                WeaponMode::Sword
-                            };
-                            let windup_progress = if combats[i].attack_phase == AttackPhase::Windup
-                                && combats[i].windup_total > 0.0
+                            let tables: Vec<SnapshotTable<'_>> = iter.collect();
+                            let total_units: usize = tables.iter().map(|t| t.0.len()).sum();
+                            let squads_ref: &SimSquads = &squads;
+                            let extras_ref: &SnapshotExtras = &extras;
+                            if tables.len() == 1
+                                && pool.workers > 1
+                                && total_units >= SNAPSHOT_PARALLEL_MIN_UNITS
                             {
-                                (1.0 - combats[i].windup_timer / combats[i].windup_total)
-                                    .clamp(0.0, 1.0)
+                                let (identities, poses, healths, orders, combats, lods) = tables[0];
+                                let len = identities.len();
+                                let chunk_size = len.div_ceil(SNAPSHOT_SHARDS).max(1);
+                                let shard_count = len.div_ceil(chunk_size);
+                                if scratch.shards.len() < shard_count {
+                                    scratch.shards.resize_with(shard_count, Vec::new);
+                                }
+                                let shard_slices = &mut scratch.shards[..shard_count];
+                                for shard in shard_slices.iter_mut() {
+                                    shard.clear();
+                                }
+                                let results = pool.pool().scope(|scope| {
+                                    for (shard_idx, shard_out) in
+                                        shard_slices.iter_mut().enumerate()
+                                    {
+                                        let start = shard_idx * chunk_size;
+                                        let end = (start + chunk_size).min(len);
+                                        let ids = &identities[start..end];
+                                        let ps = &poses[start..end];
+                                        let hs = &healths[start..end];
+                                        let os = &orders[start..end];
+                                        let cs = &combats[start..end];
+                                        let ls = &lods[start..end];
+                                        let base = start;
+                                        scope.spawn(async move {
+                                            let sorted = snapshot_range(
+                                                base,
+                                                ids,
+                                                ps,
+                                                hs,
+                                                os,
+                                                cs,
+                                                ls,
+                                                squads_ref,
+                                                extras_ref,
+                                                has_sparse_extras,
+                                                shard_out,
+                                            );
+                                            (shard_idx, sorted)
+                                        });
+                                    }
+                                });
+                                let mut sorted_flags = vec![true; shard_count];
+                                for (idx, sorted) in results {
+                                    sorted_flags[idx] = sorted;
+                                }
+                                let alive_count: usize = shard_slices.iter().map(|s| s.len()).sum();
+                                out.units.reserve(alive_count);
+                                let mut sorted = true;
+                                let mut last_id: Option<u32> = None;
+                                for (idx, shard) in shard_slices.iter().enumerate() {
+                                    if !sorted_flags[idx] {
+                                        sorted = false;
+                                    }
+                                    if let Some(first) = shard.first() {
+                                        if let Some(prev) = last_id
+                                            && first.id.0 < prev
+                                        {
+                                            sorted = false;
+                                        }
+                                        last_id = Some(first.id.0);
+                                    }
+                                    if let Some(last) = shard.last() {
+                                        last_id = Some(last.id.0);
+                                    }
+                                    out.units.extend_from_slice(shard);
+                                }
+                                if !sorted {
+                                    out.units.sort_unstable_by_key(|s| s.id.0);
+                                }
                             } else {
-                                0.0
-                            };
-                            out.units.push(EcsUnitSnapshot {
-                                id,
-                                team: identities[i].team,
-                                kind: identities[i].kind,
-                                pos: poses[i].pos,
-                                yaw: poses[i].yaw,
-                                hp: healths[i].hp,
-                                state: orders[i].state,
-                                lod_stride: lods[i].stride,
-                                lod_phase: lods[i].phase,
-                                morale,
-                                burn_ratio,
-                                attack_cooldown: combats[i].attack_cooldown,
-                                attack_phase: combats[i].attack_phase,
-                                windup_progress,
-                                spin_progress,
-                                weapon_mode,
-                                weapon_swap_progress: swap_progress,
-                            });
-                        }
-                        base += identities.len();
-                    }
-                    if !sorted {
-                        out.units.sort_unstable_by_key(|s| s.id.0);
-                    }
+                                let mut sorted = true;
+                                let mut base = 0usize;
+                                for (identities, poses, healths, orders, combats, lods) in tables {
+                                    let len = identities.len();
+                                    out.units.reserve(len);
+                                    let range_sorted = snapshot_range(
+                                        base,
+                                        identities,
+                                        poses,
+                                        healths,
+                                        orders,
+                                        combats,
+                                        lods,
+                                        squads_ref,
+                                        extras_ref,
+                                        has_sparse_extras,
+                                        &mut out.units,
+                                    );
+                                    if !range_sorted {
+                                        sorted = false;
+                                    }
+                                    base += len;
+                                }
+                                if !out.units.windows(2).all(|w| w[0].id.0 <= w[1].id.0) {
+                                    sorted = false;
+                                }
+                                if !sorted {
+                                    out.units.sort_unstable_by_key(|s| s.id.0);
+                                }
+                            }
+                        });
+                    });
                 });
             });
         });
