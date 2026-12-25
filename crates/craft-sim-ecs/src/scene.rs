@@ -20,7 +20,7 @@ use crate::components::{
 use crate::orders::{Formation, OrderMode, Stance, formation_offsets};
 use crate::resources::{
     SimClock, SimDenseIndex, SimIndex, SimNav, SimParams, SimSpecialUnits, SimSquads, SimTerrain,
-    SquadEcsState,
+    SimTerrainDigest, SquadEcsState,
 };
 use crate::separation::SepScratch;
 use crate::{SimPool, spawn_unit_bundle};
@@ -222,6 +222,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     };
     let voxel = VoxelWorld::generate(BlockRegistry::default_blocks(), &world_cfg);
     let heights = voxel.nav_heights(0, 0, width, depth, 1, scene.map.max_height as i32);
+    let terrain_digest = SimTerrainDigest::from_nav_heights(&heights, voxel.solid_count());
     let grid = NavGrid::from_surface_heights(width, depth, 1.0, Vec2::ZERO, 3.0, heights);
 
     // 收集唯一目标格并预计算共享流场。
@@ -489,6 +490,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         max_height: scene.map.max_height.max(1),
     });
     world.insert_resource(SimTerrain(std::sync::Arc::new(voxel)));
+    world.insert_resource(terrain_digest);
     if let Some(mut sep) = world.get_resource_mut::<SepScratch>() {
         sep.max_radius = max_radius;
     }

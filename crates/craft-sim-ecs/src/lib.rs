@@ -20,6 +20,7 @@ pub mod scene;
 pub mod schedule;
 pub mod separation;
 pub mod skirmish;
+pub mod state_hash;
 pub mod terrain;
 
 use bevy_app::{App, Plugin};
@@ -41,12 +42,13 @@ pub use projectile::projectile_system;
 pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
     SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSpecialUnits, SimSquads,
-    SimTerrain, SimTerrainEvents, SnapshotExtras, SquadEcsState, StageTimings, hash_snapshots,
-    hash_world_state,
+    SimTerrain, SimTerrainDigest, SimTerrainEvents, SnapshotExtras, SquadEcsState, StageTimings,
+    StateHasher, hash_snapshots, hash_world_state,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
 pub use separation::SepScratch;
+pub use state_hash::update_state_hash;
 
 /// ECS v3 核心插件：注册资源、显式阶段链、歧义检测与垂直切片系统。
 pub struct EcsSimPlugin {
@@ -84,6 +86,7 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<SimSpecialUnits>()
             .init_resource::<SimTerrain>()
             .init_resource::<SimTerrainEvents>()
+            .init_resource::<SimTerrainDigest>()
             .init_resource::<SnapshotExtras>()
             .init_resource::<ai::SimAiState>()
             .insert_resource(SimPool::new(self.workers));
@@ -313,18 +316,6 @@ pub fn snapshot_units(world: &mut World) {
         });
     });
     world.resource_mut::<StageTimings>().snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
-}
-
-/// 显式计算并写回 v3 状态哈希（与主线口径一致：基准只在最终 tick 计算一次，不计入每 tick 快照阶段）。
-pub fn update_state_hash(world: &mut World) -> u64 {
-    let hash = {
-        let out = world.resource::<EcsSnapshotBuffer>();
-        let projectiles = world.resource::<SimProjectiles>();
-        let fire = world.resource::<SimFireState>();
-        hash_world_state(&out.units, &projectiles.items, &fire.patches)
-    };
-    world.resource_mut::<EcsSnapshotBuffer>().state_hash = hash;
-    hash
 }
 
 /// 创建一个标准热组件组合的单位并登记 `SimId` → `Entity` 索引。
@@ -2024,5 +2015,160 @@ mod tests {
             (update_state_hash(world), applied)
         };
         assert_eq!(run(1), run(4), "部分选中指令在 workers=1/4 下哈希一致");
+    }
+    #[test]
+    fn phase211_movement_stuck_triggers_skirmisher_avoidance() {
+        use crate::components::SkirmisherState;
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+            StanceConfig,
+        };
+
+        let scene = SceneConfig {
+            name: "v3 phase211 stuck".into(),
+            seed: 212,
+            tick_hz: 32,
+            map: MapConfig {
+                seed: 23,
+                size_x: 64,
+                size_z: 64,
+                max_height: 48,
+                base_height: 10.0,
+                hill_amplitude: 0.0,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (10.5, 10.5),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::AttackMove(30.5, 10.5),
+                    stance: StanceConfig::Aggressive,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (16.5, 10.5),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                    stance: StanceConfig::HoldFire,
+                },
+            ],
+        };
+        let mut app = App::new();
+        app.add_plugins(EcsSimPlugin::new(4));
+        setup_scene(app.world_mut(), &scene);
+        let world = app.world_mut();
+        // 把单位所在导航格设为不可行走：移动每 tick 无法产生有效位移，应累计 stuck_ticks。
+        world
+            .resource_mut::<SimNav>()
+            .grid
+            .set_surface(10, 10, None);
+        for _ in 0..36 {
+            step_fixed_tick(world);
+        }
+        let entity = world.resource::<SimIndex>().get(UnitId(0)).expect("u0");
+        let state = world
+            .get::<SkirmisherState>(entity)
+            .copied()
+            .expect("连续受阻应写入 SkirmisherState 避让侧表");
+        assert!(state.avoid_target.is_some(), "卡死避让应记录当前目标");
+        assert!(state.avoid_until_tick > world.resource::<SimClock>().tick);
+    }
+
+    #[test]
+    fn phase211_hash_v6_covers_orders_and_terrain_digest() {
+        use crate::orders::{SquadOrder, Stance};
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+            StanceConfig,
+        };
+        use craft_core::SquadId;
+
+        let build = || {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(4));
+            let scene = SceneConfig {
+                name: "v3 phase211 hash".into(),
+                seed: 213,
+                tick_hz: 32,
+                map: MapConfig {
+                    seed: 24,
+                    size_x: 64,
+                    size_z: 64,
+                    max_height: 48,
+                    base_height: 10.0,
+                    hill_amplitude: 0.0,
+                },
+                lod: LodConfig::default(),
+                deployments: vec![
+                    DeploymentConfig {
+                        team: 0,
+                        kind: UnitKind::Swordsman,
+                        formation: FormationConfig::Line,
+                        count: 2,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (16.0, 16.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::HoldFire,
+                    },
+                    DeploymentConfig {
+                        team: 1,
+                        kind: UnitKind::Swordsman,
+                        formation: FormationConfig::Line,
+                        count: 2,
+                        squads_x: 1,
+                        squads_z: 1,
+                        origin: (24.0, 16.0),
+                        stride: (0.0, 0.0),
+                        order: OrderConfig::Hold,
+                        stance: StanceConfig::HoldFire,
+                    },
+                ],
+            };
+            setup_scene(app.world_mut(), &scene);
+            step_fixed_tick(app.world_mut());
+            app
+        };
+        assert_eq!(ECS_STATE_HASH_VERSION, 6);
+        let mut app_a = build();
+        let mut app_b = build();
+        let hash_a = update_state_hash(app_a.world_mut());
+        let hash_b = update_state_hash(app_b.world_mut());
+        assert_eq!(hash_a, hash_b, "相同场景与 tick 的 v6 哈希一致");
+
+        // 指令/姿态/小队状态进入 v6 哈希。
+        assert!(issue_squad_order(
+            app_b.world_mut(),
+            SquadId(0),
+            SquadOrder::SetStance(Stance::Aggressive)
+        ));
+        let hash_b_order = update_state_hash(app_b.world_mut());
+        assert_ne!(hash_a, hash_b_order, "姿态/小队指令变化应改变 v6 哈希");
+
+        // 地形爆炸摘要进入 v6 哈希（远离单位的爆炸也应被捕获）。
+        let version_before = app_a.world().resource::<SimTerrainDigest>().version;
+        app_a
+            .world_mut()
+            .resource_mut::<SimTerrainEvents>()
+            .explosions
+            .push((Vec3::new(40.5, 10.5, 40.5), 4.0));
+        step_fixed_tick(app_a.world_mut());
+        let digest_after = *app_a.world().resource::<SimTerrainDigest>();
+        assert_eq!(digest_after.version, version_before + 1);
+        assert!(digest_after.removed_blocks > 0);
+        let hash_a_terrain = update_state_hash(app_a.world_mut());
+        assert_ne!(hash_a, hash_a_terrain, "地形爆炸摘要变化应改变 v6 哈希");
     }
 }

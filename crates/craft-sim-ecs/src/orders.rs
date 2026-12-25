@@ -26,6 +26,14 @@ pub enum Stance {
 }
 
 impl Stance {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Aggressive => 0,
+            Self::Defensive => 1,
+            Self::HoldFire => 2,
+        }
+    }
+
     /// 按姿态计算自动索敌半径（与主线 `auto_acquire_radius` 同口径）。
     pub fn auto_acquire_radius(self, kind: UnitKind) -> f32 {
         let stats = kind.default_stats();
@@ -45,6 +53,18 @@ pub enum Formation {
     Square,
     Wedge,
     Loose,
+}
+
+impl Formation {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Line => 0,
+            Self::Column => 1,
+            Self::Square => 2,
+            Self::Wedge => 3,
+            Self::Loose => 4,
+        }
+    }
 }
 
 /// 与主线 `formation_offsets` 同口径的确定性站位计算。
@@ -127,6 +147,19 @@ pub enum OrderMode {
 }
 
 impl OrderMode {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Hold => 1,
+            Self::Stop => 2,
+            Self::Move => 3,
+            Self::AttackMove => 4,
+            Self::AttackTarget => 5,
+            Self::Charge => 6,
+            Self::Retreat => 7,
+        }
+    }
+
     #[inline]
     pub fn is_movement_order(self) -> bool {
         matches!(

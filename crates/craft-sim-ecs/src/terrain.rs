@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bevy_ecs::prelude::*;
-use craft_core::Vec2;
+use craft_core::{IVec3, Vec2};
 
-use crate::resources::{SimNav, SimTerrain, SimTerrainEvents, StageTimings};
+use crate::resources::{SimNav, SimTerrain, SimTerrainDigest, SimTerrainEvents, StageTimings};
 
 type NavEdgeCheck = ((i32, i32), (i32, i32), bool);
 
@@ -37,6 +37,7 @@ pub fn terrain_update_system(world: &mut World) {
     world.resource_scope(|world, mut terrain: Mut<SimTerrain>| {
         let voxel = Arc::make_mut(&mut terrain.0);
         let mut removed_columns: Vec<(i32, i32)> = Vec::new();
+        let mut removed_blocks: Vec<IVec3> = Vec::new();
         for (pos, radius) in explosions {
             if !pos.is_finite() || !radius.is_finite() || radius <= 0.0 {
                 continue;
@@ -45,11 +46,13 @@ pub fn terrain_update_system(world: &mut World) {
             let removed = voxel.explode(pos, carve);
             for block in removed {
                 removed_columns.push((block.x, block.z));
+                removed_blocks.push(block);
             }
         }
         if removed_columns.is_empty() {
             return;
         }
+        removed_blocks.sort_by_key(|p| (p.x, p.y, p.z));
         removed_columns.sort_unstable();
         removed_columns.dedup();
         world.resource_scope(|_world, mut nav: Mut<SimNav>| {
@@ -124,6 +127,9 @@ pub fn terrain_update_system(world: &mut World) {
                 nav.invalidate_flows();
             }
         });
+        world
+            .resource_mut::<SimTerrainDigest>()
+            .record_removed(&removed_blocks);
     });
     world.resource_mut::<StageTimings>().terrain_ms = started.elapsed().as_secs_f64() * 1000.0;
 }

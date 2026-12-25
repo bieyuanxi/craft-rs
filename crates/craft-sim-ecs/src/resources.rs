@@ -4,7 +4,7 @@ use crate::combat::SimProjectile;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::*;
 use bevy_tasks::{TaskPool, TaskPoolBuilder};
-use craft_core::{TeamId, UnitId, Vec2, Vec3};
+use craft_core::{IVec3, TeamId, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::orders::{Formation, OrderMode, Stance};
 
 /// v3 状态哈希 schema 版本；旧 v1 hash 不作为兼容目标。
-pub const ECS_STATE_HASH_VERSION: u32 = 5;
+pub const ECS_STATE_HASH_VERSION: u32 = 6;
 
 /// 模拟时钟：固定 tick 手动推进，不依赖 Bevy `FixedUpdate` 或系统墙钟。
 #[derive(Resource, Clone, Copy, Debug)]
@@ -576,78 +576,239 @@ pub struct EcsSnapshotBuffer {
     pub state_hash: u64,
 }
 
-/// 新 v3 世界状态哈希：FNV-1a 64，覆盖单位快照（按 UnitId 升序）、活跃弹丸与地面火场。
+/// 地形状态摘要：初始导航高度 + 爆炸移除方块事件链，供状态哈希 v6 覆盖地形变化。
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct SimTerrainDigest {
+    pub hash: u64,
+    pub version: u64,
+    pub removed_blocks: u64,
+}
+
+impl SimTerrainDigest {
+    pub fn from_nav_heights(heights: &[Option<f32>], solid_count: usize) -> Self {
+        let mut h = StateHasher::new();
+        h.write_u64(solid_count as u64);
+        h.write_u64(heights.len() as u64);
+        for height in heights {
+            match height {
+                Some(value) => {
+                    h.write_u8(1);
+                    h.write_f32(*value);
+                }
+                None => h.write_u8(0),
+            }
+        }
+        Self {
+            hash: h.finish(),
+            version: 0,
+            removed_blocks: 0,
+        }
+    }
+
+    /// 记录一个 tick 内按 (x,y,z) 排序后的被移除方块，增量推进地形摘要。
+    pub fn record_removed(&mut self, blocks: &[IVec3]) {
+        if blocks.is_empty() {
+            return;
+        }
+        let mut h = StateHasher::from_hash(self.hash);
+        h.write_u64(self.version);
+        h.write_u64(self.removed_blocks);
+        h.write_u64(blocks.len() as u64);
+        for block in blocks {
+            h.write_i32(block.x);
+            h.write_i32(block.y);
+            h.write_i32(block.z);
+        }
+        self.hash = h.finish();
+        self.version = self.version.saturating_add(1);
+        self.removed_blocks = self.removed_blocks.saturating_add(blocks.len() as u64);
+    }
+}
+
+/// FNV-1a 64 状态哈希器：逐 u32 写入，保持热路径低开销与同平台确定性。
+#[derive(Clone, Copy, Debug)]
+pub struct StateHasher {
+    state: u64,
+}
+
+impl Default for StateHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StateHasher {
+    const OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01B3;
+
+    pub fn new() -> Self {
+        Self {
+            state: Self::OFFSET,
+        }
+    }
+
+    pub fn from_hash(state: u64) -> Self {
+        Self { state }
+    }
+
+    #[inline]
+    pub fn write_u32(&mut self, value: u32) {
+        self.state ^= u64::from(value);
+        self.state = self.state.wrapping_mul(Self::PRIME);
+    }
+
+    #[inline]
+    pub fn write_u8(&mut self, value: u8) {
+        self.write_u32(u32::from(value));
+    }
+
+    #[inline]
+    pub fn write_u16(&mut self, value: u16) {
+        self.write_u32(u32::from(value));
+    }
+
+    #[inline]
+    pub fn write_bool(&mut self, value: bool) {
+        self.write_u8(u8::from(value));
+    }
+
+    #[inline]
+    pub fn write_u64(&mut self, value: u64) {
+        self.write_u32(value as u32);
+        self.write_u32((value >> 32) as u32);
+    }
+
+    #[inline]
+    pub fn write_i32(&mut self, value: i32) {
+        self.write_u32(value as u32);
+    }
+
+    #[inline]
+    pub fn write_f32(&mut self, value: f32) {
+        let bits = if value == 0.0 {
+            0
+        } else if value.is_nan() {
+            f32::NAN.to_bits()
+        } else {
+            value.to_bits()
+        };
+        self.write_u32(bits);
+    }
+
+    #[inline]
+    pub fn write_vec2(&mut self, value: Vec2) {
+        self.write_f32(value.x);
+        self.write_f32(value.y);
+    }
+
+    #[inline]
+    pub fn write_vec3(&mut self, value: Vec3) {
+        self.write_f32(value.x);
+        self.write_f32(value.y);
+        self.write_f32(value.z);
+    }
+
+    #[inline]
+    pub fn write_option_u32(&mut self, value: Option<u32>) {
+        match value {
+            Some(v) => {
+                self.write_u8(1);
+                self.write_u32(v);
+            }
+            None => {
+                self.write_u8(0);
+                self.write_u32(0);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn write_option_vec2(&mut self, value: Option<Vec2>) {
+        match value {
+            Some(v) => {
+                self.write_u8(1);
+                self.write_vec2(v);
+            }
+            None => {
+                self.write_u8(0);
+                self.write_vec2(Vec2::ZERO);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> u64 {
+        self.state
+    }
+}
+
+/// 基础世界状态哈希（单位快照 + 弹丸 + 火场），schema v6。
+pub(crate) fn write_world_base(
+    h: &mut StateHasher,
+    units: &[EcsUnitSnapshot],
+    projectiles: &[SimProjectile],
+    fire_patches: &[SimFirePatch],
+) {
+    h.write_u32(ECS_STATE_HASH_VERSION);
+    h.write_u32(units.len() as u32);
+    for s in units {
+        h.write_u32(s.id.0);
+        h.write_u8(s.team.0);
+        h.write_u8(s.kind.tag());
+        h.write_vec3(s.pos);
+        h.write_f32(s.yaw);
+        h.write_f32(s.hp);
+        h.write_u8(s.state.tag());
+        h.write_u8(s.lod_stride);
+        h.write_u8(s.lod_phase);
+        h.write_f32(s.morale);
+        h.write_f32(s.burn_ratio);
+        h.write_f32(s.attack_cooldown);
+        h.write_u8(match s.attack_phase {
+            AttackPhase::Idle => 0,
+            AttackPhase::Windup => 1,
+            AttackPhase::Recovery => 2,
+        });
+        h.write_f32(s.windup_progress);
+        h.write_f32(s.spin_progress);
+        h.write_u8(s.weapon_mode.tag());
+        h.write_f32(s.weapon_swap_progress);
+    }
+    h.write_u32(projectiles.len() as u32);
+    for p in projectiles {
+        h.write_u8(p.kind.tag());
+        h.write_u8(p.attacker.tag());
+        h.write_u8(p.team.0);
+        h.write_u32(p.owner.0);
+        h.write_vec3(p.pos);
+        h.write_vec3(p.velocity);
+        h.write_f32(p.launch_pitch);
+        h.write_f32(p.gravity_multiplier);
+        h.write_f32(p.damage);
+        h.write_f32(p.splash_radius);
+        h.write_f32(p.age);
+        h.write_bool(p.alive);
+    }
+    h.write_u32(fire_patches.len() as u32);
+    for f in fire_patches {
+        h.write_vec3(f.pos);
+        h.write_f32(f.radius);
+        h.write_u32(f.remaining_ticks);
+        h.write_u32(f.refresh_countdown);
+        h.write_u8(f.owner_team.0);
+        h.write_u8(f.attacker.tag());
+        h.write_u32(f.seed);
+    }
+}
+
 pub fn hash_world_state(
     units: &[EcsUnitSnapshot],
     projectiles: &[SimProjectile],
     fire_patches: &[SimFirePatch],
 ) -> u64 {
-    const OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01B3;
-
-    #[inline]
-    fn write_u32(h: &mut u64, value: u32) {
-        *h ^= u64::from(value);
-        *h = h.wrapping_mul(PRIME);
-    }
-
-    let mut h = OFFSET;
-    write_u32(&mut h, ECS_STATE_HASH_VERSION);
-    write_u32(&mut h, units.len() as u32);
-    for s in units {
-        write_u32(&mut h, s.id.0);
-        write_u32(&mut h, u32::from(s.team.0));
-        write_u32(&mut h, u32::from(s.kind.tag()));
-        write_u32(&mut h, s.pos.x.to_bits());
-        write_u32(&mut h, s.pos.y.to_bits());
-        write_u32(&mut h, s.pos.z.to_bits());
-        write_u32(&mut h, s.yaw.to_bits());
-        write_u32(&mut h, s.hp.to_bits());
-        write_u32(&mut h, u32::from(s.state.tag()));
-        write_u32(&mut h, u32::from(s.lod_stride));
-        write_u32(&mut h, u32::from(s.lod_phase));
-        write_u32(&mut h, s.morale.to_bits());
-        write_u32(&mut h, s.burn_ratio.to_bits());
-        write_u32(&mut h, s.attack_cooldown.to_bits());
-        write_u32(
-            &mut h,
-            match s.attack_phase {
-                AttackPhase::Idle => 0,
-                AttackPhase::Windup => 1,
-                AttackPhase::Recovery => 2,
-            },
-        );
-        write_u32(&mut h, s.windup_progress.to_bits());
-        write_u32(&mut h, s.spin_progress.to_bits());
-        write_u32(&mut h, u32::from(s.weapon_mode.tag()));
-        write_u32(&mut h, s.weapon_swap_progress.to_bits());
-    }
-    write_u32(&mut h, projectiles.len() as u32);
-    for p in projectiles {
-        write_u32(&mut h, u32::from(p.kind.tag()));
-        write_u32(&mut h, u32::from(p.attacker.tag()));
-        write_u32(&mut h, u32::from(p.team.0));
-        write_u32(&mut h, p.owner.0);
-        write_u32(&mut h, p.pos.x.to_bits());
-        write_u32(&mut h, p.pos.y.to_bits());
-        write_u32(&mut h, p.pos.z.to_bits());
-        write_u32(&mut h, p.velocity.x.to_bits());
-        write_u32(&mut h, p.velocity.y.to_bits());
-        write_u32(&mut h, p.velocity.z.to_bits());
-        write_u32(&mut h, p.launch_pitch.to_bits());
-    }
-    write_u32(&mut h, fire_patches.len() as u32);
-    for f in fire_patches {
-        write_u32(&mut h, f.pos.x.to_bits());
-        write_u32(&mut h, f.pos.y.to_bits());
-        write_u32(&mut h, f.pos.z.to_bits());
-        write_u32(&mut h, f.radius.to_bits());
-        write_u32(&mut h, f.remaining_ticks);
-        write_u32(&mut h, u32::from(f.owner_team.0));
-        write_u32(&mut h, u32::from(f.attacker.tag()));
-        write_u32(&mut h, f.seed);
-    }
-    h
+    let mut h = StateHasher::new();
+    write_world_base(&mut h, units, projectiles, fire_patches);
+    h.finish()
 }
 
 /// 仅单位快照的兼容哈希入口。

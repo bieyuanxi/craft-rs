@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.9 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/快照 v5/地形爆炸开坑/垂直滑动/避让侧表/按需流场/指令姿态/手动接管，Phase 2.10 补齐部分选中/单兵独立指令与 SparseSet 手动目标覆盖（见第 11–22 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.10 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/地形爆炸开坑/垂直滑动/避让侧表/按需流场/指令姿态/手动接管/部分选中单兵指令，Phase 2.11 补齐 Movement 卡死避让闭环、地形摘要与状态哈希 schema v6（见第 11–23 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -379,3 +379,15 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 测试 17 passed（新增部分选中 AttackTarget/回落、全选委托整队、单兵 Move/Retreat 与 workers 1/4 确定性）；
 - alpha 交替 3 轮中位（200t，workers=4）：10k 0.342ms（p95 0.390）、100k 2.140ms（p95 2.361）、300k 6.311ms（p95 7.160）、500k 10.393ms（p95 11.717）；相对主线完整参考 -44.8%/-17.2%/-22.9%/-24.7%，p95 四档均更优；alpha 四档哈希与 Phase 2.9 完全一致（本轮机器整体同向变慢，主线同步变慢）；
 - 演示/全兵种 w1/w4 一致；剩余边界：指令/姿态/手动覆盖态纳入哈希 v6、后台流场预取/动态 AI 流场、Movement 受阻触发避让、地形状态入哈希、snapshot/combat 单阶段性能、Phase 3 GUI 池竞争与正式 Go/No-Go。
+
+## 23. Phase 2.11 卡死避让闭环、地形摘要与状态哈希 v6（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-11.md`](../perf/records/2026-12-25-ecs-v3-phase2-11.md)：
+
+- Movement：`move_range` 对 `stuck_ticks >= 32` 的非手动且有目标单位收集 `(UnitId,target)`，串行/并行分片返回主线程后排序去重，`move_units` 末尾写入 SparseSet `SkirmisherState`（`avoid_target`，TTL 320），与 Combat LOS 避让共用 Acquire 替代目标/到期恢复逻辑；
+- 地形摘要：`SimTerrainDigest` 在场景加载由初始导航高度数组 + 实心数生成，爆炸 tick 内按 `(x,y,z)` 排序移除方块并增量更新 hash/version/removed_blocks；
+- 状态哈希升级 **schema v6**（`state_hash.rs`）：基础字段补全弹丸/火场完整运行态；新增时钟/参数、火场种子/灼烧标记、地形摘要/实心数/待处理爆炸、单位 `SimOrderState`/`SimMotion`/`SimCombat` 冷字段、稀疏组件 `Burning/RoseKnightSkill/HorseArcherState/SkirmisherState/ManualAttackTarget`、`SimSquads` 全部状态、`SimAiState` 战役/战斗群、`SimNav` 流场槽位就绪/目标格/请求队列；排除 StageTimings/Entity 分配号；
+- 测试 19 passed（新增卡死触发避让、v6 哈希覆盖姿态指令与远离单位爆炸地形摘要）；
+- alpha 交替 3 轮中位（200t，workers=4）：10k 0.337ms（p95 0.385）、100k 2.033ms（p95 2.252）、300k 5.758ms（p95 6.412）、500k 9.621ms（p95 10.596）；相对主线完整参考 -45.6%/-19.3%/-25.3%/-25.9%，p95 四档均更优；alpha 存活/阵亡与 Phase 2.10 一致；
+- hash_ms（仅末尾显式计算，不计入 tick/snapshot）：500k 21.91ms（完整 v6 覆盖成本）；新哈希：10k `0xffcf3f70ba04a1e2`、100k `0xacf5ff7b489772ae`、300k 100t `0x7f647494b2ff746a`、500k 100t `0xa611301d4a7b9aaf`；workers 1/2/4/8 一致；演示/全兵种 w1/w4 一致；
+- 剩余边界：后台流场预取/动态 AI 流场、snapshot/combat 单阶段性能、Phase 3 GUI/worker 接入、池竞争 p95、Windows 对比与正式 Go/No-Go。

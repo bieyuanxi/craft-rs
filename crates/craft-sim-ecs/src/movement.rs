@@ -6,20 +6,28 @@
 use std::time::Instant;
 
 use bevy_ecs::prelude::*;
-use craft_core::Vec2;
+use craft_core::{UnitId, Vec2};
 use craft_nav::{FlowField, NavGrid};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::{UnitKind, UnitTraits};
 
 use crate::acquire::EcsAcquireGrid;
-use crate::components::{SimHealth, SimIdentity, SimLod, SimMotion, SimOrderState, SimPose};
+use crate::components::{
+    SimHealth, SimIdentity, SimLod, SimMotion, SimOrderState, SimPose, SkirmisherState,
+};
 use crate::orders::{OrderMode, Stance};
-use crate::resources::{SimClock, SimDenseIndex, SimNav, SimPool, SimSquads, StageTimings};
+use crate::resources::{
+    SimClock, SimDenseIndex, SimIndex, SimNav, SimPool, SimSquads, StageTimings,
+};
 
 /// 固定逻辑分片数，与物理 worker 数解耦；仅影响任务切分，不改变每单位结果。
 const MOVEMENT_SHARDS: usize = 64;
 pub(crate) const TURN_RATE: f32 = 10.0;
 const DIRECT_NEAR: f32 = 4.0;
+/// 连续受阻达到该 tick 数后登记 `SkirmisherState` 不可达避让（约 1s @32Hz）。
+const STUCK_AVOID_TICKS: u32 = 32;
+/// 卡死避让 TTL（约 10s @32Hz，与主线 UNREACHABLE_AVOID_TICKS 同口径）。
+const STUCK_AVOID_TTL_TICKS: u64 = 320;
 
 #[derive(Clone, Copy)]
 pub(crate) struct MoveCtx<'a> {
@@ -371,6 +379,7 @@ fn move_range(
     ctx: &MoveCtx<'_>,
     dt: f32,
     tick: u64,
+    stuck_requests: &mut Vec<(u32, u32)>,
 ) {
     for i in 0..identities.len() {
         if healths[i].hp <= 0.0 || identities[i].kind == UnitKind::HorseArcher {
@@ -392,6 +401,14 @@ fn move_range(
             ctx,
             dt,
         );
+        if motions[i].stuck_ticks >= STUCK_AVOID_TICKS {
+            motions[i].stuck_ticks = 0;
+            if !orders[i].manual_order
+                && let Some(target) = orders[i].target
+            {
+                stuck_requests.push((identities[i].sim_id.0, target.0));
+            }
+        }
     }
 }
 
@@ -435,6 +452,7 @@ pub fn move_units(world: &mut World) {
     let ranges: [f32; UnitKind::COUNT] = std::array::from_fn(|idx| {
         UnitKind::from_index(idx).map_or(0.0, |kind| kind.default_stats().attack_range)
     });
+    let mut stuck_requests: Vec<(u32, u32)> = Vec::new();
     world.resource_scope(|world, nav: Mut<SimNav>| {
         world.resource_scope(|world, acquire: Mut<EcsAcquireGrid>| {
             world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
@@ -466,8 +484,18 @@ pub fn move_units(world: &mut World) {
                             };
                             if pool.workers <= 1 || len < 4096 {
                                 move_range(
-                                    identities, healths, poses, motions, orders, lods, &nav.grid,
-                                    &nav.flows, &ctx, dt, tick,
+                                    identities,
+                                    healths,
+                                    poses,
+                                    motions,
+                                    orders,
+                                    lods,
+                                    &nav.grid,
+                                    &nav.flows,
+                                    &ctx,
+                                    dt,
+                                    tick,
+                                    &mut stuck_requests,
                                 );
                                 continue;
                             }
@@ -486,7 +514,7 @@ pub fn move_units(world: &mut World) {
                             }
                             let grid = &nav.grid;
                             let flows = &nav.flows;
-                            pool.pool().scope(|scope| {
+                            let chunk_requests = pool.pool().scope(|scope| {
                                 for (base, p_chunk, m_chunk) in works {
                                     let chunk_len = p_chunk.len();
                                     let id_slice = &identities[base..base + chunk_len];
@@ -497,6 +525,7 @@ pub fn move_units(world: &mut World) {
                                         let slice_len = id_slice.len();
                                         debug_assert_eq!(p_chunk.len(), slice_len);
                                         debug_assert_eq!(m_chunk.len(), slice_len);
+                                        let mut reqs = Vec::new();
                                         move_range(
                                             id_slice,
                                             health_slice,
@@ -509,15 +538,42 @@ pub fn move_units(world: &mut World) {
                                             &ctx,
                                             dt,
                                             tick,
+                                            &mut reqs,
                                         );
+                                        reqs
                                     });
                                 }
                             });
+                            for reqs in chunk_requests {
+                                stuck_requests.extend(reqs);
+                            }
                         }
                     });
                 });
             });
         });
     });
+    if !stuck_requests.is_empty() {
+        stuck_requests.sort_unstable();
+        stuck_requests.dedup();
+        let tick = world.resource::<SimClock>().tick;
+        let entities: Vec<(Entity, UnitId)> = {
+            let index = world.resource::<SimIndex>();
+            stuck_requests
+                .into_iter()
+                .filter_map(|(unit, target)| {
+                    index
+                        .get(UnitId(unit))
+                        .map(|entity| (entity, UnitId(target)))
+                })
+                .collect()
+        };
+        for (entity, target) in entities {
+            world.entity_mut(entity).insert(SkirmisherState {
+                avoid_target: Some(target),
+                avoid_until_tick: tick.saturating_add(STUCK_AVOID_TTL_TICKS),
+            });
+        }
+    }
     world.resource_mut::<StageTimings>().movement_ms = started.elapsed().as_secs_f64() * 1000.0;
 }
