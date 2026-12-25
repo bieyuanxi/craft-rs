@@ -96,34 +96,58 @@ pub fn tick_begin(mut clock: ResMut<SimClock>) {
     clock.tick = clock.tick.wrapping_add(1);
 }
 
-/// Phase 0 快照系统：读取稳定热组件，按 `SimId` 升序生成 v3 快照与哈希。
-///
-/// 仅读取 Table 热组件；`Burning` 等 SparseSet 能力状态不进入该热查询，
-/// 避免 SparseSet 导致查询失去连续列迭代优势。
-pub fn snapshot_units(
-    query: Query<(&SimIdentity, &SimPose, &SimHealth, &SimOrderState, &SimLod)>,
-    mut out: ResMut<EcsSnapshotBuffer>,
-    mut timings: ResMut<StageTimings>,
-) {
+/// Snapshots 阶段：独占系统按连续热 Table 列切片顺序写出快照；
+/// 若热 Table 行顺序已按 `SimId` 升序则跳过排序（射击/移除禁用时常态），
+/// 否则回退到 `SimId` 排序，保证输出确定性。
+pub fn snapshot_units(world: &mut World) {
     let started = std::time::Instant::now();
-    out.units.clear();
-    out.units.reserve(query.iter().len());
-    for (identity, pose, health, order, lod) in &query {
-        out.units.push(EcsUnitSnapshot {
-            id: identity.sim_id,
-            team: identity.team,
-            kind: identity.kind,
-            pos: pose.pos,
-            yaw: pose.yaw,
-            hp: health.hp,
-            state: order.state,
-            lod_stride: lod.stride,
-            lod_phase: lod.phase,
-        });
-    }
-    out.units.sort_unstable_by_key(|s| s.id.0);
-    out.state_hash = hash_snapshots(&out.units);
-    timings.snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
+    world.resource_scope(|world, mut out: Mut<EcsSnapshotBuffer>| {
+        let mut query = world
+            .query_filtered::<(&SimIdentity, &SimPose, &SimHealth, &SimOrderState, &SimLod), ()>();
+        out.units.clear();
+        let mut last_id = None;
+        let mut sorted = true;
+        let Ok(iter) = query.contiguous_iter(world) else {
+            return;
+        };
+        for (identities, poses, healths, orders, lods) in iter {
+            out.units.reserve(identities.len());
+            for i in 0..identities.len() {
+                let id = identities[i].sim_id;
+                if let Some(prev) = last_id
+                    && id.0 < prev
+                {
+                    sorted = false;
+                }
+                last_id = Some(id.0);
+                out.units.push(EcsUnitSnapshot {
+                    id,
+                    team: identities[i].team,
+                    kind: identities[i].kind,
+                    pos: poses[i].pos,
+                    yaw: poses[i].yaw,
+                    hp: healths[i].hp,
+                    state: orders[i].state,
+                    lod_stride: lods[i].stride,
+                    lod_phase: lods[i].phase,
+                });
+            }
+        }
+        if !sorted {
+            out.units.sort_unstable_by_key(|s| s.id.0);
+        }
+    });
+    world.resource_mut::<StageTimings>().snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
+}
+
+/// 显式计算并写回 v3 状态哈希（与主线口径一致：基准只在最终 tick 计算一次，不计入每 tick 快照阶段）。
+pub fn update_state_hash(world: &mut World) -> u64 {
+    let hash = {
+        let out = world.resource::<EcsSnapshotBuffer>();
+        hash_snapshots(&out.units)
+    };
+    world.resource_mut::<EcsSnapshotBuffer>().state_hash = hash;
+    hash
 }
 
 /// 创建一个标准热组件组合的单位并登记 `SimId` → `Entity` 索引。
@@ -223,9 +247,10 @@ mod tests {
                 step_fixed_tick(world);
             }
             let tick = world.resource::<SimClock>().tick;
+            let hash = update_state_hash(world);
             let snap = world.resource::<EcsSnapshotBuffer>();
             let ids = snap.units.iter().map(|s| s.id.0).collect();
-            (tick, snap.state_hash, ids)
+            (tick, hash, ids)
         }
 
         let a = run();
@@ -365,8 +390,9 @@ mod tests {
             for _ in 0..20 {
                 step_fixed_tick(world);
             }
-            let snap = world.resource::<EcsSnapshotBuffer>();
-            (snap.state_hash, snap.units.len())
+            let hash = update_state_hash(world);
+            let len = world.resource::<EcsSnapshotBuffer>().units.len();
+            (hash, len)
         };
         let a = run(1);
         let b = run(4);

@@ -1,0 +1,99 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units": 10000,
+      "tick_avg_ms": 0.288,
+      "sim_avg_ms": 0.256,
+      "tick_p95_ms": 0.408,
+      "movement_avg_ms": 0.072,
+      "separation_avg_ms": 0.175,
+      "snapshot_avg_ms": 0.032,
+      "hash_ms_final": 0.107,
+      "state_hash": "0xfaa8a52cc3c7d6de"
+    },
+    "100k": {
+      "units": 100000,
+      "tick_avg_ms": 1.754,
+      "sim_avg_ms": 1.418,
+      "tick_p95_ms": 2.261,
+      "movement_avg_ms": 0.271,
+      "separation_avg_ms": 1.135,
+      "snapshot_avg_ms": 0.339,
+      "hash_ms_final": 1.091,
+      "state_hash": "0x11d129ec675616d9"
+    },
+    "300k": {
+      "units": 300000,
+      "tick_avg_ms": 3.847,
+      "sim_avg_ms": 2.876,
+      "tick_p95_ms": 4.317,
+      "movement_avg_ms": 0.739,
+      "separation_avg_ms": 2.125,
+      "snapshot_avg_ms": 0.971,
+      "hash_ms_final": 3.268,
+      "state_hash": "0xc99f28fa9b21aca4"
+    },
+    "500k": {
+      "units": 500000,
+      "tick_avg_ms": 6.216,
+      "sim_avg_ms": 4.577,
+      "tick_p95_ms": 6.671,
+      "movement_avg_ms": 1.203,
+      "separation_avg_ms": 3.364,
+      "snapshot_avg_ms": 1.639,
+      "hash_ms_final": 5.452,
+      "state_hash": "0xb258b7fd2f0b2178"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "tick_avg_ms": 0.573,
+      "tick_p95_ms": 0.644,
+      "movement_avg_ms": 0.388,
+      "separation_avg_ms": 0.124,
+      "snapshot_avg_ms": 0.037,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "tick_avg_ms": 2.023,
+      "tick_p95_ms": 2.615,
+      "movement_avg_ms": 0.798,
+      "separation_avg_ms": 0.849,
+      "snapshot_avg_ms": 0.404,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "tick_avg_ms": 6.169,
+      "tick_p95_ms": 7.738,
+      "movement_avg_ms": 2.537,
+      "separation_avg_ms": 2.299,
+      "snapshot_avg_ms": 1.218,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "tick_avg_ms": 10.476,
+      "tick_p95_ms": 12.931,
+      "movement_avg_ms": 4.272,
+      "separation_avg_ms": 3.870,
+      "snapshot_avg_ms": 2.030,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_2_4_8": "0xfaa8a52cc3c7d6de",
+    "100k_200t_workers_1_2_4_8": "0x11d129ec675616d9",
+    "300k_200t_workers_1_4": "0xc99f28fa9b21aca4",
+    "500k_200t_workers_1_4": "0xb258b7fd2f0b2178"
+  },
+  "notes": [
+    "v3 movement is simplified (no AI/squad/full steering/combat/acquire/projectile/fire); v3 sim_ms excludes snapshot, v1 tick_ms excludes snapshot extraction",
+    "v3 state hash schema v3 is intentionally different from v1; hash computed once at final tick, not per tick",
+    "v3 separation cross-tool comparison is not strictly equivalent due to differing movement paths/position distributions",
+    "v3 Phase 1.1 hashes are bit-identical to Phase 1 first-slice hashes, confirming semantics-preserving separation/snapshot optimizations"
+  ]
+}

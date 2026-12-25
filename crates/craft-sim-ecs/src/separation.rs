@@ -1,9 +1,13 @@
-//! Phase 1 Separation 垂直切片：连续热 Table 列切片 + 确定性 4 分片私有 TaskPool。
+//! Phase 1 Separation 垂直切片：连续热 Table 列切片 + 紧凑几何数组 + 确定性 4 分片私有 TaskPool。
 //!
-//! 保留主线 SepGrid 的核心几何与候选对遍历口径：
-//! - 每格链式桶（heads/tails/next）按稠密索引升序建立；
-//! - 同格无序对 + 固定正向邻格偏移，每个无序对只计算一次；
-//! - 4 个固定逻辑分片各自稀疏累积，再按分片 0..4 顺序归约，结果与物理 worker 数无关。
+//! 移植主线 SepGrid 的核心热路径优化：
+//! - 每 tick 从 ECS 的 `SimIdentity/SimPose` 连续列切片抽取紧凑 `SepUnit { pos, radius }`；
+//! - 链式桶网格按稠密索引升序单遍构建，位置坐标使用乘倒数 + 边界钳制；
+//! - 当格宽 >= 2*max_radius 时只扫描 4 个正向邻格（否则 12 个），并按 `const N` 单态化；
+//! - 内部格使用线性邻格偏移，跳过逐邻格边界判断；单单位格走快速路径；
+//! - 非重叠对筛选强制内联，重叠结算拆分为 out-of-line 函数，减少热循环代码体积；
+//! - 4 个固定逻辑分片各自稀疏累积，再按固定分片顺序归约，结果与物理 worker 数无关；
+//! - 活跃单位用位图按稠密索引升序写回 `SimPose`，保持缓存局部性与确定性。
 
 use std::time::Instant;
 
@@ -20,7 +24,16 @@ const SEP_MAX_SPEED: f32 = 4.0;
 const SEPARATION_SHARDS: usize = 4;
 const MAX_GRID_CELLS: usize = 1_048_576;
 
-const NEIGHBOR_DIRS: [(i32, i32); 12] = [
+/// 紧凑分离几何：候选对随机遍历时只触碰 12B/单位，不读取大组件。
+#[derive(Clone, Copy, Default)]
+struct SepUnit {
+    pos: Vec2,
+    radius: f32,
+}
+
+/// 两个 id 重合时的确定性推开方向（单位向量）。
+/// 取规范半平面（dx>0 或 dx==0&&dz>0）的 12 个方向，保证每个无序对恰好配对一次。
+const SEP_NEIGHBOR_DIRS: [(i32, i32); 12] = [
     (0, 1),
     (0, 2),
     (1, -2),
@@ -34,6 +47,10 @@ const NEIGHBOR_DIRS: [(i32, i32); 12] = [
     (2, 1),
     (2, 2),
 ];
+
+/// 当格宽至少 `2 * max_radius` 时，距离 >= 2R 不可能重叠；
+/// 只需扫描 4 个正向相邻格（大图受 MAX_GRID_CELLS 限制放大格宽时常见）。
+const SEP_NEIGHBOR_DIRS_COMPACT: [(i32, i32); 4] = [(0, 1), (1, -1), (1, 0), (1, 1)];
 
 #[derive(Default)]
 struct SparseDisp {
@@ -60,7 +77,7 @@ impl SparseDisp {
         self.touched.clear();
     }
 
-    #[inline]
+    #[inline(always)]
     fn add(&mut self, idx: usize, delta: Vec2) {
         if self.stamps[idx] != self.epoch {
             self.stamps[idx] = self.epoch;
@@ -70,11 +87,23 @@ impl SparseDisp {
             self.values[idx] += delta;
         }
     }
+
+    /// 归约总缓冲只需要按稠密索引累加，不需要维护 touched 列表（活跃集合由位图给出）。
+    #[inline(always)]
+    fn add_no_track(&mut self, idx: usize, delta: Vec2) {
+        if self.stamps[idx] != self.epoch {
+            self.stamps[idx] = self.epoch;
+            self.values[idx] = delta;
+        } else {
+            self.values[idx] += delta;
+        }
+    }
 }
 
 #[derive(Resource)]
 pub struct SepScratch {
     pub max_radius: f32,
+    grid_max_radius: f32,
     cell_size: f32,
     origin: Vec2,
     cols: usize,
@@ -83,6 +112,9 @@ pub struct SepScratch {
     tails: Vec<u32>,
     next: Vec<u32>,
     touched: Vec<u32>,
+    /// 紧凑几何数组（每 tick 从 ECS 连续列一次性填充）。
+    units: Vec<SepUnit>,
+    active_bits: Vec<u64>,
     shards: [SparseDisp; SEPARATION_SHARDS],
     total: SparseDisp,
 }
@@ -91,6 +123,7 @@ impl Default for SepScratch {
     fn default() -> Self {
         Self {
             max_radius: 0.65,
+            grid_max_radius: 0.0,
             cell_size: 0.0,
             origin: Vec2::ZERO,
             cols: 0,
@@ -99,6 +132,8 @@ impl Default for SepScratch {
             tails: Vec::new(),
             next: Vec::new(),
             touched: Vec::new(),
+            units: Vec::new(),
+            active_bits: Vec::new(),
             shards: std::array::from_fn(|_| SparseDisp::default()),
             total: SparseDisp::default(),
         }
@@ -107,6 +142,7 @@ impl Default for SepScratch {
 
 impl SepScratch {
     fn configure(&mut self, nav: &NavGrid, max_radius: f32) {
+        self.grid_max_radius = max_radius.max(0.0);
         let nav_cs = if nav.cell_size().is_finite() && nav.cell_size() > 0.0 {
             nav.cell_size()
         } else {
@@ -144,59 +180,51 @@ impl SepScratch {
             self.heads = vec![SEP_CELL_EMPTY; cols.saturating_mul(rows)];
             self.tails = vec![SEP_CELL_EMPTY; cols.saturating_mul(rows)];
             self.touched.clear();
-            self.next.clear();
+        } else {
+            for &idx in &self.touched {
+                self.heads[idx as usize] = SEP_CELL_EMPTY;
+            }
+            self.touched.clear();
         }
-    }
-
-    fn reset_buckets(&mut self) {
-        for &cell in &self.touched {
-            self.heads[cell as usize] = SEP_CELL_EMPTY;
-            self.tails[cell as usize] = SEP_CELL_EMPTY;
-        }
-        self.touched.clear();
-    }
-
-    #[inline]
-    fn cell_of(&self, pos: Vec2) -> Option<u32> {
-        if !pos.is_finite() || self.cols == 0 || self.rows == 0 {
-            return None;
-        }
-        let fx = ((pos.x - self.origin.x) / self.cell_size).floor();
-        let fz = ((pos.y - self.origin.y) / self.cell_size).floor();
-        if !fx.is_finite() || !fz.is_finite() || fx < 0.0 || fz < 0.0 {
-            return None;
-        }
-        let cx = fx as usize;
-        let cz = fz as usize;
-        if cx >= self.cols || cz >= self.rows {
-            return None;
-        }
-        Some((cz * self.cols + cx) as u32)
     }
 }
 
-#[inline]
+/// 对一个无序单位对施加对称质量加权分离推力。
+/// 绝大多数候选对不重叠：筛选强制内联，重叠后的质量/除法结算拆到 out-of-line。
+#[inline(always)]
 fn accumulate_pair(
-    disp: &mut SparseDisp,
-    identities: &[SimIdentity],
-    poses: &[SimPose],
+    out: &mut SparseDisp,
     i: usize,
     j: usize,
+    ui: &SepUnit,
+    uj: &SepUnit,
     strength: f32,
 ) {
-    let ui = &identities[i];
-    let uj = &identities[j];
-    let min_dist = ui.radius.max(0.0) + uj.radius.max(0.0);
+    let min_dist = ui.radius + uj.radius;
     if min_dist <= 0.0 {
         return;
     }
-    let pi = Vec2::new(poses[i].pos.x, poses[i].pos.z);
-    let pj = Vec2::new(poses[j].pos.x, poses[j].pos.z);
-    let offset = pi - pj;
+    let offset = ui.pos - uj.pos;
     let d2 = offset.length_squared();
     if !d2.is_finite() || d2 >= min_dist * min_dist {
         return;
     }
+    accumulate_pair_overlap(out, i, j, ui, uj, min_dist, offset, d2, strength);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_pair_overlap(
+    out: &mut SparseDisp,
+    i: usize,
+    j: usize,
+    ui: &SepUnit,
+    uj: &SepUnit,
+    min_dist: f32,
+    offset: Vec2,
+    d2: f32,
+    strength: f32,
+) {
     let (dir, dist) = if d2 > 1e-12 {
         let d = d2.sqrt();
         (offset / d, d)
@@ -204,12 +232,138 @@ fn accumulate_pair(
         (Vec2::new(1.0, 0.0), 0.0)
     };
     let overlap = min_dist - dist;
-    let mi = ui.radius.max(0.1).powi(2);
-    let mj = uj.radius.max(0.1).powi(2);
+    // 与主线等效质量口径的简化版：质量由半径平方导出（单位化后仅比例有意义）。
+    let ri = ui.radius.max(0.1);
+    let rj = uj.radius.max(0.1);
+    let mi = ri * ri;
+    let mj = rj * rj;
     let inv = 1.0 / (mi + mj);
     let factor = overlap * SEPARATION_FACTOR * strength;
-    disp.add(i, dir * (factor * mj * inv));
-    disp.add(j, -dir * (factor * mi * inv));
+    out.add(i, dir * (factor * mj * inv));
+    out.add(j, -dir * (factor * mi * inv));
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_separation_chunk_n<const N: usize>(
+    units: &[SepUnit],
+    heads: &[u32],
+    next: &[u32],
+    cols: usize,
+    rows: usize,
+    cells: &[u32],
+    strength: f32,
+    dirs: &'static [(i32, i32); N],
+    out: &mut SparseDisp,
+) {
+    let cols_i = cols as i32;
+    let rows_i = rows as i32;
+    let neighbor_offsets: [isize; N] = std::array::from_fn(|i| {
+        let (dx, dz) = dirs[i];
+        dz as isize * cols as isize + dx as isize
+    });
+    let border = if N == 4 { 1 } else { 2 };
+    for &cell_idx in cells {
+        let cell_usize = cell_idx as usize;
+        let head = heads[cell_usize];
+        if head == SEP_CELL_EMPTY {
+            continue;
+        }
+        let cx = (cell_idx as i32) % cols_i;
+        let cz = (cell_idx as i32) / cols_i;
+        let interior = cx >= border && cx + border < cols_i && cz >= border && cz + border < rows_i;
+        // 大多数占用格仅 1 个单位：预取 i/ui，避免每个邻格重复解引用/循环。
+        if next[head as usize] == SEP_CELL_EMPTY {
+            let i = head as usize;
+            let ui = &units[i];
+            if interior {
+                for &off in &neighbor_offsets {
+                    let nidx = (cell_idx as isize + off) as usize;
+                    let mut j_raw = heads[nidx];
+                    while j_raw != SEP_CELL_EMPTY {
+                        let j = j_raw as usize;
+                        accumulate_pair(out, i, j, ui, &units[j], strength);
+                        j_raw = next[j];
+                    }
+                }
+            } else {
+                for &(dx, dz) in dirs {
+                    let nx = cx + dx;
+                    let nz = cz + dz;
+                    if nx < 0 || nz < 0 || nx >= cols_i || nz >= rows_i {
+                        continue;
+                    }
+                    let nidx = nz as usize * cols + nx as usize;
+                    let mut j_raw = heads[nidx];
+                    while j_raw != SEP_CELL_EMPTY {
+                        let j = j_raw as usize;
+                        accumulate_pair(out, i, j, ui, &units[j], strength);
+                        j_raw = next[j];
+                    }
+                }
+            }
+            continue;
+        }
+        // 同格无序对。
+        let mut i_raw = head;
+        while i_raw != SEP_CELL_EMPTY {
+            let i = i_raw as usize;
+            let ui = &units[i];
+            let mut j_raw = next[i];
+            while j_raw != SEP_CELL_EMPTY {
+                let j = j_raw as usize;
+                accumulate_pair(out, i, j, ui, &units[j], strength);
+                j_raw = next[j];
+            }
+            i_raw = next[i];
+        }
+        if interior {
+            for &off in &neighbor_offsets {
+                let nidx = (cell_idx as isize + off) as usize;
+                let nhead = heads[nidx];
+                if nhead == SEP_CELL_EMPTY {
+                    continue;
+                }
+                let mut i_raw = head;
+                while i_raw != SEP_CELL_EMPTY {
+                    let i = i_raw as usize;
+                    let ui = &units[i];
+                    let mut j_raw = nhead;
+                    while j_raw != SEP_CELL_EMPTY {
+                        let j = j_raw as usize;
+                        accumulate_pair(out, i, j, ui, &units[j], strength);
+                        j_raw = next[j];
+                    }
+                    i_raw = next[i];
+                }
+            }
+        } else {
+            for &(dx, dz) in dirs {
+                let nx = cx + dx;
+                let nz = cz + dz;
+                if nx < 0 || nz < 0 || nx >= cols_i || nz >= rows_i {
+                    continue;
+                }
+                let nidx = nz as usize * cols + nx as usize;
+                let nhead = heads[nidx];
+                if nhead == SEP_CELL_EMPTY {
+                    continue;
+                }
+                let mut i_raw = head;
+                while i_raw != SEP_CELL_EMPTY {
+                    let i = i_raw as usize;
+                    let ui = &units[i];
+                    let mut j_raw = nhead;
+                    while j_raw != SEP_CELL_EMPTY {
+                        let j = j_raw as usize;
+                        accumulate_pair(out, i, j, ui, &units[j], strength);
+                        j_raw = next[j];
+                    }
+                    i_raw = next[i];
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,72 +373,51 @@ fn process_shard(
     next: &[u32],
     cols: usize,
     rows: usize,
-    identities: &[SimIdentity],
-    poses: &[SimPose],
+    cell_size: f32,
+    grid_max_radius: f32,
+    units: &[SepUnit],
     disp: &mut SparseDisp,
     strength: f32,
 ) {
-    let cols_i = cols as i32;
-    let rows_i = rows as i32;
-    for &cell_raw in cells {
-        let cell = cell_raw as usize;
-        let head = heads[cell];
-        if head == SEP_CELL_EMPTY {
-            continue;
-        }
-        let cx = (cell_raw as i32) % cols_i;
-        let cz = (cell_raw as i32) / cols_i;
-        // 同格无序对。
-        let mut i_raw = head;
-        while i_raw != SEP_CELL_EMPTY {
-            let i = i_raw as usize;
-            let mut j_raw = next[i];
-            while j_raw != SEP_CELL_EMPTY {
-                let j = j_raw as usize;
-                accumulate_pair(disp, identities, poses, i, j, strength);
-                j_raw = next[j];
-            }
-            i_raw = next[i];
-        }
-        // 正向邻格：每个跨格无序对只从字典序较小格计算一次。
-        for &(dx, dz) in &NEIGHBOR_DIRS {
-            let nx = cx + dx;
-            let nz = cz + dz;
-            if nx < 0 || nz < 0 || nx >= cols_i || nz >= rows_i {
-                continue;
-            }
-            let nhead = heads[(nz as usize) * cols + nx as usize];
-            if nhead == SEP_CELL_EMPTY {
-                continue;
-            }
-            let mut i_raw = head;
-            while i_raw != SEP_CELL_EMPTY {
-                let i = i_raw as usize;
-                let mut j_raw = nhead;
-                while j_raw != SEP_CELL_EMPTY {
-                    let j = j_raw as usize;
-                    accumulate_pair(disp, identities, poses, i, j, strength);
-                    j_raw = next[j];
-                }
-                i_raw = next[i];
-            }
-        }
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    if cell_size >= 2.0 * grid_max_radius {
+        accumulate_separation_chunk_n::<4>(
+            units,
+            heads,
+            next,
+            cols,
+            rows,
+            cells,
+            strength,
+            &SEP_NEIGHBOR_DIRS_COMPACT,
+            disp,
+        );
+    } else {
+        accumulate_separation_chunk_n::<12>(
+            units,
+            heads,
+            next,
+            cols,
+            rows,
+            cells,
+            strength,
+            &SEP_NEIGHBOR_DIRS,
+            disp,
+        );
     }
 }
 
 /// Separation 阶段：独占系统读取连续 `SimIdentity`/`SimPose` 列切片，
-/// 4 个固定逻辑分片在私有 TaskPool 并行计算，再按固定分片顺序归约并原位写回 `SimPose`。
+/// 抽取紧凑几何数组后按 4 个固定逻辑分片并行计算，再按固定分片顺序归约并原位写回 `SimPose`。
 pub fn separate_units(world: &mut World) {
     let started = Instant::now();
     let (dt, tick) = {
         let clock = world.resource::<SimClock>();
         (clock.dt, clock.tick)
     };
-    if tick == 0 {
-        world.resource_mut::<StageTimings>().separation_ms = 0.0;
-        return;
-    }
-    if world.get_resource::<SimNav>().is_none() {
+    if tick == 0 || world.get_resource::<SimNav>().is_none() {
         world.resource_mut::<StageTimings>().separation_ms = 0.0;
         return;
     }
@@ -293,63 +426,92 @@ pub fn separate_units(world: &mut World) {
         world.resource_scope(|world, pool: Mut<SimPool>| {
             world.resource_scope(|world, mut scratch: Mut<SepScratch>| {
                 scratch.configure(&nav.grid, max_radius);
-                scratch.reset_buckets();
                 let mut read_query = world.query_filtered::<(&SimIdentity, &SimPose), ()>();
                 let Ok(read_iter) = read_query.contiguous_iter(world) else {
                     return;
                 };
                 let tables: Vec<(&[SimIdentity], &[SimPose])> = read_iter.collect();
+                if tables.len() != 1 {
+                    // Phase 1 垂直切片只支持单一稳定热 Table。
+                    return;
+                }
                 let dense: usize = tables.iter().map(|(ids, _)| ids.len()).sum();
                 if dense == 0 {
                     return;
                 }
-                debug_assert!(
-                    tables.len() <= 1,
-                    "Phase 1 separation expects a single hot table"
-                );
-                if scratch.next.len() < dense {
+                let (identities, poses) = tables[0];
+
+                // 1) 抽取紧凑几何数组并构建链式桶网格（按稠密索引升序单遍追加）。
+                if scratch.units.len() != dense {
+                    scratch.units.resize(dense, SepUnit::default());
+                }
+                if scratch.next.len() != dense {
                     scratch.next.resize(dense, SEP_CELL_EMPTY);
                 }
-                let mut dense_base = 0usize;
-                for (identities, poses) in &tables {
-                    for i in 0..identities.len() {
-                        let dense_idx = dense_base + i;
-                        scratch.next[dense_idx] = SEP_CELL_EMPTY;
-                        let p = Vec2::new(poses[i].pos.x, poses[i].pos.z);
-                        let Some(cell) = scratch.cell_of(p) else {
-                            continue;
-                        };
-                        let cell_idx = cell as usize;
-                        let head = scratch.heads[cell_idx];
-                        if head == SEP_CELL_EMPTY {
-                            scratch.heads[cell_idx] = dense_idx as u32;
-                            scratch.tails[cell_idx] = dense_idx as u32;
-                            scratch.touched.push(cell);
-                        } else {
-                            let tail = scratch.tails[cell_idx] as usize;
-                            scratch.next[tail] = dense_idx as u32;
-                            scratch.tails[cell_idx] = dense_idx as u32;
-                        }
+                let inv = 1.0 / scratch.cell_size;
+                let ox = scratch.origin.x;
+                let oz = scratch.origin.y;
+                let cols_val = scratch.cols;
+                let max_cx = (cols_val.saturating_sub(1)) as f32;
+                let max_cz = (scratch.rows.saturating_sub(1)) as f32;
+                let SepScratch {
+                    heads,
+                    tails,
+                    next,
+                    touched,
+                    units,
+                    ..
+                } = &mut *scratch;
+                for i in 0..dense {
+                    let pos = Vec2::new(poses[i].pos.x, poses[i].pos.z);
+                    let radius = identities[i].radius.max(0.0);
+                    units[i] = SepUnit { pos, radius };
+                    next[i] = SEP_CELL_EMPTY;
+                    if !pos.is_finite() {
+                        continue;
                     }
-                    dense_base += identities.len();
+                    let fx = ((pos.x - ox) * inv).floor();
+                    let fz = ((pos.y - oz) * inv).floor();
+                    if !fx.is_finite() || !fz.is_finite() {
+                        continue;
+                    }
+                    let cx = fx.clamp(0.0, max_cx) as usize;
+                    let cz = fz.clamp(0.0, max_cz) as usize;
+                    let cell_idx = cz * cols_val + cx;
+                    let idx = i as u32;
+                    let head = heads[cell_idx];
+                    if head == SEP_CELL_EMPTY {
+                        heads[cell_idx] = idx;
+                        tails[cell_idx] = idx;
+                        touched.push(cell_idx as u32);
+                    } else {
+                        let tail = tails[cell_idx];
+                        next[tail as usize] = idx;
+                        tails[cell_idx] = idx;
+                    }
                 }
+
                 for shard in &mut scratch.shards {
                     shard.begin_tick(dense);
                 }
                 scratch.total.begin_tick(dense);
+                let active_words = dense.div_ceil(64);
+                scratch.active_bits.clear();
+                scratch.active_bits.resize(active_words, 0);
                 let strength = 1.0_f32;
                 let workers = pool.workers;
-                let tbl_count = tables.len();
-                let ids = if tbl_count == 1 { tables[0].0 } else { &[] };
-                let poses = if tbl_count == 1 { tables[0].1 } else { &[] };
                 let SepScratch {
                     heads,
                     next,
                     touched,
                     cols,
                     rows,
+                    cell_size,
+                    grid_max_radius,
+                    units,
                     shards,
                     total,
+                    active_bits,
                     ..
                 } = &mut *scratch;
                 let touched_len = touched.len();
@@ -361,67 +523,89 @@ pub fn separate_units(world: &mut World) {
                     works.push((&touched[start..end], shard));
                     start = end;
                 }
-                if tbl_count > 1 {
-                    // 多热 Table 场景留待 Phase 2：当前骨架仅支持单热 Table。
-                    return;
-                }
                 if workers <= 1 || touched_len < 64 {
                     for (cells, shard) in works {
                         process_shard(
-                            cells, heads, next, *cols, *rows, ids, poses, shard, strength,
+                            cells,
+                            heads,
+                            next,
+                            *cols,
+                            *rows,
+                            *cell_size,
+                            *grid_max_radius,
+                            units,
+                            shard,
+                            strength,
                         );
                     }
                 } else {
+                    let heads_ref: &[u32] = heads;
+                    let next_ref: &[u32] = next;
+                    let units_ref: &[SepUnit] = units;
+                    let cols = *cols;
+                    let rows = *rows;
+                    let cell_size = *cell_size;
+                    let grid_max_radius = *grid_max_radius;
                     pool.pool().scope(|scope| {
                         for (cells, shard) in works {
-                            let heads = &*heads;
-                            let next = &*next;
-                            let cols = *cols;
-                            let rows = *rows;
                             scope.spawn(async move {
                                 process_shard(
-                                    cells, heads, next, cols, rows, ids, poses, shard, strength,
+                                    cells,
+                                    heads_ref,
+                                    next_ref,
+                                    cols,
+                                    rows,
+                                    cell_size,
+                                    grid_max_radius,
+                                    units_ref,
+                                    shard,
+                                    strength,
                                 );
                             });
                         }
                     });
                 }
-                // 固定分片 0..4 顺序归约，浮点累加顺序与 worker 数无关。
+
+                // 2) 固定分片 0..4 顺序归约，浮点累加顺序与 worker 数无关；同时登记活跃位图。
                 for shard in shards.iter() {
                     for &idx in &shard.touched {
-                        total.add(idx as usize, shard.values[idx as usize]);
+                        let dense_idx = idx as usize;
+                        total.add_no_track(dense_idx, shard.values[dense_idx]);
+                        active_bits[dense_idx >> 6] |= 1u64 << (dense_idx & 63);
                     }
                 }
-                total.touched.sort_unstable();
                 let max_disp = SEP_MAX_SPEED * dt;
-                let active_touched = &total.touched;
                 let active_values = &total.values;
+                let active_bits_ref: &[u64] = active_bits;
                 drop(tables);
+
+                // 3) 单热 Table 原地写回；位图按稠密索引升序扫描，保持缓存局部性与确定性。
                 let mut write_query = world.query_filtered::<&mut SimPose, ()>();
-                let Ok(write_iter) = write_query.contiguous_iter_mut(world) else {
+                let Ok(mut write_iter) = write_query.contiguous_iter_mut(world) else {
                     return;
                 };
-                let mut base = 0usize;
-                for mut poses in write_iter {
-                    let slice = poses.bypass_change_detection();
-                    let len = slice.len();
-                    if len == 0 {
-                        continue;
-                    }
-                    let lo = active_touched.partition_point(|&i| (i as usize) < base);
-                    let hi = active_touched.partition_point(|&i| (i as usize) < base + len);
-                    for &raw in &active_touched[lo..hi] {
-                        let dense_idx = raw as usize;
-                        let i = dense_idx - base;
+                let Some(mut first_table) = write_iter.next() else {
+                    return;
+                };
+                let slice = first_table.bypass_change_detection();
+                for (word_idx, &word) in active_bits_ref.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        let dense_idx = (word_idx << 6) + bit;
+                        if dense_idx >= dense {
+                            break;
+                        }
                         let mut disp = active_values[dense_idx];
                         let dist2 = disp.length_squared();
                         if dist2 > max_disp * max_disp && dist2 > 0.0 {
                             disp *= max_disp / dist2.sqrt();
                         }
-                        slice[i].pos.x += disp.x;
-                        slice[i].pos.z += disp.y;
+                        let pose = &mut slice[dense_idx];
+                        pose.pos.x += disp.x;
+                        pose.pos.z += disp.y;
+                        bits &= bits - 1;
                     }
-                    base += len;
                 }
             });
         });

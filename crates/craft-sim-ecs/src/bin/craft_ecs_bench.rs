@@ -6,6 +6,7 @@ use std::time::Instant;
 use bevy_app::App;
 use craft_sim_ecs::{
     EcsSimPlugin, EcsSnapshotBuffer, StageTimings, load_scene, setup_scene, step_fixed_tick,
+    update_state_hash,
 };
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -103,6 +104,7 @@ fn main() {
     let setup = setup_scene(app.world_mut(), &scene);
 
     let mut tick_ms = Vec::with_capacity(args.ticks as usize);
+    let mut sim_ms = Vec::with_capacity(args.ticks as usize);
     let mut movement_ms = 0.0f64;
     let mut separation_ms = 0.0f64;
     let mut snapshot_ms = 0.0f64;
@@ -112,13 +114,18 @@ fn main() {
             let world = app.world_mut();
             step_fixed_tick(world);
         }
-        tick_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        tick_ms.push(total_ms);
         let timings = *app.world().resource::<StageTimings>();
+        sim_ms.push((total_ms - timings.snapshot_ms).max(0.0));
         movement_ms += timings.movement_ms;
         separation_ms += timings.separation_ms;
         snapshot_ms += timings.snapshot_ms;
     }
     let n = args.ticks.max(1) as f64;
+    let hash_started = Instant::now();
+    let state_hash = update_state_hash(app.world_mut());
+    let hash_ms = hash_started.elapsed().as_secs_f64() * 1000.0;
     let world = app.world();
     let snap = world.resource::<EcsSnapshotBuffer>();
     let report = serde_json::json!({
@@ -131,13 +138,15 @@ fn main() {
         "squads": setup.squads,
         "unique_flow_targets": setup.unique_flow_targets,
         "tick_ms": summarize(tick_ms),
+        "sim_ms": summarize(sim_ms),
         "stage_ms": {
             "movement_avg": movement_ms / n,
             "separation_avg": separation_ms / n,
             "snapshot_avg": snapshot_ms / n,
         },
         "alive_units": snap.units.len(),
-        "state_hash": format!("0x{:016x}", snap.state_hash),
+        "hash_ms": hash_ms,
+        "state_hash": format!("0x{:016x}", state_hash),
         "hash_schema": craft_sim_ecs::ECS_STATE_HASH_VERSION,
     });
     let text = serde_json::to_string_pretty(&report).expect("serialize report");

@@ -187,3 +187,22 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
   3. 普通 Query 写 `Vec<EcsUnitSnapshot>` 后全量排序的 snapshot 成本过高（500k 7.62ms vs 主线 2.05ms），Phase 1.1 必须改为按 `SimId` 稠密索引/有序列分块输出与并行哈希。
 
 结论：**架构可行，继续推进**；下一轮优先做 separation 生产内核移植与 SimId 有序列快照/哈希，再执行同口径多轮交替 A/B 后评估 Go/No-Go。
+
+## 11. Phase 1.1 优化结果（2026-12-25）
+
+在 Phase 1 首轮发现 separation/snapshot 瓶颈后，保持 ECS 架构不变完成第二轮优化（详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase1-1.md`](../perf/records/2026-12-25-ecs-v3-phase1-1.md)）：
+
+- **Separation 生产热路径移植**：每 tick 从热 Table 列切片抽取紧凑 `SepUnit { pos, radius }` 数组（供候选对随机访问；直接对多个组件列做随机访问会放大 cache miss，这是对 6.2 原计划的实测修正）；链式桶网格按稠密索引单遍构建；格宽 >= 2*max_radius 时走 4 邻格压缩路径、否则 12 邻格，`const N` 单态化；内部格线性邻格偏移 + 单单位格快速路径；非重叠对筛选强制内联、重叠结算 out-of-line；活跃单位位图按稠密索引升序写回；
+- **Snapshot/哈希快路径**：独占系统直接读连续列切片写快照，热 Table 已按 `SimId` 有序时跳过排序；每 tick 不再计算 FNV 哈希，基准只在最终 tick 调用一次 `update_state_hash`（并单独报告 `hash_ms`），与主线口径对齐；runner 新增 `sim_ms`（不含 snapshot）；
+- **同机交替 3 轮中位（macOS M4 release，200 tick，workers=4）**：
+
+| 场景 | v3 tick_ms（含 snapshot） | v3 sim_ms | v3 separation | v3 snapshot | v1 tick_ms（不含 snapshot） | v1 separation | v1 snapshot |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 0.288 ms | 0.256 ms | 0.175 ms | 0.032 ms | 0.573 ms | 0.124 ms | 0.037 ms |
+| 100k | 1.754 ms | 1.418 ms | 1.135 ms | 0.339 ms | 2.023 ms | 0.849 ms | 0.404 ms |
+| 300k | 3.847 ms | 2.876 ms | 2.125 ms | 0.971 ms | 6.169 ms | 2.299 ms | 1.218 ms |
+| 500k | 6.216 ms | 4.577 ms | 3.364 ms | 1.639 ms | 10.476 ms | 3.870 ms | 2.030 ms |
+
+- 相比 Phase 1 首轮：500k `tick_ms` 18.406→6.216ms（-66.2%），separation 9.472→3.364ms（-64.5%），snapshot 7.615→1.639ms（-78.5%）；100k `tick_ms` 3.574→1.754ms（-50.9%）；
+- 确定性：四档 200 tick 的 workers=1/2/4/8 或 1/4 哈希一致，且与 Phase 1 首轮四档哈希逐位相同；
+- 需谨慎解读：v3 movement 仍为简化内核，缺少 Acquire/Combat/AI/Projectile/Fire，且与主线运动轨迹不同导致分离候选密度不同；10k/100k separation 仍略慢于主线（固定分片任务启动开销）；下一步 Phase 2 补齐完整系统并优化小规模阈值/分片策略后再做 Go/No-Go 完整 A/B。
