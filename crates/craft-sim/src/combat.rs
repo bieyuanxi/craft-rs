@@ -134,391 +134,477 @@ impl SimWorld {
         scratch: &mut Vec<u32>,
     ) {
         let total = self.units.len();
-        for idx in 0..total {
-            if !self.units[idx].alive {
-                continue;
+        if total >= 32_768 && self.stage_pool.workers() > 1 {
+            let shards = self.stage_pool.workers().min(8).min(total);
+            self.combat_active_shards
+                .resize_with(shards, Vec::new);
+            for list in &mut self.combat_active_shards[..shards] {
+                list.clear();
             }
-            // 攻击冷却/前摇/技能计时对全部存活单位按真实 tick dt 递减（不随 LOD 降频），
-            // 保证攻击频率与前摇节奏准确。
-            let (kind, idle_no_target) = {
-                let u = &mut self.units[idx];
-                u.attack_cooldown = (u.attack_cooldown - dt).max(0.0);
-                if u.attack_phase == AttackPhase::Recovery && u.attack_cooldown <= 0.0 {
-                    u.attack_phase = AttackPhase::Idle;
-                }
-                let idle_no_target = u.target.is_none()
-                    && u.attack_phase == AttackPhase::Idle
-                    && u.windup_timer == 0.0
-                    && u.windup_total == 0.0
-                    && u.windup_target.is_none()
-                    && u.windup_impact_seq == 0;
-                (u.kind, idle_no_target)
-            };
-            // 普通兵种在无目标且处于干净 Idle 状态时本 tick 只消耗冷却；
-            // 跳过小队/姿态/技能上下文加载与后续攻击分支（仅保持原状态不变）。
-            if idle_no_target
-                && !matches!(kind, UnitKind::HorseArcher | UnitKind::RoseKnight)
-            {
-                continue;
+            let Self {
+                units,
+                stage_pool,
+                combat_active_shards,
+                ..
+            } = self;
+            let mut jobs: Vec<(&mut [Unit], &mut Vec<u32>)> = Vec::with_capacity(shards);
+            let mut rest = &mut units[..];
+            let mut active_rest = &mut combat_active_shards[..shards];
+            for shard in 0..shards {
+                let start = total * shard / shards;
+                let end = total * (shard + 1) / shards;
+                let (head, tail) = rest.split_at_mut(end - start);
+                let (active_head, active_tail) = active_rest.split_at_mut(1);
+                jobs.push((head, &mut active_head[0]));
+                rest = tail;
+                active_rest = active_tail;
             }
-            // 能力计时只访问对应稀疏表；普通兵种不查表。
-            match kind {
-                UnitKind::HorseArcher => {
-                    if let Some(state) = self.horse_archer_states.get_mut(&(idx as u32))
-                        && state.weapon_swap_timer > 0.0
+            stage_pool.run_shards(&mut jobs, |shard, job| {
+                let (units, active) = job;
+                let base = total * shard / shards;
+                for (offset, u) in units.iter_mut().enumerate() {
+                    if !u.alive {
+                        continue;
+                    }
+                    let kind = u.kind;
+                    let clean_idle = u.target.is_none()
+                        && u.attack_phase == AttackPhase::Idle
+                        && u.windup_timer == 0.0
+                        && u.windup_total == 0.0
+                        && u.windup_target.is_none()
+                        && u.windup_impact_seq == 0;
+                    if clean_idle
+                        && !matches!(kind, UnitKind::HorseArcher | UnitKind::RoseKnight)
                     {
-                        state.weapon_swap_timer = (state.weapon_swap_timer - dt).max(0.0);
-                        if state.weapon_swap_timer <= 0.0 {
-                            state.weapon_swap_total = 0.0;
+                        let cooldown = u.attack_cooldown;
+                        if cooldown != 0.0 {
+                            u.attack_cooldown = (cooldown - dt).max(0.0);
                         }
+                        continue;
                     }
+                    active.push((base + offset) as u32);
                 }
-                UnitKind::RoseKnight => {
-                    if let Some(state) = self.rose_states.get_mut(&(idx as u32)) {
-                        state.spin_timer = (state.spin_timer - dt).max(0.0);
-                        state.spin_cooldown = (state.spin_cooldown - dt).max(0.0);
-                        state.heavy_cooldown = (state.heavy_cooldown - dt).max(0.0);
-                    }
+            });
+            let active_lists = std::mem::take(&mut self.combat_active_shards);
+            for list in &active_lists {
+                for &idx in list {
+                    self.update_combat_unit(idx as usize, terrain, dt, scratch);
                 }
-                _ => {}
             }
-            let CombatUnitCtx {
+            self.combat_active_shards = active_lists;
+        } else {
+            for idx in 0..total {
+                self.update_combat_unit(idx, terrain, dt, scratch);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn update_combat_unit(
+        &mut self,
+        idx: usize,
+        terrain: &dyn TerrainQuery,
+        dt: f32,
+        scratch: &mut Vec<u32>,
+    ) {
+        let u = &self.units[idx];
+        if !u.alive {
+            return;
+        }
+        let kind = u.kind;
+        let clean_idle = u.target.is_none()
+            && u.attack_phase == AttackPhase::Idle
+            && u.windup_timer == 0.0
+            && u.windup_total == 0.0
+            && u.windup_target.is_none()
+            && u.windup_impact_seq == 0;
+        if clean_idle && !matches!(kind, UnitKind::HorseArcher | UnitKind::RoseKnight) {
+            let cooldown = u.attack_cooldown;
+            if cooldown != 0.0 {
+                self.units[idx].attack_cooldown = (cooldown - dt).max(0.0);
+            }
+            return;
+        }
+        // 攻击冷却/前摇/技能计时对全部存活单位按真实 tick dt 递减（不随 LOD 降频），
+        // 保证攻击频率与前摇节奏准确。
+        let (kind, idle_no_target) = {
+            let u = &mut self.units[idx];
+            u.attack_cooldown = (u.attack_cooldown - dt).max(0.0);
+            if u.attack_phase == AttackPhase::Recovery && u.attack_cooldown <= 0.0 {
+                u.attack_phase = AttackPhase::Idle;
+            }
+            let idle_no_target = u.target.is_none()
+                && u.attack_phase == AttackPhase::Idle
+                && u.windup_timer == 0.0
+                && u.windup_total == 0.0
+                && u.windup_target.is_none()
+                && u.windup_impact_seq == 0;
+            (u.kind, idle_no_target)
+        };
+        // 普通兵种在无目标且处于干净 Idle 状态时本 tick 只消耗冷却；
+        // 跳过小队/姿态/技能上下文加载与后续攻击分支（仅保持原状态不变）。
+        if idle_no_target
+            && !matches!(kind, UnitKind::HorseArcher | UnitKind::RoseKnight)
+        {
+            return;
+        }
+        // 能力计时只访问对应稀疏表；普通兵种不查表。
+        match kind {
+            UnitKind::HorseArcher => {
+                if let Some(state) = self.horse_archer_states.get_mut(&(idx as u32))
+                    && state.weapon_swap_timer > 0.0
+                {
+                    state.weapon_swap_timer = (state.weapon_swap_timer - dt).max(0.0);
+                    if state.weapon_swap_timer <= 0.0 {
+                        state.weapon_swap_total = 0.0;
+                    }
+                }
+            }
+            UnitKind::RoseKnight => {
+                if let Some(state) = self.rose_states.get_mut(&(idx as u32)) {
+                    state.spin_timer = (state.spin_timer - dt).max(0.0);
+                    state.spin_cooldown = (state.spin_cooldown - dt).max(0.0);
+                    state.heavy_cooldown = (state.heavy_cooldown - dt).max(0.0);
+                }
+            }
+            _ => {}
+        }
+        let CombatUnitCtx {
+            stance,
+            routing,
+            order_is_charge,
+            team,
+            kind,
+            pos,
+            yaw,
+            target,
+            cooldown,
+            charge,
+            stagger,
+            impact_cooldown,
+            spin_timer,
+            spin_cooldown,
+            charge_arrived,
+            attack_phase,
+            windup_timer,
+            windup_total,
+            windup_target,
+            windup_impact_seq,
+            impact_seq,
+            weapon_mode,
+            weapon_swap_timer,
+            momentum,
+        } = {
+            let u = &self.units[idx];
+            let squad = u.squad.and_then(|sid| self.squads.get(sid.0 as usize));
+            let stance = u.manual_stance.unwrap_or_else(|| {
+                squad.map_or(u.stance, |sq| sq.stance)
+            });
+            let (routing, order_is_charge) = if u.uses_solo_order() {
+                // 独立单位/单兵独立指令：按自身指令判断冲锋，且不受小队溃逃状态压制。
+                (false, matches!(u.order, Some(Order::Charge { .. })))
+            } else if let Some(sq) = squad {
+                (
+                    sq.routing,
+                    matches!(sq.order, Some(Order::Charge { .. })),
+                )
+            } else {
+                (false, matches!(u.order, Some(Order::Charge { .. })))
+            };
+            let (spin_timer, spin_cooldown) = if kind == UnitKind::RoseKnight {
+                self.rose_states
+                    .get(&(idx as u32))
+                    .map_or((0.0, 0.0), |s| (s.spin_timer, s.spin_cooldown))
+            } else {
+                (0.0, 0.0)
+            };
+            let (weapon_mode, weapon_swap_timer) = if kind == UnitKind::HorseArcher {
+                self.horse_archer_states
+                    .get(&(idx as u32))
+                    .map_or((WeaponMode::Bow, 0.0), |s| {
+                        (s.weapon_mode, s.weapon_swap_timer)
+                    })
+            } else {
+                (WeaponMode::Bow, 0.0)
+            };
+            CombatUnitCtx {
                 stance,
                 routing,
                 order_is_charge,
-                team,
-                kind,
-                pos,
-                yaw,
-                target,
-                cooldown,
-                charge,
-                stagger,
-                impact_cooldown,
+                team: u.team,
+                kind: u.kind,
+                pos: u.pos,
+                yaw: u.yaw,
+                target: u.target,
+                cooldown: u.attack_cooldown,
+                charge: u.charge,
+                stagger: u.stagger,
+                impact_cooldown: u.impact_cooldown,
                 spin_timer,
                 spin_cooldown,
-                charge_arrived,
-                attack_phase,
-                windup_timer,
-                windup_total,
-                windup_target,
-                windup_impact_seq,
-                impact_seq,
+                charge_arrived: u.charge_arrived,
+                attack_phase: u.attack_phase,
+                windup_timer: u.windup_timer,
+                windup_total: u.windup_total,
+                windup_target: u.windup_target,
+                windup_impact_seq: u.windup_impact_seq,
+                impact_seq: u.impact_seq,
                 weapon_mode,
                 weapon_swap_timer,
-                momentum,
-            } = {
-                let u = &self.units[idx];
-                let squad = u.squad.and_then(|sid| self.squads.get(sid.0 as usize));
-                let stance = u.manual_stance.unwrap_or_else(|| {
-                    squad.map_or(u.stance, |sq| sq.stance)
-                });
-                let (routing, order_is_charge) = if u.uses_solo_order() {
-                    // 独立单位/单兵独立指令：按自身指令判断冲锋，且不受小队溃逃状态压制。
-                    (false, matches!(u.order, Some(Order::Charge { .. })))
-                } else if let Some(sq) = squad {
-                    (
-                        sq.routing,
-                        matches!(sq.order, Some(Order::Charge { .. })),
-                    )
-                } else {
-                    (false, matches!(u.order, Some(Order::Charge { .. })))
-                };
-                let (spin_timer, spin_cooldown) = if kind == UnitKind::RoseKnight {
-                    self.rose_states
-                        .get(&(idx as u32))
-                        .map_or((0.0, 0.0), |s| (s.spin_timer, s.spin_cooldown))
-                } else {
-                    (0.0, 0.0)
-                };
-                let (weapon_mode, weapon_swap_timer) = if kind == UnitKind::HorseArcher {
-                    self.horse_archer_states
-                        .get(&(idx as u32))
-                        .map_or((WeaponMode::Bow, 0.0), |s| {
-                            (s.weapon_mode, s.weapon_swap_timer)
-                        })
-                } else {
-                    (WeaponMode::Bow, 0.0)
-                };
-                CombatUnitCtx {
-                    stance,
-                    routing,
-                    order_is_charge,
-                    team: u.team,
-                    kind: u.kind,
-                    pos: u.pos,
-                    yaw: u.yaw,
-                    target: u.target,
-                    cooldown: u.attack_cooldown,
-                    charge: u.charge,
-                    stagger: u.stagger,
-                    impact_cooldown: u.impact_cooldown,
-                    spin_timer,
-                    spin_cooldown,
-                    charge_arrived: u.charge_arrived,
-                    attack_phase: u.attack_phase,
-                    windup_timer: u.windup_timer,
-                    windup_total: u.windup_total,
-                    windup_target: u.windup_target,
-                    windup_impact_seq: u.windup_impact_seq,
-                    impact_seq: u.impact_seq,
-                    weapon_mode,
-                    weapon_swap_timer,
-                    momentum: u.momentum,
+                momentum: u.momentum,
+            }
+        };
+        if stance == Stance::HoldFire || routing {
+            // 收火/溃逃时立即中断旋转大剑与前摇，避免状态残留。
+            if spin_timer > 0.0
+                && let Some(state) = self.rose_knight_state_mut(idx)
+            {
+                state.spin_timer = 0.0;
+            }
+            self.clear_attack_phase(idx);
+            return;
+        }
+        // 旋转大剑进行中：保持攻击姿态并跳过普通攻击，技能伤害在触发 tick 一次性结算。
+        if spin_timer > 0.0 {
+            self.units[idx].state = UnitState::Attacking;
+            return;
+        }
+        let skirmisher = kind.def().skirmisher;
+        // 双武器切换滞回：目标贴身切短剑、拉开/失去目标切回弓；换武器期间不能攻击。
+        if let Some(sk) = skirmisher {
+            if weapon_swap_timer > 0.0 {
+                return;
+            }
+            let target_dist = target.and_then(|tid| {
+                is_valid_enemy_target(&self.units, team, tid).then(|| {
+                    let tp = self.units[tid.0 as usize].pos;
+                    let dx = tp.x - pos.x;
+                    let dz = tp.z - pos.z;
+                    (dx * dx + dz * dz).sqrt()
+                })
+            });
+            let switch_to = match weapon_mode {
+                WeaponMode::Bow => target_dist
+                    .filter(|d| *d <= sk.melee_enter_distance)
+                    .map(|_| WeaponMode::Sword),
+                WeaponMode::Sword => {
+                    if target_dist.is_none_or(|d| d >= sk.melee_exit_distance) {
+                        Some(WeaponMode::Bow)
+                    } else {
+                        None
+                    }
                 }
             };
-            if stance == Stance::HoldFire || routing {
-                // 收火/溃逃时立即中断旋转大剑与前摇，避免状态残留。
-                if spin_timer > 0.0
-                    && let Some(state) = self.rose_knight_state_mut(idx)
-                {
-                    state.spin_timer = 0.0;
+            if let Some(mode) = switch_to {
+                if let Some(state) = self.horse_archer_state_mut(idx) {
+                    state.weapon_mode = mode;
+                    state.weapon_swap_timer = sk.swap_time;
+                    state.weapon_swap_total = sk.swap_time;
                 }
                 self.clear_attack_phase(idx);
-                continue;
+                return;
             }
-            // 旋转大剑进行中：保持攻击姿态并跳过普通攻击，技能伤害在触发 tick 一次性结算。
-            if spin_timer > 0.0 {
-                self.units[idx].state = UnitState::Attacking;
-                continue;
-            }
-            let skirmisher = kind.def().skirmisher;
-            // 双武器切换滞回：目标贴身切短剑、拉开/失去目标切回弓；换武器期间不能攻击。
-            if let Some(sk) = skirmisher {
-                if weapon_swap_timer > 0.0 {
-                    continue;
-                }
-                let target_dist = target.and_then(|tid| {
-                    is_valid_enemy_target(&self.units, team, tid).then(|| {
-                        let tp = self.units[tid.0 as usize].pos;
-                        let dx = tp.x - pos.x;
-                        let dz = tp.z - pos.z;
-                        (dx * dx + dz * dz).sqrt()
-                    })
-                });
-                let switch_to = match weapon_mode {
-                    WeaponMode::Bow => target_dist
-                        .filter(|d| *d <= sk.melee_enter_distance)
-                        .map(|_| WeaponMode::Sword),
-                    WeaponMode::Sword => {
-                        if target_dist.is_none_or(|d| d >= sk.melee_exit_distance) {
-                            Some(WeaponMode::Bow)
-                        } else {
-                            None
-                        }
-                    }
-                };
-                if let Some(mode) = switch_to {
-                    if let Some(state) = self.horse_archer_state_mut(idx) {
-                        state.weapon_mode = mode;
-                        state.weapon_swap_timer = sk.swap_time;
-                        state.weapon_swap_total = sk.swap_time;
-                    }
-                    self.clear_attack_phase(idx);
-                    continue;
-                }
-            }
-            let active = kind.active_weapon(weapon_mode);
-            // 近战前摇阶段：逐 tick 校验目标/失稳并推进计时；归零当 tick 为命中帧（Release）。
-            if attack_phase == AttackPhase::Windup {
-                let Some(tid) = windup_target else {
-                    self.clear_attack_phase(idx);
-                    continue;
-                };
-                if self.units[idx].target != Some(tid)
-                    || !is_valid_enemy_target(&self.units, team, tid)
-                {
-                    self.clear_attack_phase(idx);
-                    continue;
-                }
-                // 前摇期间新发生的撞击失稳会打断起手（不产生伤害也不进入冷却）；
-                // 起手前已存在的失调只影响移速/压入，不阻止挥砍（避免冲锋接敌打击自己）。
-                if impact_seq != windup_impact_seq {
-                    self.clear_attack_phase(idx);
-                    continue;
-                }
-                let target_pos = self.units[tid.0 as usize].pos;
-                let dx = target_pos.x - pos.x;
-                let dz = target_pos.z - pos.z;
-                let dist = (dx * dx + dz * dz).sqrt();
-                if !dist.is_finite() {
-                    self.clear_attack_phase(idx);
-                    continue;
-                }
-                let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
-                self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
-                let remaining = windup_timer - dt;
-                self.units[idx].state = UnitState::Attacking;
-                if remaining > 0.0 {
-                    self.units[idx].windup_timer = remaining;
-                    continue;
-                }
-                // 命中帧：先转入收招并按剩余动作周期设置冷却；再以当前状态判定命中/挥空。
-                let interval = sanitized_interval(active.interval);
-                self.units[idx].attack_phase = AttackPhase::Recovery;
-                self.units[idx].windup_timer = 0.0;
-                self.units[idx].windup_total = 0.0;
-                self.units[idx].windup_target = None;
-                self.units[idx].windup_impact_seq = 0;
-                self.units[idx].attack_cooldown = (interval - windup_total).max(0.0);
-                let in_range = dist <= active.range;
-                let stats = kind.default_stats();
-                let line_clear = attack_los_clear(terrain, &stats, active, pos, target_pos);
-                if in_range && line_clear {
-                    self.resolve_melee_hit(idx, tid, dx, dz, kind, active.damage);
-                }
-                continue;
-            }
-            let Some(tid) = target else {
-                continue;
+        }
+        let active = kind.active_weapon(weapon_mode);
+        // 近战前摇阶段：逐 tick 校验目标/失稳并推进计时；归零当 tick 为命中帧（Release）。
+        if attack_phase == AttackPhase::Windup {
+            let Some(tid) = windup_target else {
+                self.clear_attack_phase(idx);
+                return;
             };
-            if !is_valid_enemy_target(&self.units, team, tid) {
-                continue;
+            if self.units[idx].target != Some(tid)
+                || !is_valid_enemy_target(&self.units, team, tid)
+            {
+                self.clear_attack_phase(idx);
+                return;
+            }
+            // 前摇期间新发生的撞击失稳会打断起手（不产生伤害也不进入冷却）；
+            // 起手前已存在的失调只影响移速/压入，不阻止挥砍（避免冲锋接敌打击自己）。
+            if impact_seq != windup_impact_seq {
+                self.clear_attack_phase(idx);
+                return;
             }
             let target_pos = self.units[tid.0 as usize].pos;
             let dx = target_pos.x - pos.x;
             let dz = target_pos.z - pos.z;
             let dist = (dx * dx + dz * dz).sqrt();
             if !dist.is_finite() {
-                continue;
-            }
-            // 特殊能力「旋转大剑」：敌人进入技能半径且冷却就绪时优先触发（先于普攻距离判定）。
-            // 设计说明：以当前有效目标进入半径作为触发条件（与普攻共用小队集火目标），
-            // 避免无目标/隔墙时凭空触发；半径内其他敌人由空间查询统一收集结算，不要求逐个成为目标。
-            // 旋转大剑为近战范围攻击，固定使用近战低位视线。
-            if let Some(spin) = kind.def().special.and_then(|special| special.spin)
-                && spin_cooldown <= 0.0
-                && dist <= spin.radius
-                && attack_line_clear(terrain, false, pos, target_pos)
-            {
-                let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
-                self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
                 self.clear_attack_phase(idx);
-                self.perform_rose_spin(idx, terrain, pos, dt, scratch);
-                continue;
+                return;
             }
-            if dist > active.range {
-                continue;
-            }
-            let stats = kind.default_stats();
-            // 面向目标（平滑转向）。
             let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
             self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
-            // 地形阻挡检查（近战用低视线高度，禁止隔 1m 实心墙对砍）；
-            // 高抛弓手走抛物线越顶弹道，不做直线视线拦截。
-            if !attack_los_clear(terrain, &stats, active, pos, target_pos) {
-                continue;
+            let remaining = windup_timer - dt;
+            self.units[idx].state = UnitState::Attacking;
+            if remaining > 0.0 {
+                self.units[idx].windup_timer = remaining;
+                return;
             }
-            if cooldown > 0.0 {
-                continue;
-            }
+            // 命中帧：先转入收招并按剩余动作周期设置冷却；再以当前状态判定命中/挥空。
             let interval = sanitized_interval(active.interval);
-            let is_ranged = active.is_ranged;
-            if !is_ranged {
-                // 冲锋压入阶段：高冲锋骑兵或冲锋指令下的近战单位尚未接触目标身体时保持冲势，
-                // 先由分离阶段的动量碰撞结算冲撞伤害/击退/减速，再进入常规近战挥砍。
-                // 弓骑兵不参与骑兵冲锋压入（Charge 指令含义为放弃风筝全速压上）。
-                let pressing = stagger < PRESS_STAGGER_LIMIT
-                    && impact_cooldown <= 0.0
-                    && skirmisher.is_none()
-                    && ((kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY)
-                        && charge.clamp(0.0, 1.0) >= PRESS_CHARGE_MIN)
-                        || (!charge_arrived && order_is_charge));
-                if pressing && dist > stats.radius + self.units[tid.0 as usize].stats().radius {
-                    continue;
-                }
-                let windup = active.windup;
-                if windup > 0.0 {
-                    // 近战前摇：先播放起手动作，命中帧（windup 结束当 tick）再校验并结算伤害。
-                    let u = &mut self.units[idx];
-                    u.attack_phase = AttackPhase::Windup;
-                    u.windup_timer = windup;
-                    u.windup_total = windup;
-                    u.windup_target = Some(tid);
-                    u.windup_impact_seq = impact_seq;
-                    u.state = UnitState::Attacking;
-                    continue;
-                }
-                // 兜底：未配置前摇的近战兵种保持旧的即时结算行为。
-                self.units[idx].attack_phase = AttackPhase::Recovery;
-                self.units[idx].windup_timer = 0.0;
-                self.units[idx].windup_total = 0.0;
-                self.units[idx].windup_target = None;
-                self.units[idx].windup_impact_seq = 0;
-                self.units[idx].attack_cooldown = interval;
-                self.units[idx].state = UnitState::Attacking;
+            self.units[idx].attack_phase = AttackPhase::Recovery;
+            self.units[idx].windup_timer = 0.0;
+            self.units[idx].windup_total = 0.0;
+            self.units[idx].windup_target = None;
+            self.units[idx].windup_impact_seq = 0;
+            self.units[idx].attack_cooldown = (interval - windup_total).max(0.0);
+            let in_range = dist <= active.range;
+            let stats = kind.default_stats();
+            let line_clear = attack_los_clear(terrain, &stats, active, pos, target_pos);
+            if in_range && line_clear {
                 self.resolve_melee_hit(idx, tid, dx, dz, kind, active.damage);
-            } else {
-                let origin = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
-                let aim = Vec3::new(target_pos.x, target_pos.y + EYE_HEIGHT, target_pos.z);
-                let gravity = self.config.gravity * stats.projectile_gravity;
-                let velocity = if stats.high_arc {
-                    let Some(v) = solve_high_arc_velocity(
-                        origin,
-                        aim,
-                        stats.projectile_speed_min,
-                        stats.projectile_speed,
-                        gravity,
-                    ) else {
-                        // 超出抛射包络（过陡上坡/超最大射程）：本 tick 不开火，等待目标进入可解算范围。
-                        continue;
-                    };
-                    v
-                } else {
-                    solve_launch_velocity(origin, aim, stats.projectile_speed, gravity)
-                };
-                let velocity = {
-                    let u = &mut self.units[idx];
-                    if stats.high_arc {
-                        apply_spread_with_speed(
-                            velocity,
-                            stats.spread,
-                            stats.speed_spread,
-                            &mut u.rng,
-                        )
-                    } else {
-                        // 骑射移动射击惩罚：按实际速度/基础速度比例叠加移动散布。
-                        let actual_speed = momentum.length() / kind.mass().max(1e-3);
-                        let ratio = if stats.speed > 0.0 {
-                            actual_speed / stats.speed
-                        } else {
-                            0.0
-                        };
-                        let spread = effective_shot_spread(&stats, skirmisher, ratio);
-                        apply_spread(velocity, spread, &mut u.rng)
-                    }
-                };
-                // 发射瞬间记录权威俯仰角（含下射负号），供表现层投影直接使用。
-                let shot_pitch = launch_pitch(velocity);
-                let owner = UnitId(idx as u32);
-                let kind_proj = projectile_kind_for(kind, &stats);
-                self.projectiles.push(Projectile {
-                    kind: kind_proj,
-                    owner,
-                    attacker: kind,
-                    team,
-                    pos: origin,
-                    velocity,
-                    launch_pitch: shot_pitch,
-                    gravity_multiplier: stats.projectile_gravity,
-                    damage: active.damage,
-                    splash_radius: stats.splash_radius,
-                    age: 0.0,
-                    alive: true,
-                });
-                self.events.push(SimEvent::Shot {
-                    owner,
-                    launch_pitch: shot_pitch,
-                });
-                // 远程/火炮无前摇：开火即进入收招/冷却阶段，弹丸飞行时间提供命中延迟。
-                self.units[idx].attack_phase = AttackPhase::Recovery;
-                self.units[idx].windup_timer = 0.0;
-                self.units[idx].windup_total = 0.0;
-                self.units[idx].windup_target = None;
-                self.units[idx].windup_impact_seq = 0;
-                self.units[idx].attack_cooldown = interval;
-                self.units[idx].state = UnitState::Attacking;
             }
+            return;
+        }
+        let Some(tid) = target else {
+            return;
+        };
+        if !is_valid_enemy_target(&self.units, team, tid) {
+            return;
+        }
+        let target_pos = self.units[tid.0 as usize].pos;
+        let dx = target_pos.x - pos.x;
+        let dz = target_pos.z - pos.z;
+        let dist = (dx * dx + dz * dz).sqrt();
+        if !dist.is_finite() {
+            return;
+        }
+        // 特殊能力「旋转大剑」：敌人进入技能半径且冷却就绪时优先触发（先于普攻距离判定）。
+        // 设计说明：以当前有效目标进入半径作为触发条件（与普攻共用小队集火目标），
+        // 避免无目标/隔墙时凭空触发；半径内其他敌人由空间查询统一收集结算，不要求逐个成为目标。
+        // 旋转大剑为近战范围攻击，固定使用近战低位视线。
+        if let Some(spin) = kind.def().special.and_then(|special| special.spin)
+            && spin_cooldown <= 0.0
+            && dist <= spin.radius
+            && attack_line_clear(terrain, false, pos, target_pos)
+        {
+            let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
+            self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
+            self.clear_attack_phase(idx);
+            self.perform_rose_spin(idx, terrain, pos, dt, scratch);
+            return;
+        }
+        if dist > active.range {
+            return;
+        }
+        let stats = kind.default_stats();
+        // 面向目标（平滑转向）。
+        let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
+        self.units[idx].yaw = smooth_yaw(yaw, desired_yaw, TURN_RATE * dt);
+        // 地形阻挡检查（近战用低视线高度，禁止隔 1m 实心墙对砍）；
+        // 高抛弓手走抛物线越顶弹道，不做直线视线拦截。
+        if !attack_los_clear(terrain, &stats, active, pos, target_pos) {
+            return;
+        }
+        if cooldown > 0.0 {
+            return;
+        }
+        let interval = sanitized_interval(active.interval);
+        let is_ranged = active.is_ranged;
+        if !is_ranged {
+            // 冲锋压入阶段：高冲锋骑兵或冲锋指令下的近战单位尚未接触目标身体时保持冲势，
+            // 先由分离阶段的动量碰撞结算冲撞伤害/击退/减速，再进入常规近战挥砍。
+            // 弓骑兵不参与骑兵冲锋压入（Charge 指令含义为放弃风筝全速压上）。
+            let pressing = stagger < PRESS_STAGGER_LIMIT
+                && impact_cooldown <= 0.0
+                && skirmisher.is_none()
+                && ((kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY)
+                    && charge.clamp(0.0, 1.0) >= PRESS_CHARGE_MIN)
+                    || (!charge_arrived && order_is_charge));
+            if pressing && dist > stats.radius + self.units[tid.0 as usize].stats().radius {
+                return;
+            }
+            let windup = active.windup;
+            if windup > 0.0 {
+                // 近战前摇：先播放起手动作，命中帧（windup 结束当 tick）再校验并结算伤害。
+                let u = &mut self.units[idx];
+                u.attack_phase = AttackPhase::Windup;
+                u.windup_timer = windup;
+                u.windup_total = windup;
+                u.windup_target = Some(tid);
+                u.windup_impact_seq = impact_seq;
+                u.state = UnitState::Attacking;
+                return;
+            }
+            // 兜底：未配置前摇的近战兵种保持旧的即时结算行为。
+            self.units[idx].attack_phase = AttackPhase::Recovery;
+            self.units[idx].windup_timer = 0.0;
+            self.units[idx].windup_total = 0.0;
+            self.units[idx].windup_target = None;
+            self.units[idx].windup_impact_seq = 0;
+            self.units[idx].attack_cooldown = interval;
+            self.units[idx].state = UnitState::Attacking;
+            self.resolve_melee_hit(idx, tid, dx, dz, kind, active.damage);
+        } else {
+            let origin = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
+            let aim = Vec3::new(target_pos.x, target_pos.y + EYE_HEIGHT, target_pos.z);
+            let gravity = self.config.gravity * stats.projectile_gravity;
+            let velocity = if stats.high_arc {
+                let Some(v) = solve_high_arc_velocity(
+                    origin,
+                    aim,
+                    stats.projectile_speed_min,
+                    stats.projectile_speed,
+                    gravity,
+                ) else {
+                    // 超出抛射包络（过陡上坡/超最大射程）：本 tick 不开火，等待目标进入可解算范围。
+                    return;
+                };
+                v
+            } else {
+                solve_launch_velocity(origin, aim, stats.projectile_speed, gravity)
+            };
+            let velocity = {
+                let u = &mut self.units[idx];
+                if stats.high_arc {
+                    apply_spread_with_speed(
+                        velocity,
+                        stats.spread,
+                        stats.speed_spread,
+                        &mut u.rng,
+                    )
+                } else {
+                    // 骑射移动射击惩罚：按实际速度/基础速度比例叠加移动散布。
+                    let actual_speed = momentum.length() / kind.mass().max(1e-3);
+                    let ratio = if stats.speed > 0.0 {
+                        actual_speed / stats.speed
+                    } else {
+                        0.0
+                    };
+                    let spread = effective_shot_spread(&stats, skirmisher, ratio);
+                    apply_spread(velocity, spread, &mut u.rng)
+                }
+            };
+            // 发射瞬间记录权威俯仰角（含下射负号），供表现层投影直接使用。
+            let shot_pitch = launch_pitch(velocity);
+            let owner = UnitId(idx as u32);
+            let kind_proj = projectile_kind_for(kind, &stats);
+            self.projectiles.push(Projectile {
+                kind: kind_proj,
+                owner,
+                attacker: kind,
+                team,
+                pos: origin,
+                velocity,
+                launch_pitch: shot_pitch,
+                gravity_multiplier: stats.projectile_gravity,
+                damage: active.damage,
+                splash_radius: stats.splash_radius,
+                age: 0.0,
+                alive: true,
+            });
+            self.events.push(SimEvent::Shot {
+                owner,
+                launch_pitch: shot_pitch,
+            });
+            // 远程/火炮无前摇：开火即进入收招/冷却阶段，弹丸飞行时间提供命中延迟。
+            self.units[idx].attack_phase = AttackPhase::Recovery;
+            self.units[idx].windup_timer = 0.0;
+            self.units[idx].windup_total = 0.0;
+            self.units[idx].windup_target = None;
+            self.units[idx].windup_impact_seq = 0;
+            self.units[idx].attack_cooldown = interval;
+            self.units[idx].state = UnitState::Attacking;
         }
     }
 
@@ -780,6 +866,81 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn parallel_combat_scan_matches_serial_across_workers() {
+        let terrain = FlatTerrain;
+        let make_world = |workers: usize| {
+            let config = SimConfig {
+                parallel_workers: Some(workers),
+                ..SimConfig::default()
+            };
+            let mut world = SimWorld::with_seed(flat_nav(), config, 0x1234_5678);
+            for i in 0..32_768u32 {
+                let kind = match i % 97 {
+                    0 => UnitKind::HorseArcher,
+                    1 => UnitKind::RoseKnight,
+                    2 => UnitKind::Archer,
+                    _ => UnitKind::Swordsman,
+                };
+                let pos = Vec2::new(
+                    (i % 64) as f32 * 0.9 + 0.5,
+                    ((i / 64) % 64) as f32 * 0.9 + 0.5,
+                );
+                world.spawn_unit(kind, TeamId((i % 2) as u8), pos);
+            }
+            // 混合空闲冷却、目标、前摇与特殊兵种，覆盖并行扫描与活跃处理两条路径。
+            for &idx in &[0usize, 1, 2, 3, 100, 1000, 16_384, 32_767] {
+                world.units[idx].attack_cooldown = 0.25;
+            }
+            world.units[3].target = Some(UnitId(4));
+            world.units[4].target = Some(UnitId(3));
+            world.units[100].attack_phase = AttackPhase::Windup;
+            world.units[100].windup_timer = 0.1;
+            world.units[100].windup_total = 0.2;
+            world.units[100].windup_target = Some(UnitId(101));
+            world.units[100].windup_impact_seq = world.units[100].impact_seq;
+            world.units[16_384].attack_phase = AttackPhase::Recovery;
+            world
+        };
+        let mut serial = make_world(1);
+        let mut parallel = make_world(4);
+        let mut scratch = Vec::new();
+        let dt = 1.0 / 32.0;
+        serial.update_combat(&terrain, dt, &mut scratch);
+        parallel.update_combat(&terrain, dt, &mut scratch);
+        let digest = |world: &SimWorld| {
+            let mut out = Vec::with_capacity(world.units.len() * 22);
+            for u in &world.units {
+                out.push(u.alive as u64);
+                out.push(u.attack_cooldown.to_bits() as u64);
+                out.push(u.attack_phase as u64);
+                out.push(u.windup_timer.to_bits() as u64);
+                out.push(u.windup_total.to_bits() as u64);
+                out.push(u.windup_target.map_or(u32::MAX as u64, |id| id.0 as u64));
+                out.push(u.windup_impact_seq as u64);
+                out.push(u.impact_seq as u64);
+                out.push(u.hp.to_bits() as u64);
+                out.push(u.state as u64);
+                out.push(u.target.map_or(u32::MAX as u64, |id| id.0 as u64));
+                out.push(u.pos.x.to_bits() as u64);
+                out.push(u.pos.y.to_bits() as u64);
+                out.push(u.pos.z.to_bits() as u64);
+                out.push(u.yaw.to_bits() as u64);
+                out.push(u.charge.to_bits() as u64);
+                out.push(u.stagger.to_bits() as u64);
+                out.push(u.impact_cooldown.to_bits() as u64);
+                out.push(u.momentum.x.to_bits() as u64);
+                out.push(u.momentum.y.to_bits() as u64);
+                out.push(u.knockback.x.to_bits() as u64);
+                out.push(u.knockback.y.to_bits() as u64);
+            }
+            out
+        };
+        assert_eq!(digest(&serial), digest(&parallel));
+        assert_eq!(serial.projectiles.len(), parallel.projectiles.len());
+        assert_eq!(serial.events.len(), parallel.events.len());
     }
 
     #[test]

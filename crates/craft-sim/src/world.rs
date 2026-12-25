@@ -78,6 +78,7 @@ impl SimWorld {
             ai_stats: AiStats::default(),
             stage_profiling: false,
             stage_samples: Vec::new(),
+            combat_active_shards: Vec::new(),
         }
     }
 

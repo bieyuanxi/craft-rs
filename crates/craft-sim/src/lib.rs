@@ -152,4 +152,6 @@ pub struct SimWorld {
     stage_profiling: bool,
     /// 开启分阶段计时后累计的每步耗时样本。
     stage_samples: Vec<StageDurations>,
+    /// 复用缓冲：战斗阶段并行扫描得到的活跃单位下标分片（按 UnitId 升序处理）。
+    combat_active_shards: Vec<Vec<u32>>,
 }

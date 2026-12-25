@@ -1,0 +1,175 @@
+{
+  "record": "2026-12-25-combat-active-scan",
+  "code": {
+    "baseline": "main@08455f9 (code 42146c4)",
+    "initial": "7297c44",
+    "fix": "832ad6e",
+    "pr": "#131"
+  },
+  "macos": {
+    "environment": "macOS 27.0.1 / Apple M4 10-core / 16GB / release lto=thin codegen-units=1",
+    "headless_200_ticks_median_3_rounds": {
+      "10k": {
+        "tick_base": 0.583,
+        "tick_new": 0.582,
+        "combat_base": 0.031,
+        "combat_new": 0.028
+      },
+      "100k": {
+        "tick_base": 2.359,
+        "tick_new": 2.248,
+        "tick_delta_pct": -4.7,
+        "combat_base": 0.219,
+        "combat_new": 0.112
+      },
+      "300k": {
+        "tick_base": 7.508,
+        "tick_new": 7.316,
+        "tick_delta_pct": -2.6,
+        "combat_base": 0.789,
+        "combat_new": 0.597
+      },
+      "500k": {
+        "tick_base": 12.944,
+        "tick_new": 12.553,
+        "tick_delta_pct": -3.0,
+        "combat_base": 1.405,
+        "combat_new": 1.053
+      }
+    },
+    "tests": "workspace tests/check/clippy/perf_records check pass; parallel combat unit test passes"
+  },
+  "windows": {
+    "environment": "Windows 10 Home 19045 / Ryzen 7 6800H 8C16T / 15.2 GiB / RTX 3060 Laptop Vulkan 617.42 / rustc 1.100.1 / release lto=thin codegen-units=1",
+    "checks": {
+      "check": "pass",
+      "tests": "297 passed, 0 failed, 1 ignored",
+      "clippy": "exit 0 no new warnings",
+      "perf_records_check": "PASS"
+    },
+    "headless_ab_5_rounds": {
+      "10k": {
+        "tick_base": 1.823,
+        "tick_new": 1.796,
+        "tick_delta_pct": -1.5,
+        "tick_p95_base": 2.425,
+        "tick_p95_new": 2.412,
+        "combat_base": 0.073,
+        "combat_new": 0.064,
+        "combat_delta_pct": -11.4,
+        "combat_p95_base": 0.163,
+        "combat_p95_new": 0.154,
+        "movement_base": 1.29,
+        "movement_new": 1.262,
+        "acquire_base": 0.138,
+        "acquire_new": 0.138,
+        "separation_base": 0.309,
+        "separation_new": 0.311
+      },
+      "100k": {
+        "tick_base": 7.765,
+        "tick_new": 7.166,
+        "tick_delta_pct": -7.7,
+        "tick_p95_base": 9.176,
+        "tick_p95_new": 8.569,
+        "combat_base": 0.852,
+        "combat_new": 0.364,
+        "combat_delta_pct": -57.2,
+        "combat_p95_base": 1.078,
+        "combat_p95_new": 0.488,
+        "movement_base": 2.435,
+        "movement_new": 2.596,
+        "acquire_base": 1.06,
+        "acquire_new": 0.803,
+        "separation_base": 3.196,
+        "separation_new": 3.193
+      },
+      "300k": {
+        "tick_base": 25.095,
+        "tick_new": 23.51,
+        "tick_delta_pct": -6.3,
+        "tick_p95_base": 28.351,
+        "tick_p95_new": 26.975,
+        "combat_base": 2.985,
+        "combat_new": 1.288,
+        "combat_delta_pct": -56.9,
+        "combat_p95_base": 3.422,
+        "combat_p95_new": 1.496,
+        "movement_base": 8.94,
+        "movement_new": 9.32,
+        "acquire_base": 3.047,
+        "acquire_new": 2.804,
+        "separation_base": 9.192,
+        "separation_new": 9.183
+      },
+      "500k": {
+        "tick_base": 42.96,
+        "tick_new": 40.561,
+        "tick_delta_pct": -5.6,
+        "tick_p95_base": 52.067,
+        "tick_p95_new": 49.883,
+        "combat_base": 5.025,
+        "combat_new": 2.083,
+        "combat_delta_pct": -58.6,
+        "combat_p95_base": 5.634,
+        "combat_p95_new": 2.374,
+        "movement_base": 15.912,
+        "movement_new": 16.788,
+        "acquire_base": 4.992,
+        "acquire_new": 4.676,
+        "separation_base": 15.193,
+        "separation_new": 15.227
+      }
+    },
+    "gui_ab": {
+      "100k_default": {
+        "fps_base": 179.1,
+        "fps_new": 180.8,
+        "sim_ms_base": 18.2,
+        "sim_ms_new": 16.95,
+        "sim_delta_pct": -6.9,
+        "pack_ms_base": 3.14,
+        "pack_ms_new": 3.01
+      },
+      "100k_closeup": {
+        "fps_base": 191.1,
+        "fps_new": 190.8,
+        "sim_ms_base": 18.56,
+        "sim_ms_new": 17.3,
+        "sim_delta_pct": -6.8,
+        "pack_ms_base": 2.41,
+        "pack_ms_new": 2.15
+      },
+      "300k_closeup": {
+        "fps_base": 93.0,
+        "fps_new": 96.8,
+        "sim_ms_base": 42.53,
+        "sim_ms_new": 37.23,
+        "sim_delta_pct": -12.5,
+        "pack_ms_base": 4.98,
+        "pack_ms_new": 4.83
+      },
+      "500k_closeup": {
+        "fps_base": 88.2,
+        "fps_new": 87.4,
+        "sim_ms_base": 63.31,
+        "sim_ms_new": 60.23,
+        "sim_delta_pct": -4.9,
+        "pack_ms_base": 5.98,
+        "pack_ms_new": 5.78
+      }
+    },
+    "screenshots": "100k default, 300k/500k closeup, fire_pot_demo, horse_archer_demo, rose_knight_spin_demo all 2880x1800 normal, no errors",
+    "hashes": {
+      "4scales": [
+        "0xda20d345ebd98766",
+        "0x2e45cc977bdcfc98",
+        "0x0c46b16abd0d11eb",
+        "0xdbd22f3293bfd4f6"
+      ],
+      "workers_extra": "all pass"
+    },
+    "regression_fix": "initial 7297c44 showed 10k tick +8.6%/combat +63.1%/movement +8.9%; fixed in 832ad6e via inline(always) and moving combat_active_shards to end of SimWorld; retest 5/5 rounds 10k tick -1.5%, combat -11.4%, movement -2.2%",
+    "conclusion": "pass: large scenes combat -56.9%..-58.6%, tick -5.6%..-7.7%, GUI sim -4.9%..-12.5%; 10k fixed no regression; hashes/screenshots/tests pass"
+  }
+}
