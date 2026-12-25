@@ -294,6 +294,19 @@ fn main() {
         "snapshot": summarize(stage_series(&stage_samples, |s| s.snapshot_ms)),
     });
     let first_tick_ms = tick_ms.first().copied().unwrap_or(0.0);
+    let mut alive_by_kind = std::collections::BTreeMap::new();
+    let mut alive_by_state = std::collections::BTreeMap::new();
+    for unit in &snap.units {
+        *alive_by_kind
+            .entry(unit.kind.tag().to_string())
+            .or_insert(0usize) += 1;
+        *alive_by_state
+            .entry(unit.state.tag().to_string())
+            .or_insert(0usize) += 1;
+    }
+    let active_units = avg_of(&stage_samples, |s| f64::from(s.combat_active));
+    let in_range_units = avg_of(&stage_samples, |s| f64::from(s.combat_in_range));
+    let combat_actions = avg_of(&stage_samples, |s| f64::from(s.combat_actions));
     let report = serde_json::json!({
         "scene": scene.name,
         "scene_path": args.scene.to_string_lossy(),
@@ -315,7 +328,12 @@ fn main() {
         "sim_ms": summarize(sim_ms),
         "stage_ms": stage_ms,
         "stage_stats": stage_stats,
+        "combat_active_avg": active_units,
+        "combat_in_range_avg": in_range_units,
+        "combat_actions_avg": combat_actions,
         "alive_units": snap.units.len(),
+        "alive_by_kind": alive_by_kind,
+        "alive_by_state": alive_by_state,
         "deaths": setup.units.saturating_sub(snap.units.len()),
         "projectiles": world.resource::<SimProjectiles>().items.len(),
         "flow_computed_total": nav.flow_computed_total,

@@ -20,7 +20,8 @@ use crate::fire::{
     MAX_FIRE_PATCHES, seconds_to_ticks,
 };
 use crate::resources::{
-    SimClock, SimFirePatch, SimFireState, SimParams, SimTerrain, SimTerrainEvents, StageTimings,
+    SimClock, SimFirePatch, SimFireState, SimNav, SimParams, SimTerrain, SimTerrainEvents,
+    StageTimings,
 };
 use crate::separation::{SEP_MAX_SPEED, SepScratch};
 
@@ -389,85 +390,131 @@ pub fn projectile_system(world: &mut World) {
             world.resource_scope(|world, params: Mut<SimParams>| {
                 world.resource_scope(|world, mut fire: Mut<SimFireState>| {
                     world.resource_scope(|world, mut terrain_events: Mut<SimTerrainEvents>| {
-                        world.resource_scope(|world, scratch: Mut<SepScratch>| {
-                            if scratch.grid_tick != tick {
-                                return;
-                            }
-                            let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
-                            let mut splash_buf: Vec<usize> = Vec::new();
-                            {
-                                let mut query = world.query_filtered::<(
-                                    &SimIdentity,
-                                    &SimPose,
-                                    &SimHealth,
-                                    &SimOrderState,
-                                ), ()>();
-                                let Ok(iter) = query.contiguous_iter(world) else {
-                                    return;
-                                };
-                                #[allow(clippy::type_complexity)]
-                                let tables: Vec<(
-                                    &[SimIdentity],
-                                    &[SimPose],
-                                    &[SimHealth],
-                                    &[SimOrderState],
-                                )> = iter.collect();
-                                if tables.len() != 1 {
+                        world.resource_scope(|world, nav: Mut<SimNav>| {
+                            world.resource_scope(|world, scratch: Mut<SepScratch>| {
+                                if scratch.grid_tick != tick {
                                     return;
                                 }
-                                let (identities, poses, healths, orders) = tables[0];
-                                let dense = identities.len();
-                                if dense == 0 {
-                                    projectiles.items.clear();
-                                    return;
-                                }
-                                dmg.begin_tick(dense);
-                                for proj in projectiles.items.iter_mut() {
-                                    if !proj.alive {
-                                        continue;
-                                    }
-                                    proj.age += dt;
-                                    if proj.age > params.max_projectile_time {
-                                        proj.alive = false;
-                                        continue;
-                                    }
-                                    let raw_g = params.gravity * proj.gravity_multiplier;
-                                    let g = if raw_g.is_finite() { raw_g } else { 0.0 };
-                                    let speed = proj.velocity.length();
-                                    if !speed.is_finite() {
-                                        proj.alive = false;
-                                        continue;
-                                    }
-                                    let total_step = speed * dt;
-                                    let sub_count = if total_step.is_finite() && total_step > 0.0 {
-                                        ((total_step / MAX_SUBSTEP_DIST).ceil() as usize)
-                                            .clamp(1, MAX_SUBSTEPS)
-                                    } else {
-                                        1
+                                let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
+                                let mut splash_buf: Vec<usize> = Vec::new();
+                                {
+                                    let mut query = world.query_filtered::<(
+                                        &SimIdentity,
+                                        &SimPose,
+                                        &SimHealth,
+                                        &SimOrderState,
+                                    ), ()>(
+                                    );
+                                    let Ok(iter) = query.contiguous_iter(world) else {
+                                        return;
                                     };
-                                    let sub_dt = dt / sub_count as f32;
-                                    let mut resolved = false;
-                                    for _ in 0..sub_count {
-                                        let prev = proj.pos;
-                                        let mut vel = proj.velocity;
-                                        vel.y -= g * sub_dt;
-                                        let next = prev + vel * sub_dt;
-                                        proj.velocity = vel;
-                                        if !prev.is_finite() || !next.is_finite() {
-                                            proj.alive = false;
-                                            resolved = true;
-                                            break;
+                                    #[allow(clippy::type_complexity)]
+                                    let tables: Vec<(
+                                        &[SimIdentity],
+                                        &[SimPose],
+                                        &[SimHealth],
+                                        &[SimOrderState],
+                                    )> = iter.collect();
+                                    if tables.len() != 1 {
+                                        return;
+                                    }
+                                    let (identities, poses, healths, orders) = tables[0];
+                                    let dense = identities.len();
+                                    if dense == 0 {
+                                        projectiles.items.clear();
+                                        return;
+                                    }
+                                    dmg.begin_tick(dense);
+                                    for proj in projectiles.items.iter_mut() {
+                                        if !proj.alive {
+                                            continue;
                                         }
-                                        let impact_speed = vel.length();
-                                        // 地形体素扫掠（先于单位命中，与主线顺序一致）。
-                                        let delta = next - prev;
-                                        let len = delta.length();
-                                        if len > 1e-6 {
-                                            let dir = delta / len;
-                                            if let Some(hit) = terrain.raycast(prev, dir, len)
-                                                && hit.distance >= -1e-4
-                                                && hit.distance <= len + 1e-4
-                                                && hit.point.is_finite()
+                                        proj.age += dt;
+                                        if proj.age > params.max_projectile_time {
+                                            proj.alive = false;
+                                            continue;
+                                        }
+                                        let raw_g = params.gravity * proj.gravity_multiplier;
+                                        let g = if raw_g.is_finite() { raw_g } else { 0.0 };
+                                        let speed = proj.velocity.length();
+                                        if !speed.is_finite() {
+                                            proj.alive = false;
+                                            continue;
+                                        }
+                                        let total_step = speed * dt;
+                                        let sub_count =
+                                            if total_step.is_finite() && total_step > 0.0 {
+                                                ((total_step / MAX_SUBSTEP_DIST).ceil() as usize)
+                                                    .clamp(1, MAX_SUBSTEPS)
+                                            } else {
+                                                1
+                                            };
+                                        let sub_dt = dt / sub_count as f32;
+                                        let mut resolved = false;
+                                        for _ in 0..sub_count {
+                                            let prev = proj.pos;
+                                            let mut vel = proj.velocity;
+                                            vel.y -= g * sub_dt;
+                                            let next = prev + vel * sub_dt;
+                                            proj.velocity = vel;
+                                            if !prev.is_finite() || !next.is_finite() {
+                                                proj.alive = false;
+                                                resolved = true;
+                                                break;
+                                            }
+                                            let impact_speed = vel.length();
+                                            // 地形体素扫掠（先于单位命中，与主线顺序一致）；
+                                            // 仅在子步接近地表高度时才做体素 DDA，空中高抛/平射大部分跳过。
+                                            let delta = next - prev;
+                                            let len = delta.length();
+                                            let near_terrain = |p: Vec3| -> bool {
+                                                match nav
+                                                    .grid
+                                                    .surface_height_at_world(Vec2::new(p.x, p.z))
+                                                {
+                                                    Some(h) => p.y <= h + 0.5,
+                                                    None => p.y <= 0.5,
+                                                }
+                                            };
+                                            let check_terrain = len > 1e-6
+                                                && (near_terrain(prev)
+                                                    || near_terrain(next)
+                                                    || near_terrain(prev + (next - prev) * 0.5));
+                                            if check_terrain {
+                                                let dir = delta / len;
+                                                if let Some(hit) = terrain.raycast(prev, dir, len)
+                                                    && hit.distance >= -1e-4
+                                                    && hit.distance <= len + 1e-4
+                                                    && hit.point.is_finite()
+                                                {
+                                                    apply_impact(
+                                                        &scratch,
+                                                        identities,
+                                                        poses,
+                                                        healths,
+                                                        orders,
+                                                        &mut terrain_events,
+                                                        proj,
+                                                        None,
+                                                        hit.point,
+                                                        impact_speed,
+                                                        slack,
+                                                        params.tick_hz,
+                                                        &mut dmg,
+                                                        &mut fire,
+                                                        &mut splash_buf,
+                                                    );
+                                                    proj.alive = false;
+                                                    resolved = true;
+                                                    break;
+                                                }
+                                            }
+                                            let max_unit_y = nav.max_height as f32 + 2.3;
+                                            if prev.y.min(next.y) <= max_unit_y
+                                                && let Some((hit_dense, hit_pos)) = segment_hit(
+                                                    &scratch, identities, poses, healths, &dmg,
+                                                    prev, next, proj.team, slack,
+                                                )
                                             {
                                                 apply_impact(
                                                     &scratch,
@@ -477,8 +524,8 @@ pub fn projectile_system(world: &mut World) {
                                                     orders,
                                                     &mut terrain_events,
                                                     proj,
-                                                    None,
-                                                    hit.point,
+                                                    Some(hit_dense),
+                                                    hit_pos,
                                                     impact_speed,
                                                     slack,
                                                     params.tick_hz,
@@ -490,67 +537,45 @@ pub fn projectile_system(world: &mut World) {
                                                 resolved = true;
                                                 break;
                                             }
+                                            if next.y <= 0.0 && prev.y > 0.0 {
+                                                let t =
+                                                    (prev.y / (prev.y - next.y)).clamp(0.0, 1.0);
+                                                let impact_pos = prev + (next - prev) * t;
+                                                apply_impact(
+                                                    &scratch,
+                                                    identities,
+                                                    poses,
+                                                    healths,
+                                                    orders,
+                                                    &mut terrain_events,
+                                                    proj,
+                                                    None,
+                                                    impact_pos,
+                                                    impact_speed,
+                                                    slack,
+                                                    params.tick_hz,
+                                                    &mut dmg,
+                                                    &mut fire,
+                                                    &mut splash_buf,
+                                                );
+                                                proj.alive = false;
+                                                resolved = true;
+                                                break;
+                                            }
+                                            proj.pos = next;
                                         }
-                                        if let Some((hit_dense, hit_pos)) = segment_hit(
-                                            &scratch, identities, poses, healths, &dmg, prev, next,
-                                            proj.team, slack,
-                                        ) {
-                                            apply_impact(
-                                                &scratch,
-                                                identities,
-                                                poses,
-                                                healths,
-                                                orders,
-                                                &mut terrain_events,
-                                                proj,
-                                                Some(hit_dense),
-                                                hit_pos,
-                                                impact_speed,
-                                                slack,
-                                                params.tick_hz,
-                                                &mut dmg,
-                                                &mut fire,
-                                                &mut splash_buf,
-                                            );
+                                        if !resolved
+                                            && proj.alive
+                                            && out_of_bounds(&scratch, proj.pos)
+                                        {
                                             proj.alive = false;
-                                            resolved = true;
-                                            break;
                                         }
-                                        if next.y <= 0.0 && prev.y > 0.0 {
-                                            let t = (prev.y / (prev.y - next.y)).clamp(0.0, 1.0);
-                                            let impact_pos = prev + (next - prev) * t;
-                                            apply_impact(
-                                                &scratch,
-                                                identities,
-                                                poses,
-                                                healths,
-                                                orders,
-                                                &mut terrain_events,
-                                                proj,
-                                                None,
-                                                impact_pos,
-                                                impact_speed,
-                                                slack,
-                                                params.tick_hz,
-                                                &mut dmg,
-                                                &mut fire,
-                                                &mut splash_buf,
-                                            );
-                                            proj.alive = false;
-                                            resolved = true;
-                                            break;
-                                        }
-                                        proj.pos = next;
                                     }
-                                    if !resolved && proj.alive && out_of_bounds(&scratch, proj.pos)
-                                    {
-                                        proj.alive = false;
-                                    }
+                                    drop(tables);
                                 }
-                                drop(tables);
-                            }
-                            projectiles.items.retain(|p| p.alive);
-                            apply_damage_queue(world, &dmg);
+                                projectiles.items.retain(|p| p.alive);
+                                apply_damage_queue(world, &dmg);
+                            });
                         });
                     });
                 });

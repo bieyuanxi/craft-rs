@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.13 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v7/流场 due-tick 预取；Phase 2.14 完成基准口径审计、隐藏预取成本计量与性能回归修复（见第 11–26 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.14 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v7/流场 due-tick 预取/基准口径审计，Phase 2.15 补齐开局即接触的交战期基准场景与 Combat/Projectile 交战性能修复（见第 11–27 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -433,3 +433,15 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - Worker 曲线（100k）：v3 w1/2/4/8 3.556/1.947/1.661/1.613ms vs v1 4.760/3.127/2.470/2.513ms；v3 snapshot/acquire 扩展弱（任务启动+二次拷贝/AoS 镜像带宽），为后续优化点；
 - 确定性：10k `0xfd9914e652d5c575`、100k w1/2/4/8 `0x1e6979414cca42f7`、300k 100t `0x39ce40c8e772db2f`、500k 100t `0xa03652d21c45f248`；演示/全兵种 w1/w4 一致；19 tests passed；
 - 剩余边界：Acquire 与 snapshot 并行扩展优化、GUI/worker 接入及渲染池竞争 p95、Windows 同机对比、行为对齐后正式 Go/No-Go。
+
+## 27. Phase 2.15 交战期基准与 Combat/Projectile 交战性能修复（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-15.md`](../perf/records/2026-12-25-ecs-v3-phase2-15.md)：
+
+- 旧 `alpha_*` 200t 确实只覆盖接敌前（约 6.25s）；新增 `scenes/battle_10k.ron`、`scenes/battle_100k.ron`（与 alpha 同兵力/兵种编成、开局前沿接触，`bench_ecs_v3_ab.py --prefix battle_`），并保留 alpha 100k/500k 1500t 长时接敌冒烟；
+- Combat：抽取 `classify_combat_unit` 供并行过滤与串行路径共用；跳过必然 no-op 的远距目标单位；射程内冷却中的单位在过滤阶段完成冷却递减/平滑转向（不再串行 LOS/目标随机访存），前摇/冷却归零/目标失效进入完整决策；10k 也走同一快路径；新增 combat_active/in_range/actions 与 alive_by_kind/state 诊断；
+- Projectile：子步仅在端点/中点接近 NavGrid 地表高度(+0.5m)时执行体素 DDA raycast；高于 max_height+2.3m 跳过单位线段查询；500k 交战期 projectile 平均 0.42→0.28ms；
+- 交战期 5 轮中位（200t，workers=4，冷启动）：battle_10k v3 0.580 vs v1 1.337ms（-56.7%，p95 0.675 vs 2.885），battle_100k 3.552 vs 6.293ms（-43.6%，p95 4.934 vs 7.077）；combat 10k 0.087 vs 0.212ms、100k 0.602 vs 1.685ms；
+- alpha 1500t 单轮接敌后：100k v3 3.123 vs v1 4.215ms（p95 4.884 vs 5.539），500k 15.911 vs 22.713ms（p95 25.438 vs 31.162）；但 projectile 阶段因 v3 活跃弹丸远多（500k 最终 tick 12,608 vs 1）仍慢于主线，acquire 在 battle_10k/100k 仍慢，且存活/阵亡差异大，不是等行为 Go/No-Go；
+- 19 tests passed；新哈希：alpha 10k `0x39c717234f3d45bf`、100k w1/2/4/8 `0x55dabd1a0c4db19e`、300k/500k 100t `0x1b5f7b76e24383e5`/`0xa454f3ed63d0a8c8`、battle 10k/100k `0x4216af30568d1df7`/`0x5ac055a6c8f8e1e1`；演示/全兵种 w1/w4 一致；
+- 剩余：battle acquire 慢于主线（+73%/+27%）、500k 交战期活跃弹丸行为差异/性能、snapshot 10k 略慢、双方行为结果不具等量可比性、GUI/worker 池竞争 p95、Windows 对比与正式 Go/No-Go。

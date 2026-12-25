@@ -306,6 +306,9 @@ pub struct CombatScratch {
     avoid_requests: Vec<(UnitId, UnitId)>,
     /// 并行活跃单位过滤分片缓冲（跨 tick 复用容量）。
     active_shards: Vec<Vec<u32>>,
+    cooldown_shards: Vec<Vec<(u32, SimCombat, Option<f32>)>>,
+    active: u32,
+    in_range: u32,
 }
 
 /// 弹丸实体（资源内 Vec，按发射顺序确定性推进/结算）。
@@ -505,6 +508,124 @@ fn charge_damage_multiplier(kind: UnitKind, charge: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// 并行过滤与串行路径共用的战斗单位分类结果。
+/// 分类保持 worker 数无关：同一输入在 1/2/4/8 worker 下走相同快路径与决策顺序。
+enum CombatFastClass {
+    Skip,
+    Cooldown { combat: SimCombat, yaw: Option<f32> },
+    Active,
+}
+
+/// 分类单位是否需要完整 `decide_combat_unit`：
+/// - 远处/冷却中的单位在判空后仅回写冷却/转向（并行或串行相同）；
+/// - 射程内且冷却归零、前摇、目标失效等情况进入完整决策。
+#[allow(clippy::too_many_arguments)]
+fn classify_combat_unit(
+    dense: usize,
+    kind: UnitKind,
+    combat: SimCombat,
+    order: &SimOrderState,
+    cur_pos: Vec3,
+    yaw: f32,
+    team: TeamId,
+    identities: &[SimIdentity],
+    poses: &[SimPose],
+    healths: &[SimHealth],
+    dense_index: &SimDenseIndex,
+    ranges: &[f32; UnitKind::COUNT],
+    dt: f32,
+) -> CombatFastClass {
+    if matches!(kind, UnitKind::RoseKnight | UnitKind::HorseArcher)
+        || healths.get(dense).is_none_or(|h| h.hp <= 0.0)
+    {
+        return CombatFastClass::Skip;
+    }
+    if order.stance == Stance::HoldFire || order.state == UnitState::Routing {
+        let needs_reset = combat.attack_phase != AttackPhase::Idle
+            || combat.windup_timer != 0.0
+            || combat.windup_total != 0.0
+            || combat.windup_target.is_some()
+            || combat.blocked_ticks != 0;
+        return if needs_reset {
+            CombatFastClass::Active
+        } else {
+            CombatFastClass::Skip
+        };
+    }
+    let fast_phase = matches!(
+        combat.attack_phase,
+        AttackPhase::Idle | AttackPhase::Recovery
+    ) && combat.windup_timer == 0.0
+        && combat.windup_total == 0.0
+        && combat.windup_target.is_none();
+    if !fast_phase {
+        return CombatFastClass::Active;
+    }
+    let mut updated = combat;
+    if updated.attack_cooldown > 0.0 {
+        updated.attack_cooldown = (updated.attack_cooldown - dt).max(0.0);
+    }
+    if updated.attack_phase == AttackPhase::Recovery && updated.attack_cooldown <= 0.0 {
+        updated.attack_phase = AttackPhase::Idle;
+    }
+    let changed = updated.attack_cooldown != combat.attack_cooldown
+        || updated.attack_phase != combat.attack_phase;
+    let Some(tid) = order.target else {
+        return if changed {
+            CombatFastClass::Cooldown {
+                combat: updated,
+                yaw: None,
+            }
+        } else {
+            CombatFastClass::Skip
+        };
+    };
+    let Some(td) = dense_index.get(tid) else {
+        return CombatFastClass::Active;
+    };
+    if td >= healths.len()
+        || td >= poses.len()
+        || td >= identities.len()
+        || healths[td].hp <= 0.0
+        || identities[td].team == team
+    {
+        return CombatFastClass::Active;
+    }
+    let tp = poses[td].pos;
+    let dx = tp.x - cur_pos.x;
+    let dz = tp.z - cur_pos.z;
+    let dist2 = dx * dx + dz * dz;
+    if !dist2.is_finite() {
+        return CombatFastClass::Active;
+    }
+    let range = ranges[kind.index()];
+    if dist2 > range * range {
+        return if changed {
+            CombatFastClass::Cooldown {
+                combat: updated,
+                yaw: None,
+            }
+        } else {
+            CombatFastClass::Skip
+        };
+    }
+    if updated.attack_cooldown > 0.0 {
+        let dist = dist2.sqrt();
+        let desired_yaw = if dist > 1e-4 { dx.atan2(dz) } else { yaw };
+        let max_turn = TURN_RATE * dt;
+        let new_yaw = smooth_yaw(yaw, desired_yaw, max_turn);
+        let yaw_changed = new_yaw != yaw;
+        if changed || yaw_changed {
+            return CombatFastClass::Cooldown {
+                combat: updated,
+                yaw: yaw_changed.then_some(new_yaw),
+            };
+        }
+        return CombatFastClass::Skip;
+    }
+    CombatFastClass::Active
 }
 
 /// 单单位战斗决策（只读列切片 + 稀疏伤害队列/弹丸队列）。
@@ -736,6 +857,7 @@ fn decide_combat_unit(
         }
         return;
     }
+    scratch.in_range = scratch.in_range.saturating_add(1);
     let desired_yaw = if dist > 1e-4 {
         dx.atan2(dz)
     } else {
@@ -889,6 +1011,8 @@ pub fn combat_system(world: &mut World) {
                             dmg.begin_tick(dense);
                             scratch.actions.clear();
                             scratch.avoid_requests.clear();
+                            scratch.active = 0;
+                            scratch.in_range = 0;
 
                             // 1) 只读列切片决策（冷却/收招也惰性在决策中推进并随动作写回）。
                             let ranges: [f32; UnitKind::COUNT] = std::array::from_fn(|idx| {
@@ -922,44 +1046,81 @@ pub fn combat_system(world: &mut World) {
                                                 .active_shards
                                                 .resize_with(shard_count, Vec::new);
                                         }
-                                        let active_slices =
-                                            &mut scratch.active_shards[..shard_count];
-                                        for shard in active_slices.iter_mut() {
-                                            shard.clear();
+                                        if scratch.cooldown_shards.len() < shard_count {
+                                            scratch
+                                                .cooldown_shards
+                                                .resize_with(shard_count, Vec::new);
                                         }
-                                        pool.pool().scope(|scope| {
-                                            for (shard_idx, shard_out) in
-                                                active_slices.iter_mut().enumerate()
-                                            {
-                                                let start = shard_idx * chunk_size;
-                                                let end = (start + chunk_size).min(len);
-                                                let ids = &identities[start..end];
-                                                let cs = &combats[start..end];
-                                                let os = &orders[start..end];
-                                                scope.spawn(async move {
-                                                    for i in 0..ids.len() {
-                                                        if matches!(
-                                                            ids[i].kind,
-                                                            UnitKind::RoseKnight
-                                                                | UnitKind::HorseArcher
-                                                        ) {
-                                                            continue;
-                                                        }
-                                                        let combat = cs[i];
-                                                        if os[i].target.is_none()
-                                                            && combat.attack_cooldown == 0.0
-                                                            && combat.attack_phase
-                                                                == AttackPhase::Idle
-                                                        {
-                                                            continue;
-                                                        }
-                                                        shard_out.push((start + i) as u32);
-                                                    }
-                                                });
+                                        {
+                                            let CombatScratch {
+                                                active_shards,
+                                                cooldown_shards,
+                                                ..
+                                            } = &mut *scratch;
+                                            let active_slices = &mut active_shards[..shard_count];
+                                            let cooldown_slices =
+                                                &mut cooldown_shards[..shard_count];
+                                            for shard in active_slices.iter_mut() {
+                                                shard.clear();
                                             }
-                                        });
+                                            for shard in cooldown_slices.iter_mut() {
+                                                shard.clear();
+                                            }
+                                            let dense_ref: &SimDenseIndex = &dense_index;
+                                            let ranges_ref = ranges;
+                                            pool.pool().scope(|scope| {
+                                                for (shard_idx, (active_out, cooldown_out)) in
+                                                    active_slices
+                                                        .iter_mut()
+                                                        .zip(cooldown_slices.iter_mut())
+                                                        .enumerate()
+                                                {
+                                                    let start = shard_idx * chunk_size;
+                                                    let end = (start + chunk_size).min(len);
+                                                    let ids = &identities[start..end];
+                                                    let cs = &combats[start..end];
+                                                    let os = &orders[start..end];
+                                                    scope.spawn(async move {
+                                                        for i in 0..ids.len() {
+                                                            let dense = start + i;
+                                                            let id = ids[i];
+                                                            match classify_combat_unit(
+                                                                dense,
+                                                                id.kind,
+                                                                cs[i],
+                                                                &os[i],
+                                                                poses[dense].pos,
+                                                                poses[dense].yaw,
+                                                                id.team,
+                                                                identities,
+                                                                poses,
+                                                                healths,
+                                                                dense_ref,
+                                                                &ranges_ref,
+                                                                dt,
+                                                            ) {
+                                                                CombatFastClass::Skip => {}
+                                                                CombatFastClass::Cooldown {
+                                                                    combat,
+                                                                    yaw,
+                                                                } => cooldown_out.push((
+                                                                    dense as u32,
+                                                                    combat,
+                                                                    yaw,
+                                                                )),
+                                                                CombatFastClass::Active => {
+                                                                    active_out.push(dense as u32);
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        }
                                         let active_shards =
                                             std::mem::take(&mut scratch.active_shards);
+                                        scratch.active =
+                                            active_shards.iter().map(|s| s.len() as u32).sum();
                                         for shard in &active_shards {
                                             for &dense_idx in shard {
                                                 let i = dense_idx as usize;
@@ -985,6 +1146,24 @@ pub fn combat_system(world: &mut World) {
                                             }
                                         }
                                         scratch.active_shards = active_shards;
+                                        let cooldown_shards =
+                                            std::mem::take(&mut scratch.cooldown_shards);
+                                        for shard in &cooldown_shards {
+                                            for &(dense, combat, yaw) in shard {
+                                                scratch.actions.push(CombatAction {
+                                                    dense,
+                                                    combat,
+                                                    yaw,
+                                                    state: None,
+                                                    clear_target: false,
+                                                    reset_charge: false,
+                                                });
+                                            }
+                                        }
+                                        scratch.cooldown_shards = cooldown_shards;
+                                        if !scratch.actions.is_empty() {
+                                            scratch.actions.sort_unstable_by_key(|a| a.dense);
+                                        }
                                     } else {
                                         let mut base = 0usize;
                                         for (
@@ -997,38 +1176,57 @@ pub fn combat_system(world: &mut World) {
                                         ) in tables
                                         {
                                             for i in 0..identities.len() {
-                                                if matches!(
+                                                let dense = base + i;
+                                                match classify_combat_unit(
+                                                    dense,
                                                     identities[i].kind,
-                                                    UnitKind::RoseKnight | UnitKind::HorseArcher
-                                                ) {
-                                                    continue;
-                                                }
-                                                let combat = combats[i];
-                                                if orders[i].target.is_none()
-                                                    && combat.attack_cooldown == 0.0
-                                                    && combat.attack_phase == AttackPhase::Idle
-                                                {
-                                                    continue;
-                                                }
-                                                decide_combat_unit(
-                                                    base + i,
-                                                    i,
+                                                    combats[i],
+                                                    &orders[i],
+                                                    poses[i].pos,
+                                                    poses[i].yaw,
+                                                    identities[i].team,
                                                     identities,
                                                     poses,
                                                     healths,
-                                                    combats,
-                                                    orders,
-                                                    motions,
                                                     &dense_index,
-                                                    &mut dmg,
-                                                    &mut projectiles,
-                                                    &params,
-                                                    &mut scratch,
                                                     &ranges,
-                                                    &terrain,
                                                     dt,
-                                                    tick,
-                                                );
+                                                ) {
+                                                    CombatFastClass::Skip => {}
+                                                    CombatFastClass::Cooldown { combat, yaw } => {
+                                                        scratch.actions.push(CombatAction {
+                                                            dense: dense as u32,
+                                                            combat,
+                                                            yaw,
+                                                            state: None,
+                                                            clear_target: false,
+                                                            reset_charge: false,
+                                                        });
+                                                    }
+                                                    CombatFastClass::Active => {
+                                                        scratch.active =
+                                                            scratch.active.saturating_add(1);
+                                                        decide_combat_unit(
+                                                            dense,
+                                                            i,
+                                                            identities,
+                                                            poses,
+                                                            healths,
+                                                            combats,
+                                                            orders,
+                                                            motions,
+                                                            &dense_index,
+                                                            &mut dmg,
+                                                            &mut projectiles,
+                                                            &params,
+                                                            &mut scratch,
+                                                            &ranges,
+                                                            &terrain,
+                                                            dt,
+                                                            tick,
+                                                        );
+                                                    }
+                                                }
                                             }
                                             base += identities.len();
                                         }
@@ -1109,8 +1307,19 @@ pub fn combat_system(world: &mut World) {
             });
         }
     }
+    let (active_count, in_range_count, action_count) = {
+        let scratch = world.resource::<CombatScratch>();
+        (
+            scratch.active,
+            scratch.in_range,
+            scratch.actions.len() as u32,
+        )
+    };
     {
         let mut timings = world.resource_mut::<StageTimings>();
+        timings.combat_active = active_count;
+        timings.combat_in_range = in_range_count;
+        timings.combat_actions = action_count;
         timings.combat_ms = started.elapsed().as_secs_f64() * 1000.0;
         timings.combat_decide_ms = decide_ms;
         timings.combat_apply_ms = apply_ms;

@@ -1,0 +1,119 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "hash_schema_version": 7,
+  "protocol": {
+    "script": "scripts/bench_ecs_v3_ab.py",
+    "rounds": 5,
+    "ticks": 200,
+    "workers": 4,
+    "order": "alternating v3/v1 vs v1/v3 per round",
+    "cold_start": true,
+    "v1_workers_env": "CRAFT_SIM_WORKERS=4",
+    "battle_prefix": "battle_",
+    "comparison_caveat": "same scene/tick, each implementation's own behavior; outcomes/projectile counts differ"
+  },
+  "battle": {
+    "10k": {
+      "v3": {
+        "alive": 9197,
+        "deaths": 803,
+        "tick_plus_snapshot_ms": 0.58,
+        "sim_tick_ms": 0.54,
+        "p95_ms": 0.675,
+        "p99_ms": 0.714,
+        "rss_kb": 43488,
+        "cpu_per_tick_ms": 1.19,
+        "stage_avg_ms": {"acquire": 0.09, "movement": 0.077, "separation": 0.206, "combat": 0.087, "projectile": 0.057, "snapshot": 0.039, "ai": 0.001},
+        "state_hash": "0x4216af30568d1df7"
+      },
+      "v1": {
+        "alive": 8347,
+        "deaths": 1653,
+        "tick_plus_snapshot_ms": 1.337,
+        "tick_ms": 1.3,
+        "p95_ms": 2.885,
+        "rss_kb": 65952,
+        "cpu_per_tick_ms": 1.91,
+        "stage_avg_ms": {"acquire": 0.052, "movement": 0.624, "separation": 0.289, "combat": 0.212, "projectile": 0.11, "snapshot": 0.037, "ai": 0.005},
+        "active_projectiles": 7
+      }
+    },
+    "100k": {
+      "v3": {
+        "alive": 96572,
+        "deaths": 3428,
+        "tick_plus_snapshot_ms": 3.552,
+        "sim_tick_ms": 3.233,
+        "p95_ms": 4.934,
+        "p99_ms": 5.381,
+        "rss_kb": 141728,
+        "cpu_per_tick_ms": 7.48,
+        "stage_avg_ms": {"acquire": 0.572, "movement": 0.298, "separation": 1.303, "combat": 0.602, "projectile": 0.358, "snapshot": 0.325, "ai": 0.008},
+        "state_hash": "0x5ac055a6c8f8e1e1",
+        "active_projectiles": 841
+      },
+      "v1": {
+        "alive": 92950,
+        "deaths": 7050,
+        "tick_plus_snapshot_ms": 6.293,
+        "tick_ms": 5.887,
+        "p95_ms": 7.077,
+        "rss_kb": 178512,
+        "cpu_per_tick_ms": 10.42,
+        "stage_avg_ms": {"acquire": 0.449, "movement": 1.36, "separation": 1.783, "combat": 1.685, "projectile": 0.545, "snapshot": 0.407, "ai": 0.037},
+        "active_projectiles": 64
+      }
+    }
+  },
+  "alpha_200t": {
+    "10k": {
+      "v3": {"units_alive": 9961, "deaths": 39, "tick_plus_snapshot_ms": 0.328, "sim_tick_ms": 0.287, "p95_ms": 0.371, "stage_avg_ms": {"acquire": 0.075, "movement": 0.071, "separation": 0.09, "combat": 0.03, "snapshot": 0.042}, "state_hash": "0x39c717234f3d45bf"},
+      "v1": {"units_alive": 9904, "deaths": 96, "tick_plus_snapshot_ms": 0.628, "p95_ms": 0.67, "stage_avg_ms": {"acquire": 0.03, "movement": 0.407, "separation": 0.121, "combat": 0.028, "snapshot": 0.038}}
+    },
+    "100k": {
+      "v3": {"units_alive": 99937, "deaths": 63, "tick_plus_snapshot_ms": 1.705, "sim_tick_ms": 1.398, "p95_ms": 1.95, "stage_avg_ms": {"acquire": 0.281, "movement": 0.279, "separation": 0.693, "combat": 0.104, "projectile": 0.005, "snapshot": 0.308}, "state_hash": "0x55dabd1a0c4db19e"},
+      "v1": {"units_alive": 99905, "deaths": 95, "tick_plus_snapshot_ms": 2.532, "p95_ms": 2.742, "stage_avg_ms": {"acquire": 0.243, "movement": 0.834, "separation": 0.881, "combat": 0.098, "projectile": 0.007, "snapshot": 0.409}}
+    },
+    "300k": {
+      "v3": {"units_alive": 299737, "deaths": 263, "tick_plus_snapshot_ms": 5.056, "sim_tick_ms": 3.971, "p95_ms": 5.689, "stage_avg_ms": {"acquire": 0.887, "movement": 0.835, "separation": 1.78, "combat": 0.383, "projectile": 0.013, "snapshot": 1.085}},
+      "v1": {"units_alive": 299411, "deaths": 589, "tick_plus_snapshot_ms": 7.689, "p95_ms": 8.02, "stage_avg_ms": {"acquire": 0.754, "movement": 2.667, "separation": 2.377, "combat": 0.432, "projectile": 0.016, "snapshot": 1.228}}
+    },
+    "500k": {
+      "v3": {"units_alive": 499434, "deaths": 566, "tick_plus_snapshot_ms": 8.486, "sim_tick_ms": 6.635, "p95_ms": 9.474, "stage_avg_ms": {"acquire": 1.525, "movement": 1.345, "separation": 3.002, "combat": 0.637, "projectile": 0.019, "snapshot": 1.831}, "state_hash": "0xe3981b699d468624"},
+      "v1": {"units_alive": 499317, "deaths": 683, "tick_plus_snapshot_ms": 13.147, "p95_ms": 13.385, "stage_avg_ms": {"acquire": 1.316, "movement": 4.516, "separation": 4.053, "combat": 0.731, "projectile": 0.025, "snapshot": 2.064}}
+    }
+  },
+  "alpha_long_contact_1500t_single_round": {
+    "100k": {
+      "v3": {"tick_plus_snapshot_ms": 3.123, "p95_ms": 4.884, "combat_avg_ms": 0.331, "projectile_avg_ms": 0.063, "alive": 85899, "deaths": 14101, "state_hash": "0x01cd78c3e4489280"},
+      "v1": {"tick_plus_snapshot_ms": 4.215, "p95_ms": 5.539, "combat_avg_ms": 0.396, "projectile_avg_ms": 0.007, "alive": 57180, "deaths": 42820}
+    },
+    "500k": {
+      "v3": {"tick_plus_snapshot_ms": 15.911, "p95_ms": 25.438, "combat_avg_ms": 1.879, "projectile_avg_ms": 0.284, "alive": 432286, "deaths": 67714, "state_hash": "0x637ac69d6686cdda", "active_projectiles": 12608},
+      "v1": {"tick_plus_snapshot_ms": 22.713, "p95_ms": 31.162, "combat_avg_ms": 2.279, "projectile_avg_ms": 0.019, "alive": 289702, "deaths": 210298, "active_projectiles": 1}
+    }
+  },
+  "determinism": {
+    "alpha_10k_200t_workers_1_4": "0x39c717234f3d45bf",
+    "alpha_100k_200t_workers_1_2_4_8": "0x55dabd1a0c4db19e",
+    "alpha_300k_100t_workers_1_4": "0x1b5f7b76e24383e5",
+    "alpha_500k_100t_workers_1_4": "0xa454f3ed63d0a8c8",
+    "battle_10k_200t_workers_1_4": "0x4216af30568d1df7",
+    "battle_100k_200t_workers_1_4": "0x5ac055a6c8f8e1e1"
+  },
+  "scenario_smoke": {
+    "rose_knight_spin_demo_160t": {"alive": 12, "deaths": 24, "state_hash": "0xbd5025698a5ec2ab", "workers_1_4_same_hash": true},
+    "horse_archer_demo_160t": {"alive": 101, "deaths": 7, "state_hash": "0x8ee3678a9bee95eb", "workers_1_4_same_hash": true},
+    "fire_pot_demo_160t": {"alive": 85, "deaths": 7, "state_hash": "0x9c336d925eaf0d19", "workers_1_4_same_hash": true},
+    "alpha_100k_all_kinds_200t": {"alive": 100815, "deaths": 49, "state_hash": "0x9589df6698c81967", "workers_1_4_same_hash": true}
+  },
+  "notes": [
+    "Old 200t alpha scenes cover pre-contact only; battle_10k/battle_100k use exact alpha compositions/counts and start with front lines at z=124/132 for immediate engagement",
+    "Combat classify fast path (parallel filter shared with serial path) skips no-op far targets and handles cooldown/forward-facing updates outside serial decide; 100k battle combat 0.602 vs mainline 1.685ms",
+    "Projectile terrain DDA is skipped when substep endpoints/midpoint are >0.5m above NavGrid surface; projectile remains slower than mainline in 500k long battle due to far more active projectiles (behavior difference)",
+    "Battle outcomes and active projectile counts differ from mainline; this remains a same-scene/tick comparison, not equal-workload parity",
+    "Acquire stays slower in battle_10k/100k (+73%/+27%) and alpha 200t; GUI/worker contention, Windows comparison and Go/No-Go remain"
+  ]
+}

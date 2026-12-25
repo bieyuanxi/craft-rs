@@ -79,6 +79,7 @@ def load_v3(raw: dict) -> dict:
         "flow_computed": raw.get("flow_computed_total", 0),
         "alive": raw.get("alive_units"),
         "deaths": raw.get("deaths"),
+        "projectiles": raw.get("projectiles"),
         "state_hash": raw.get("state_hash"),
         "hash_ms": raw.get("hash_ms"),
     }
@@ -109,6 +110,7 @@ def load_v1(raw: dict) -> dict:
         "peak_rss_kb": None,
         "alive": raw.get("alive_units"),
         "deaths": raw.get("deaths"),
+        "projectiles": raw.get("active_projectiles"),
         "state_hash": raw.get("state_hash"),
     }
 
@@ -133,6 +135,7 @@ def main() -> int:
     ap.add_argument("--v3", default=str(ROOT / "target/release/craft-ecs-bench"))
     ap.add_argument("--v1", default="/Users/terra/Documents/craft-rs/target/release/craft-tools")
     ap.add_argument("--scenes-dir", default=str(ROOT / "scenes"))
+    ap.add_argument("--prefix", default="alpha_")
     ap.add_argument("--labels", default="10k,100k,300k,500k")
     ap.add_argument("--ticks", type=int, default=200)
     ap.add_argument("--workers", type=int, default=4)
@@ -148,7 +151,7 @@ def main() -> int:
 
     summary = {}
     for label in labels:
-        scene = str(Path(args.scenes_dir) / f"alpha_{label}.ron")
+        scene = str(Path(args.scenes_dir) / f"{args.prefix}{label}.ron")
         v3_rows, v1_rows = [], []
         v3_cpu, v1_cpu = [], []
         for r in range(args.rounds):
@@ -185,6 +188,7 @@ def main() -> int:
             "alive": med(v3_rows, "alive"),
             "deaths": med(v3_rows, "deaths"),
             "hash": v3_rows[0]["state_hash"],
+            "projectiles": med(v3_rows, "projectiles"),
             "stage": {k: med_stage(v3_rows, k) for k in ("ai", "acquire", "movement", "separation", "combat", "projectile", "snapshot")},
             "flow_prefetch": v3_rows[0]["flow_prefetch"],
             "flow_reserved": v3_rows[0]["flow_reserved"],
@@ -205,6 +209,7 @@ def main() -> int:
             "alive": med(v1_rows, "alive"),
             "deaths": med(v1_rows, "deaths"),
             "hash": v1_rows[0]["state_hash"],
+            "projectiles": med(v1_rows, "projectiles"),
             "stage": {k: med_stage(v1_rows, k) for k in ("ai", "acquire", "movement", "separation", "combat", "projectile", "snapshot")},
             "build_ms": med(v1_rows, "build_ms"),
         }
@@ -248,15 +253,15 @@ def main() -> int:
             return "n/a" if v is None else f"{v:.{nd}f}"
         print(f"| {label} | {fmt(a['rss_kb'],0)}KB | {fmt(b['rss_kb'],0)}KB | {fmt(a['cpu_ms_per_tick'])} | {fmt(b['cpu_ms_per_tick'])} | {int(a['alive'])}/{int(a['deaths'])} | {int(b['alive'])}/{int(b['deaths'])} | {summary[label]['outcomes_match']} |")
     print("\n逐阶段平均（ms；v3 snapshot 仅单位，v1 snapshot=units+projectiles；低值粗体意义有限，请看差值）：")
-    print("| scene | acq v3/v1 | move v3/v1 | sep v3/v1 | combat v3/v1 | snapshot v3/v1 | ai v3/v1 |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| scene | acq v3/v1 | move v3/v1 | sep v3/v1 | combat v3/v1 | projectile v3/v1 | snapshot v3/v1 | ai v3/v1 |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for label in labels:
         a, b = summary[label]["v3"], summary[label]["v1"]
         sa, sb = a["stage"], b["stage"]
         print(
             f"| {label} | {sa['acquire']:.3f}/{sb['acquire']:.3f} | {sa['movement']:.3f}/{sb['movement']:.3f} | "
             f"{sa['separation']:.3f}/{sb['separation']:.3f} | {sa['combat']:.3f}/{sb['combat']:.3f} | "
-            f"{sa['snapshot']:.3f}/{sb['snapshot']:.3f} | {sa['ai']:.3f}/{sb['ai']:.3f} |"
+            f"{sa['projectile']:.3f}/{sb['projectile']:.3f} | {sa['snapshot']:.3f}/{sb['snapshot']:.3f} | {sa['ai']:.3f}/{sb['ai']:.3f} |"
         )
     print("\n行为/预取说明：")
     for label in labels:
@@ -266,7 +271,7 @@ def main() -> int:
             f"- {label}: outcomes_match={summary[label]['outcomes_match']} "
             f"v3_hash={a['hash']} v1_hash={b['hash']} "
             f"v3_flow_reserved/computed={a['flow_reserved']}/{a['flow_computed']} "
-            f"prefetch={pf} v3_hash_ms={a['hash_ms']}"
+            f"projectiles_v3/v1={a['projectiles']}/{b['projectiles']} prefetch={pf} v3_hash_ms={a['hash_ms']}"
         )
     return 0
 
