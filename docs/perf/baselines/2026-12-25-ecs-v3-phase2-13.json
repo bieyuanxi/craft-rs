@@ -1,0 +1,176 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "hash_schema_version": 7,
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units_alive": 9972,
+      "deaths": 28,
+      "tick_avg_ms": 0.334,
+      "sim_avg_ms": 0.294,
+      "tick_p95_ms": 0.387,
+      "ai_avg_ms": 0.001,
+      "acquire_avg_ms": 0.072,
+      "movement_avg_ms": 0.081,
+      "separation_avg_ms": 0.1,
+      "combat_avg_ms": 0.018,
+      "flow_avg_ms": 0.001,
+      "terrain_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.04,
+      "hash_ms_final": 0.42,
+      "flow_reserved_total": 8,
+      "flow_computed_total": 8,
+      "state_hash": "0x314d65295f0f0553"
+    },
+    "100k": {
+      "units_alive": 99938,
+      "deaths": 62,
+      "tick_avg_ms": 1.857,
+      "sim_avg_ms": 1.547,
+      "tick_p95_ms": 2.113,
+      "ai_avg_ms": 0.008,
+      "acquire_avg_ms": 0.299,
+      "movement_avg_ms": 0.322,
+      "separation_avg_ms": 0.778,
+      "combat_avg_ms": 0.104,
+      "flow_avg_ms": 0.002,
+      "terrain_avg_ms": 0.002,
+      "snapshot_avg_ms": 0.31,
+      "hash_ms_final": 4.36,
+      "flow_reserved_total": 16,
+      "flow_computed_total": 16,
+      "state_hash": "0x881c18e28f218335"
+    },
+    "300k": {
+      "units_alive": 299735,
+      "deaths": 265,
+      "tick_avg_ms": 5.033,
+      "sim_avg_ms": 3.975,
+      "tick_p95_ms": 5.665,
+      "ai_avg_ms": 0.022,
+      "acquire_avg_ms": 0.929,
+      "movement_avg_ms": 0.813,
+      "separation_avg_ms": 1.739,
+      "combat_avg_ms": 0.398,
+      "flow_avg_ms": 0.002,
+      "terrain_avg_ms": 0.006,
+      "snapshot_avg_ms": 1.066,
+      "hash_ms_final": 13.27,
+      "flow_reserved_total": 0,
+      "flow_computed_total": 0,
+      "state_hash": "0x8b130f141778815d"
+    },
+    "500k": {
+      "units_alive": 499434,
+      "deaths": 566,
+      "tick_avg_ms": 8.52,
+      "sim_avg_ms": 6.696,
+      "tick_p95_ms": 9.519,
+      "ai_avg_ms": 0.035,
+      "acquire_avg_ms": 1.618,
+      "movement_avg_ms": 1.333,
+      "separation_avg_ms": 2.952,
+      "combat_avg_ms": 0.661,
+      "flow_avg_ms": 0.002,
+      "terrain_avg_ms": 0.01,
+      "snapshot_avg_ms": 1.824,
+      "hash_ms_final": 22.22,
+      "flow_reserved_total": 0,
+      "flow_computed_total": 0,
+      "state_hash": "0x95f0dbaf6145f483"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.583,
+      "tick_plus_snapshot_ms": 0.621,
+      "tick_p95_ms": 0.656,
+      "snapshot_avg_ms": 0.038,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_avg_ms": 2.106,
+      "tick_plus_snapshot_ms": 2.515,
+      "tick_p95_ms": 2.714,
+      "snapshot_avg_ms": 0.409,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_avg_ms": 6.461,
+      "tick_plus_snapshot_ms": 7.685,
+      "tick_p95_ms": 8.105,
+      "snapshot_avg_ms": 1.224,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_avg_ms": 10.853,
+      "tick_plus_snapshot_ms": 12.909,
+      "tick_p95_ms": 13.259,
+      "snapshot_avg_ms": 2.056,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "scenario_smoke": {
+    "rose_knight_spin_demo_160t": {
+      "units": 36,
+      "alive": 12,
+      "deaths": 24,
+      "tick_avg_ms_workers1": 0.027,
+      "tick_avg_ms_workers4": 0.027,
+      "state_hash": "0x68964dfa2855c750",
+      "workers_1_4_same_hash": true
+    },
+    "horse_archer_demo_160t": {
+      "units": 108,
+      "alive": 106,
+      "deaths": 2,
+      "tick_avg_ms_workers1": 0.051,
+      "tick_avg_ms_workers4": 0.053,
+      "state_hash": "0x3b234d102ba4be23",
+      "workers_1_4_same_hash": true
+    },
+    "fire_pot_demo_160t": {
+      "units": 92,
+      "alive": 85,
+      "deaths": 7,
+      "tick_avg_ms_workers1": 0.037,
+      "tick_avg_ms_workers4": 0.039,
+      "state_hash": "0x12f729088f00b4dc",
+      "workers_1_4_same_hash": true
+    },
+    "alpha_100k_all_kinds_200t": {
+      "units": 100864,
+      "alive": 100817,
+      "deaths": 47,
+      "tick_avg_ms_workers1": 4.057,
+      "tick_avg_ms_workers4": 2.001,
+      "hash_ms": 4.53,
+      "state_hash": "0x60dd7313f1a0ee0a",
+      "workers_1_4_same_hash": true
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0x314d65295f0f0553",
+    "100k_200t_workers_1_2_4_8": "0x881c18e28f218335",
+    "300k_100t_workers_1_4": "0x39ce40c8e772db2f",
+    "500k_100t_workers_1_4": "0xa03652d21c45f248"
+  },
+  "notes": [
+    "Flow requests now carry deterministic due_tick (spacing 3/lead 4, or 4/5 above 1M cells); background prefetch stages at most 2 FlowFields and due-tick sync fallback guarantees identical results regardless of thread timing",
+    "Dynamic flow cache respects a 128MB estimate budget: 10k/100k reserve 8/16 dynamic quantized flows, 300k/500k exceed budget and fall back to direct+slide",
+    "State hash schema v7 adds flow_epoch and request due_tick, explicitly excluding prefetch submission/staging timing fields",
+    "10k/100k behavior/outcomes changed modestly because AI targets now sample shared flow fields; small/medium tick is ~5-8% above Phase 2.12 but still 26-46% faster than mainline",
+    "Phase 3 GUI/worker integration, contention p95, Windows comparison and final Go/No-Go remain"
+  ]
+}

@@ -89,6 +89,7 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<SimTerrain>()
             .init_resource::<SimTerrainEvents>()
             .init_resource::<SimTerrainDigest>()
+            .init_resource::<crate::resources::SimFlowPrefetch>()
             .init_resource::<SnapshotExtras>()
             .init_resource::<SnapshotScratch>()
             .init_resource::<ai::SimAiState>()
@@ -1416,15 +1417,28 @@ mod tests {
             .expect("squad state");
         assert_ne!(slot, u16::MAX, "应预留动态流场槽位");
         assert_eq!(world.resource::<SimNav>().flow_reserved_total, 1);
+        assert_eq!(
+            world.resource::<SimNav>().flow_requests[0].due_tick,
+            4,
+            "64x64 地图应在预留后 4 tick 到期安装"
+        );
         assert!(
             world.resource::<SimNav>().flow_for_slot(slot).is_none(),
-            "新流场槽位在计算前应为空（本 tick 回退直线转向）"
+            "新流场槽位在到期前应为空（回退直线转向）"
         );
         step_fixed_tick(world);
+        assert_eq!(
+            world.resource::<SimNav>().flow_computed_total,
+            0,
+            "到期 tick 前不得安装流场（后台预取仅暂存）"
+        );
+        for _ in 0..3 {
+            step_fixed_tick(world);
+        }
         assert_eq!(world.resource::<SimNav>().flow_computed_total, 1);
         assert!(
             world.resource::<SimNav>().flow_for_slot(slot).is_some(),
-            "Movement 前置系统应按预算计算已预留流场"
+            "到期 tick 应由 Movement 前置系统安装流场（后台就绪则复用暂存结果）"
         );
         let entity = world.resource::<SimIndex>().get(UnitId(0)).expect("unit 0");
         assert_eq!(
@@ -2224,7 +2238,7 @@ mod tests {
     }
 
     #[test]
-    fn phase211_hash_v6_covers_orders_and_terrain_digest() {
+    fn phase211_hash_state_covers_orders_and_terrain_digest() {
         use crate::orders::{SquadOrder, Stance};
         use crate::scene::{
             DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
@@ -2279,12 +2293,12 @@ mod tests {
             step_fixed_tick(app.world_mut());
             app
         };
-        assert_eq!(ECS_STATE_HASH_VERSION, 6);
+        assert_eq!(ECS_STATE_HASH_VERSION, 7);
         let mut app_a = build();
         let mut app_b = build();
         let hash_a = update_state_hash(app_a.world_mut());
         let hash_b = update_state_hash(app_b.world_mut());
-        assert_eq!(hash_a, hash_b, "相同场景与 tick 的 v6 哈希一致");
+        assert_eq!(hash_a, hash_b, "相同场景与 tick 的 v7 哈希一致");
 
         // 指令/姿态/小队状态进入 v6 哈希。
         assert!(issue_squad_order(
@@ -2293,7 +2307,7 @@ mod tests {
             SquadOrder::SetStance(Stance::Aggressive)
         ));
         let hash_b_order = update_state_hash(app_b.world_mut());
-        assert_ne!(hash_a, hash_b_order, "姿态/小队指令变化应改变 v6 哈希");
+        assert_ne!(hash_a, hash_b_order, "姿态/小队指令变化应改变 v7 哈希");
 
         // 地形爆炸摘要进入 v6 哈希（远离单位的爆炸也应被捕获）。
         let version_before = app_a.world().resource::<SimTerrainDigest>().version;
@@ -2307,6 +2321,6 @@ mod tests {
         assert_eq!(digest_after.version, version_before + 1);
         assert!(digest_after.removed_blocks > 0);
         let hash_a_terrain = update_state_hash(app_a.world_mut());
-        assert_ne!(hash_a, hash_a_terrain, "地形爆炸摘要变化应改变 v6 哈希");
+        assert_ne!(hash_a, hash_a_terrain, "地形爆炸摘要变化应改变 v7 哈希");
     }
 }

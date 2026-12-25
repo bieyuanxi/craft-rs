@@ -10,12 +10,12 @@ use craft_sim_api::UnitState;
 use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
 use craft_voxel::{BlockRegistry, VoxelWorld};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::orders::{Formation, OrderMode, Stance};
 
 /// v3 状态哈希 schema 版本；旧 v1 hash 不作为兼容目标。
-pub const ECS_STATE_HASH_VERSION: u32 = 6;
+pub const ECS_STATE_HASH_VERSION: u32 = 7;
 
 /// 模拟时钟：固定 tick 手动推进，不依赖 Bevy `FixedUpdate` 或系统墙钟。
 #[derive(Resource, Clone, Copy, Debug)]
@@ -77,17 +77,28 @@ impl Default for SimTerrain {
     }
 }
 
+/// 动态流场预留请求：按确定性 due_tick 调度，允许后台预取隐藏计算延迟。
+/// `submitted` 仅记录预取提交（受墙钟完成时序影响），不进入权威状态哈希。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimFlowRequest {
+    pub slot: u16,
+    pub cell: (i32, i32),
+    pub due_tick: u64,
+    pub submitted: bool,
+}
+
 /// 导航/共享流场资源。
 ///
-/// Phase 2.8：场景目标流场在加载时预计算（`Some`），AI/手动接管的新目标格通过
-/// `reserve_flow_slot` 预留槽位并由 `prepare_flow_fields` 按每 tick 固定预算（1 张）
-/// 在私有确定顺序下填充；未就绪槽位读取为空并回退直线+NavGrid 滑动转向。
+/// 场景目标流场在加载时预计算（`Some`）；动态目标通过 `reserve_flow_slot` 预留槽位，
+/// 按确定性 due_tick 排程（大图自动限内存预算），由后台预取线程投机计算，
+/// `prepare_flow_fields` 在到期 tick 确定性地安装结果（未就绪则同步计算等价结果）。
 #[derive(Resource)]
 pub struct SimNav {
     pub grid: NavGrid,
     pub flows: Vec<Option<FlowField>>,
     pub flow_cells: BTreeMap<(i32, i32), u16>,
-    pub flow_requests: Vec<(u16, (i32, i32))>,
+    pub flow_requests: Vec<SimFlowRequest>,
+    pub flow_epoch: u64,
     pub flow_computed_total: u64,
     pub flow_reserved_total: u64,
     pub max_height: usize,
@@ -97,8 +108,10 @@ impl SimNav {
     /// 动态流场槽位上限（预计算槽位也计数；地形失效后旧槽位保留为 None 墓碑，
     /// 不复用槽位号，避免旧单位引用到新目标流场）；满后新目标直接回退直线转向。
     pub const MAX_FLOW_SLOTS: usize = 128;
-    /// 每 tick 最多同步计算 1 张新流场（与主线预算一致，避免 AI 改单尖峰）。
+    /// 每 tick 最多安装 1 张到期流场（保持确定性预算）。
     pub const FLOW_COMPUTE_BUDGET_PER_TICK: usize = 1;
+    /// 动态流场缓存估算内存预算（按每格 12 字节 dirs+dists 估算）。
+    pub const FLOW_CACHE_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
     #[inline]
     pub fn flow_for_slot(&self, slot: u16) -> Option<&FlowField> {
@@ -182,33 +195,63 @@ impl SimNav {
         None
     }
 
-    fn reserve_flow_cell(&mut self, cell: (i32, i32)) -> u16 {
+    fn flow_schedule(&self) -> (u64, u64) {
+        let cells = self.grid.width().saturating_mul(self.grid.depth());
+        let spacing = if cells > 1_000_000 { 4 } else { 3 };
+        (spacing + 1, spacing)
+    }
+
+    fn flow_bytes_estimate(&self) -> usize {
+        let cells = self.grid.width().saturating_mul(self.grid.depth());
+        let per_cell = std::mem::size_of::<Vec2>() + std::mem::size_of::<f32>();
+        cells.saturating_mul(per_cell)
+    }
+
+    fn reserve_flow_cell(&mut self, cell: (i32, i32), tick: u64) -> u16 {
         if let Some(&slot) = self.flow_cells.get(&cell) {
             return slot;
         }
         if self.flows.len() >= Self::MAX_FLOW_SLOTS || self.flows.len() >= u16::MAX as usize {
             return u16::MAX;
         }
+        let estimate = self.flow_bytes_estimate();
+        if estimate > 0
+            && (self.flows.len() + 1).saturating_mul(estimate)
+                > Self::FLOW_CACHE_MEMORY_BUDGET_BYTES
+        {
+            return u16::MAX;
+        }
         let slot = self.flows.len() as u16;
         self.flows.push(None);
         self.flow_cells.insert(cell, slot);
-        self.flow_requests.push((slot, cell));
+        let (lead, spacing) = self.flow_schedule();
+        let due_tick = match self.flow_requests.last() {
+            Some(last) => last
+                .due_tick
+                .saturating_add(spacing)
+                .max(tick.saturating_add(lead)),
+            None => tick.saturating_add(lead),
+        };
+        self.flow_requests.push(SimFlowRequest {
+            slot,
+            cell,
+            due_tick,
+            submitted: false,
+        });
         self.flow_reserved_total = self.flow_reserved_total.saturating_add(1);
         slot
     }
 
-    /// 为目标点预留/复用精确流场槽位；返回 `u16::MAX` 表示缓存已满或无可行走格。
-    /// 新预留在下一次（或后续）Movement 前置阶段按固定预算计算。
-    pub fn reserve_flow_slot(&mut self, point: Vec2) -> u16 {
+    /// 为目标点预留/复用精确流场槽位；返回 `u16::MAX` 表示缓存已满/内存预算受限/无可行走格。
+    pub fn reserve_flow_slot(&mut self, point: Vec2, tick: u64) -> u16 {
         let Some(cell) = self.resolve_walkable_cell(point, 8) else {
             return u16::MAX;
         };
-        self.reserve_flow_cell(cell)
+        self.reserve_flow_cell(cell, tick)
     }
 
-    /// AI 动态目标使用较粗的流场目标量化（默认 16m 块中心），避免目标小幅移动时
-    /// 频繁重算整张流场；接近实际目标（<12m）时 Movement 回退直线转向。
-    pub fn reserve_flow_slot_quantized(&mut self, point: Vec2, block_cells: i32) -> u16 {
+    /// AI 动态目标使用较粗的流场目标量化（默认 16m 块中心），降低目标移动/槽位内存开销。
+    pub fn reserve_flow_slot_quantized(&mut self, point: Vec2, block_cells: i32, tick: u64) -> u16 {
         let Some((cx, cz)) = self.clamped_cell(point) else {
             return u16::MAX;
         };
@@ -224,18 +267,29 @@ impl SimNav {
             .nearest_walkable_cell(snapped, 16)
             .or_else(|| self.nearest_walkable_cell((cx, cz), 8));
         match cell {
-            Some(cell) => self.reserve_flow_cell(cell),
+            Some(cell) => self.reserve_flow_cell(cell, tick),
             None => u16::MAX,
         }
     }
 
-    /// 计算队列头部的流场；返回是否实际执行了一次计算。
-    pub fn process_one_flow_request(&mut self) -> bool {
+    /// 队头到期请求（按确定 due_tick 顺序）。
+    #[inline]
+    pub fn first_due_request(&self, tick: u64) -> Option<SimFlowRequest> {
+        let request = self.flow_requests.first()?;
+        (request.due_tick <= tick).then_some(*request)
+    }
+
+    #[inline]
+    pub fn remove_first_request(&mut self) -> Option<SimFlowRequest> {
         if self.flow_requests.is_empty() {
-            return false;
+            None
+        } else {
+            Some(self.flow_requests.remove(0))
         }
-        let (slot, cell) = self.flow_requests.remove(0);
-        let field = FlowField::compute(&self.grid, cell);
+    }
+
+    /// 安装到期流场到预留槽位；返回是否实际写入。
+    pub fn install_flow(&mut self, slot: u16, field: FlowField) -> bool {
         if let Some(target) = self.flows.get_mut(slot as usize) {
             *target = Some(field);
             self.flow_computed_total = self.flow_computed_total.saturating_add(1);
@@ -247,10 +301,175 @@ impl SimNav {
 
     /// 地形拓扑变化后失效所有共享流场。
     /// 旧槽位保留为 None 墓碑，单位无需全表扫描重置 flow_slot；新流场追加到新槽位。
+    /// 递增 `flow_epoch` 使在途/已暂存的后台预取结果自动失效。
     pub fn invalidate_flows(&mut self) {
+        self.flow_epoch = self.flow_epoch.wrapping_add(1);
         self.flows.fill(None);
         self.flow_cells.clear();
         self.flow_requests.clear();
+    }
+}
+
+struct FlowTask {
+    epoch: u64,
+    slot: u16,
+    cell: (i32, i32),
+    grid: Arc<NavGrid>,
+}
+
+struct FlowResult {
+    epoch: u64,
+    slot: u16,
+    cell: (i32, i32),
+    field: FlowField,
+}
+
+#[derive(Default)]
+struct FlowPrefetchInner {
+    epoch: u64,
+    nav: Option<Arc<NavGrid>>,
+    task_tx: Option<mpsc::Sender<FlowTask>>,
+    result_rx: Option<mpsc::Receiver<FlowResult>>,
+    in_flight: usize,
+    staged: BTreeMap<(u16, (i32, i32)), (u64, FlowField)>,
+}
+
+/// 流场后台投机预取：最多 2 张流场在途/暂存（控制内存尖峰）。
+/// 后台完成时序不影响模拟结果与状态哈希：到期 tick 未就绪时同步计算等价的 `FlowField`。
+#[derive(Resource, Default)]
+pub struct SimFlowPrefetch {
+    inner: Mutex<FlowPrefetchInner>,
+}
+
+impl SimFlowPrefetch {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FlowPrefetchInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn sync_epoch(&self, epoch: u64) {
+        let mut inner = self.lock();
+        if inner.epoch != epoch {
+            inner.epoch = epoch;
+            inner.nav = None;
+            inner.in_flight = 0;
+            inner.staged.clear();
+        }
+    }
+
+    pub(crate) fn drain_results(&self) {
+        let mut inner = self.lock();
+        let epoch = inner.epoch;
+        let mut drained = Vec::new();
+        if let Some(rx) = inner.result_rx.as_ref() {
+            while let Ok(result) = rx.try_recv() {
+                drained.push(result);
+            }
+        }
+        for result in drained {
+            if result.epoch != epoch {
+                continue;
+            }
+            inner.in_flight = inner.in_flight.saturating_sub(1);
+            inner
+                .staged
+                .insert((result.slot, result.cell), (result.epoch, result.field));
+        }
+    }
+
+    pub(crate) fn submit_pending(&self, nav: &mut SimNav) {
+        const MAX_STAGED_OR_IN_FLIGHT: usize = 2;
+        let mut inner = self.lock();
+        if inner.in_flight + inner.staged.len() >= MAX_STAGED_OR_IN_FLIGHT {
+            return;
+        }
+        if !nav.flow_requests.iter().any(|request| !request.submitted) {
+            return;
+        }
+        if inner.task_tx.is_none() {
+            let (task_tx, task_rx) = mpsc::channel::<FlowTask>();
+            let (result_tx, result_rx) = mpsc::channel::<FlowResult>();
+            let spawned = std::thread::Builder::new()
+                .name("craft-ecs-flow-prefetch".to_string())
+                .spawn(move || {
+                    while let Ok(task) = task_rx.recv() {
+                        let field = FlowField::compute(&task.grid, task.cell);
+                        if result_tx
+                            .send(FlowResult {
+                                epoch: task.epoch,
+                                slot: task.slot,
+                                cell: task.cell,
+                                field,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                inner.task_tx = Some(task_tx);
+                inner.result_rx = Some(result_rx);
+            }
+        }
+        let epoch = inner.epoch;
+        let grid = inner
+            .nav
+            .get_or_insert_with(|| Arc::new(nav.grid.clone()))
+            .clone();
+        let mut pending = Vec::new();
+        for request in &mut nav.flow_requests {
+            if request.submitted {
+                continue;
+            }
+            if inner.in_flight + inner.staged.len() >= MAX_STAGED_OR_IN_FLIGHT {
+                break;
+            }
+            pending.push((request.slot, request.cell));
+            request.submitted = true;
+            inner.in_flight += 1;
+        }
+        let Some(tx) = inner.task_tx.as_ref() else {
+            for (slot, cell) in pending {
+                for request in &mut nav.flow_requests {
+                    if request.slot == slot && request.cell == cell {
+                        request.submitted = false;
+                        break;
+                    }
+                }
+            }
+            inner.in_flight = 0;
+            return;
+        };
+        for (slot, cell) in pending {
+            if tx
+                .send(FlowTask {
+                    epoch,
+                    slot,
+                    cell,
+                    grid: grid.clone(),
+                })
+                .is_err()
+            {
+                inner.task_tx = None;
+                inner.result_rx = None;
+                inner.in_flight = 0;
+                for request in &mut nav.flow_requests {
+                    request.submitted = false;
+                }
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn take_staged(&self, epoch: u64, slot: u16, cell: (i32, i32)) -> Option<FlowField> {
+        let mut inner = self.lock();
+        if inner.epoch != epoch {
+            return None;
+        }
+        inner
+            .staged
+            .remove(&(slot, cell))
+            .and_then(|(staged_epoch, field)| (staged_epoch == epoch).then_some(field))
     }
 }
 

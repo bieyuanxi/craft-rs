@@ -500,7 +500,9 @@ pub fn issue_squad_order(world: &mut World, squad_id: SquadId, order: SquadOrder
             let flow_slot = if matches!(mode, OrderMode::Retreat) {
                 u16::MAX
             } else {
-                world.resource_mut::<SimNav>().reserve_flow_slot(target)
+                world
+                    .resource_mut::<SimNav>()
+                    .reserve_flow_slot(target, tick)
             };
             let (first_dense, member_count, stance) = {
                 let mut squads = world.resource_mut::<SimSquads>();
@@ -552,7 +554,7 @@ enum IndividualAction {
     Formation,
 }
 
-fn prepare_individual_action(world: &mut World, order: SquadOrder) -> IndividualAction {
+fn prepare_individual_action(world: &mut World, order: SquadOrder, tick: u64) -> IndividualAction {
     match order {
         SquadOrder::SetStance(stance) => IndividualAction::Stance(stance),
         SquadOrder::SetFormation(_) => IndividualAction::Formation,
@@ -580,7 +582,9 @@ fn prepare_individual_action(world: &mut World, order: SquadOrder) -> Individual
             let flow_slot = if matches!(mode, OrderMode::Retreat) {
                 u16::MAX
             } else {
-                world.resource_mut::<SimNav>().reserve_flow_slot(target)
+                world
+                    .resource_mut::<SimNav>()
+                    .reserve_flow_slot(target, tick)
             };
             IndividualAction::Move {
                 target,
@@ -723,6 +727,7 @@ pub fn issue_order(world: &mut World, units: &[UnitId], order: SquadOrder) -> us
             groups.entry(squad).or_default().push(uid);
         }
     }
+    let tick = world.resource::<SimClock>().tick;
     let mut applied = 0usize;
     for (squad, selected) in groups {
         if let Some(sid) = squad {
@@ -743,7 +748,7 @@ pub fn issue_order(world: &mut World, units: &[UnitId], order: SquadOrder) -> us
                 }
             }
         }
-        let action = prepare_individual_action(world, order);
+        let action = prepare_individual_action(world, order, tick);
         for uid in selected {
             if apply_individual_action(world, uid, action) {
                 applied += 1;

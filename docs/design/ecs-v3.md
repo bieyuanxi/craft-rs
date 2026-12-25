@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.11 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v6，Phase 2.12 补齐并行快照写出与并行 Combat 活跃过滤（见第 11–24 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.12 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v6/并行快照与战斗过滤，Phase 2.13 补齐确定性流场后台预取、动态 AI 目标流场与状态哈希 v7（见第 11–25 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -403,3 +403,16 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 单阶段：500k snapshot 1.835 vs 主线 2.056ms、combat 0.666 vs 主线 0.702ms；100k/300k 两阶段也均快于主线；
 - 确定性：100k 200t w1/2/4/8 一致（`0xacf5ff7b489772ae`）；300k/500k 100t w1/w4 一致（`0x7f647494b2ff746a` / `0xa611301d4a7b9aaf`）；演示/全兵种 w1/w4 一致；
 - 剩余边界：后台流场预取/动态 AI 目标流场、Phase 3 GUI/worker 接入、GUI 渲染与私有池竞争 p95、Windows 对比与正式 Go/No-Go。
+
+## 25. Phase 2.13 确定性流场后台预取、动态 AI 目标流场与状态哈希 v7（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-13.md`](../perf/records/2026-12-25-ecs-v3-phase2-13.md)：
+
+- 调度：`SimNav::flow_requests` 改为 `SimFlowRequest { slot, cell, due_tick, submitted }`；FIFO 确定性排程 `due=max(tick+lead, last_due+spacing)`（≤1M 格 spacing=3/lead=4，>1M 格 spacing=4/lead=5）；新增 `flow_epoch` 地形失效递增；动态槽位受 128MB 估算内存预算约束（10k/100k 预留 8/16 张；300k/500k 超预算回退直线+滑动）；
+- 后台预取：新增 `SimFlowPrefetch` 懒启动单线程 `craft-ecs-flow-prefetch`，每个 epoch 持 `Arc<NavGrid>` 快照，最多 2 张 staged/在途；`prepare_flow_fields` 每 tick 非阻塞 drain、提交任务并在到期 tick 安装最多 1 张（未就绪同步计算等价 FlowField）；后台完成时序不影响结果/哈希；
+- 动态 AI 目标恢复 16m 量化共享流场预留；手动/部分选中移动指令复用同一 due-tick 预取路径；
+- 状态哈希升级 **schema v7**：新增 `flow_epoch` 与请求 `due_tick`（排除预取提交/暂存时序字段）；其余 v6 覆盖保持；
+- 测试 19 passed（phase28 验证 due_tick=4 到期安装/预取不提前；phase211 更新 v7 断言）；
+- alpha 交替 3 轮中位（200t，workers=4）：10k 0.334ms（p95 0.387）、100k 1.857ms（p95 2.113）、300k 5.033ms（p95 5.665）、500k 8.520ms（p95 9.519）；相对主线完整参考 -46.2%/-26.2%/-34.5%/-34.0%，p95 -41.0%/-22.2%/-30.1%/-28.2%；flow_avg 0.001–0.002ms；
+- 确定性：10k 200t `0x314d65295f0f0553`、100k 200t w1/2/4/8 `0x881c18e28f218335`、300k/500k 100t `0x39ce40c8e772db2f`/`0xa03652d21c45f248`；演示/全兵种 w1/w4 一致；
+- 剩余边界：300k/500k 大图流场受内存预算限制仍走直线 fallback；Phase 3 GUI/worker 接入、GUI 渲染与私有池竞争 p95、Windows 对比与正式 Go/No-Go。

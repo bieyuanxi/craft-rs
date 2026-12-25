@@ -485,6 +485,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         flows,
         flow_cells: flow_slots,
         flow_requests: Vec::new(),
+        flow_epoch: 0,
         flow_computed_total: 0,
         flow_reserved_total: 0,
         max_height: scene.map.max_height.max(1),

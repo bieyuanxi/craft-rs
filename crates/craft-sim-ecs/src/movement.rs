@@ -17,7 +17,7 @@ use crate::components::{
 };
 use crate::orders::{OrderMode, Stance};
 use crate::resources::{
-    SimClock, SimDenseIndex, SimIndex, SimNav, SimPool, SimSquads, StageTimings,
+    SimClock, SimDenseIndex, SimFlowPrefetch, SimIndex, SimNav, SimPool, SimSquads, StageTimings,
 };
 
 /// 固定逻辑分片数，与物理 worker 数解耦；仅影响任务切分，不改变每单位结果。
@@ -412,29 +412,39 @@ fn move_range(
     }
 }
 
-/// Movement 前置：按固定预算（每 tick 1 张）同步计算排队中的动态目标流场。
-/// 计算顺序由 AI/接管入队顺序决定（串行、与 worker 数无关）。
+/// Movement 前置：后台投机预取 + 按确定性 due_tick 每 tick 安装最多 1 张到期流场。
+/// 后台完成时序不影响结果与哈希：未就绪时同步计算等价的 `FlowField`。
 pub fn prepare_flow_fields(world: &mut World) {
     let started = Instant::now();
+    let tick = world.resource::<SimClock>().tick;
     if world.get_resource::<SimNav>().is_none() {
         world.resource_mut::<StageTimings>().flow_ms = 0.0;
         return;
     }
     let mut computed = 0usize;
-    world.resource_scope(|_world, mut nav: Mut<SimNav>| {
-        for _ in 0..SimNav::FLOW_COMPUTE_BUDGET_PER_TICK {
-            if nav.process_one_flow_request() {
-                computed += 1;
-            } else {
-                break;
+    world.resource_scope(|world, mut nav: Mut<SimNav>| {
+        world.resource_scope(|_world, prefetch: Mut<SimFlowPrefetch>| {
+            prefetch.sync_epoch(nav.flow_epoch);
+            prefetch.drain_results();
+            prefetch.submit_pending(&mut nav);
+            for _ in 0..SimNav::FLOW_COMPUTE_BUDGET_PER_TICK {
+                let Some(request) = nav.first_due_request(tick) else {
+                    break;
+                };
+                let field = prefetch
+                    .take_staged(nav.flow_epoch, request.slot, request.cell)
+                    .unwrap_or_else(|| FlowField::compute(&nav.grid, request.cell));
+                nav.remove_first_request();
+                if nav.install_flow(request.slot, field) {
+                    computed += 1;
+                }
             }
-        }
+            if computed > 0 {
+                prefetch.submit_pending(&mut nav);
+            }
+        });
     });
-    world.resource_mut::<StageTimings>().flow_ms = if computed > 0 {
-        started.elapsed().as_secs_f64() * 1000.0
-    } else {
-        0.0
-    };
+    world.resource_mut::<StageTimings>().flow_ms = started.elapsed().as_secs_f64() * 1000.0;
 }
 
 /// Movement 阶段：独占系统通过 `Query::contiguous_iter_mut` 获取热 Table 列切片，

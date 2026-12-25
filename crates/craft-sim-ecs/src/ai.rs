@@ -177,265 +177,270 @@ pub fn update_ai(world: &mut World) {
     };
     let mut updates: Vec<(u32, u32, Option<Vec2>, u16, OrderMode, Stance)> = Vec::new();
     world.resource_scope(|world, mut ai: Mut<SimAiState>| {
-        world.resource_scope(|world, mut squads: Mut<SimSquads>| {
-            world.resource_scope(|world, grid: Mut<EcsAcquireGrid>| {
-                let squad_centroid = |st: &crate::resources::SquadEcsState| -> Option<(Vec2, u32)> {
-                    let start = st.first_dense as usize;
-                    let end = start.saturating_add(st.member_count as usize);
-                    if end > grid.dense_pos.len() || start >= end {
-                        return None;
-                    }
-                    let mut sum = Vec2::ZERO;
-                    let mut n = 0u32;
-                    for d in start..end {
-                        if grid.dense_alive.get(d).copied().unwrap_or(0) != 0 {
-                            sum += grid.dense_pos[d];
-                            n += 1;
-                        }
-                    }
-                    (n > 0).then(|| (sum / n as f32, n))
-                };
-                // 1) 阵营指挥官刷新（错峰）。
-                let mut team_refresh: Vec<TeamId> = ai
-                    .campaigns
-                    .iter()
-                    .filter(|(_, c)| tick >= c.next_decision_tick)
-                    .map(|(&t, _)| t)
-                    .collect();
-                team_refresh.sort_unstable();
-                for team in team_refresh {
-                    let Some(campaign) = ai.campaigns.get(&team).cloned() else {
-                        continue;
-                    };
-                    let perp = campaign.axis_perp;
-                    let dir = campaign.axis_dir;
-                    let focus_active = match campaign.focus_area {
-                        Some(focus) => squads.states.iter().any(|st| {
-                            st.team != team
-                                && squad_centroid(st).is_some_and(|(c, _)| {
-                                    (c - focus).length_squared()
-                                        <= FOCUS_AREA_RADIUS * FOCUS_AREA_RADIUS
-                                })
-                        }),
-                        None => false,
-                    };
-                    let assault = match (focus_active, campaign.focus_area) {
-                        (true, Some(focus)) => focus,
-                        _ => campaign.advance_to,
-                    };
-                    let support = assault - dir * SUPPORT_STANDOFF;
-                    let flank = if let Some(explicit) = campaign.flank_target {
-                        explicit
-                    } else {
-                        let mut side_pos = 0.0f32;
-                        let mut side_neg = 0.0f32;
-                        for st in squads.states.iter() {
-                            if st.team == team {
-                                continue;
+        world.resource_scope(|world, mut nav: Mut<SimNav>| {
+            world.resource_scope(|world, mut squads: Mut<SimSquads>| {
+                world.resource_scope(|world, grid: Mut<EcsAcquireGrid>| {
+                    let squad_centroid =
+                        |st: &crate::resources::SquadEcsState| -> Option<(Vec2, u32)> {
+                            let start = st.first_dense as usize;
+                            let end = start.saturating_add(st.member_count as usize);
+                            if end > grid.dense_pos.len() || start >= end {
+                                return None;
                             }
-                            if let Some((c, n)) = squad_centroid(st) {
-                                let off = (c - assault).dot(perp);
-                                if off > FLANK_MIDLINE_BAND {
-                                    side_pos += n as f32;
-                                } else if off < -FLANK_MIDLINE_BAND {
-                                    side_neg += n as f32;
+                            let mut sum = Vec2::ZERO;
+                            let mut n = 0u32;
+                            for d in start..end {
+                                if grid.dense_alive.get(d).copied().unwrap_or(0) != 0 {
+                                    sum += grid.dense_pos[d];
+                                    n += 1;
                                 }
                             }
-                        }
-                        let side = if side_pos <= side_neg { 1.0 } else { -1.0 };
-                        assault + perp * (side * FLANK_OFFSET)
-                    };
-                    let flank_side = {
-                        let off = (flank - assault).dot(perp);
-                        if off < 0.0 { -1.0 } else { 1.0 }
-                    };
-                    if let Some(c) = ai.campaigns.get_mut(&team) {
-                        c.assault_objective = assault;
-                        c.support_objective = support;
-                        c.flank_objective = flank;
-                        c.flank_side = flank_side;
-                        c.focus_active = focus_active;
-                        c.next_decision_tick = tick + AI_DECISION_INTERVAL;
-                    }
-                    ai.decisions = ai.decisions.saturating_add(1);
-                }
-
-                // 2) 战斗群刷新（错峰）。
-                let group_count = ai.groups.len();
-                for gi in 0..group_count {
-                    if tick < ai.groups[gi].next_decision_tick {
-                        continue;
-                    }
-                    let team = ai.groups[gi].team;
-                    let role = ai.groups[gi].role;
-                    let home = ai.groups[gi].home;
-                    let Some(campaign) = ai.campaigns.get(&team).cloned() else {
-                        ai.groups[gi].next_decision_tick = tick + AI_DECISION_INTERVAL;
-                        continue;
-                    };
-                    let mut sum = Vec2::ZERO;
-                    let mut count = 0u32;
-                    for &sid in &ai.groups[gi].squads {
-                        if let Some(st) = squads.states.get(sid.0 as usize)
-                            && let Some((c, n)) = squad_centroid(st)
-                        {
-                            sum += c * n as f32;
-                            count += n;
-                        }
-                    }
-                    let group_centroid = if count > 0 { sum / count as f32 } else { home };
-                    let lateral = (home - campaign.start_centroid).dot(campaign.axis_perp);
-                    let lane_offset = campaign.axis_perp * lateral;
-                    let (desired, objective) = match role {
-                        GroupRole::Assault => {
-                            let p = campaign.assault_objective + lane_offset;
-                            (SimGroupOrder::AttackMove(p), p)
-                        }
-                        GroupRole::RangedSupport => {
-                            let p = campaign.support_objective + lane_offset;
-                            (SimGroupOrder::AttackMove(p), p)
-                        }
-                        GroupRole::Flank => {
-                            let p = if campaign.flank_target.is_some() {
-                                campaign.flank_objective + lane_offset
-                            } else {
-                                let group_side = if lateral.abs() > 1.0 {
-                                    lateral.signum()
-                                } else {
-                                    campaign.flank_side
-                                };
-                                if group_side == campaign.flank_side {
-                                    campaign.flank_objective + campaign.axis_perp * lateral
-                                } else {
-                                    campaign.assault_objective + campaign.axis_perp * lateral
-                                }
-                            };
-                            (SimGroupOrder::AttackMove(p), p)
-                        }
-                        GroupRole::Reserve => {
-                            let mut alive = 0u32;
-                            let mut initial = 0u32;
+                            (n > 0).then(|| (sum / n as f32, n))
+                        };
+                    // 1) 阵营指挥官刷新（错峰）。
+                    let mut team_refresh: Vec<TeamId> = ai
+                        .campaigns
+                        .iter()
+                        .filter(|(_, c)| tick >= c.next_decision_tick)
+                        .map(|(&t, _)| t)
+                        .collect();
+                    team_refresh.sort_unstable();
+                    for team in team_refresh {
+                        let Some(campaign) = ai.campaigns.get(&team).cloned() else {
+                            continue;
+                        };
+                        let perp = campaign.axis_perp;
+                        let dir = campaign.axis_dir;
+                        let focus_active = match campaign.focus_area {
+                            Some(focus) => squads.states.iter().any(|st| {
+                                st.team != team
+                                    && squad_centroid(st).is_some_and(|(c, _)| {
+                                        (c - focus).length_squared()
+                                            <= FOCUS_AREA_RADIUS * FOCUS_AREA_RADIUS
+                                    })
+                            }),
+                            None => false,
+                        };
+                        let assault = match (focus_active, campaign.focus_area) {
+                            (true, Some(focus)) => focus,
+                            _ => campaign.advance_to,
+                        };
+                        let support = assault - dir * SUPPORT_STANDOFF;
+                        let flank = if let Some(explicit) = campaign.flank_target {
+                            explicit
+                        } else {
+                            let mut side_pos = 0.0f32;
+                            let mut side_neg = 0.0f32;
                             for st in squads.states.iter() {
-                                if st.team != team {
+                                if st.team == team {
                                     continue;
                                 }
-                                initial = initial.saturating_add(st.member_count);
-                                if let Some((_, n)) = squad_centroid(st) {
-                                    alive = alive.saturating_add(n);
+                                if let Some((c, n)) = squad_centroid(st) {
+                                    let off = (c - assault).dot(perp);
+                                    if off > FLANK_MIDLINE_BAND {
+                                        side_pos += n as f32;
+                                    } else if off < -FLANK_MIDLINE_BAND {
+                                        side_neg += n as f32;
+                                    }
                                 }
                             }
-                            let ratio = if initial == 0 {
-                                1.0
-                            } else {
-                                alive as f32 / initial as f32
-                            };
-                            let g = &mut ai.groups[gi];
-                            if !g.committed {
-                                if g.hold_until == 0 {
-                                    g.hold_until = tick + RESERVE_HOLD_TICKS;
-                                }
-                                if tick >= g.hold_until || ratio < RESERVE_COMMIT_ALIVE_RATIO {
-                                    g.committed = true;
-                                }
+                            let side = if side_pos <= side_neg { 1.0 } else { -1.0 };
+                            assault + perp * (side * FLANK_OFFSET)
+                        };
+                        let flank_side = {
+                            let off = (flank - assault).dot(perp);
+                            if off < 0.0 { -1.0 } else { 1.0 }
+                        };
+                        if let Some(c) = ai.campaigns.get_mut(&team) {
+                            c.assault_objective = assault;
+                            c.support_objective = support;
+                            c.flank_objective = flank;
+                            c.flank_side = flank_side;
+                            c.focus_active = focus_active;
+                            c.next_decision_tick = tick + AI_DECISION_INTERVAL;
+                        }
+                        ai.decisions = ai.decisions.saturating_add(1);
+                    }
+
+                    // 2) 战斗群刷新（错峰）。
+                    let group_count = ai.groups.len();
+                    for gi in 0..group_count {
+                        if tick < ai.groups[gi].next_decision_tick {
+                            continue;
+                        }
+                        let team = ai.groups[gi].team;
+                        let role = ai.groups[gi].role;
+                        let home = ai.groups[gi].home;
+                        let Some(campaign) = ai.campaigns.get(&team).cloned() else {
+                            ai.groups[gi].next_decision_tick = tick + AI_DECISION_INTERVAL;
+                            continue;
+                        };
+                        let mut sum = Vec2::ZERO;
+                        let mut count = 0u32;
+                        for &sid in &ai.groups[gi].squads {
+                            if let Some(st) = squads.states.get(sid.0 as usize)
+                                && let Some((c, n)) = squad_centroid(st)
+                            {
+                                sum += c * n as f32;
+                                count += n;
                             }
-                            let committed = ai.groups[gi].committed;
-                            if committed {
+                        }
+                        let group_centroid = if count > 0 { sum / count as f32 } else { home };
+                        let lateral = (home - campaign.start_centroid).dot(campaign.axis_perp);
+                        let lane_offset = campaign.axis_perp * lateral;
+                        let (desired, objective) = match role {
+                            GroupRole::Assault => {
                                 let p = campaign.assault_objective + lane_offset;
                                 (SimGroupOrder::AttackMove(p), p)
-                            } else {
-                                let p = campaign.reserve_point.unwrap_or(home);
-                                (SimGroupOrder::Hold, p)
                             }
-                        }
-                        GroupRole::Defend => {
-                            let point = campaign.defend_point.unwrap_or(campaign.advance_to);
-                            if (group_centroid - point).length_squared()
-                                <= DEFEND_ARRIVE_RADIUS * DEFEND_ARRIVE_RADIUS
-                            {
-                                (SimGroupOrder::Hold, point)
-                            } else {
-                                (SimGroupOrder::AttackMove(point), point)
+                            GroupRole::RangedSupport => {
+                                let p = campaign.support_objective + lane_offset;
+                                (SimGroupOrder::AttackMove(p), p)
                             }
+                            GroupRole::Flank => {
+                                let p = if campaign.flank_target.is_some() {
+                                    campaign.flank_objective + lane_offset
+                                } else {
+                                    let group_side = if lateral.abs() > 1.0 {
+                                        lateral.signum()
+                                    } else {
+                                        campaign.flank_side
+                                    };
+                                    if group_side == campaign.flank_side {
+                                        campaign.flank_objective + campaign.axis_perp * lateral
+                                    } else {
+                                        campaign.assault_objective + campaign.axis_perp * lateral
+                                    }
+                                };
+                                (SimGroupOrder::AttackMove(p), p)
+                            }
+                            GroupRole::Reserve => {
+                                let mut alive = 0u32;
+                                let mut initial = 0u32;
+                                for st in squads.states.iter() {
+                                    if st.team != team {
+                                        continue;
+                                    }
+                                    initial = initial.saturating_add(st.member_count);
+                                    if let Some((_, n)) = squad_centroid(st) {
+                                        alive = alive.saturating_add(n);
+                                    }
+                                }
+                                let ratio = if initial == 0 {
+                                    1.0
+                                } else {
+                                    alive as f32 / initial as f32
+                                };
+                                let g = &mut ai.groups[gi];
+                                if !g.committed {
+                                    if g.hold_until == 0 {
+                                        g.hold_until = tick + RESERVE_HOLD_TICKS;
+                                    }
+                                    if tick >= g.hold_until || ratio < RESERVE_COMMIT_ALIVE_RATIO {
+                                        g.committed = true;
+                                    }
+                                }
+                                let committed = ai.groups[gi].committed;
+                                if committed {
+                                    let p = campaign.assault_objective + lane_offset;
+                                    (SimGroupOrder::AttackMove(p), p)
+                                } else {
+                                    let p = campaign.reserve_point.unwrap_or(home);
+                                    (SimGroupOrder::Hold, p)
+                                }
+                            }
+                            GroupRole::Defend => {
+                                let point = campaign.defend_point.unwrap_or(campaign.advance_to);
+                                if (group_centroid - point).length_squared()
+                                    <= DEFEND_ARRIVE_RADIUS * DEFEND_ARRIVE_RADIUS
+                                {
+                                    (SimGroupOrder::Hold, point)
+                                } else {
+                                    (SimGroupOrder::AttackMove(point), point)
+                                }
+                            }
+                        };
+                        let objective = clamp_to_map(objective, origin, width_m, depth_m);
+                        let desired = match desired {
+                            SimGroupOrder::AttackMove(_) => SimGroupOrder::AttackMove(objective),
+                            SimGroupOrder::Hold => SimGroupOrder::Hold,
+                        };
+                        ai.groups[gi].objective = objective;
+                        ai.groups[gi].next_decision_tick = tick + AI_DECISION_INTERVAL;
+                        let unchanged = ai.groups[gi]
+                            .last_order
+                            .is_some_and(|prev| prev.close(desired));
+                        ai.decisions = ai.decisions.saturating_add(1);
+                        if unchanged {
+                            continue;
                         }
-                    };
-                    let objective = clamp_to_map(objective, origin, width_m, depth_m);
-                    let desired = match desired {
-                        SimGroupOrder::AttackMove(_) => SimGroupOrder::AttackMove(objective),
-                        SimGroupOrder::Hold => SimGroupOrder::Hold,
-                    };
-                    ai.groups[gi].objective = objective;
-                    ai.groups[gi].next_decision_tick = tick + AI_DECISION_INTERVAL;
-                    let unchanged = ai.groups[gi]
-                        .last_order
-                        .is_some_and(|prev| prev.close(desired));
-                    ai.decisions = ai.decisions.saturating_add(1);
-                    if unchanged {
-                        continue;
+                        let group_squads = ai.groups[gi].squads.clone();
+                        let mut applied = 0u32;
+                        let order_target = match desired {
+                            SimGroupOrder::Hold => None,
+                            SimGroupOrder::AttackMove(p) => Some(p),
+                        };
+                        let is_attack = matches!(desired, SimGroupOrder::AttackMove(_));
+                        for sid in group_squads {
+                            let Some(st) = squads.states.get_mut(sid.0 as usize) else {
+                                continue;
+                            };
+                            if st.routing || st.manual_control {
+                                continue;
+                            }
+                            let start = st.first_dense as usize;
+                            let end = start.saturating_add(st.member_count as usize);
+                            let alive = (start..end.min(grid.dense_alive.len()))
+                                .any(|d| grid.dense_alive[d] != 0);
+                            if !alive {
+                                continue;
+                            }
+                            // 动态 AI 目标走 16m 量化共享流场（后台预取 + 到期安装）；
+                            // 大图超出流场内存预算时自动回退直线+NavGrid 滑动转向。
+                            let flow_slot = order_target
+                                .map(|p| nav.reserve_flow_slot_quantized(p, 16, tick))
+                                .unwrap_or(u16::MAX);
+                            let order_mode = if is_attack {
+                                OrderMode::AttackMove
+                            } else {
+                                OrderMode::Hold
+                            };
+                            st.order_target = order_target;
+                            st.flow_slot = flow_slot;
+                            st.order_mode = order_mode;
+                            st.attack_target = None;
+                            st.attack_move = is_attack;
+                            st.reached_dest = false;
+                            st.cleanup_sweep = None;
+                            st.target = None;
+                            st.next_refresh = tick;
+                            updates.push((
+                                st.first_dense,
+                                st.member_count,
+                                order_target,
+                                flow_slot,
+                                order_mode,
+                                st.stance,
+                            ));
+                            applied += 1;
+                        }
+                        if applied > 0 {
+                            ai.groups[gi].last_order = Some(desired);
+                            ai.orders_issued = ai.orders_issued.saturating_add(applied);
+                        }
                     }
-                    let group_squads = ai.groups[gi].squads.clone();
-                    let mut applied = 0u32;
-                    let order_target = match desired {
-                        SimGroupOrder::Hold => None,
-                        SimGroupOrder::AttackMove(p) => Some(p),
-                    };
-                    let is_attack = matches!(desired, SimGroupOrder::AttackMove(_));
-                    for sid in group_squads {
-                        let Some(st) = squads.states.get_mut(sid.0 as usize) else {
-                            continue;
-                        };
-                        if st.routing || st.manual_control {
-                            continue;
-                        }
-                        let start = st.first_dense as usize;
-                        let end = start.saturating_add(st.member_count as usize);
-                        let alive = (start..end.min(grid.dense_alive.len()))
-                            .any(|d| grid.dense_alive[d] != 0);
-                        if !alive {
-                            continue;
-                        }
-                        // 动态 AI 目标保持直线+NavGrid 滑动转向（大图同步整图流场
-                        // 计算成本过高；按需流场槽位保留给显式手动接管目标）。
-                        let flow_slot = u16::MAX;
-                        let order_mode = if is_attack {
-                            OrderMode::AttackMove
-                        } else {
-                            OrderMode::Hold
-                        };
-                        st.order_target = order_target;
-                        st.flow_slot = flow_slot;
-                        st.order_mode = order_mode;
-                        st.attack_target = None;
-                        st.attack_move = is_attack;
-                        st.reached_dest = false;
-                        st.cleanup_sweep = None;
-                        st.target = None;
-                        st.next_refresh = tick;
-                        updates.push((
-                            st.first_dense,
-                            st.member_count,
-                            order_target,
+                    for (first_dense, member_count, target, flow_slot, mode, stance) in updates {
+                        apply_action_order_to_members(
+                            world,
+                            first_dense,
+                            member_count,
+                            target,
+                            mode,
                             flow_slot,
-                            order_mode,
-                            st.stance,
-                        ));
-                        applied += 1;
+                            stance,
+                        );
                     }
-                    if applied > 0 {
-                        ai.groups[gi].last_order = Some(desired);
-                        ai.orders_issued = ai.orders_issued.saturating_add(applied);
-                    }
-                }
-                for (first_dense, member_count, target, flow_slot, mode, stance) in updates {
-                    apply_action_order_to_members(
-                        world,
-                        first_dense,
-                        member_count,
-                        target,
-                        mode,
-                        flow_slot,
-                        stance,
-                    );
-                }
+                });
             });
         });
     });

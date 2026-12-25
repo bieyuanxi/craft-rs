@@ -305,6 +305,7 @@ pub fn update_state_hash(world: &mut World) -> u64 {
     // 流场缓存/请求队列状态（槽位就绪情况影响后续移动采样）。
     if let Some(nav) = world.get_resource::<SimNav>() {
         h.write_u8(0xF7);
+        h.write_u64(nav.flow_epoch);
         h.write_u32(nav.flows.len() as u32);
         for flow in &nav.flows {
             match flow {
@@ -325,10 +326,11 @@ pub fn update_state_hash(world: &mut World) -> u64 {
             h.write_u16(slot);
         }
         h.write_u32(nav.flow_requests.len() as u32);
-        for &(slot, (cx, cz)) in &nav.flow_requests {
-            h.write_u16(slot);
-            h.write_i32(cx);
-            h.write_i32(cz);
+        for request in &nav.flow_requests {
+            h.write_u16(request.slot);
+            h.write_i32(request.cell.0);
+            h.write_i32(request.cell.1);
+            h.write_u64(request.due_tick);
         }
     }
 
