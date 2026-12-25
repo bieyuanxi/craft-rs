@@ -20,6 +20,9 @@ use craft_voxel::VoxelWorld;
 use crate::presentation::UnitSnapshot;
 use crate::sim_worker::{SimWorker, StepOutput, WorkerOrder};
 
+/// GUI 窗口未显式配置 worker 时的大场景自适应上限：为渲染/主线程与系统预留 CPU 调度余量。
+const GUI_ADAPTIVE_PARALLEL_WORKER_CAP: usize = 6;
+
 /// 仅保留仍存活的选区单位。
 ///
 /// 前提：`units_snapshot` 按 `UnitId` 严格升序输出（按单位槽位遍历），且 `BTreeSet::retain`
@@ -292,10 +295,12 @@ impl GameState {
     ) -> Self {
         let SceneSetup {
             world,
-            sim,
+            mut sim,
             world_height,
             teams,
         } = setup;
+        // GUI 与主线程/渲染共享 CPU：未显式配置时大场景默认最多 6 worker，预留调度余量。
+        sim.set_adaptive_parallel_worker_cap(GUI_ADAPTIVE_PARALLEL_WORKER_CAP);
         let mut units = Vec::new();
         crate::snapshot_projection::project_initial_snapshot(&sim, &mut units);
         let prev_units = units.clone();

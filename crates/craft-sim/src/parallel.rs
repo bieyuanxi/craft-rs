@@ -75,6 +75,18 @@ pub(crate) fn adaptive_default_workers_for_scene(
     }
 }
 
+/// 在场景规模映射之上再应用调用方自适应上限（显式配置/环境变量不受此上限影响）。
+#[inline]
+pub(crate) fn adaptive_default_workers_for_scene_capped(
+    available_threads: usize,
+    unit_slots: usize,
+    adaptive_cap: usize,
+) -> usize {
+    adaptive_default_workers_for_scene(available_threads, unit_slots)
+        .min(adaptive_cap.clamp(1, ADAPTIVE_PARALLEL_WORKERS_CAP))
+        .clamp(1, MAX_PARALLEL_WORKERS)
+}
+
 fn available_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -113,6 +125,8 @@ pub(crate) struct StagePool {
     workers: usize,
     /// 未显式配置 `SimConfig::parallel_workers` / `CRAFT_SIM_WORKERS` 时允许按场景规模调整默认值。
     adaptive_default: bool,
+    /// 自适应默认的大场景上限（默认 8；GUI 窗口可下调以预留主线程/渲染余量）。
+    adaptive_cap: usize,
     pool: OnceLock<rayon::ThreadPool>,
 }
 
@@ -127,7 +141,20 @@ impl StagePool {
         Self {
             workers,
             adaptive_default,
+            adaptive_cap: ADAPTIVE_PARALLEL_WORKERS_CAP,
             pool: OnceLock::new(),
+        }
+    }
+
+    /// 设置未显式配置时的自适应大场景上限；显式 `SimConfig::parallel_workers`/环境变量不受影响。
+    /// 线程池已初始化后调用无效。
+    pub(crate) fn set_adaptive_worker_cap(&mut self, cap: usize) {
+        if self.pool.get().is_some() {
+            return;
+        }
+        self.adaptive_cap = cap.clamp(1, ADAPTIVE_PARALLEL_WORKERS_CAP);
+        if self.adaptive_default {
+            self.workers = self.workers.min(self.adaptive_cap);
         }
     }
 
@@ -136,8 +163,11 @@ impl StagePool {
         if !self.adaptive_default || self.pool.get().is_some() {
             return;
         }
-        self.workers = adaptive_default_workers_for_scene(available_threads(), unit_slots)
-            .clamp(1, MAX_PARALLEL_WORKERS);
+        self.workers = adaptive_default_workers_for_scene_capped(
+            available_threads(),
+            unit_slots,
+            self.adaptive_cap,
+        );
     }
 
     /// 当前解析后的物理 worker 数（仅用于诊断/测试）。
@@ -216,6 +246,30 @@ mod tests {
         assert_eq!(adaptive_default_workers_for_scene(10, 100_000), 4);
         assert_eq!(adaptive_default_workers_for_scene(10, 300_000), 8);
         assert_eq!(adaptive_default_workers_for_scene(10, 500_000), 8);
+
+        // GUI 大场景 cap=6：小场景仍为 4，大场景收敛到 6；低核数仍按可用并行度。
+        assert_eq!(
+            adaptive_default_workers_for_scene_capped(16, 500_000, 6),
+            6
+        );
+        assert_eq!(
+            adaptive_default_workers_for_scene_capped(10, 300_000, 6),
+            6
+        );
+        assert_eq!(
+            adaptive_default_workers_for_scene_capped(16, 100_000, 6),
+            4
+        );
+        assert_eq!(adaptive_default_workers_for_scene_capped(4, 500_000, 6), 4);
+        assert_eq!(adaptive_default_workers_for_scene_capped(16, 500_000, 0), 1);
+    }
+
+    #[test]
+    fn explicit_worker_config_ignores_adaptive_cap() {
+        let mut pool = StagePool::new(Some(8));
+        pool.set_adaptive_worker_cap(2);
+        pool.apply_adaptive_scene_size(500_000);
+        assert_eq!(pool.workers(), 8);
     }
 
     #[test]

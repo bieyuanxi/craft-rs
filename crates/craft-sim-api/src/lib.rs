@@ -169,8 +169,9 @@ pub struct SimConfig {
     /// 同时存在的火场上限（超限丢弃新火场，仍结算初始爆燃）。
     pub max_fire_patches: usize,
     /// 阶段并行物理 worker 数（`Some(1/2/4/8)` 显式配置；`None` 时读取环境变量
-    /// `CRAFT_SIM_WORKERS`，未设置则按可用并行度自适应：大场景（≥128Ki 单位槽位）最多 8，
-    /// 小场景保守上限 4，探测失败回退 4）。仅影响物理线程调度，不影响模拟结果与 state_hash。
+    /// `CRAFT_SIM_WORKERS`，未设置则按可用并行度自适应：大场景（≥128Ki 单位槽位）最多 8
+    /// （GUI 窗口为渲染/主线程预留 CPU，默认最多 6），小场景保守上限 4，探测失败回退 4）。
+    /// 仅影响物理线程调度，不影响模拟结果与 state_hash。
     pub parallel_workers: Option<usize>,
 }
 

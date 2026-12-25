@@ -104,6 +104,12 @@ impl SimWorld {
         self.stage_pool.workers()
     }
 
+    /// 下调未显式配置时的自适应大场景 worker 上限；显式 `SimConfig::parallel_workers`
+    /// 或 `CRAFT_SIM_WORKERS` 不受影响。仅在线程池初始化前生效。
+    pub fn set_adaptive_parallel_worker_cap(&mut self, cap: usize) {
+        self.stage_pool.set_adaptive_worker_cap(cap);
+    }
+
     pub fn nav_grid(&self) -> &NavGrid {
         &self.nav_grid
     }
