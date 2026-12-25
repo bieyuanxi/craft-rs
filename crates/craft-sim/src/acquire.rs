@@ -9,7 +9,7 @@ use craft_core::Vec2;
 use craft_nav::NavGrid;
 
 use crate::parallel::{StagePool, shard_range};
-use crate::unit::Unit;
+use crate::unit::UnitHotColumns;
 use crate::{TeamId, UnitId};
 
 type AcquireEntry = (u32, Vec2);
@@ -227,14 +227,14 @@ impl AcquireGrid {
     /// 保持 out-of-line，避免把此大函数内联进 `rebuild_acquire_grid` 后挤占寄存器/指令缓存，
     /// 导致 10k 与单 worker 串行路径的桶扫描 codegen 回退。
     #[inline(never)]
-    pub(crate) fn rebuild_from_units_parallel(&mut self, units: &[Unit], pool: &StagePool) {
-        if self.teams.is_empty() || units.is_empty() {
+    pub(crate) fn rebuild_from_hot_parallel(&mut self, hot: &UnitHotColumns, pool: &StagePool) {
+        if self.teams.is_empty() || hot.len() == 0 {
             return;
         }
         let team_count = self.teams.len();
         let cell_count = self.cols.max(1).saturating_mul(self.rows.max(1));
         let flat_len = team_count.saturating_mul(cell_count);
-        let shards = ACQUIRE_PARALLEL_SHARDS.min(units.len().max(1));
+        let shards = ACQUIRE_PARALLEL_SHARDS.min(hot.len().max(1));
         self.shard_buckets
             .resize_with(shards, || vec![Vec::new(); flat_len]);
         for buckets in &mut self.shard_buckets[..shards] {
@@ -261,20 +261,34 @@ impl AcquireGrid {
         let max_cx = (cols_i - 1) as f32;
         let max_cz = (rows - 1) as f32;
         let shard_buckets = &mut self.shard_buckets[..shards];
+        let hot_alive = &hot.alive;
+        let hot_pos = &hot.pos;
+        let hot_team = &hot.team;
         pool.run_shards(shard_buckets, |shard, buckets| {
-            for idx in shard_range(units.len(), shards, shard) {
-                let u = &units[idx];
-                if !u.alive {
+            let range = shard_range(hot_alive.len(), shards, shard);
+            let start = range.start;
+            let mut last_team: Option<(u8, usize)> = None;
+            for (offset, ((&alive, &pos), &team_raw)) in hot_alive[range.clone()]
+                .iter()
+                .zip(&hot_pos[range.clone()])
+                .zip(&hot_team[range])
+                .enumerate()
+            {
+                if alive == 0 || !pos.is_finite() {
                     continue;
                 }
-                let pos = Vec2::new(u.pos.x, u.pos.z);
-                if !pos.is_finite() {
-                    continue;
-                }
-                let team_idx = team_map[u.team.0 as usize];
-                if team_idx == u16::MAX {
-                    continue;
-                }
+                let team_idx = match last_team {
+                    Some((t, idx)) if t == team_raw => idx,
+                    _ => {
+                        let raw = team_map[team_raw as usize];
+                        if raw == u16::MAX {
+                            continue;
+                        }
+                        let idx = raw as usize;
+                        last_team = Some((team_raw, idx));
+                        idx
+                    }
+                };
                 let fx = ((pos.x - ox) * inv).floor();
                 let fz = ((pos.y - oz) * inv).floor();
                 let cx = if fx.is_nan() || fx <= 0.0 {
@@ -291,8 +305,8 @@ impl AcquireGrid {
                 } else {
                     fz as usize
                 };
-                buckets[team_idx as usize * cell_count + cz * cols_i + cx]
-                    .push((idx as u32, pos));
+                buckets[team_idx * cell_count + cz * cols_i + cx]
+                    .push(((start + offset) as u32, pos));
             }
         });
 
@@ -699,6 +713,7 @@ mod tests {
             world.spawn_unit(crate::UnitKind::Swordsman, team, pos);
             if i % 23 == 0 {
                 world.units[i as usize].alive = false;
+                world.sync_hot_unit(i as usize);
             }
         }
         let mut serial = AcquireGrid::from_nav_grid(&nav);
@@ -725,7 +740,7 @@ mod tests {
         serial_shadow.rebuild(items.iter().copied());
         for workers in [1usize, 2, 4, 8] {
             let pool = StagePool::new(Some(workers));
-            serial_shadow.rebuild_from_units_parallel(&world.units, &pool);
+            serial_shadow.rebuild_from_hot_parallel(&world.hot_units, &pool);
             assert_eq!(
                 serial_shadow.teams, serial.teams,
                 "parallel rebuild must equal serial teams for workers={workers}"

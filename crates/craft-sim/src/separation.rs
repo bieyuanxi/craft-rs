@@ -681,23 +681,25 @@ impl SimWorld {
         sep_units.reserve(self.alive_unit_count);
         let mut max_radius = 0.0f32;
         self.sep_knockback_dense.clear();
-        let mut last_kind = None;
-        let mut kind_radius = 0.0f32;
-        for (idx, u) in self.units.iter().enumerate() {
-            if !u.alive {
+        let hot = &self.hot_units;
+        for (idx, (((&alive, &pos), &knockback), &radius)) in hot
+            .alive
+            .iter()
+            .zip(&hot.pos)
+            .zip(&hot.knockback)
+            .zip(&hot.radius)
+            .enumerate()
+        {
+            if alive == 0 {
                 continue;
             }
-            if u.knockback.length_squared() > 1e-12 {
+            if knockback.length_squared() > 1e-12 {
                 self.sep_knockback_dense.push(sep_units.len() as u32);
             }
-            if last_kind != Some(u.kind) {
-                kind_radius = u.kind.def().stats.radius.max(0.0);
-                last_kind = Some(u.kind);
-            }
-            max_radius = max_radius.max(kind_radius);
+            max_radius = max_radius.max(radius);
             sep_units.push(SepUnit {
-                pos: Vec2::new(u.pos.x, u.pos.z),
-                radius: kind_radius,
+                pos,
+                radius,
                 unit_idx: idx as u32,
             });
         }
@@ -903,6 +905,7 @@ impl SimWorld {
                 };
                 let u = &mut self.units[idx];
                 u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
+                self.hot_units.set_pos(idx, new_xz);
                 // 同步紧凑快照位置，供后续弹丸命中网格重建使用。
                 sep_units[dense_idx].pos = new_xz;
                 changed = true;
@@ -926,6 +929,8 @@ impl SimWorld {
                     Vec2::ZERO
                 };
             }
+            let final_knockback = self.units[idx].knockback;
+            self.hot_units.set_knockback(idx, final_knockback);
 
             // 撞击伤害与轻量士气冲击（仅敌方对之间累积；友军为 0）。
             if acc.damage.is_finite() && acc.damage > 0.0 && self.units[idx].alive {
@@ -1177,6 +1182,7 @@ mod tests {
             world.units[idx].momentum = momentum;
             world.units[idx].impact_cooldown = cooldown;
             world.units[idx].knockback = knockback;
+            world.sync_hot_unit(idx);
             units.push(SepUnit {
                 pos,
                 radius: 0.5,

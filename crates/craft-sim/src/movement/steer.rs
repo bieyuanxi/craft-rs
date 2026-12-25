@@ -191,6 +191,7 @@ impl SimWorld {
             u.yaw = new_yaw;
             u.stuck_ticks = 0;
         }
+        self.hot_units.set_pos(idx, new_xz);
         true
     }
 
@@ -288,6 +289,7 @@ impl SimWorld {
         u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
         u.yaw = new_yaw;
         u.stuck_ticks = 0;
+        self.hot_units.set_pos(idx, new_xz);
         SteerOutcome::Moved
     }
 

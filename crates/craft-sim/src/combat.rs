@@ -694,6 +694,8 @@ impl SimWorld {
             {
                 let u = &mut self.units[vidx as usize];
                 u.knockback += dir * spin.knockback;
+                let kb = u.knockback;
+                self.hot_units.set_knockback(vidx as usize, kb);
                 u.stagger = (u.stagger + spin.stagger).clamp(0.0, 1.0);
             }
             self.apply_morale_damage_to_unit(vidx, spin.morale_shock);
@@ -760,6 +762,7 @@ impl SimWorld {
             }
         };
         if died {
+            self.hot_units.set_alive(idx, false);
             if let Some(sid) = squad
                 && let Some(sq) = self.squads.get_mut(sid.0 as usize)
             {
@@ -1022,6 +1025,7 @@ mod tests {
 
         // 弓模式：目标移出 2.2m 切武器区间；1.2m 眼位可越过 1m 矮墙正常开火。
         world.units[enemy.0 as usize].pos = Vec3::new(20.0, 0.0, 25.0);
+        world.sync_hot_unit(enemy.0 as usize);
         {
             let ha_idx = ha.0 as usize;
             let state = world
@@ -1064,6 +1068,8 @@ mod tests {
         );
         world.units[knight.0 as usize].knockback = Vec2::new(IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
         world.units[target.0 as usize].knockback = Vec2::new(-IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
+        world.sync_hot_unit(knight.0 as usize);
+        world.sync_hot_unit(target.0 as usize);
         let moved = world.apply_separation(dt);
         assert!(moved, "击退位移应更新单位位置");
         let knight_pos = world.units[knight.0 as usize].pos;
@@ -1191,6 +1197,7 @@ mod tests {
         let hp_before = w.units[tgt.0 as usize].hp;
         // 命中帧前把目标移到 2.5m：仍在 3.0m 切弓滞回内，但超出短剑 2.0m 射程。
         w.units[tgt.0 as usize].pos = Vec3::new(20.0, 0.0, 22.5);
+        w.sync_hot_unit(tgt.0 as usize);
         let mut whiffed = false;
         for _ in 0..8 {
             w.tick(&terrain);
@@ -1233,6 +1240,7 @@ mod tests {
         // 命中帧前把目标拉开到射程外（仍在自动索敌半径内，避免移动层直接清目标），
         // 模拟目标走位脱离；命中帧重新校验射程失败应挥空。
         w.units[tgt.0 as usize].pos = Vec3::new(20.0, 0.0, 25.4);
+        w.sync_hot_unit(tgt.0 as usize);
         let mut whiffed = false;
         for _ in 0..10 {
             w.tick(&terrain);
