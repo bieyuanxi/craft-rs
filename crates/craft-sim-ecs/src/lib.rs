@@ -19,6 +19,7 @@ pub mod scene;
 pub mod schedule;
 pub mod separation;
 pub mod skirmish;
+pub mod terrain;
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
@@ -38,7 +39,8 @@ pub use projectile::projectile_system;
 pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
     SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSpecialUnits, SimSquads,
-    SimTerrain, SnapshotExtras, SquadEcsState, StageTimings, hash_snapshots, hash_world_state,
+    SimTerrain, SimTerrainEvents, SnapshotExtras, SquadEcsState, StageTimings, hash_snapshots,
+    hash_world_state,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -79,6 +81,7 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<SimFireState>()
             .init_resource::<SimSpecialUnits>()
             .init_resource::<SimTerrain>()
+            .init_resource::<SimTerrainEvents>()
             .init_resource::<SnapshotExtras>()
             .init_resource::<ai::SimAiState>()
             .insert_resource(SimPool::new(self.workers));
@@ -130,7 +133,12 @@ impl Plugin for EcsSimPlugin {
             SimTick,
             projectile::projectile_system.in_set(SimSet::Projectile),
         );
-        app.add_systems(SimTick, fire::fire_system.in_set(SimSet::Fire));
+        app.add_systems(
+            SimTick,
+            (terrain::terrain_update_system, fire::fire_system)
+                .chain()
+                .in_set(SimSet::Fire),
+        );
         app.add_systems(SimTick, snapshot_units.in_set(SimSet::Snapshot));
     }
 }
@@ -1124,6 +1132,61 @@ mod tests {
         assert!(
             orders_after == orders_before,
             "手动接管的小队不应再收到 AI 指令"
+        );
+    }
+    #[test]
+    fn phase27_terrain_explosion_carves_voxels_and_updates_nav_grid() {
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+
+        let scene = SceneConfig {
+            name: "v3 phase27 terrain".into(),
+            seed: 27,
+            tick_hz: 32,
+            map: MapConfig {
+                seed: 7,
+                size_x: 64,
+                size_z: 64,
+                max_height: 48,
+                base_height: 10.0,
+                hill_amplitude: 0.0,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![DeploymentConfig {
+                team: 0,
+                kind: UnitKind::Swordsman,
+                formation: FormationConfig::Line,
+                count: 1,
+                squads_x: 1,
+                squads_z: 1,
+                origin: (10.0, 10.0),
+                stride: (0.0, 0.0),
+                order: OrderConfig::Hold,
+            }],
+        };
+        let mut app = App::new();
+        app.add_plugins(EcsSimPlugin::new(4));
+        setup_scene(app.world_mut(), &scene);
+        let world = app.world_mut();
+        let solid_before = world.resource::<SimTerrain>().0.solid_count();
+        let height_before = world.resource::<SimNav>().grid.height(20, 20);
+        assert_eq!(height_before, Some(11.0));
+        world
+            .resource_mut::<SimTerrainEvents>()
+            .explosions
+            .push((Vec3::new(20.5, 10.5, 20.5), 4.0));
+        step_fixed_tick(world);
+        let solid_after = world.resource::<SimTerrain>().0.solid_count();
+        let height_after = world.resource::<SimNav>().grid.height(20, 20);
+        assert!(solid_after < solid_before, "爆炸应移除体素方块");
+        assert!(
+            height_after.is_some_and(|h| h < 11.0),
+            "导航高度应随地表下降: {height_after:?}"
+        );
+        assert!(
+            world.resource::<SimNav>().flows.is_empty(),
+            "地形变化后流场应失效"
         );
     }
 }

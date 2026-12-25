@@ -79,6 +79,13 @@ impl Default for SimTerrain {
 pub struct SimNav {
     pub grid: NavGrid,
     pub flows: Vec<FlowField>,
+    pub max_height: usize,
+}
+
+/// 待处理的地形爆炸开坑请求（Projectile 写入，Terrain 系统消费）。
+#[derive(Resource, Default, Debug)]
+pub struct SimTerrainEvents {
+    pub explosions: Vec<(Vec3, f32)>,
 }
 
 /// 场景级模拟参数（种子/重力/弹丸寿命）。
@@ -117,6 +124,7 @@ pub struct StageTimings {
     pub combat_apply_ms: f64,
     pub combat_special_ms: f64,
     pub projectile_ms: f64,
+    pub terrain_ms: f64,
     pub fire_ms: f64,
     pub snapshot_ms: f64,
 }

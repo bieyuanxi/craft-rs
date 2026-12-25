@@ -493,7 +493,11 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     // 重新建立索引需按已生成实体登记；为保持 spawn 顺序与 UnitId 一致，这里直接重建。
     // （spawn_unit_bundle 仅负责生成实体，索引由 setup_scene 统一重建，避免每次插入扩容开销。）
     rebuild_index_from_entities(world, next_id);
-    world.insert_resource(SimNav { grid, flows });
+    world.insert_resource(SimNav {
+        grid,
+        flows,
+        max_height: scene.map.max_height.max(1),
+    });
     world.insert_resource(SimTerrain(std::sync::Arc::new(voxel)));
     if let Some(mut sep) = world.get_resource_mut::<SepScratch>() {
         sep.max_radius = max_radius;

@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.4 完成弹丸/索敌/战斗/士气/能力，Phase 2.5 补齐地形/阵型/冲锋/清剿/侧后炮兵士气/快照 v4，Phase 2.6 补齐动态分层 AI 与投射物/火场哈希 v5（见第 11–18 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.6 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/快照 v5，Phase 2.7 补齐地形爆炸开坑与导航增量同步（见第 11–19 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -330,3 +330,14 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 确定性：`10k 0x723f06dc6b0a23f0`、`100k 0xc29d773ec1f4b764`、`300k 100t 0xd5fd3ea92c080d5a`、`500k 100t 0x1da1bcbfe3a779ab`；workers 1/2/4/8 一致；
 - 测试 9 passed（新增 AI/手动接管测试）；演示/全兵种 w1/w4 一致；clippy/fmt/perf_records 通过；
 - 剩余边界：地形爆炸开坑/导航重建、完整 steering 避让/卡死/流场预取、`SkirmisherState` 避让侧表、snapshot/combat 单阶段性能、GUI worker 池竞争测试与正式 Go/No-Go（Phase 3）。
+
+## 19. Phase 2.7 地形爆炸开坑与导航增量同步（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-7.md`](../perf/records/2026-12-25-ecs-v3-phase2-7.md)：
+
+- Projectile 溅射命中写入 `SimTerrainEvents`；新增 `terrain::terrain_update_system`（Fire set 中先于 fire_system）：按 `(splash_radius*0.25).clamp(0.6,1.2)` 开坑半径调用 `VoxelWorld::explode`，`Arc::make_mut` 原位修改，受影响列去重后重采样 `surface_top` 并 `NavGrid::set_surface` 增量同步高度；地形变化后清空 `SimNav.flows`（Movement 回退直线+NavGrid 滑动转向）；
+- `SimNav` 增加 `max_height`，新增 `SimTerrainEvents` 资源；`StageTimings/bench` 新增 `terrain_ms/terrain_avg`；
+- 新增地形开坑测试（10 tests passed）；
+- alpha 交替 3 轮中位（200t，workers=4）：10k 0.343ms、100k 2.069ms、300k 5.818ms、500k 9.758ms（含 snapshot）；terrain 阶段 0.002–0.008ms@100k–500k；完整 tick 相对主线完整参考 -44.0%/-15.1%/-21.6%/-22.4%；
+- 确定性：100k 200t w1/2/4/8 一致（`0x20c2bd80c5f577b8`）；300k/500k 100t w1/w4 分别 `0xb4862f6d123713ff` / `0xdd21e1c8f8236335`；演示/全兵种 w1/w4 一致；
+- 剩余边界：流场按需重建/后台预取、完整 steering 避让/卡死、`SkirmisherState` 避让侧表、地形状态纳入哈希、snapshot/combat 单阶段性能、GUI worker 竞争与正式 Go/No-Go（Phase 3）。

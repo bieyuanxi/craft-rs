@@ -118,6 +118,7 @@ fn main() {
     let mut combat_apply_ms = 0.0f64;
     let mut combat_special_ms = 0.0f64;
     let mut projectile_ms = 0.0f64;
+    let mut terrain_ms = 0.0f64;
     let mut fire_ms = 0.0f64;
     let mut snapshot_ms = 0.0f64;
     for _ in 0..args.ticks {
@@ -143,6 +144,7 @@ fn main() {
         combat_apply_ms += timings.combat_apply_ms;
         combat_special_ms += timings.combat_special_ms;
         projectile_ms += timings.projectile_ms;
+        terrain_ms += timings.terrain_ms;
         fire_ms += timings.fire_ms;
         snapshot_ms += timings.snapshot_ms;
     }
@@ -177,6 +179,7 @@ fn main() {
             "combat_apply_avg": combat_apply_ms / n,
             "combat_special_avg": combat_special_ms / n,
             "projectile_avg": projectile_ms / n,
+            "terrain_avg": terrain_ms / n,
             "fire_avg": fire_ms / n,
             "snapshot_avg": snapshot_ms / n,
         },
