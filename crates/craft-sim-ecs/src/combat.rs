@@ -21,11 +21,19 @@ use craft_sim_kernel::{
 };
 use craft_voxel::VoxelWorld;
 
-use crate::components::{SimCombat, SimHealth, SimIdentity, SimMotion, SimOrderState, SimPose};
-use crate::resources::{SimClock, SimDenseIndex, SimParams, SimSquads, SimTerrain, StageTimings};
+use crate::components::{
+    SimCombat, SimHealth, SimIdentity, SimMotion, SimOrderState, SimPose, SkirmisherState,
+};
+use crate::resources::{
+    SimClock, SimDenseIndex, SimIndex, SimParams, SimSquads, SimTerrain, StageTimings,
+};
 
 const TURN_RATE: f32 = 10.0;
 const MELEE_SIGHT_HEIGHT: f32 = 0.6;
+/// 射程内但 LOS 连续受阻达到该 tick 数后登记临时避让（约 0.5s @32Hz）。
+const LOS_AVOID_BLOCKED_TICKS: u32 = 16;
+/// 临时避让 TTL（约 2s @32Hz；与主线 LOS_AVOID_TICKS 同口径）。
+const LOS_AVOID_TTL_TICKS: u64 = 64;
 const LOS_TOLERANCE: f32 = 1e-3;
 const LOS_TARGET_EPS: f32 = 0.05;
 
@@ -277,6 +285,7 @@ struct CombatAction {
 #[derive(Resource, Default)]
 pub struct CombatScratch {
     actions: Vec<CombatAction>,
+    avoid_requests: Vec<(UnitId, UnitId)>,
 }
 
 /// 弹丸实体（资源内 Vec，按发射顺序确定性推进/结算）。
@@ -493,12 +502,13 @@ fn decide_combat_unit(
     dmg: &mut DamageQueue,
     projectiles: &mut SimProjectiles,
     params: &SimParams,
-    actions: &mut Vec<CombatAction>,
+    scratch: &mut CombatScratch,
     ranges: &[f32; UnitKind::COUNT],
     terrain: &VoxelWorld,
     dt: f32,
     tick: u64,
 ) {
+    let actions = &mut scratch.actions;
     let self_hp = healths[i].hp - dmg.pending(dense);
     if self_hp <= 0.0 {
         return;
@@ -700,9 +710,15 @@ fn decide_combat_unit(
         poses[i].pos,
         target_pose.pos,
     ) {
+        combat.blocked_ticks = combat.blocked_ticks.saturating_add(1);
+        if combat.blocked_ticks >= LOS_AVOID_BLOCKED_TICKS {
+            combat.blocked_ticks = 0;
+            scratch.avoid_requests.push((identity.sim_id, tid));
+        }
         emit_action(actions, dense, combat, Some(new_yaw), None, false);
         return;
     }
+    combat.blocked_ticks = 0;
     if combat.attack_cooldown > 0.0 {
         emit_action(actions, dense, combat, Some(new_yaw), None, false);
         return;
@@ -720,6 +736,7 @@ fn decide_combat_unit(
                     windup_timer: windup,
                     windup_total: windup,
                     windup_target: Some(tid),
+                    blocked_ticks: 0,
                 },
                 Some(new_yaw),
                 Some(UnitState::Attacking),
@@ -829,6 +846,7 @@ pub fn combat_system(world: &mut World) {
                         let dense = dense_index.map_len();
                         dmg.begin_tick(dense);
                         scratch.actions.clear();
+                        scratch.avoid_requests.clear();
 
                         // 1) 只读列切片决策（冷却/收招也惰性在决策中推进并随动作写回）。
                         let ranges: [f32; UnitKind::COUNT] = std::array::from_fn(|idx| {
@@ -875,7 +893,7 @@ pub fn combat_system(world: &mut World) {
                                             &mut dmg,
                                             &mut projectiles,
                                             &params,
-                                            &mut scratch.actions,
+                                            &mut scratch,
                                             &ranges,
                                             &terrain,
                                             dt,
@@ -939,6 +957,26 @@ pub fn combat_system(world: &mut World) {
             });
         });
     });
+    let avoid_requests = std::mem::take(&mut world.resource_mut::<CombatScratch>().avoid_requests);
+    if !avoid_requests.is_empty() {
+        let tick = world.resource::<SimClock>().tick;
+        let mut requests = avoid_requests;
+        requests.sort_unstable();
+        requests.dedup();
+        let targets: Vec<(Entity, UnitId)> = {
+            let index = world.resource::<SimIndex>();
+            requests
+                .into_iter()
+                .filter_map(|(unit, target)| index.get(unit).map(|entity| (entity, target)))
+                .collect()
+        };
+        for (entity, target) in targets {
+            world.entity_mut(entity).insert(SkirmisherState {
+                avoid_target: Some(target),
+                avoid_until_tick: tick.saturating_add(LOS_AVOID_TTL_TICKS),
+            });
+        }
+    }
     {
         let mut timings = world.resource_mut::<StageTimings>();
         timings.combat_ms = started.elapsed().as_secs_f64() * 1000.0;

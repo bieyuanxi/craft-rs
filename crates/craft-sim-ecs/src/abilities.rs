@@ -531,6 +531,7 @@ fn decide_special_unit(
                     windup_timer: windup,
                     windup_total: windup,
                     windup_target: Some(tid),
+                    blocked_ticks: 0,
                 },
                 Some(new_yaw),
                 Some(UnitState::Attacking),

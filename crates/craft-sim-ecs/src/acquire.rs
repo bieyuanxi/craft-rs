@@ -16,7 +16,7 @@ use craft_core::{TeamId, UnitId, Vec2};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
 
-use crate::components::{SimHealth, SimIdentity, SimOrderState, SimPose};
+use crate::components::{SimHealth, SimIdentity, SimOrderState, SimPose, SkirmisherState};
 use crate::resources::{
     INVALID_DENSE, SimClock, SimDenseIndex, SimNav, SimPool, SimSquads, StageTimings,
 };
@@ -465,6 +465,17 @@ impl EcsAcquireGrid {
         center: Vec2,
         max_radius: f32,
     ) -> Option<(u32, f32)> {
+        self.nearest_enemy_excluding(own_team, center, max_radius, None)
+    }
+
+    /// 与 `nearest_enemy` 相同，但跳过被临时避让的敌方 `UnitId`（供 SkirmisherState 侧表使用）。
+    pub(crate) fn nearest_enemy_excluding(
+        &self,
+        own_team: TeamId,
+        center: Vec2,
+        max_radius: f32,
+        excluded: Option<UnitId>,
+    ) -> Option<(u32, f32)> {
         if self.total == 0
             || self.cols == 0
             || self.rows == 0
@@ -517,6 +528,9 @@ impl EcsAcquireGrid {
                             continue;
                         }
                         for &(id, p) in &team.cells[row + cx as usize] {
+                            if excluded.is_some_and(|ex| ex.0 == id) {
+                                continue;
+                            }
                             let dx = p.x - center.x;
                             let dz = p.y - center.y;
                             let d2 = dx * dx + dz * dz;
@@ -828,5 +842,104 @@ pub fn acquire_targets(world: &mut World) {
         timings.acquire_grid_ms = grid_ms;
         timings.acquire_refresh_ms = refresh_ms;
         timings.acquire_assign_ms = assign_ms;
+    }
+}
+
+/// Phase 2.8：消费 `SkirmisherState` 临时避让侧表。
+///
+/// - Combat 对“射程内但 LOS 连续受阻”的单位登记避让目标（SparseSet，仅少数单位）；
+/// - 小队目标刷新后，若该单位目标仍是避让目标，则从粗网格选择一个最近替代目标；
+/// - 避让到期后移除组件并把目标恢复为小队共享目标。
+pub fn apply_skirmisher_avoidance(world: &mut World) {
+    let has_any = {
+        let mut query = world.query_filtered::<Entity, With<SkirmisherState>>();
+        query.iter(world).next().is_some()
+    };
+    if !has_any {
+        return;
+    }
+    let tick = world.resource::<SimClock>().tick;
+    let mut entries: Vec<(u32, Entity, SkirmisherState)> = {
+        let mut query = world.query_filtered::<(Entity, &SimIdentity, &SkirmisherState), ()>();
+        query
+            .iter(world)
+            .map(|(entity, identity, state)| (identity.sim_id.0, entity, *state))
+            .collect()
+    };
+    entries.sort_unstable_by_key(|entry| entry.0);
+
+    let mut updates: Vec<(u32, Entity, Option<UnitId>)> = Vec::new();
+    let mut removals: Vec<(u32, Entity, bool)> = Vec::new();
+    for (sim_id, entity, state) in entries {
+        let alive = world
+            .get::<SimHealth>(entity)
+            .is_some_and(|health| health.hp > 0.0);
+        if !alive || tick >= state.avoid_until_tick {
+            removals.push((sim_id, entity, alive));
+            continue;
+        }
+        let Some(order) = world.get::<SimOrderState>(entity).copied() else {
+            removals.push((sim_id, entity, false));
+            continue;
+        };
+        let Some(avoid_target) = state.avoid_target else {
+            removals.push((sim_id, entity, alive));
+            continue;
+        };
+        if order.target != Some(avoid_target) || order.state == UnitState::Routing {
+            continue;
+        }
+        let (Some(identity), Some(pose)) = (
+            world.get::<SimIdentity>(entity).copied(),
+            world.get::<SimPose>(entity).copied(),
+        ) else {
+            removals.push((sim_id, entity, false));
+            continue;
+        };
+        let vision = identity.kind.default_stats().vision_range.max(24.0);
+        let alt = {
+            let grid = world.resource::<EcsAcquireGrid>();
+            grid.nearest_enemy_excluding(
+                identity.team,
+                Vec2::new(pose.pos.x, pose.pos.z),
+                vision,
+                Some(avoid_target),
+            )
+            .map(|(id, _)| UnitId(id))
+        };
+        updates.push((sim_id, entity, alt));
+    }
+    updates.sort_unstable_by_key(|entry| entry.0);
+    for (_sim_id, entity, alt) in updates {
+        if let Some(mut order) = world.get_mut::<SimOrderState>(entity) {
+            order.target = alt;
+        }
+    }
+    removals.sort_unstable_by_key(|entry| entry.0);
+    for (_sim_id, entity, alive) in removals {
+        if alive {
+            let restored = {
+                let order = world.get::<SimOrderState>(entity).copied();
+                match order {
+                    Some(order) if order.state != UnitState::Routing => order
+                        .squad
+                        .and_then(|sid| {
+                            world
+                                .resource::<SimSquads>()
+                                .states
+                                .get(sid.0 as usize)
+                                .and_then(|sq| (!sq.routing).then_some(sq.target))
+                        })
+                        .flatten(),
+                    _ => None,
+                }
+            };
+            if let Some(mut order) = world.get_mut::<SimOrderState>(entity)
+                && order.state != UnitState::Routing
+            {
+                order.target = restored;
+            }
+        }
+        world.entity_mut(entity).remove::<SkirmisherState>();
     }
 }

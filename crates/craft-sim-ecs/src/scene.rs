@@ -280,12 +280,12 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         target_cells.push((width as i32 / 2, depth as i32 / 2));
     }
     let mut flow_slots: BTreeMap<(i32, i32), u16> = BTreeMap::new();
-    let flows: Vec<FlowField> = target_cells
+    let flows: Vec<Option<FlowField>> = target_cells
         .iter()
         .enumerate()
         .map(|(idx, &cell)| {
             flow_slots.insert(cell, idx as u16);
-            FlowField::compute(&grid, cell)
+            Some(FlowField::compute(&grid, cell))
         })
         .collect();
 
@@ -496,6 +496,10 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     world.insert_resource(SimNav {
         grid,
         flows,
+        flow_cells: flow_slots,
+        flow_requests: Vec::new(),
+        flow_computed_total: 0,
+        flow_reserved_total: 0,
         max_height: scene.map.max_height.max(1),
     });
     world.insert_resource(SimTerrain(std::sync::Arc::new(voxel)));

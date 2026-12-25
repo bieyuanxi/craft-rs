@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.6 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/快照 v5，Phase 2.7 补齐地形爆炸开坑与导航增量同步（见第 11–19 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.7 完成弹丸/索敌/战斗/士气/能力/地形/阵型/AI/快照 v5/地形爆炸开坑，Phase 2.8 补齐垂直滑动、LOS 避让侧表与按需流场槽位（见第 11–20 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -341,3 +341,16 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - alpha 交替 3 轮中位（200t，workers=4）：10k 0.343ms、100k 2.069ms、300k 5.818ms、500k 9.758ms（含 snapshot）；terrain 阶段 0.002–0.008ms@100k–500k；完整 tick 相对主线完整参考 -44.0%/-15.1%/-21.6%/-22.4%；
 - 确定性：100k 200t w1/2/4/8 一致（`0x20c2bd80c5f577b8`）；300k/500k 100t w1/w4 分别 `0xb4862f6d123713ff` / `0xdd21e1c8f8236335`；演示/全兵种 w1/w4 一致；
 - 剩余边界：流场按需重建/后台预取、完整 steering 避让/卡死、`SkirmisherState` 避让侧表、地形状态纳入哈希、snapshot/combat 单阶段性能、GUI worker 竞争与正式 Go/No-Go（Phase 3）。
+
+## 20. Phase 2.8 垂直滑动、SkirmisherState 避让侧表与按需流场槽位（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-8.md`](../perf/records/2026-12-25-ecs-v3-phase2-8.md)：
+
+- Movement：直行与 X/Z 滑动仍无位移时尝试左右垂直方向滑动；仅实际位移时更新朝向/动量；`SimMotion` 增加 `stuck_ticks` 诊断计数；
+- Combat/Acquire：`SimCombat.blocked_ticks` 统计射程内 LOS 连续受阻 tick，达到 16 后写入 SparseSet `SkirmisherState.avoid_target/avoid_until_tick`（TTL 64）；新增 `apply_skirmisher_avoidance` 在 Acquire 后置阶段用 `nearest_enemy_excluding` 重选替代敌人，避让到期后恢复小队共享目标并移除组件；
+- Flow：`SimNav.flows` 改为 `Vec<Option<FlowField>>` + `flow_cells/flow_requests`；手动接管 `issue_squad_manual_order` 预留槽位，`prepare_flow_fields` 在 Movement 前置按每 tick 预算 1 张计算；地形爆炸只在 `can_step` 拓扑改变时墓碑失效流场，仅高度变化保留有效流场；动态 AI 目标保持直线+NavGrid 滑动转向，避免 2560×512 地图 17ms/张的同步整图流场尖峰；
+- Snapshot/Fire：`SimFireState.burning_active` 维护活跃灼烧标记；无稀疏字段/无特殊兵种时跳过稀疏查询与 `SnapshotExtras` stamp 读取；
+- 测试 12 passed（新增手动流场槽位/预算、SkirmisherState 替代与到期测试）；
+- alpha 交替 3 轮中位（200t，workers=4）：10k 0.345ms（p95 0.384）、100k 2.100ms（p95 2.317）、300k 5.902ms（p95 6.453）、500k 9.871ms（p95 10.794）；相对主线完整参考 -43.6%/-14.4%/-20.6%/-22.2%，p95 四档均更优；flow_avg=0、terrain 0.002–0.010ms；
+- 确定性：100k 200t w1/2/4/8 一致（`0x92e5cb01b211d553`）；300k/500k 100t w1/w4 分别 `0x4ef8bdf42294b05d` / `0x3c56aa3fd11164ec`；演示/全兵种 w1/w4 一致；
+- 剩余边界：后台流场预取/动态 AI 流场、Movement 受阻触发 `SkirmisherState` 闭环、地形状态纳入哈希、snapshot/combat 单阶段性能、GUI worker 竞争与正式 Go/No-Go（Phase 3）。

@@ -110,16 +110,19 @@ pub fn fire_system(world: &mut World) {
     let has_patches = world
         .get_resource::<SimFireState>()
         .is_some_and(|f| !f.patches.is_empty());
-    let has_burning = if has_patches {
-        true
-    } else {
-        world
+    let has_burning = has_patches
+        || world
+            .get_resource::<SimFireState>()
+            .is_some_and(|f| f.burning_active)
+        || world
             .query_filtered::<Entity, With<Burning>>()
             .iter(world)
             .next()
-            .is_some()
-    };
+            .is_some();
     if !has_patches && !has_burning {
+        if let Some(mut fire) = world.get_resource_mut::<SimFireState>() {
+            fire.burning_active = false;
+        }
         world.resource_mut::<StageTimings>().fire_ms = 0.0;
         return;
     }
@@ -197,6 +200,7 @@ pub fn fire_system(world: &mut World) {
 
     // 2) 灼烧跳伤与生命周期（所有 Burning 实体按 SparseSet 迭代；死亡/到期移除组件）。
     let mut to_remove: Vec<Entity> = Vec::new();
+    let mut kept_burning = false;
     world.resource_scope(|world, mut squads: Mut<SimSquads>| {
         let mut query = world.query_filtered::<(
             Entity,
@@ -267,12 +271,15 @@ pub fn fire_system(world: &mut World) {
             if burning.ticks_remaining == 0 {
                 burning.tick_timer = 0;
                 to_remove.push(entity);
+            } else {
+                kept_burning = true;
             }
         }
     });
     for entity in to_remove {
         world.entity_mut(entity).remove::<Burning>();
     }
+    world.resource_mut::<SimFireState>().burning_active = kept_burning;
 
     world.resource_mut::<StageTimings>().fire_ms = started.elapsed().as_secs_f64() * 1000.0;
 }

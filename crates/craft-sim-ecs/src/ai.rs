@@ -129,6 +129,10 @@ pub fn issue_squad_manual_order(
     target: Option<Vec2>,
 ) -> bool {
     let tick = world.resource::<SimClock>().tick;
+    let flow_slot = target
+        .filter(|p| p.is_finite())
+        .map(|p| world.resource_mut::<SimNav>().reserve_flow_slot(p))
+        .unwrap_or(u16::MAX);
     let (first_dense, member_count) = {
         let mut squads = world.resource_mut::<SimSquads>();
         let Some(state) = squads.states.get_mut(squad_id.0 as usize) else {
@@ -136,7 +140,7 @@ pub fn issue_squad_manual_order(
         };
         state.manual_control = true;
         state.order_target = target.filter(|p| p.is_finite());
-        state.flow_slot = u16::MAX;
+        state.flow_slot = flow_slot;
         state.cleanup_sweep = None;
         state.reached_dest = false;
         state.attack_move = false;
@@ -145,7 +149,7 @@ pub fn issue_squad_manual_order(
         state.next_refresh = tick;
         (state.first_dense, state.member_count)
     };
-    apply_order_to_members(world, first_dense, member_count, target, false);
+    apply_order_to_members(world, first_dense, member_count, target, false, flow_slot);
     true
 }
 
@@ -155,6 +159,7 @@ fn apply_order_to_members(
     member_count: u32,
     target: Option<Vec2>,
     attack_move: bool,
+    flow_slot: u16,
 ) {
     let mut query = world.query_filtered::<(&SimHealth, &mut SimOrderState), ()>();
     let Ok(iter) = query.contiguous_iter_mut(world) else {
@@ -175,7 +180,7 @@ fn apply_order_to_members(
                     continue;
                 }
                 orders[idx].order_target = target;
-                orders[idx].flow_slot = u16::MAX;
+                orders[idx].flow_slot = flow_slot;
                 orders[idx].target = None;
                 orders[idx].charge_order = false;
                 let _ = attack_move;
@@ -227,7 +232,7 @@ pub fn update_ai(world: &mut World) {
             nav.grid.depth() as f32 * nav.grid.cell_size(),
         )
     };
-    let mut updates: Vec<(u32, u32, Option<Vec2>)> = Vec::new();
+    let mut updates: Vec<(u32, u32, Option<Vec2>, u16)> = Vec::new();
     world.resource_scope(|world, mut ai: Mut<SimAiState>| {
         world.resource_scope(|world, mut squads: Mut<SimSquads>| {
             world.resource_scope(|world, grid: Mut<EcsAcquireGrid>| {
@@ -445,14 +450,17 @@ pub fn update_ai(world: &mut World) {
                         if !alive {
                             continue;
                         }
+                        // 动态 AI 目标保持直线+NavGrid 滑动转向（大图同步整图流场
+                        // 计算成本过高；按需流场槽位保留给显式手动接管目标）。
+                        let flow_slot = u16::MAX;
                         st.order_target = order_target;
-                        st.flow_slot = u16::MAX;
+                        st.flow_slot = flow_slot;
                         st.attack_move = is_attack;
                         st.reached_dest = false;
                         st.cleanup_sweep = None;
                         st.target = None;
                         st.next_refresh = tick;
-                        updates.push((st.first_dense, st.member_count, order_target));
+                        updates.push((st.first_dense, st.member_count, order_target, flow_slot));
                         applied += 1;
                     }
                     if applied > 0 {
@@ -460,8 +468,15 @@ pub fn update_ai(world: &mut World) {
                         ai.orders_issued = ai.orders_issued.saturating_add(applied);
                     }
                 }
-                for (first_dense, member_count, target) in updates {
-                    apply_order_to_members(world, first_dense, member_count, target, true);
+                for (first_dense, member_count, target, flow_slot) in updates {
+                    apply_order_to_members(
+                        world,
+                        first_dense,
+                        member_count,
+                        target,
+                        true,
+                        flow_slot,
+                    );
                 }
             });
         });

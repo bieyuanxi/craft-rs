@@ -15,6 +15,8 @@ use craft_core::Vec2;
 
 use crate::resources::{SimNav, SimTerrain, SimTerrainEvents, StageTimings};
 
+type NavEdgeCheck = ((i32, i32), (i32, i32), bool);
+
 pub fn explosion_carve_radius(splash_radius: f32) -> f32 {
     (splash_radius * 0.25).clamp(0.6, 1.2)
 }
@@ -52,6 +54,7 @@ pub fn terrain_update_system(world: &mut World) {
         removed_columns.dedup();
         world.resource_scope(|_world, mut nav: Mut<SimNav>| {
             let max_y = nav.max_height as i32;
+            let mut updates: Vec<(i32, i32, Option<f32>)> = Vec::new();
             for (x, z) in removed_columns {
                 let Some((cx, cz)) = nav
                     .grid
@@ -61,11 +64,65 @@ pub fn terrain_update_system(world: &mut World) {
                 };
                 let new_h = voxel.surface_top(x, z, max_y);
                 if nav.grid.height(cx, cz) != new_h {
-                    nav.grid.set_surface(cx, cz, new_h);
+                    updates.push((cx, cz, new_h));
                 }
             }
-            // 地形已改变：既有共享流场可能不再准确；清空后 Movement 会回退直线+滑动转向。
-            nav.flows.clear();
+            if updates.is_empty() {
+                return;
+            }
+            // 与主线一致：只有邻接 can_step 拓扑真正改变时才失效流场；
+            // 仅高度变化（流动方向仍由同拓扑格心方向决定）时保留共享流场。
+            const NAV_NEIGHBORS: [(i32, i32); 8] = [
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (-1, 0),
+                (1, 0),
+                (-1, 1),
+                (0, 1),
+                (1, 1),
+            ];
+            let w = nav.grid.width() as i32;
+            let d = nav.grid.depth() as i32;
+            let mut region: Vec<(i32, i32)> = Vec::with_capacity(updates.len() * 9);
+            for &(cx, cz, _) in &updates {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let x = cx + dx;
+                        let z = cz + dz;
+                        if x >= 0 && z >= 0 && x < w && z < d {
+                            region.push((x, z));
+                        }
+                    }
+                }
+            }
+            region.sort_unstable();
+            region.dedup();
+            let mut edge_checks: Vec<NavEdgeCheck> = Vec::with_capacity(region.len() * 8);
+            for &(ax, az) in &region {
+                for &(dx, dz) in &NAV_NEIGHBORS {
+                    let bx = ax + dx;
+                    let bz = az + dz;
+                    if bx >= 0 && bz >= 0 && bx < w && bz < d {
+                        edge_checks.push((
+                            (ax, az),
+                            (bx, bz),
+                            nav.grid.can_step((ax, az), (bx, bz)),
+                        ));
+                    }
+                }
+            }
+            for &(cx, cz, new_h) in &updates {
+                nav.grid.set_surface(cx, cz, new_h);
+            }
+            let topology_changed = edge_checks
+                .iter()
+                .any(|&(a, b, old)| nav.grid.can_step(a, b) != old);
+            if topology_changed {
+                // 旧槽位保留 None 墓碑，Movement 回退直线+滑动转向，
+                // 旧单位引用不会误读未来新槽位。
+                nav.invalidate_flows();
+            }
         });
     });
     world.resource_mut::<StageTimings>().terrain_ms = started.elapsed().as_secs_f64() * 1000.0;

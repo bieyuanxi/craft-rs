@@ -209,8 +209,10 @@ pub fn update_skirmishers(
         if moved.length() <= 1e-5 {
             state.kite_blocked = true;
             motion.momentum = Vec2::ZERO;
+            motion.stuck_ticks = motion.stuck_ticks.saturating_add(1);
             continue;
         }
+        motion.stuck_ticks = 0;
         pose.pos.x = next.x;
         pose.pos.z = next.y;
         pose.pos.y = nav.grid.surface_height_at_world(next).unwrap_or(pose.pos.y);

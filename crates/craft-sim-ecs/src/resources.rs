@@ -9,6 +9,7 @@ use craft_nav::{FlowField, NavGrid};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
 use craft_voxel::{BlockRegistry, VoxelWorld};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// v3 状态哈希 schema 版本；旧 v1 hash 不作为兼容目标。
@@ -74,12 +75,181 @@ impl Default for SimTerrain {
     }
 }
 
-/// 导航/共享流场资源；每个场景目标格对应一个预计算流场槽位。
+/// 导航/共享流场资源。
+///
+/// Phase 2.8：场景目标流场在加载时预计算（`Some`），AI/手动接管的新目标格通过
+/// `reserve_flow_slot` 预留槽位并由 `prepare_flow_fields` 按每 tick 固定预算（1 张）
+/// 在私有确定顺序下填充；未就绪槽位读取为空并回退直线+NavGrid 滑动转向。
 #[derive(Resource)]
 pub struct SimNav {
     pub grid: NavGrid,
-    pub flows: Vec<FlowField>,
+    pub flows: Vec<Option<FlowField>>,
+    pub flow_cells: BTreeMap<(i32, i32), u16>,
+    pub flow_requests: Vec<(u16, (i32, i32))>,
+    pub flow_computed_total: u64,
+    pub flow_reserved_total: u64,
     pub max_height: usize,
+}
+
+impl SimNav {
+    /// 动态流场槽位上限（预计算槽位也计数；地形失效后旧槽位保留为 None 墓碑，
+    /// 不复用槽位号，避免旧单位引用到新目标流场）；满后新目标直接回退直线转向。
+    pub const MAX_FLOW_SLOTS: usize = 128;
+    /// 每 tick 最多同步计算 1 张新流场（与主线预算一致，避免 AI 改单尖峰）。
+    pub const FLOW_COMPUTE_BUDGET_PER_TICK: usize = 1;
+
+    #[inline]
+    pub fn flow_for_slot(&self, slot: u16) -> Option<&FlowField> {
+        self.flows.get(slot as usize).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    pub fn clamped_cell(&self, point: Vec2) -> Option<(i32, i32)> {
+        if !point.is_finite() {
+            return None;
+        }
+        let cs = self.grid.cell_size();
+        if !cs.is_finite() || cs <= 0.0 {
+            return None;
+        }
+        let w = self.grid.width();
+        let d = self.grid.depth();
+        if w == 0 || d == 0 {
+            return None;
+        }
+        let origin = self.grid.origin();
+        let fx = ((point.x - origin.x) / cs).floor();
+        let fz = ((point.y - origin.y) / cs).floor();
+        if !fx.is_finite() || !fz.is_finite() {
+            return None;
+        }
+        Some((
+            fx.clamp(0.0, (w - 1) as f32) as i32,
+            fz.clamp(0.0, (d - 1) as f32) as i32,
+        ))
+    }
+
+    /// 确定性环形扫描最近可行走单元（避免动态目标落入坑/障碍格）。
+    pub fn resolve_walkable_cell(&self, point: Vec2, max_ring: i32) -> Option<(i32, i32)> {
+        let (cx, cz) = self.clamped_cell(point)?;
+        if self.grid.is_walkable(cx, cz) {
+            return Some((cx, cz));
+        }
+        let w = self.grid.width() as i32;
+        let d = self.grid.depth() as i32;
+        for r in 1..=max_ring.max(0) {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dz.abs() != r {
+                        continue;
+                    }
+                    let (x, z) = (cx + dx, cz + dz);
+                    if x >= 0 && z >= 0 && x < w && z < d && self.grid.is_walkable(x, z) {
+                        return Some((x, z));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn nearest_walkable_cell(&self, cell: (i32, i32), max_ring: i32) -> Option<(i32, i32)> {
+        if self.grid.is_walkable(cell.0, cell.1) {
+            return Some(cell);
+        }
+        let w = self.grid.width() as i32;
+        let d = self.grid.depth() as i32;
+        if w <= 0 || d <= 0 {
+            return None;
+        }
+        let cx = cell.0.clamp(0, w - 1);
+        let cz = cell.1.clamp(0, d - 1);
+        for r in 1..=max_ring.max(0) {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dz.abs() != r {
+                        continue;
+                    }
+                    let (x, z) = (cx + dx, cz + dz);
+                    if x >= 0 && z >= 0 && x < w && z < d && self.grid.is_walkable(x, z) {
+                        return Some((x, z));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn reserve_flow_cell(&mut self, cell: (i32, i32)) -> u16 {
+        if let Some(&slot) = self.flow_cells.get(&cell) {
+            return slot;
+        }
+        if self.flows.len() >= Self::MAX_FLOW_SLOTS || self.flows.len() >= u16::MAX as usize {
+            return u16::MAX;
+        }
+        let slot = self.flows.len() as u16;
+        self.flows.push(None);
+        self.flow_cells.insert(cell, slot);
+        self.flow_requests.push((slot, cell));
+        self.flow_reserved_total = self.flow_reserved_total.saturating_add(1);
+        slot
+    }
+
+    /// 为目标点预留/复用精确流场槽位；返回 `u16::MAX` 表示缓存已满或无可行走格。
+    /// 新预留在下一次（或后续）Movement 前置阶段按固定预算计算。
+    pub fn reserve_flow_slot(&mut self, point: Vec2) -> u16 {
+        let Some(cell) = self.resolve_walkable_cell(point, 8) else {
+            return u16::MAX;
+        };
+        self.reserve_flow_cell(cell)
+    }
+
+    /// AI 动态目标使用较粗的流场目标量化（默认 16m 块中心），避免目标小幅移动时
+    /// 频繁重算整张流场；接近实际目标（<12m）时 Movement 回退直线转向。
+    pub fn reserve_flow_slot_quantized(&mut self, point: Vec2, block_cells: i32) -> u16 {
+        let Some((cx, cz)) = self.clamped_cell(point) else {
+            return u16::MAX;
+        };
+        let block = block_cells.max(1);
+        let w = self.grid.width() as i32;
+        let d = self.grid.depth() as i32;
+        let snap = |c: i32, size: i32| -> i32 {
+            let snapped = (c / block) * block + block / 2;
+            snapped.clamp(0, size - 1)
+        };
+        let snapped = (snap(cx, w), snap(cz, d));
+        let cell = self
+            .nearest_walkable_cell(snapped, 16)
+            .or_else(|| self.nearest_walkable_cell((cx, cz), 8));
+        match cell {
+            Some(cell) => self.reserve_flow_cell(cell),
+            None => u16::MAX,
+        }
+    }
+
+    /// 计算队列头部的流场；返回是否实际执行了一次计算。
+    pub fn process_one_flow_request(&mut self) -> bool {
+        if self.flow_requests.is_empty() {
+            return false;
+        }
+        let (slot, cell) = self.flow_requests.remove(0);
+        let field = FlowField::compute(&self.grid, cell);
+        if let Some(target) = self.flows.get_mut(slot as usize) {
+            *target = Some(field);
+            self.flow_computed_total = self.flow_computed_total.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 地形拓扑变化后失效所有共享流场。
+    /// 旧槽位保留为 None 墓碑，单位无需全表扫描重置 flow_slot；新流场追加到新槽位。
+    pub fn invalidate_flows(&mut self) {
+        self.flows.fill(None);
+        self.flow_cells.clear();
+        self.flow_requests.clear();
+    }
 }
 
 /// 待处理的地形爆炸开坑请求（Projectile 写入，Terrain 系统消费）。
@@ -124,6 +294,7 @@ pub struct StageTimings {
     pub combat_apply_ms: f64,
     pub combat_special_ms: f64,
     pub projectile_ms: f64,
+    pub flow_ms: f64,
     pub terrain_ms: f64,
     pub fire_ms: f64,
     pub snapshot_ms: f64,
@@ -269,6 +440,8 @@ pub struct SimFirePatch {
 pub struct SimFireState {
     pub patches: Vec<SimFirePatch>,
     pub next_seed: u32,
+    /// 是否存在仍带 `Burning` 的单位（快照跳过稀疏查询的快速标记）。
+    pub burning_active: bool,
 }
 
 /// 按稳定 `UnitId` 排序的单单位快照（Phase 0 占位契约，不包含 SparseSet 能力字段）。

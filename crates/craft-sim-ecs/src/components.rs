@@ -34,6 +34,8 @@ pub struct SimMotion {
     pub knockback: Vec2,
     pub stagger: f32,
     pub charge: f32,
+    /// 连续受阻 tick 数（用于卡死检测/诊断，移动成功或到达后清零）。
+    pub stuck_ticks: u32,
 }
 
 /// 指令/目标/状态机；状态使用枚举字段，避免每 tick 切换 marker archetype。
@@ -81,6 +83,8 @@ pub struct SimCombat {
     pub windup_timer: f32,
     pub windup_total: f32,
     pub windup_target: Option<UnitId>,
+    /// 射程内但视线被地形遮挡的连续 tick 数；达到阈值后登记临时避让。
+    pub blocked_ticks: u32,
 }
 
 impl Default for SimCombat {
@@ -91,6 +95,7 @@ impl Default for SimCombat {
             windup_timer: 0.0,
             windup_total: 0.0,
             windup_target: None,
+            blocked_ticks: 0,
         }
     }
 }

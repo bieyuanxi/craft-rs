@@ -29,6 +29,15 @@ pub(crate) struct MoveCtx<'a> {
 }
 
 #[inline]
+pub(crate) fn sample_flow_dir(flows: &[Option<FlowField>], slot: u16, pos: Vec2) -> Vec2 {
+    flows
+        .get(slot as usize)
+        .and_then(Option::as_ref)
+        .map(|flow| flow.sample_world(pos))
+        .unwrap_or(Vec2::ZERO)
+}
+
+#[inline]
 pub(crate) fn wrap_angle(mut a: f32) -> f32 {
     let pi = std::f32::consts::PI;
     let tau = std::f32::consts::TAU;
@@ -111,7 +120,7 @@ pub(crate) fn move_one(
     motion: &mut SimMotion,
     order: &SimOrderState,
     grid: &NavGrid,
-    flows: &[FlowField],
+    flows: &[Option<FlowField>],
     ctx: &MoveCtx<'_>,
     dt: f32,
 ) {
@@ -184,6 +193,7 @@ pub(crate) fn move_one(
         let range = ctx.ranges[kind.index()];
         if dist <= range {
             motion.momentum = Vec2::ZERO;
+            motion.stuck_ticks = 0;
             if dist > 1e-4 {
                 let dir = delta / dist;
                 let target_yaw = dir.x.atan2(dir.y);
@@ -216,10 +226,7 @@ pub(crate) fn move_one(
             if delta.is_finite() && dist > 1e-3 {
                 let direct = delta / dist;
                 let dir = if dist > DIRECT_NEAR {
-                    let flow_dir = flows
-                        .get(order.flow_slot as usize)
-                        .map(|flow| flow.sample_world(cur))
-                        .unwrap_or(Vec2::ZERO);
+                    let flow_dir = sample_flow_dir(flows, order.flow_slot, cur);
                     if flow_dir.length_squared() > 1e-8 {
                         flow_dir.normalize()
                     } else {
@@ -235,6 +242,7 @@ pub(crate) fn move_one(
         } else {
             // Hold/Stop 等无移动目标指令：射程外原地待命。
             motion.momentum = Vec2::ZERO;
+            motion.stuck_ticks = 0;
             if can_charge {
                 motion.charge = (motion.charge - dt / 0.7).max(0.0);
             }
@@ -256,10 +264,7 @@ pub(crate) fn move_one(
             let direct = delta / dist;
             let dir = if use_flow && dist > DIRECT_NEAR {
                 let probe = cur - slot_total;
-                let flow_dir = flows
-                    .get(order.flow_slot as usize)
-                    .map(|flow| flow.sample_world(probe))
-                    .unwrap_or(Vec2::ZERO);
+                let flow_dir = sample_flow_dir(flows, order.flow_slot, probe);
                 if flow_dir.length_squared() > 1e-8 {
                     flow_dir.normalize()
                 } else {
@@ -282,6 +287,7 @@ pub(crate) fn move_one(
 
     let Some(dir) = move_dir else {
         motion.momentum = Vec2::ZERO;
+        motion.stuck_ticks = 0;
         return;
     };
     let step = (speed * dt).min(move_dist.max(0.0));
@@ -290,13 +296,33 @@ pub(crate) fn move_one(
         return;
     }
     let desired = cur + dir * step;
-    let next = try_move_xz(grid, cur, desired);
-    let moved = next - cur;
+    let mut next = try_move_xz(grid, cur, desired);
+    let mut moved = next - cur;
+    if moved.length() <= 1e-6 {
+        // 沿垂直方向滑动，避免凸角/障碍边缘锁死（与主线 steering 一致）。
+        let perp = Vec2::new(-dir.y, dir.x);
+        for sign in [1.0f32, -1.0f32] {
+            let cand_dir = Vec2::new(perp.x * sign, perp.y * sign);
+            let cand = try_move_xz(grid, cur, cur + cand_dir * step);
+            let cand_moved = cand - cur;
+            if cand_moved.length() > 1e-6 {
+                next = cand;
+                moved = cand_moved;
+                break;
+            }
+        }
+    }
+    if moved.length() <= 1e-6 {
+        motion.momentum = Vec2::ZERO;
+        motion.stuck_ticks = motion.stuck_ticks.saturating_add(1);
+        return;
+    }
+    motion.stuck_ticks = 0;
     pose.pos.x = next.x;
     pose.pos.z = next.y;
     pose.pos.y = grid.surface_height_at_world(next).unwrap_or(pose.pos.y);
     motion.momentum = if dt > 0.0 { moved / dt } else { Vec2::ZERO };
-    let target_yaw = dir.x.atan2(dir.y);
+    let target_yaw = moved.x.atan2(moved.y);
     let max_turn = TURN_RATE * dt;
     let diff = wrap_angle(target_yaw - pose.yaw);
     pose.yaw += diff.clamp(-max_turn, max_turn);
@@ -311,7 +337,7 @@ fn move_range(
     orders: &[SimOrderState],
     lods: &[SimLod],
     grid: &NavGrid,
-    flows: &[FlowField],
+    flows: &[Option<FlowField>],
     ctx: &MoveCtx<'_>,
     dt: f32,
     tick: u64,
@@ -337,6 +363,31 @@ fn move_range(
             dt,
         );
     }
+}
+
+/// Movement 前置：按固定预算（每 tick 1 张）同步计算排队中的动态目标流场。
+/// 计算顺序由 AI/接管入队顺序决定（串行、与 worker 数无关）。
+pub fn prepare_flow_fields(world: &mut World) {
+    let started = Instant::now();
+    if world.get_resource::<SimNav>().is_none() {
+        world.resource_mut::<StageTimings>().flow_ms = 0.0;
+        return;
+    }
+    let mut computed = 0usize;
+    world.resource_scope(|_world, mut nav: Mut<SimNav>| {
+        for _ in 0..SimNav::FLOW_COMPUTE_BUDGET_PER_TICK {
+            if nav.process_one_flow_request() {
+                computed += 1;
+            } else {
+                break;
+            }
+        }
+    });
+    world.resource_mut::<StageTimings>().flow_ms = if computed > 0 {
+        started.elapsed().as_secs_f64() * 1000.0
+    } else {
+        0.0
+    };
 }
 
 /// Movement 阶段：独占系统通过 `Query::contiguous_iter_mut` 获取热 Table 列切片，

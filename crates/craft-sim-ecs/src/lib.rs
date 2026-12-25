@@ -112,10 +112,22 @@ impl Plugin for EcsSimPlugin {
         }
         app.add_systems(SimTick, tick_begin.in_set(SimSet::TickBegin));
         app.add_systems(SimTick, ai::update_ai.in_set(SimSet::AiDecision));
-        app.add_systems(SimTick, acquire::acquire_targets.in_set(SimSet::Acquire));
         app.add_systems(
             SimTick,
-            (skirmish::update_skirmishers, movement::move_units)
+            (
+                acquire::acquire_targets,
+                acquire::apply_skirmisher_avoidance,
+            )
+                .chain()
+                .in_set(SimSet::Acquire),
+        );
+        app.add_systems(
+            SimTick,
+            (
+                movement::prepare_flow_fields,
+                skirmish::update_skirmishers,
+                movement::move_units,
+            )
                 .chain()
                 .in_set(SimSet::Movement),
         );
@@ -153,14 +165,26 @@ pub fn tick_begin(mut clock: ResMut<SimClock>) {
 /// 否则回退到 `SimId` 排序，保证输出确定性。
 pub fn snapshot_units(world: &mut World) {
     let started = std::time::Instant::now();
+    let (has_burning, has_rose, has_horse) = {
+        let fire = world.resource::<SimFireState>();
+        let special = world.resource::<SimSpecialUnits>();
+        (
+            fire.burning_active,
+            !special.rose_knights.is_empty(),
+            !special.horse_archers.is_empty(),
+        )
+    };
+    let has_sparse_extras = has_burning || has_rose || has_horse;
     world.resource_scope(|world, mut out: Mut<EcsSnapshotBuffer>| {
         world.resource_scope(|world, mut extras: Mut<SnapshotExtras>| {
             world.resource_scope(|world, squads: Mut<SimSquads>| {
                 world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
                     let dense = dense_index.map_len();
-                    extras.begin_tick(dense);
-                    // 稀疏能力/灼烧组件 → 稠密快照辅助字段。
-                    {
+                    if has_sparse_extras {
+                        extras.begin_tick(dense);
+                    }
+                    // 稀疏能力/灼烧组件 → 稠密快照辅助字段；无对应单位时跳过查询。
+                    if has_burning {
                         let mut query = world.query_filtered::<(&SimIdentity, &Burning), ()>();
                         for (id, burning) in query.iter(world) {
                             if let Some(d) = dense_index.get(id.sim_id) {
@@ -168,7 +192,7 @@ pub fn snapshot_units(world: &mut World) {
                             }
                         }
                     }
-                    {
+                    if has_rose {
                         let mut query =
                             world.query_filtered::<(&SimIdentity, &RoseKnightSkill), ()>();
                         for (id, skill) in query.iter(world) {
@@ -177,7 +201,7 @@ pub fn snapshot_units(world: &mut World) {
                             }
                         }
                     }
-                    {
+                    if has_horse {
                         let mut query =
                             world.query_filtered::<(&SimIdentity, &HorseArcherState), ()>();
                         for (id, state) in query.iter(world) {
@@ -238,7 +262,11 @@ pub fn snapshot_units(world: &mut World) {
                                 None => 1.0,
                             };
                             let (burn_ratio, spin_progress, weapon_tag, swap_progress) =
-                                extras.values(base + i);
+                                if has_sparse_extras {
+                                    extras.values(base + i)
+                                } else {
+                                    (0.0, 0.0, 0, 0.0)
+                                };
                             let weapon_mode = if weapon_tag == 0 {
                                 WeaponMode::Bow
                             } else {
@@ -1184,9 +1212,172 @@ mod tests {
             height_after.is_some_and(|h| h < 11.0),
             "导航高度应随地表下降: {height_after:?}"
         );
+        let nav = world.resource::<SimNav>();
+        // 平坦地形仅高度变化、can_step 拓扑未变，共享流场保持有效。
+        assert!(nav.flows.iter().any(Option::is_some));
+        assert!(!nav.flow_cells.is_empty());
+    }
+    #[test]
+    fn phase28_manual_order_reserves_budgeted_flow_field() {
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+        use craft_core::SquadId;
+
+        let scene = SceneConfig {
+            name: "v3 phase28 flow".into(),
+            seed: 28,
+            tick_hz: 32,
+            map: MapConfig {
+                seed: 3,
+                size_x: 64,
+                size_z: 64,
+                max_height: 48,
+                base_height: 10.0,
+                hill_amplitude: 0.0,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![DeploymentConfig {
+                team: 0,
+                kind: UnitKind::Swordsman,
+                formation: FormationConfig::Line,
+                count: 1,
+                squads_x: 1,
+                squads_z: 1,
+                origin: (10.0, 10.0),
+                stride: (0.0, 0.0),
+                order: OrderConfig::Hold,
+            }],
+        };
+        let mut app = App::new();
+        app.add_plugins(EcsSimPlugin::new(4));
+        setup_scene(app.world_mut(), &scene);
+        let world = app.world_mut();
+        assert_eq!(world.resource::<SimNav>().flow_computed_total, 0);
         assert!(
-            world.resource::<SimNav>().flows.is_empty(),
-            "地形变化后流场应失效"
+            issue_squad_manual_order(world, SquadId(0), Some(Vec2::new(24.0, 24.0))),
+            "手动接管应成功"
+        );
+        let slot = world
+            .resource::<SimSquads>()
+            .states
+            .first()
+            .map(|s| s.flow_slot)
+            .expect("squad state");
+        assert_ne!(slot, u16::MAX, "应预留动态流场槽位");
+        assert_eq!(world.resource::<SimNav>().flow_reserved_total, 1);
+        assert!(
+            world.resource::<SimNav>().flow_for_slot(slot).is_none(),
+            "新流场槽位在计算前应为空（本 tick 回退直线转向）"
+        );
+        step_fixed_tick(world);
+        assert_eq!(world.resource::<SimNav>().flow_computed_total, 1);
+        assert!(
+            world.resource::<SimNav>().flow_for_slot(slot).is_some(),
+            "Movement 前置系统应按预算计算已预留流场"
+        );
+        let entity = world.resource::<SimIndex>().get(UnitId(0)).expect("unit 0");
+        assert_eq!(
+            world.get::<SimOrderState>(entity).map(|o| o.flow_slot),
+            Some(slot)
+        );
+        // 同一目标格复用已有槽位，不重复预留/计算。
+        assert!(issue_squad_manual_order(
+            world,
+            SquadId(0),
+            Some(Vec2::new(24.0, 24.0))
+        ));
+        assert_eq!(world.resource::<SimNav>().flow_reserved_total, 1);
+    }
+
+    #[test]
+    fn phase28_skirmisher_avoidance_selects_alternative_and_expires() {
+        use crate::acquire::apply_skirmisher_avoidance;
+        use crate::components::SkirmisherState;
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+
+        let scene = SceneConfig {
+            name: "v3 phase28 avoid".into(),
+            seed: 29,
+            tick_hz: 32,
+            map: MapConfig {
+                seed: 5,
+                size_x: 64,
+                size_z: 64,
+                max_height: 48,
+                base_height: 10.0,
+                hill_amplitude: 0.0,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (16.0, 16.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 2,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (24.0, 16.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+            ],
+        };
+        let mut app = App::new();
+        app.add_plugins(EcsSimPlugin::new(4));
+        setup_scene(app.world_mut(), &scene);
+        let world = app.world_mut();
+        step_fixed_tick(world);
+        let squad_target = world
+            .resource::<SimSquads>()
+            .states
+            .first()
+            .and_then(|s| s.target)
+            .expect("team0 应获取共享目标");
+        let other_target = [UnitId(1), UnitId(2)]
+            .into_iter()
+            .find(|id| *id != squad_target)
+            .expect("应存在另一个敌方单位");
+        let entity = world.resource::<SimIndex>().get(UnitId(0)).expect("unit 0");
+        if let Some(mut order) = world.get_mut::<SimOrderState>(entity) {
+            order.target = Some(squad_target);
+        }
+        let tick = world.resource::<SimClock>().tick;
+        world.entity_mut(entity).insert(SkirmisherState {
+            avoid_target: Some(squad_target),
+            avoid_until_tick: tick.saturating_add(8),
+        });
+        apply_skirmisher_avoidance(world);
+        assert_eq!(
+            world.get::<SimOrderState>(entity).and_then(|o| o.target),
+            Some(other_target),
+            "被避让目标应替换为最近的替代敌人"
+        );
+        if let Some(mut state) = world.get_mut::<SkirmisherState>(entity) {
+            state.avoid_until_tick = 0;
+        }
+        apply_skirmisher_avoidance(world);
+        assert_eq!(
+            world.get::<SimOrderState>(entity).and_then(|o| o.target),
+            Some(squad_target),
+            "避让到期后应恢复小队共享目标"
+        );
+        assert!(
+            world.get::<SkirmisherState>(entity).is_none(),
+            "避让到期后应移除 SparseSet 组件，保持热 Table 干净"
         );
     }
 }

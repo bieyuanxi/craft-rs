@@ -118,6 +118,7 @@ fn main() {
     let mut combat_apply_ms = 0.0f64;
     let mut combat_special_ms = 0.0f64;
     let mut projectile_ms = 0.0f64;
+    let mut flow_ms = 0.0f64;
     let mut terrain_ms = 0.0f64;
     let mut fire_ms = 0.0f64;
     let mut snapshot_ms = 0.0f64;
@@ -144,6 +145,7 @@ fn main() {
         combat_apply_ms += timings.combat_apply_ms;
         combat_special_ms += timings.combat_special_ms;
         projectile_ms += timings.projectile_ms;
+        flow_ms += timings.flow_ms;
         terrain_ms += timings.terrain_ms;
         fire_ms += timings.fire_ms;
         snapshot_ms += timings.snapshot_ms;
@@ -179,6 +181,7 @@ fn main() {
             "combat_apply_avg": combat_apply_ms / n,
             "combat_special_avg": combat_special_ms / n,
             "projectile_avg": projectile_ms / n,
+            "flow_avg": flow_ms / n,
             "terrain_avg": terrain_ms / n,
             "fire_avg": fire_ms / n,
             "snapshot_avg": snapshot_ms / n,
@@ -186,6 +189,8 @@ fn main() {
         "alive_units": snap.units.len(),
         "deaths": setup.units.saturating_sub(snap.units.len()),
         "projectiles": world.resource::<craft_sim_ecs::SimProjectiles>().items.len(),
+        "flow_computed_total": world.resource::<craft_sim_ecs::SimNav>().flow_computed_total,
+        "flow_reserved_total": world.resource::<craft_sim_ecs::SimNav>().flow_reserved_total,
         "hash_ms": hash_ms,
         "state_hash": format!("0x{:016x}", state_hash),
         "hash_schema": craft_sim_ecs::ECS_STATE_HASH_VERSION,
