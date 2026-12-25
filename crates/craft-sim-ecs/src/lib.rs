@@ -38,7 +38,7 @@ pub use projectile::projectile_system;
 pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
     SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSpecialUnits, SimSquads,
-    SimTerrain, SnapshotExtras, SquadEcsState, StageTimings, hash_snapshots,
+    SimTerrain, SnapshotExtras, SquadEcsState, StageTimings, hash_snapshots, hash_world_state,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -108,6 +108,7 @@ impl Plugin for EcsSimPlugin {
             });
         }
         app.add_systems(SimTick, tick_begin.in_set(SimSet::TickBegin));
+        app.add_systems(SimTick, ai::update_ai.in_set(SimSet::AiDecision));
         app.add_systems(SimTick, acquire::acquire_targets.in_set(SimSet::Acquire));
         app.add_systems(
             SimTick,
@@ -279,7 +280,9 @@ pub fn snapshot_units(world: &mut World) {
 pub fn update_state_hash(world: &mut World) -> u64 {
     let hash = {
         let out = world.resource::<EcsSnapshotBuffer>();
-        hash_snapshots(&out.units)
+        let projectiles = world.resource::<SimProjectiles>();
+        let fire = world.resource::<SimFireState>();
+        hash_world_state(&out.units, &projectiles.items, &fire.patches)
     };
     world.resource_mut::<EcsSnapshotBuffer>().state_hash = hash;
     hash
@@ -1039,5 +1042,88 @@ mod tests {
         assert!(a.4 > 0, "溃逃成员热状态应变为 Routing（数量 {}）", a.4);
         assert!(a.5 <= 0.30, "快照 morale 应反映低士气，morale={}", a.5);
         assert!(a.2, "脱离交火 96 tick 后应重整且士气 >=0.55");
+    }
+    #[test]
+    fn phase26_ai_hierarchy_and_manual_takeover() {
+        use crate::ai::{SimAiState, issue_squad_manual_order};
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+        use craft_core::SquadId;
+
+        let scene = SceneConfig {
+            name: "v3 phase26 ai".into(),
+            seed: 26,
+            tick_hz: 32,
+            map: MapConfig {
+                size_x: 128,
+                size_z: 128,
+                ..MapConfig::default()
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Square,
+                    count: 16,
+                    squads_x: 2,
+                    squads_z: 1,
+                    origin: (32.0, 24.0),
+                    stride: (8.0, 0.0),
+                    order: OrderConfig::AttackMove(64.0, 100.0),
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Archer,
+                    formation: FormationConfig::Square,
+                    count: 16,
+                    squads_x: 2,
+                    squads_z: 1,
+                    origin: (64.0, 100.0),
+                    stride: (8.0, 0.0),
+                    order: OrderConfig::AttackMove(64.0, 24.0),
+                },
+            ],
+        };
+        let mut app = App::new();
+        app.add_plugins(EcsSimPlugin::new(4));
+        setup_scene(app.world_mut(), &scene);
+        let world = app.world_mut();
+        for _ in 0..48 {
+            step_fixed_tick(world);
+        }
+        {
+            let ai = world.resource::<SimAiState>();
+            assert!(!ai.groups.is_empty(), "应创建战斗群");
+            assert!(ai.decisions > 0, "错峰 AI 决策应运行");
+            assert!(ai.orders_issued > 0, "AI 应向小队下发指令");
+        }
+        assert!(
+            issue_squad_manual_order(world, SquadId(0), Some(Vec2::new(10.0, 10.0))),
+            "手动接管应成功"
+        );
+        let manual_target = world
+            .resource::<SimSquads>()
+            .states
+            .iter()
+            .find(|s| s.manual_control)
+            .and_then(|s| s.order_target);
+        assert_eq!(manual_target, Some(Vec2::new(10.0, 10.0)));
+        let orders_before = world.resource::<SimAiState>().orders_issued;
+        for _ in 0..48 {
+            step_fixed_tick(world);
+        }
+        let orders_after = world.resource::<SimAiState>().orders_issued;
+        let still_manual = world
+            .resource::<SimSquads>()
+            .states
+            .iter()
+            .any(|s| s.manual_control && s.order_target == Some(Vec2::new(10.0, 10.0)));
+        assert!(still_manual, "手动接管后 AI 不应覆盖小队目标");
+        assert!(
+            orders_after == orders_before,
+            "手动接管的小队不应再收到 AI 指令"
+        );
     }
 }

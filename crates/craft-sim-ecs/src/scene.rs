@@ -13,7 +13,7 @@ use craft_sim_kernel::UnitKind;
 use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 use serde::Deserialize;
 
-use crate::ai::{SimAiState, SimBattleGroup, role_for_kind};
+use crate::ai::{AI_DECISION_INTERVAL, SimAiState, SimBattleGroup, role_for_kind};
 use crate::components::{
     HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod, SimMotion,
     SimOrderState, SimPose,
@@ -316,6 +316,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     let mut horse_archers: Vec<UnitId> = Vec::new();
     let mut battle_groups: Vec<SimBattleGroup> = Vec::new();
     let mut team_advance_acc: BTreeMap<u8, (Vec2, f32)> = BTreeMap::new();
+    let team_centroid_acc: BTreeMap<u8, (Vec2, f32)> = BTreeMap::new();
     for dep in &scene.deployments {
         let team = TeamId(dep.team);
         let stats = dep.kind.default_stats();
@@ -481,9 +482,10 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                 objective,
                 home,
                 offsets,
-                next_decision_tick: serial_start % 32,
+                next_decision_tick: 32 + serial_start % 32,
                 committed: false,
                 hold_until: 0,
+                last_order: None,
             });
         }
     }
@@ -504,21 +506,26 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         rose_knights,
         horse_archers,
     });
+    let mut campaigns = BTreeMap::new();
+    for (team, (sum, weight)) in team_advance_acc {
+        let advance = if weight > 0.0 {
+            sum / weight
+        } else {
+            Vec2::ZERO
+        };
+        let centroid = team_centroid_acc
+            .get(&team)
+            .filter(|(_, w)| *w > 0.0)
+            .map_or(advance, |(c, w)| *c / *w);
+        let next = 32 + (u64::from(team) * (AI_DECISION_INTERVAL / 2)) % AI_DECISION_INTERVAL;
+        campaigns.insert(
+            TeamId(team),
+            crate::ai::SimCampaignState::new(advance, centroid, next),
+        );
+    }
     world.insert_resource(SimAiState {
         groups: battle_groups,
-        team_advance: team_advance_acc
-            .into_iter()
-            .map(|(team, (sum, weight))| {
-                (
-                    TeamId(team),
-                    if weight > 0.0 {
-                        sum / weight
-                    } else {
-                        Vec2::ZERO
-                    },
-                )
-            })
-            .collect(),
+        campaigns,
         decisions: 0,
         orders_issued: 0,
     });

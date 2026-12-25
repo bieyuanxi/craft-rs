@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.4 依次完成弹丸/索敌/战斗/士气/能力，Phase 2.5 补齐体素地形/视线/弹道、阵型/冲锋/清剿集结、侧后/炮兵士气、能力二次效果与快照 v4 schema（见第 11–17 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.4 完成弹丸/索敌/战斗/士气/能力，Phase 2.5 补齐地形/阵型/冲锋/清剿/侧后炮兵士气/快照 v4，Phase 2.6 补齐动态分层 AI 与投射物/火场哈希 v5（见第 11–18 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -309,3 +309,24 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 完整 tick 四档仍快于主线（-39.7%/-15.1%/-21.4%/-22.8%），10k 存活/阵亡与主线完全一致（9904/96）；separation 四档均已快于主线（此前小图差距消除）；snapshot（schema v4）与 combat（LOS/SimMotion）仍高于主线；
 - 确定性：四档 200t/100t workers 1/4/1-8 哈希一致（新 schema v4：10k `0x068e...`、100k `0x4d6a...`、300k 100t `0x6ef4...`、500k 100t `0x0e24...`）；演示/全兵种 w1/w4 一致；8 tests passed；clippy/fmt/perf_records 通过；无渲染/winit/wgpu 依赖；
 - 仍存边界：动态阵营/战斗群目标重算（集火/侧翼/预备队）、完整生产 steering 避让/卡死/预取、`SkirmisherState` 避让侧表、地形爆炸开坑与导航重建、投射物/火场进入状态哈希；snapshot/combat 性能仍略低于主线，可继续在 Phase 2.6 处理并做 GUI worker 竞争与正式 Go/No-Go。
+
+## 18. Phase 2.6 动态分层 AI 与世界哈希 v5（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-6.md`](../perf/records/2026-12-25-ecs-v3-phase2-6.md)：
+
+- **动态阵营/战斗群 AI**：`SimCampaignState` 维护推进轴/主攻/支援/包抄/集火/预备队/防守目标；`ai::update_ai` 在 `SimSet::AiDecision` 每 32 tick 错峰刷新阵营（评估集火区、按敌军两翼质量选薄弱侧、支援目标后撤 18m）与战斗群（Assault/RangedSupport/Flank/Reserve/Defend 角色+车道偏移，仅变化 >2m 才下发）；跳过溃逃/手动接管/无存活小队；新目标 `flow_slot=u16::MAX` 回退直线+NavGrid 滑动；`StageTimings/bench` 新增 `ai_ms`；
+- **玩家接管**：`issue_squad_manual_order` + `manual_control` 避免 AI 覆盖手动目标；新增 `phase26_ai_hierarchy_and_manual_takeover` 测试；
+- **哈希 schema v5**：`ECS_STATE_HASH_VERSION=5`；`hash_world_state` 在 v4 单位快照基础上追加活跃弹丸字段与地面火场补丁（位置/半径/剩余 tick/阵营/攻击者/seed）；`update_state_hash` 使用完整世界哈希；
+- **结果（macOS M4 release，交替 3 轮中位，200t，workers=4）**：
+
+| 场景 | v3 tick_ms（含 snapshot） | v3 sim_ms | v3 ai | v3 acquire | v3 movement | v3 separation | v3 combat | v3 snapshot | v1 tick_ms | v1 tick+snap | v3 阵亡/v1 阵亡 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 0.346 | 0.288 | 0.001 | 0.073 | 0.074 | 0.093 | 0.030 | 0.058 | 0.576 | 0.613 | 39/96 |
+| 100k | 2.075 | 1.469 | 0.008 | 0.280 | 0.260 | 0.671 | 0.225 | 0.606 | 2.031 | 2.437 | 62/95 |
+| 300k | 5.811 | 4.003 | 0.021 | 0.860 | 0.742 | 1.679 | 0.667 | 1.809 | 6.191 | 7.416 | 236/589 |
+| 500k | 9.733 | 6.703 | 0.032 | 1.484 | 1.225 | 2.805 | 1.114 | 3.028 | 10.515 | 12.545 | 588/683 |
+
+- 完整 tick 四档相对主线 -43.6% / -14.9% / -21.6% / -22.4%；AI 开销极低（500k 0.032ms）；
+- 确定性：`10k 0x723f06dc6b0a23f0`、`100k 0xc29d773ec1f4b764`、`300k 100t 0xd5fd3ea92c080d5a`、`500k 100t 0x1da1bcbfe3a779ab`；workers 1/2/4/8 一致；
+- 测试 9 passed（新增 AI/手动接管测试）；演示/全兵种 w1/w4 一致；clippy/fmt/perf_records 通过；
+- 剩余边界：地形爆炸开坑/导航重建、完整 steering 避让/卡死/流场预取、`SkirmisherState` 避让侧表、snapshot/combat 单阶段性能、GUI worker 池竞争测试与正式 Go/No-Go（Phase 3）。

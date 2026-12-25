@@ -105,6 +105,7 @@ fn main() {
 
     let mut tick_ms = Vec::with_capacity(args.ticks as usize);
     let mut sim_ms = Vec::with_capacity(args.ticks as usize);
+    let mut ai_ms = 0.0f64;
     let mut acquire_ms = 0.0f64;
     let mut acquire_grid_ms = 0.0f64;
     let mut acquire_refresh_ms = 0.0f64;
@@ -129,6 +130,7 @@ fn main() {
         tick_ms.push(total_ms);
         let timings = *app.world().resource::<StageTimings>();
         sim_ms.push((total_ms - timings.snapshot_ms).max(0.0));
+        ai_ms += timings.ai_ms;
         acquire_ms += timings.acquire_ms;
         acquire_grid_ms += timings.acquire_grid_ms;
         acquire_refresh_ms += timings.acquire_refresh_ms;
@@ -162,6 +164,7 @@ fn main() {
         "tick_ms": summarize(tick_ms),
         "sim_ms": summarize(sim_ms),
         "stage_ms": {
+            "ai_avg": ai_ms / n,
             "acquire_avg": acquire_ms / n,
             "acquire_grid_avg": acquire_grid_ms / n,
             "acquire_refresh_avg": acquire_refresh_ms / n,

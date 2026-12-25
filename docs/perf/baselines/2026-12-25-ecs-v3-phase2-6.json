@@ -1,0 +1,163 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "hash_schema_version": 5,
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units_alive": 9961,
+      "deaths": 39,
+      "tick_avg_ms": 0.346,
+      "sim_avg_ms": 0.288,
+      "tick_p95_ms": 0.382,
+      "ai_avg_ms": 0.001,
+      "acquire_avg_ms": 0.073,
+      "movement_avg_ms": 0.074,
+      "separation_avg_ms": 0.093,
+      "combat_avg_ms": 0.03,
+      "projectile_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.058,
+      "hash_ms_final": 0.185,
+      "state_hash": "0x723f06dc6b0a23f0"
+    },
+    "100k": {
+      "units_alive": 99938,
+      "deaths": 62,
+      "tick_avg_ms": 2.075,
+      "sim_avg_ms": 1.469,
+      "tick_p95_ms": 2.305,
+      "ai_avg_ms": 0.008,
+      "acquire_avg_ms": 0.28,
+      "movement_avg_ms": 0.26,
+      "separation_avg_ms": 0.671,
+      "combat_avg_ms": 0.225,
+      "projectile_avg_ms": 0.005,
+      "snapshot_avg_ms": 0.606,
+      "hash_ms_final": 2.026,
+      "state_hash": "0xc29d773ec1f4b764"
+    },
+    "300k": {
+      "units_alive": 299764,
+      "deaths": 236,
+      "tick_avg_ms": 5.811,
+      "sim_avg_ms": 4.003,
+      "tick_p95_ms": 6.418,
+      "ai_avg_ms": 0.021,
+      "acquire_avg_ms": 0.86,
+      "movement_avg_ms": 0.742,
+      "separation_avg_ms": 1.679,
+      "combat_avg_ms": 0.667,
+      "projectile_avg_ms": 0.011,
+      "snapshot_avg_ms": 1.809,
+      "hash_ms_final": 6.104,
+      "state_hash": "0x6e991048a27b864c"
+    },
+    "500k": {
+      "units_alive": 499412,
+      "deaths": 588,
+      "tick_avg_ms": 9.733,
+      "sim_avg_ms": 6.703,
+      "tick_p95_ms": 10.715,
+      "ai_avg_ms": 0.032,
+      "acquire_avg_ms": 1.484,
+      "movement_avg_ms": 1.225,
+      "separation_avg_ms": 2.805,
+      "combat_avg_ms": 1.114,
+      "projectile_avg_ms": 0.018,
+      "snapshot_avg_ms": 3.028,
+      "hash_ms_final": 10.076,
+      "state_hash": "0xc7924b93b30d692c"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.576,
+      "tick_plus_snapshot_ms": 0.613,
+      "movement_avg_ms": 0.392,
+      "separation_avg_ms": 0.124,
+      "combat_avg_ms": 0.028,
+      "snapshot_avg_ms": 0.037,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_avg_ms": 2.031,
+      "tick_plus_snapshot_ms": 2.437,
+      "movement_avg_ms": 0.795,
+      "separation_avg_ms": 0.851,
+      "combat_avg_ms": 0.087,
+      "snapshot_avg_ms": 0.405,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_avg_ms": 6.191,
+      "tick_plus_snapshot_ms": 7.416,
+      "movement_avg_ms": 2.543,
+      "separation_avg_ms": 2.305,
+      "combat_avg_ms": 0.4,
+      "snapshot_avg_ms": 1.224,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_avg_ms": 10.515,
+      "tick_plus_snapshot_ms": 12.545,
+      "movement_avg_ms": 4.273,
+      "separation_avg_ms": 3.882,
+      "combat_avg_ms": 0.705,
+      "snapshot_avg_ms": 2.03,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "scenario_smoke": {
+    "rose_knight_spin_demo_160t": {
+      "units": 36,
+      "alive": 12,
+      "deaths": 24,
+      "state_hash": "0xf35801c9ff5757c3",
+      "workers_1_4_same_hash": true
+    },
+    "horse_archer_demo_160t": {
+      "units": 108,
+      "alive": 103,
+      "deaths": 5,
+      "state_hash": "0x8614523fe03a373a",
+      "workers_1_4_same_hash": true
+    },
+    "fire_pot_demo_160t": {
+      "units": 92,
+      "alive": 85,
+      "deaths": 7,
+      "state_hash": "0xb78692c92c7575f3",
+      "workers_1_4_same_hash": true
+    },
+    "alpha_100k_all_kinds_200t_workers4": {
+      "units": 100784,
+      "alive": 100812,
+      "deaths": 52,
+      "tick_avg_ms": 2.266,
+      "state_hash": "0xef9219b627bf54e7",
+      "workers_1_4_same_hash": true
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0x723f06dc6b0a23f0",
+    "100k_200t_workers_1_2_4_8": "0xc29d773ec1f4b764",
+    "300k_100t_workers_1_4": "0xd5fd3ea92c080d5a",
+    "500k_100t_workers_1_4": "0x1da1bcbfe3a779ab"
+  },
+  "notes": [
+    "Hash schema bumped to v5 to include active projectiles and fire patches in addition to v4 unit snapshot fields",
+    "Dynamic campaign/battle-group AI decisions run staggered every 32 ticks; changed targets use flow_slot=MAX direct steering",
+    "Terrain is static generated voxel terrain; explosion craters/nav rebuild not implemented yet",
+    "Snapshot/combat stages remain slower than main at large N but complete tick including snapshot remains faster than v1 tick+snapshot"
+  ]
+}

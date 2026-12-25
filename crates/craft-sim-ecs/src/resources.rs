@@ -1,5 +1,6 @@
 //! ECS v3 模拟资源、`SimId` 索引与快照/哈希占位实现。
 
+use crate::combat::SimProjectile;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::prelude::*;
 use bevy_tasks::{TaskPool, TaskPoolBuilder};
@@ -11,7 +12,7 @@ use craft_voxel::{BlockRegistry, VoxelWorld};
 use std::sync::Arc;
 
 /// v3 状态哈希 schema 版本；旧 v1 hash 不作为兼容目标。
-pub const ECS_STATE_HASH_VERSION: u32 = 4;
+pub const ECS_STATE_HASH_VERSION: u32 = 5;
 
 /// 模拟时钟：固定 tick 手动推进，不依赖 Bevy `FixedUpdate` 或系统墙钟。
 #[derive(Resource, Clone, Copy, Debug)]
@@ -103,6 +104,7 @@ impl Default for SimParams {
 /// 阶段计时（仅诊断；每 tick 覆盖，不参与状态哈希）。
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct StageTimings {
+    pub ai_ms: f64,
     pub acquire_ms: f64,
     pub acquire_grid_ms: f64,
     pub acquire_refresh_ms: f64,
@@ -381,8 +383,12 @@ pub struct EcsSnapshotBuffer {
     pub state_hash: u64,
 }
 
-/// 新 v3 哈希：FNV-1a 64，固定 schema 版本 + 按 `UnitId` 升序的组件列记录。
-pub fn hash_snapshots(units: &[EcsUnitSnapshot]) -> u64 {
+/// 新 v3 世界状态哈希：FNV-1a 64，覆盖单位快照（按 UnitId 升序）、活跃弹丸与地面火场。
+pub fn hash_world_state(
+    units: &[EcsUnitSnapshot],
+    projectiles: &[SimProjectile],
+    fire_patches: &[SimFirePatch],
+) -> u64 {
     const OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01B3;
 
@@ -394,6 +400,7 @@ pub fn hash_snapshots(units: &[EcsUnitSnapshot]) -> u64 {
 
     let mut h = OFFSET;
     write_u32(&mut h, ECS_STATE_HASH_VERSION);
+    write_u32(&mut h, units.len() as u32);
     for s in units {
         write_u32(&mut h, s.id.0);
         write_u32(&mut h, u32::from(s.team.0));
@@ -422,5 +429,35 @@ pub fn hash_snapshots(units: &[EcsUnitSnapshot]) -> u64 {
         write_u32(&mut h, u32::from(s.weapon_mode.tag()));
         write_u32(&mut h, s.weapon_swap_progress.to_bits());
     }
+    write_u32(&mut h, projectiles.len() as u32);
+    for p in projectiles {
+        write_u32(&mut h, u32::from(p.kind.tag()));
+        write_u32(&mut h, u32::from(p.attacker.tag()));
+        write_u32(&mut h, u32::from(p.team.0));
+        write_u32(&mut h, p.owner.0);
+        write_u32(&mut h, p.pos.x.to_bits());
+        write_u32(&mut h, p.pos.y.to_bits());
+        write_u32(&mut h, p.pos.z.to_bits());
+        write_u32(&mut h, p.velocity.x.to_bits());
+        write_u32(&mut h, p.velocity.y.to_bits());
+        write_u32(&mut h, p.velocity.z.to_bits());
+        write_u32(&mut h, p.launch_pitch.to_bits());
+    }
+    write_u32(&mut h, fire_patches.len() as u32);
+    for f in fire_patches {
+        write_u32(&mut h, f.pos.x.to_bits());
+        write_u32(&mut h, f.pos.y.to_bits());
+        write_u32(&mut h, f.pos.z.to_bits());
+        write_u32(&mut h, f.radius.to_bits());
+        write_u32(&mut h, f.remaining_ticks);
+        write_u32(&mut h, u32::from(f.owner_team.0));
+        write_u32(&mut h, u32::from(f.attacker.tag()));
+        write_u32(&mut h, f.seed);
+    }
     h
+}
+
+/// 仅单位快照的兼容哈希入口。
+pub fn hash_snapshots(units: &[EcsUnitSnapshot]) -> u64 {
+    hash_world_state(units, &[], &[])
 }
