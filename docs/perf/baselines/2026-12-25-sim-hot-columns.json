@@ -1,0 +1,225 @@
+{
+  "record": "2026-12-25-sim-hot-columns",
+  "code": {
+    "baseline": "main@fe35da0",
+    "commit": "45332c2",
+    "pr": "#135",
+    "issue": "#134"
+  },
+  "macos": {
+    "environment": "macOS 27.0.1 / Apple M4 10-core / 16GB / release lto=thin codegen-units=1",
+    "headless_200_ticks_median_5_rounds": {
+      "alpha_10k": {
+        "tick_base": 0.584,
+        "tick_new": 0.578,
+        "tick_delta_pct": -1.0,
+        "tick_p95_base": 0.654,
+        "tick_p95_new": 0.651,
+        "acquire_base": 0.028,
+        "acquire_new": 0.028,
+        "movement_base": 0.393,
+        "movement_new": 0.394,
+        "separation_base": 0.129,
+        "separation_new": 0.124,
+        "combat_base": 0.028,
+        "combat_new": 0.028,
+        "rss_kb_base": 31520,
+        "rss_kb_new": 32000,
+        "state_hash": "0x30e917f82dc33578"
+      },
+      "alpha_100k": {
+        "tick_base": 2.212,
+        "tick_new": 2.166,
+        "tick_delta_pct": -2.1,
+        "tick_p95_base": 2.866,
+        "tick_p95_new": 2.824,
+        "acquire_base": 0.265,
+        "acquire_new": 0.248,
+        "movement_base": 0.837,
+        "movement_new": 0.858,
+        "separation_base": 0.931,
+        "separation_new": 0.868,
+        "combat_base": 0.11,
+        "combat_new": 0.123,
+        "rss_kb_base": 197648,
+        "rss_kb_new": 200608,
+        "state_hash": "0x4dafb9161cf16962"
+      },
+      "alpha_300k": {
+        "tick_base": 7.235,
+        "tick_new": 6.926,
+        "tick_delta_pct": -4.3,
+        "tick_p95_base": 8.892,
+        "tick_p95_new": 8.614,
+        "acquire_base": 0.969,
+        "acquire_new": 0.757,
+        "movement_base": 2.821,
+        "movement_new": 2.912,
+        "separation_base": 2.566,
+        "separation_new": 2.313,
+        "combat_base": 0.602,
+        "combat_new": 0.618,
+        "rss_kb_base": 564320,
+        "rss_kb_new": 572544,
+        "state_hash": "0x21b1c221c5283507"
+      },
+      "alpha_500k": {
+        "tick_base": 12.39,
+        "tick_new": 11.652,
+        "tick_delta_pct": -6.0,
+        "tick_p95_base": 14.854,
+        "tick_p95_new": 14.17,
+        "acquire_base": 1.733,
+        "acquire_new": 1.31,
+        "movement_base": 4.705,
+        "movement_new": 4.793,
+        "separation_base": 4.347,
+        "separation_new": 3.925,
+        "combat_base": 1.056,
+        "combat_new": 1.067,
+        "rss_kb_base": 922096,
+        "rss_kb_new": 932960,
+        "state_hash": "0x34f5a66f9d2facc3"
+      }
+    },
+    "determinism_hashes": {
+      "workers_1_4_8": {
+        "alpha_10k": "0x30e917f82dc33578",
+        "alpha_100k": "0x4dafb9161cf16962",
+        "alpha_300k": "0x21b1c221c5283507",
+        "alpha_500k": "0x34f5a66f9d2facc3"
+      },
+      "extra_scenes": {
+        "alpha_100k_all_kinds": "0xb279f32fd54e31a4",
+        "fire_pot_demo": "0x7ca32471cd71b2ed",
+        "horse_archer_demo": "0x7fd548460a7bb06f",
+        "rose_knight_spin_demo": "0x4523dd2fc2efca70"
+      }
+    },
+    "tests": "workspace tests/check/clippy/perf_records check pass; debug hot-column verification passes"
+  },
+  "windows": {
+    "environment": "Windows 10 Home 19045 / Ryzen 7 6800H 8C16T / 15.2 GiB / RTX 3060 Laptop Vulkan 617.42 / rustc 1.100.1 / release lto=thin codegen-units=1",
+    "checks": {
+      "check": "pass",
+      "tests": "297 passed, 0 failed, 1 ignored doc-test",
+      "clippy": "exit 0 no new warnings",
+      "perf_records_check": "PASS",
+      "craft_tools_sha256": "1A56B5E3FB38B5B4812E928450DE4804C102363B3EC97A4E40F9815F82E52659",
+      "craft_app_sha256": "9E9AD727FD3FC56301383A0CDAC2DFF6EDBC5179A2801F33933E95FDEA1A36BF"
+    },
+    "headless_ab_5_rounds": {
+      "10k": {
+        "tick_base": 1.81,
+        "tick_new": 1.797,
+        "tick_delta_pct": -0.7,
+        "tick_p95_base": 2.398,
+        "tick_p95_new": 2.437,
+        "acquire_base": 0.145,
+        "acquire_new": 0.142,
+        "movement_base": 1.256,
+        "movement_new": 1.249,
+        "separation_base": 0.316,
+        "separation_new": 0.322,
+        "combat_base": 0.068,
+        "combat_new": 0.068,
+        "rss_kb_base": 33936,
+        "rss_kb_new": 34372
+      },
+      "100k": {
+        "tick_base": 6.956,
+        "tick_new": 6.818,
+        "tick_delta_pct": -2.0,
+        "tick_p95_base": 8.255,
+        "tick_p95_new": 8.151,
+        "acquire_base": 0.793,
+        "acquire_new": 0.755,
+        "movement_base": 2.385,
+        "movement_new": 2.482,
+        "separation_base": 3.186,
+        "separation_new": 2.877,
+        "combat_base": 0.358,
+        "combat_new": 0.401,
+        "rss_kb_base": 197336,
+        "rss_kb_new": 199376
+      },
+      "300k": {
+        "tick_base": 22.839,
+        "tick_new": 21.344,
+        "tick_delta_pct": -6.5,
+        "tick_p95_base": 26.21,
+        "tick_p95_new": 24.93,
+        "acquire_base": 2.773,
+        "acquire_new": 2.567,
+        "movement_base": 8.663,
+        "movement_new": 8.662,
+        "separation_base": 9.164,
+        "separation_new": 7.857,
+        "combat_base": 1.283,
+        "combat_new": 1.326,
+        "rss_kb_base": 558500,
+        "rss_kb_new": 565320
+      },
+      "500k": {
+        "tick_base": 38.739,
+        "tick_new": 36.28,
+        "tick_delta_pct": -6.3,
+        "tick_p95_base": 47.404,
+        "tick_p95_new": 44.482,
+        "acquire_base": 4.546,
+        "acquire_new": 4.238,
+        "movement_base": 15.444,
+        "movement_new": 15.384,
+        "separation_base": 15.007,
+        "separation_new": 12.823,
+        "combat_base": 2.037,
+        "combat_new": 2.12,
+        "rss_kb_base": 900180,
+        "rss_kb_new": 911020
+      }
+    },
+    "gui_ab_3_rounds": {
+      "100k_default": {
+        "fps_base": 220.5,
+        "fps_new": 226.0,
+        "sim_ms_base": 15.31,
+        "sim_ms_new": 13.2,
+        "pack_ms_base": 2.06,
+        "pack_ms_new": 2.08
+      },
+      "100k_closeup": {
+        "fps_base": 226.5,
+        "fps_new": 229.2,
+        "sim_ms_base": 14.97,
+        "sim_ms_new": 13.49,
+        "pack_ms_base": 1.59,
+        "pack_ms_new": 1.83
+      },
+      "300k_closeup": {
+        "fps_base": 134.2,
+        "fps_new": 137.6,
+        "sim_ms_base": 33.89,
+        "sim_ms_new": 32.17,
+        "pack_ms_base": 4.17,
+        "pack_ms_new": 4.35
+      },
+      "500k_closeup": {
+        "fps_base": 97.0,
+        "fps_new": 99.2,
+        "sim_ms_base": 54.85,
+        "sim_ms_new": 47.97,
+        "pack_ms_base": 5.46,
+        "pack_ms_new": 5.28
+      }
+    },
+    "determinism_hashes": {
+      "10k": "0xda20d345ebd98766",
+      "100k": "0x2e45cc977bdcfc98",
+      "300k": "0x0c46b16abd0d11eb",
+      "500k": "0xdbd22f3293bfd4f6",
+      "workers_1_4_8": "all matched baseline",
+      "extra_scenes": "all matched baseline"
+    },
+    "artifacts": "target/perf-bench/pr135-verify/ (headless-ab, gui-ab, shots)"
+  }
+}
