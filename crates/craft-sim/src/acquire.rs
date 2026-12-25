@@ -40,6 +40,8 @@ pub(crate) struct AcquireGrid {
     total: usize,
     /// 并行重建分片缓冲：每分片按 `team_idx * cell_count + cell_idx` 展平存放桶。
     shard_buckets: Vec<AcquireBuckets>,
+    /// 当前是否直接以 shard_buckets 作为查询存储（跳过归并拷贝）。
+    sharded: bool,
 }
 
 impl AcquireGrid {
@@ -80,6 +82,7 @@ impl AcquireGrid {
             teams: Vec::new(),
             total: 0,
             shard_buckets: Vec::new(),
+            sharded: false,
         }
     }
 
@@ -186,25 +189,8 @@ impl AcquireGrid {
             total += 1;
         }
         self.total = total;
+        self.sharded = false;
 
-        let stride = cols + 1;
-        for team in &mut self.teams {
-            team.prefix.clear();
-            team.prefix.resize(stride * (rows + 1), 0);
-            for z in 0..rows {
-                let mut row_sum = 0u32;
-                for x in 0..cols {
-                    row_sum += team.cells[z * cols + x].len() as u32;
-                    let up = team.prefix[z * stride + (x + 1)];
-                    team.prefix[(z + 1) * stride + (x + 1)] = up + row_sum;
-                }
-            }
-        }
-    }
-
-    fn rebuild_prefix_sums(&mut self) {
-        let cols = self.cols.max(1);
-        let rows = self.rows.max(1);
         let stride = cols + 1;
         for team in &mut self.teams {
             team.prefix.clear();
@@ -313,28 +299,38 @@ impl AcquireGrid {
         let Self {
             teams,
             shard_buckets,
+            sharded,
             ..
         } = self;
-        for team in teams.iter_mut() {
-            for cell in &mut team.cells {
-                cell.clear();
+        if !*sharded {
+            // 切换到分片直查后释放旧归并目标桶容量，避免同时保留两份条目内存。
+            for team in teams.iter_mut() {
+                team.cells = vec![Vec::new(); cell_count];
             }
         }
+        *sharded = true;
+        let stride = cols + 1;
         let mut total = 0usize;
-        for buckets in &shard_buckets[..shards] {
-            for (team_idx, team) in teams.iter_mut().enumerate() {
-                let base = team_idx * cell_count;
-                for (cell_idx, target) in team.cells.iter_mut().enumerate() {
-                    let src = &buckets[base + cell_idx];
-                    if !src.is_empty() {
-                        target.extend_from_slice(src);
-                        total += src.len();
+        for (team_idx, team) in teams.iter_mut().enumerate() {
+            let base = team_idx * cell_count;
+            team.prefix.clear();
+            team.prefix.resize(stride * (rows + 1), 0);
+            for z in 0..rows {
+                let mut row_sum = 0u32;
+                for x in 0..cols {
+                    let cell = z * cols + x;
+                    let mut len = 0usize;
+                    for buckets in &shard_buckets[..shards] {
+                        len += buckets[base + cell].len();
                     }
+                    row_sum += len as u32;
+                    total += len;
+                    let up = team.prefix[z * stride + (x + 1)];
+                    team.prefix[(z + 1) * stride + (x + 1)] = up + row_sum;
                 }
             }
         }
         self.total = total;
-        self.rebuild_prefix_sums();
     }
 
     /// 矩形单元范围内是否存在非 `own_team` 的单位（O(1)/阵营）。
@@ -383,22 +379,39 @@ impl AcquireGrid {
         }
         let radius2 = radius * radius;
         let cols = self.cols;
-        for team in &self.teams {
+        let rows = self.rows.max(1);
+        let cell_count = cols.max(1) * rows;
+        for (team_idx, team) in self.teams.iter().enumerate() {
             if team.team == own_team {
                 continue;
             }
+            let base = team_idx * cell_count;
             for cz in cmin.1..=cmax.1 {
                 let row = cz * cols;
                 for cx in cmin.0..=cmax.0 {
-                    let cell = &team.cells[row + cx];
-                    if cell.is_empty() {
-                        continue;
-                    }
-                    for &(id, p) in cell {
-                        let dx = p.x - center.x;
-                        let dz = p.y - center.y;
-                        if dx * dx + dz * dz <= radius2 {
-                            out.push(id);
+                    let cell_idx = row + cx;
+                    if self.sharded {
+                        for buckets in &self.shard_buckets {
+                            let cell = &buckets[base + cell_idx];
+                            for &(id, p) in cell {
+                                let dx = p.x - center.x;
+                                let dz = p.y - center.y;
+                                if dx * dx + dz * dz <= radius2 {
+                                    out.push(id);
+                                }
+                            }
+                        }
+                    } else {
+                        let cell = &team.cells[cell_idx];
+                        if cell.is_empty() {
+                            continue;
+                        }
+                        for &(id, p) in cell {
+                            let dx = p.x - center.x;
+                            let dz = p.y - center.y;
+                            if dx * dx + dz * dz <= radius2 {
+                                out.push(id);
+                            }
                         }
                     }
                 }
@@ -459,10 +472,12 @@ impl AcquireGrid {
             if x0 > x1 || z0 > z1 {
                 continue;
             }
-            for team in &self.teams {
+            let cell_count = self.cols.max(1) * self.rows.max(1);
+            for (team_idx, team) in self.teams.iter().enumerate() {
                 if team.team == own_team {
                     continue;
                 }
+                let base = team_idx * cell_count;
                 for cz in z0..=z1 {
                     let row = cz as usize * self.cols;
                     for cx in x0..=x1 {
@@ -470,30 +485,40 @@ impl AcquireGrid {
                         if cx != rx0 && cx != rx1 && cz != rz0 && cz != rz1 {
                             continue;
                         }
-                        for &(id, p) in &team.cells[row + cx as usize] {
-                            if let Some((list, threshold)) = exclude
-                                && list
-                                    .iter()
-                                    .any(|&(uid, expires)| uid.0 == id && expires > threshold)
-                            {
-                                continue;
+                        let cell_idx = row + cx as usize;
+                        let mut process = |entries: &[(u32, Vec2)]| {
+                            for &(id, p) in entries {
+                                if let Some((list, threshold)) = exclude
+                                    && list
+                                        .iter()
+                                        .any(|&(uid, expires)| uid.0 == id && expires > threshold)
+                                {
+                                    continue;
+                                }
+                                let dx = p.x - center.x;
+                                let dz = p.y - center.y;
+                                let d2 = dx * dx + dz * dz;
+                                if !d2.is_finite() || d2 > max_r2 {
+                                    continue;
+                                }
+                                if !accept(id, p) {
+                                    continue;
+                                }
+                                let better = match best {
+                                    None => true,
+                                    Some((bd, bid)) => d2 < bd || (d2 == bd && id < bid),
+                                };
+                                if better {
+                                    best = Some((d2, id));
+                                }
                             }
-                            let dx = p.x - center.x;
-                            let dz = p.y - center.y;
-                            let d2 = dx * dx + dz * dz;
-                            if !d2.is_finite() || d2 > max_r2 {
-                                continue;
+                        };
+                        if self.sharded {
+                            for buckets in &self.shard_buckets {
+                                process(&buckets[base + cell_idx]);
                             }
-                            if !accept(id, p) {
-                                continue;
-                            }
-                            let better = match best {
-                                None => true,
-                                Some((bd, bid)) => d2 < bd || (d2 == bd && id < bid),
-                            };
-                            if better {
-                                best = Some((d2, id));
-                            }
+                        } else {
+                            process(&team.cells[cell_idx]);
                         }
                     }
                 }
@@ -741,13 +766,46 @@ mod tests {
         for workers in [1usize, 2, 4, 8] {
             let pool = StagePool::new(Some(workers));
             serial_shadow.rebuild_from_hot_parallel(&world.hot_units, &pool);
-            assert_eq!(
-                serial_shadow.teams, serial.teams,
-                "parallel rebuild must equal serial teams for workers={workers}"
-            );
+            assert_eq!(serial_shadow.teams.len(), serial.teams.len());
+            for (parallel_team, serial_team) in
+                serial_shadow.teams.iter().zip(serial.teams.iter())
+            {
+                assert_eq!(parallel_team.team, serial_team.team);
+                assert_eq!(
+                    parallel_team.prefix, serial_team.prefix,
+                    "parallel rebuild prefix must equal serial for workers={workers}"
+                );
+            }
             assert_eq!(serial_shadow.total, serial.total);
             assert_eq!(serial_shadow.cols, serial.cols);
             assert_eq!(serial_shadow.rows, serial.rows);
+            let mut serial_out = Vec::new();
+            let mut parallel_out = Vec::new();
+            for (center, radius) in [
+                (Vec2::new(20.0, 20.0), 35.0),
+                (Vec2::new(90.0, 80.0), 45.0),
+                (Vec2::new(-30.0, 180.0), 70.0),
+            ] {
+                serial.collect_enemies(TeamId(0), center, radius, &mut serial_out);
+                serial_shadow.collect_enemies(TeamId(0), center, radius, &mut parallel_out);
+                assert_eq!(
+                    parallel_out, serial_out,
+                    "parallel collect_enemies must equal serial for workers={workers} center={center:?}"
+                );
+                let serial_nearest =
+                    serial.nearest_enemy(TeamId(0), center, radius, None, |_, _| true);
+                let parallel_nearest = serial_shadow.nearest_enemy(
+                    TeamId(0),
+                    center,
+                    radius,
+                    None,
+                    |_, _| true,
+                );
+                assert_eq!(
+                    parallel_nearest, serial_nearest,
+                    "parallel nearest_enemy must equal serial for workers={workers} center={center:?}"
+                );
+            }
         }
     }
 
