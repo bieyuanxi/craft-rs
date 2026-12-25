@@ -34,6 +34,8 @@ pub(crate) const ROUT_CALM_TICKS: u64 = 96;
 pub(crate) const ROUT_SPEED_MULT: f32 = 1.15;
 pub(crate) const ROUT_FLEE_DISTANCE: f32 = 80.0;
 pub(crate) const ROUT_RETARGET_TICKS: u64 = 64;
+const CLEANUP_ENGAGE_RADIUS: f32 = 64.0;
+const ATTACK_MOVE_ARRIVE_RADIUS: f32 = 3.0;
 
 struct TeamCells {
     team: TeamId,
@@ -622,6 +624,7 @@ pub fn acquire_targets(world: &mut World) {
                                 state.morale = state.morale.max(MORALE_RALLY_VALUE);
                                 state.calm_ticks = 0;
                                 state.target = None;
+                                state.cleanup_sweep = None;
                                 state.next_refresh = tick;
                                 routing_updates.push((
                                     state.first_dense,
@@ -679,6 +682,7 @@ pub fn acquire_targets(world: &mut World) {
                                 leader_team,
                             );
                             state.routing = true;
+                            state.cleanup_sweep = None;
                             state.rout_target = rout_target;
                             state.rout_next_retarget = tick.saturating_add(ROUT_RETARGET_TICKS);
                             state.calm_ticks = 0;
@@ -701,6 +705,17 @@ pub fn acquire_targets(world: &mut World) {
                             continue;
                         }
 
+                        if state.attack_move
+                            && !state.manual_control
+                            && !state.reached_dest
+                            && let Some(dest) = state.order_target
+                        {
+                            let leader_pos = grid.dense_pos[ld];
+                            let anchor = leader_pos - state.order_offset;
+                            if (anchor - dest).length() <= ATTACK_MOVE_ARRIVE_RADIUS {
+                                state.reached_dest = true;
+                            }
+                        }
                         if let Some(target) = state.target
                             && !grid.target_valid(leader_team, target, &dense_index)
                         {
@@ -710,9 +725,25 @@ pub fn acquire_targets(world: &mut World) {
                         if tick >= state.next_refresh {
                             let pos = grid.dense_pos[ld];
                             let vision = grid.dense_kind[ld].default_stats().vision_range;
-                            state.target = grid
+                            let mut target = grid
                                 .nearest_enemy(leader_team, pos, vision)
                                 .map(|(id, _)| UnitId(id));
+                            if target.is_none() && state.attack_move && state.reached_dest {
+                                target = grid
+                                    .nearest_enemy(leader_team, pos, CLEANUP_ENGAGE_RADIUS)
+                                    .map(|(id, _)| UnitId(id));
+                                if target.is_some() {
+                                    state.cleanup_sweep = None;
+                                } else {
+                                    state.cleanup_sweep = Some(Vec2::new(
+                                        origin.x + width_m * 0.5,
+                                        origin.y + depth_m * 0.5,
+                                    ));
+                                }
+                            } else {
+                                state.cleanup_sweep = None;
+                            }
+                            state.target = target;
                             state.next_refresh = tick.saturating_add(SQUAD_ACQUIRE_STRIDE);
                         }
                         let state = squads.states[sid];

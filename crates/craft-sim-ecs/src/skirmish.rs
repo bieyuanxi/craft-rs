@@ -16,7 +16,7 @@ use crate::components::{
     HorseArcherState, SimHealth, SimIdentity, SimLod, SimMotion, SimOrderState, SimPose,
 };
 use crate::movement::{MoveCtx, TURN_RATE, move_one, try_move_xz, wrap_angle};
-use crate::resources::{SimClock, SimDenseIndex, SimNav, SimSpecialUnits, StageTimings};
+use crate::resources::{SimClock, SimDenseIndex, SimNav, SimSpecialUnits, SimSquads, StageTimings};
 
 #[inline]
 fn turn_toward(pose: &mut SimPose, target_pos: Vec2, dt: f32) {
@@ -49,6 +49,7 @@ pub fn update_skirmishers(
     nav: Option<Res<SimNav>>,
     clock: Res<SimClock>,
     special: Res<SimSpecialUnits>,
+    squads: Res<SimSquads>,
     mut timings: ResMut<StageTimings>,
 ) {
     let started = Instant::now();
@@ -69,6 +70,7 @@ pub fn update_skirmishers(
         dense_index: &dense_index,
         acquire: &grid,
         ranges: &ranges,
+        squads: &squads,
     };
 
     for (identity, health, mut pose, mut motion, order, lod, mut state) in query.iter_mut() {
@@ -211,6 +213,7 @@ pub fn update_skirmishers(
         }
         pose.pos.x = next.x;
         pose.pos.z = next.y;
+        pose.pos.y = nav.grid.surface_height_at_world(next).unwrap_or(pose.pos.y);
         motion.momentum = if dt_eff > 0.0 {
             moved / dt_eff
         } else {

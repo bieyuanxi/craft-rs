@@ -14,13 +14,18 @@ use craft_sim_kernel::{
     apply_spread_with_speed, effective_damage, launch_pitch, solve_high_arc_velocity,
     solve_launch_velocity,
 };
+use craft_voxel::VoxelWorld;
 
-use crate::combat::{DamageQueue, SimProjectile, SimProjectiles, apply_damage_queue};
+use crate::combat::{
+    DamageQueue, SimProjectile, SimProjectiles, apply_damage_queue, apply_flank_if_rear,
+    attack_los_clear,
+};
 use crate::components::{
-    HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimOrderState, SimPose,
+    HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimMotion, SimOrderState,
+    SimPose,
 };
 use crate::resources::{
-    SimClock, SimDenseIndex, SimIndex, SimParams, SimSpecialUnits, StageTimings,
+    SimClock, SimDenseIndex, SimIndex, SimParams, SimSpecialUnits, SimTerrain, StageTimings,
 };
 use crate::separation::{SEP_MAX_SPEED, SepScratch, sep_query_radius_indices};
 
@@ -92,20 +97,20 @@ fn heavy_strike(
     rose_state: &mut Option<RoseKnightSkill>,
     rose_updates: &mut Vec<(UnitId, RoseKnightSkill)>,
     unit_id: UnitId,
-) -> (f32, bool) {
+) -> (f32, bool, f32) {
     let Some(heavy) = kind.def().special.and_then(|s| s.heavy) else {
-        return (1.0, false);
+        return (1.0, false, 0.0);
     };
     let Some(rose) = rose_state.as_mut() else {
-        return (1.0, false);
+        return (1.0, false, 0.0);
     };
     if rose.heavy_cooldown > 0.0 {
-        return (1.0, false);
+        return (1.0, false, 0.0);
     }
     rose.heavy_cooldown = heavy.cooldown;
     rose.heavy_strike_ready = false;
     rose_updates.push((unit_id, *rose));
-    (heavy.damage_mult, true)
+    (heavy.damage_mult, true, heavy.stagger)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -136,12 +141,14 @@ fn decide_special_unit(
     healths: &[SimHealth],
     combats: &[SimCombat],
     orders: &[SimOrderState],
+    motions: &[SimMotion],
     dense_index: &SimDenseIndex,
     dmg: &mut DamageQueue,
     projectiles: &mut SimProjectiles,
     params: &SimParams,
     actions: &mut Vec<SpecialAction>,
     ranges: &[f32; UnitKind::COUNT],
+    terrain: &VoxelWorld,
     sep: &SepScratch,
     slack: f32,
     rose_entries: &[(usize, RoseKnightSkill)],
@@ -374,13 +381,24 @@ fn decide_special_unit(
             attack_cooldown: (interval - windup_total).max(0.0),
             ..SimCombat::default()
         };
-        if dist <= active.range {
-            let (mult, heavy_triggered) =
+        let stats = kind.default_stats();
+        if dist <= active.range
+            && attack_los_clear(
+                terrain,
+                active.is_ranged,
+                stats.high_arc,
+                poses[i].pos,
+                target_pose.pos,
+            )
+        {
+            apply_flank_if_rear(poses, target_dense, cur, target_pos, dmg);
+            let (mult, heavy_triggered, heavy_stagger) =
                 heavy_strike(kind, &mut rose_state, rose_updates, identity.sim_id);
             let final_damage = effective_damage(kind, target_kind, active.damage * mult, false);
             dmg.add(target_dense, final_damage);
             if heavy_triggered {
                 dmg.add_morale(target_dense, 0.08);
+                dmg.add_impulse(target_dense, Vec2::ZERO, heavy_stagger);
             }
         }
         emit_action(
@@ -399,6 +417,7 @@ fn decide_special_unit(
         && let Some(spin) = kind.def().special.and_then(|s| s.spin)
         && rose.spin_cooldown <= 0.0
         && dist <= spin.radius
+        && attack_los_clear(terrain, false, false, poses[i].pos, target_pose.pos)
     {
         let desired_yaw = if dist > 1e-4 {
             dx.atan2(dz)
@@ -431,9 +450,21 @@ fn decide_special_unit(
             if healths[victim_dense].hp - dmg.pending(victim_dense) <= 0.0 {
                 continue;
             }
+            if !attack_los_clear(terrain, false, false, poses[i].pos, poses[victim_dense].pos) {
+                continue;
+            }
             let final_damage = effective_damage(kind, victim.kind, raw, false);
             dmg.add(victim_dense, final_damage);
             dmg.add_morale(victim_dense, 0.05);
+            let vx = poses[victim_dense].pos.x - poses[i].pos.x;
+            let vz = poses[victim_dense].pos.z - poses[i].pos.z;
+            let len = (vx * vx + vz * vz).sqrt();
+            let dir = if len > 1e-6 {
+                Vec2::new(vx / len, vz / len)
+            } else {
+                Vec2::ZERO
+            };
+            dmg.add_impulse(victim_dense, dir * spin.knockback, spin.stagger);
         }
         rose.spin_timer = spin.duration;
         rose.spin_cooldown = spin.cooldown;
@@ -471,11 +502,22 @@ fn decide_special_unit(
         poses[i].yaw
     };
     let new_yaw = smooth_yaw(poses[i].yaw, desired_yaw, TURN_RATE * dt);
+    let active = kind.active_weapon(weapon_mode);
+    let stats = kind.default_stats();
+    if !attack_los_clear(
+        terrain,
+        active.is_ranged,
+        stats.high_arc,
+        poses[i].pos,
+        target_pose.pos,
+    ) {
+        emit_action(actions, dense, combat, Some(new_yaw), None, false);
+        return;
+    }
     if combat.attack_cooldown > 0.0 {
         emit_action(actions, dense, combat, Some(new_yaw), None, false);
         return;
     }
-    let active = kind.active_weapon(weapon_mode);
     let interval = active.interval.max(0.0);
     if !active.is_ranged {
         let windup = active.windup.max(0.0);
@@ -495,12 +537,14 @@ fn decide_special_unit(
                 false,
             );
         } else {
-            let (mult, heavy_triggered) =
+            apply_flank_if_rear(poses, target_dense, cur, target_pos, dmg);
+            let (mult, heavy_triggered, heavy_stagger) =
                 heavy_strike(kind, &mut rose_state, rose_updates, identity.sim_id);
             let final_damage = effective_damage(kind, target_kind, active.damage * mult, false);
             dmg.add(target_dense, final_damage);
             if heavy_triggered {
                 dmg.add_morale(target_dense, 0.08);
+                dmg.add_impulse(target_dense, Vec2::ZERO, heavy_stagger);
             }
             emit_action(
                 actions,
@@ -520,8 +564,11 @@ fn decide_special_unit(
 
     // 远程/火炮：开火即生成弹丸并进入 Recovery。
     let origin = Vec3::new(poses[i].pos.x, poses[i].pos.y + EYE_HEIGHT, poses[i].pos.z);
-    let aim = Vec3::new(target_pos.x, EYE_HEIGHT, target_pos.y);
-    let stats = kind.default_stats();
+    let aim = Vec3::new(
+        target_pose.pos.x,
+        target_pose.pos.y + EYE_HEIGHT,
+        target_pose.pos.z,
+    );
     let gravity = params.gravity * stats.projectile_gravity;
     let velocity = if stats.high_arc {
         let Some(v) = solve_high_arc_velocity(
@@ -543,10 +590,21 @@ fn decide_special_unit(
         ^ tick.wrapping_mul(0xD1B5_4A32_D192_ED03)
         ^ u64::from(kind.tag());
     let mut rng = Rng::from_seed(seed);
-    let velocity = if stats.high_arc {
-        apply_spread_with_speed(velocity, stats.spread, stats.speed_spread, &mut rng)
+    let spread = if let Some(sk) = kind.def().skirmisher {
+        let actual_speed = motions[i].momentum.length() / kind.mass().max(1e-3);
+        let ratio = if stats.speed > 0.0 {
+            (actual_speed / stats.speed).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        stats.spread + sk.move_spread * ratio
     } else {
-        apply_spread(velocity, stats.spread, &mut rng)
+        stats.spread
+    };
+    let velocity = if stats.high_arc {
+        apply_spread_with_speed(velocity, spread, stats.speed_spread, &mut rng)
+    } else {
+        apply_spread(velocity, spread, &mut rng)
     };
     let shot_pitch = launch_pitch(velocity);
     let kind_proj = projectile_kind_for(kind, &stats);
@@ -592,6 +650,7 @@ pub fn special_combat_system(world: &mut World) {
         let clock = world.resource::<SimClock>();
         (clock.dt, clock.tick)
     };
+    let terrain = world.resource::<SimTerrain>().0.clone();
     world.resource_scope(|world, mut scratch: Mut<SpecialScratch>| {
         world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
             world.resource_scope(|world, mut dmg: Mut<DamageQueue>| {
@@ -706,12 +765,19 @@ pub fn special_combat_system(world: &mut World) {
                                             &SimHealth,
                                             &SimCombat,
                                             &SimOrderState,
+                                            &SimMotion,
                                         ), ()>(
                                         );
                                         if let Ok(iter) = query.contiguous_iter(world) {
                                             let mut base = 0usize;
-                                            for (identities, poses, healths, combats, orders) in
-                                                iter
+                                            for (
+                                                identities,
+                                                poses,
+                                                healths,
+                                                combats,
+                                                orders,
+                                                motions,
+                                            ) in iter
                                             {
                                                 for i in 0..identities.len() {
                                                     let kind = identities[i].kind;
@@ -730,12 +796,14 @@ pub fn special_combat_system(world: &mut World) {
                                                         healths,
                                                         combats,
                                                         orders,
+                                                        motions,
                                                         &dense_index,
                                                         &mut dmg,
                                                         &mut projectiles,
                                                         &params,
                                                         actions,
                                                         &ranges,
+                                                        &terrain,
                                                         &sep,
                                                         slack,
                                                         rose_entries,

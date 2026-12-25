@@ -12,22 +12,58 @@
 use std::time::Instant;
 
 use bevy_ecs::prelude::*;
-use craft_core::{Rng, TeamId, UnitId, Vec2, Vec3};
+use craft_core::{Rng, TeamId, TerrainQuery, UnitId, Vec2, Vec3};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::{
-    AttackPhase, EYE_HEIGHT, ProjectileKind, UnitKind, WeaponMode, apply_spread,
+    AttackPhase, EYE_HEIGHT, ProjectileKind, UnitKind, UnitTraits, WeaponMode, apply_spread,
     apply_spread_with_speed, effective_damage, launch_pitch, solve_high_arc_velocity,
     solve_launch_velocity,
 };
+use craft_voxel::VoxelWorld;
 
-use crate::components::{SimCombat, SimHealth, SimIdentity, SimOrderState, SimPose};
-use crate::resources::{SimClock, SimDenseIndex, SimParams, SimSquads, StageTimings};
+use crate::components::{SimCombat, SimHealth, SimIdentity, SimMotion, SimOrderState, SimPose};
+use crate::resources::{SimClock, SimDenseIndex, SimParams, SimSquads, SimTerrain, StageTimings};
 
 const TURN_RATE: f32 = 10.0;
+const MELEE_SIGHT_HEIGHT: f32 = 0.6;
+const LOS_TOLERANCE: f32 = 1e-3;
+const LOS_TARGET_EPS: f32 = 0.05;
+
+/// 攻击视线：高抛远程跳过直线视线；远程眼位 1.2m、近战低位 0.6m。
+pub(crate) fn attack_los_clear(
+    terrain: &VoxelWorld,
+    is_ranged: bool,
+    high_arc: bool,
+    from: Vec3,
+    to: Vec3,
+) -> bool {
+    if is_ranged && high_arc {
+        return true;
+    }
+    let h = if is_ranged {
+        EYE_HEIGHT
+    } else {
+        MELEE_SIGHT_HEIGHT
+    };
+    let from = Vec3::new(from.x, from.y + h, from.z);
+    let to = Vec3::new(to.x, to.y + h, to.z);
+    let delta = to - from;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 1e-4 {
+        return true;
+    }
+    let dir = delta / dist;
+    match terrain.raycast(from, dir, dist) {
+        Some(hit) => !(hit.distance > LOS_TOLERANCE && hit.distance < dist - LOS_TARGET_EPS),
+        None => true,
+    }
+}
 /// 每次受击的基础士气损失系数（按伤害/最大生命与小队初始人数归一）。
 pub(crate) const HIT_MORALE_COEF: f32 = 0.08;
 /// 每阵亡一人的额外士气惩罚（按小队初始人数分摊）。
 pub(crate) const DEATH_MORALE_COST: f32 = 0.5;
+pub(crate) const FLANK_MORALE_DAMAGE: f32 = 0.01;
+pub(crate) const ARTILLERY_MORALE_SHOCK: f32 = 0.03;
 
 /// 稀疏伤害队列：每 tick 递增 epoch，仅触碰实际受伤单位槽位。
 #[derive(Resource, Default)]
@@ -38,6 +74,13 @@ pub struct DamageQueue {
     morale_values: Vec<f32>,
     morale_stamps: Vec<u32>,
     morale_touched: Vec<u32>,
+    flank_values: Vec<f32>,
+    flank_stamps: Vec<u32>,
+    flank_touched: Vec<u32>,
+    impulse_values: Vec<Vec2>,
+    impulse_stagger: Vec<f32>,
+    impulse_stamps: Vec<u32>,
+    impulse_touched: Vec<u32>,
     epoch: u32,
 }
 
@@ -52,16 +95,30 @@ impl DamageQueue {
             self.morale_values.resize(dense, 0.0);
             self.morale_stamps.clear();
             self.morale_stamps.resize(dense, 0);
+            self.flank_values.clear();
+            self.flank_values.resize(dense, 0.0);
+            self.flank_stamps.clear();
+            self.flank_stamps.resize(dense, 0);
+            self.impulse_values.clear();
+            self.impulse_values.resize(dense, Vec2::ZERO);
+            self.impulse_stagger.clear();
+            self.impulse_stagger.resize(dense, 0.0);
+            self.impulse_stamps.clear();
+            self.impulse_stamps.resize(dense, 0);
             self.epoch = 0;
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.stamps.fill(0);
             self.morale_stamps.fill(0);
+            self.flank_stamps.fill(0);
+            self.impulse_stamps.fill(0);
             self.epoch = 1;
         }
         self.touched.clear();
         self.morale_touched.clear();
+        self.flank_touched.clear();
+        self.impulse_touched.clear();
     }
 
     #[inline]
@@ -118,6 +175,91 @@ impl DamageQueue {
     pub fn morale_touched(&self) -> &[u32] {
         &self.morale_touched
     }
+
+    /// 追加侧后攻击士气（应用时按 8/initial_members 缩放）。
+    #[inline]
+    pub fn add_flank_morale(&mut self, dense: usize, amount: f32) {
+        if !amount.is_finite() || amount <= 0.0 || dense >= self.flank_values.len() {
+            return;
+        }
+        if self.flank_stamps[dense] != self.epoch {
+            self.flank_stamps[dense] = self.epoch;
+            self.flank_values[dense] = amount;
+            self.flank_touched.push(dense as u32);
+        } else {
+            self.flank_values[dense] += amount;
+        }
+    }
+
+    #[inline]
+    pub fn pending_flank_morale(&self, dense: usize) -> f32 {
+        if self.flank_stamps.get(dense).copied().unwrap_or(0) == self.epoch {
+            self.flank_values[dense]
+        } else {
+            0.0
+        }
+    }
+
+    /// 追加击退速度脉冲与失调值。
+    #[inline]
+    pub fn add_impulse(&mut self, dense: usize, knockback: Vec2, stagger: f32) {
+        if dense >= self.impulse_values.len() {
+            return;
+        }
+        let knockback = if knockback.is_finite() {
+            knockback
+        } else {
+            Vec2::ZERO
+        };
+        let stagger = if stagger.is_finite() {
+            stagger.max(0.0)
+        } else {
+            0.0
+        };
+        if knockback == Vec2::ZERO && stagger <= 0.0 {
+            return;
+        }
+        if self.impulse_stamps[dense] != self.epoch {
+            self.impulse_stamps[dense] = self.epoch;
+            self.impulse_values[dense] = knockback;
+            self.impulse_stagger[dense] = stagger;
+            self.impulse_touched.push(dense as u32);
+        } else {
+            self.impulse_values[dense] += knockback;
+            self.impulse_stagger[dense] += stagger;
+        }
+    }
+
+    #[inline]
+    pub fn pending_impulse(&self, dense: usize) -> (Vec2, f32) {
+        if self.impulse_stamps.get(dense).copied().unwrap_or(0) == self.epoch {
+            (self.impulse_values[dense], self.impulse_stagger[dense])
+        } else {
+            (Vec2::ZERO, 0.0)
+        }
+    }
+}
+
+/// 近战命中时检查侧后攻击并追加侧后士气。
+pub(crate) fn apply_flank_if_rear(
+    poses: &[SimPose],
+    target: usize,
+    cur: Vec2,
+    target_pos: Vec2,
+    dmg: &mut DamageQueue,
+) {
+    let dx = target_pos.x - cur.x;
+    let dz = target_pos.y - cur.y;
+    let to_attacker = Vec2::new(-dx, -dz);
+    let len = to_attacker.length();
+    if len <= 1e-6 {
+        return;
+    }
+    let yaw = poses[target].yaw;
+    let forward = Vec2::new(yaw.sin(), yaw.cos());
+    if forward.dot(to_attacker / len) < -0.35 {
+        dmg.add_flank_morale(target, FLANK_MORALE_DAMAGE);
+    }
 }
 
 /// 单个攻击者本 tick 需要写回的变化（仅活跃/有状态变化的单位产出）。
@@ -128,6 +270,7 @@ struct CombatAction {
     yaw: Option<f32>,
     state: Option<UnitState>,
     clear_target: bool,
+    reset_charge: bool,
 }
 
 /// 战斗动作缓冲（跨 tick 复用容量）。
@@ -184,7 +327,11 @@ fn projectile_kind_for(kind: UnitKind, stats: &craft_sim_kernel::UnitStats) -> P
 
 /// 将 `DamageQueue` 应用到单位健康/状态列，并同步扣减小队士气（受击/阵亡/额外士气打击）。
 pub(crate) fn apply_damage_queue(world: &mut World, dmg: &DamageQueue) {
-    if dmg.touched.is_empty() && dmg.morale_touched.is_empty() {
+    if dmg.touched.is_empty()
+        && dmg.morale_touched.is_empty()
+        && dmg.flank_touched.is_empty()
+        && dmg.impulse_touched.is_empty()
+    {
         return;
     }
     let tick = world.resource::<SimClock>().tick;
@@ -194,15 +341,17 @@ pub(crate) fn apply_damage_queue(world: &mut World, dmg: &DamageQueue) {
             &mut SimHealth,
             &mut SimCombat,
             &mut SimOrderState,
+            &mut SimMotion,
         ), ()>();
         let Ok(iter) = query.contiguous_iter_mut(world) else {
             return;
         };
         let mut base = 0usize;
-        for (identities, mut healths, mut combats, mut orders) in iter {
+        for (identities, mut healths, mut combats, mut orders, mut motions) in iter {
             let healths = healths.bypass_change_detection();
             let combats = combats.bypass_change_detection();
             let orders = orders.bypass_change_detection();
+            let motions = motions.bypass_change_detection();
             let len = healths.len();
             for &raw in dmg.touched() {
                 let dense = raw as usize;
@@ -261,6 +410,40 @@ pub(crate) fn apply_damage_queue(world: &mut World, dmg: &DamageQueue) {
                     sq.last_damage_tick = sq.last_damage_tick.max(tick);
                 }
             }
+            for &raw in dmg.flank_touched.iter() {
+                let dense = raw as usize;
+                if dense < base || dense >= base + len {
+                    continue;
+                }
+                let i = dense - base;
+                if healths[i].hp <= 0.0 {
+                    continue;
+                }
+                let amount = dmg.pending_flank_morale(dense);
+                if amount <= 0.0 {
+                    continue;
+                }
+                if let Some(sid) = orders[i].squad
+                    && let Some(sq) = squads.states.get_mut(sid.0 as usize)
+                {
+                    let scale = 8.0 / sq.member_count.max(8) as f32;
+                    sq.morale = (sq.morale - amount * scale).clamp(0.0, 1.0);
+                    sq.last_damage_tick = sq.last_damage_tick.max(tick);
+                }
+            }
+            for &raw in dmg.impulse_touched.iter() {
+                let dense = raw as usize;
+                if dense < base || dense >= base + len {
+                    continue;
+                }
+                let i = dense - base;
+                if healths[i].hp <= 0.0 {
+                    continue;
+                }
+                let (knockback, stagger) = dmg.pending_impulse(dense);
+                motions[i].knockback += knockback;
+                motions[i].stagger = (motions[i].stagger + stagger).clamp(0.0, 1.0);
+            }
             base += len;
         }
     });
@@ -281,7 +464,18 @@ fn emit_action(
         yaw,
         state,
         clear_target,
+        reset_charge: false,
     });
+}
+
+/// 冲锋伤害倍率与命中后冲势消耗：仅 SHOCK_CAVALRY 骑乘重骑享受 1+charge 加成。
+#[inline]
+fn charge_damage_multiplier(kind: UnitKind, charge: f32) -> f32 {
+    if kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
+        1.0 + charge.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 /// 单单位战斗决策（只读列切片 + 稀疏伤害队列/弹丸队列）。
@@ -294,12 +488,14 @@ fn decide_combat_unit(
     healths: &[SimHealth],
     combats: &[SimCombat],
     orders: &[SimOrderState],
+    motions: &[SimMotion],
     dense_index: &SimDenseIndex,
     dmg: &mut DamageQueue,
     projectiles: &mut SimProjectiles,
     params: &SimParams,
     actions: &mut Vec<CombatAction>,
     ranges: &[f32; UnitKind::COUNT],
+    terrain: &VoxelWorld,
     dt: f32,
     tick: u64,
 ) {
@@ -452,18 +648,34 @@ fn decide_combat_unit(
             attack_cooldown: (interval - windup_total).max(0.0),
             ..SimCombat::default()
         };
-        if dist <= active.range {
-            let final_damage = effective_damage(kind, target_kind, active.damage, false);
+        let stats = kind.default_stats();
+        let mut reset_charge = false;
+        if dist <= active.range
+            && attack_los_clear(
+                terrain,
+                active.is_ranged,
+                stats.high_arc,
+                poses[i].pos,
+                target_pose.pos,
+            )
+        {
+            apply_flank_if_rear(poses, target_dense, cur, target_pos, dmg);
+            let charge_mult = charge_damage_multiplier(kind, motions[i].charge);
+            let final_damage =
+                effective_damage(kind, target_kind, active.damage * charge_mult, false);
             dmg.add(target_dense, final_damage);
+            if kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY) {
+                reset_charge = true;
+            }
         }
-        emit_action(
-            actions,
-            dense,
-            out_combat,
-            Some(new_yaw),
-            Some(UnitState::Attacking),
-            false,
-        );
+        actions.push(CombatAction {
+            dense: dense as u32,
+            combat: out_combat,
+            yaw: Some(new_yaw),
+            state: Some(UnitState::Attacking),
+            clear_target: false,
+            reset_charge,
+        });
         return;
     }
 
@@ -479,11 +691,22 @@ fn decide_combat_unit(
         poses[i].yaw
     };
     let new_yaw = smooth_yaw(poses[i].yaw, desired_yaw, TURN_RATE * dt);
+    let active = kind.active_weapon(WeaponMode::Bow);
+    let stats = kind.default_stats();
+    if !attack_los_clear(
+        terrain,
+        active.is_ranged,
+        stats.high_arc,
+        poses[i].pos,
+        target_pose.pos,
+    ) {
+        emit_action(actions, dense, combat, Some(new_yaw), None, false);
+        return;
+    }
     if combat.attack_cooldown > 0.0 {
         emit_action(actions, dense, combat, Some(new_yaw), None, false);
         return;
     }
-    let active = kind.active_weapon(WeaponMode::Bow);
     let interval = active.interval.max(0.0);
     if !active.is_ranged {
         let windup = active.windup.max(0.0);
@@ -503,28 +726,35 @@ fn decide_combat_unit(
                 false,
             );
         } else {
-            let final_damage = effective_damage(kind, target_kind, active.damage, false);
+            apply_flank_if_rear(poses, target_dense, cur, target_pos, dmg);
+            let charge_mult = charge_damage_multiplier(kind, motions[i].charge);
+            let final_damage =
+                effective_damage(kind, target_kind, active.damage * charge_mult, false);
             dmg.add(target_dense, final_damage);
-            emit_action(
-                actions,
-                dense,
-                SimCombat {
+            let reset_charge = kind.def().traits.contains(UnitTraits::SHOCK_CAVALRY);
+            actions.push(CombatAction {
+                dense: dense as u32,
+                combat: SimCombat {
                     attack_phase: AttackPhase::Recovery,
                     attack_cooldown: interval,
                     ..SimCombat::default()
                 },
-                Some(new_yaw),
-                Some(UnitState::Attacking),
-                false,
-            );
+                yaw: Some(new_yaw),
+                state: Some(UnitState::Attacking),
+                clear_target: false,
+                reset_charge,
+            });
         }
         return;
     }
 
     // 远程/火炮：开火即生成弹丸并进入 Recovery。
     let origin = Vec3::new(poses[i].pos.x, poses[i].pos.y + EYE_HEIGHT, poses[i].pos.z);
-    let aim = Vec3::new(target_pos.x, EYE_HEIGHT, target_pos.y);
-    let stats = kind.default_stats();
+    let aim = Vec3::new(
+        target_pose.pos.x,
+        target_pose.pos.y + EYE_HEIGHT,
+        target_pose.pos.z,
+    );
     let gravity = params.gravity * stats.projectile_gravity;
     let velocity = if stats.high_arc {
         let Some(v) = solve_high_arc_velocity(
@@ -590,6 +820,7 @@ pub fn combat_system(world: &mut World) {
     };
     let mut decide_ms = 0.0f64;
     let mut apply_ms = 0.0f64;
+    let terrain = world.resource::<SimTerrain>().0.clone();
     world.resource_scope(|world, mut scratch: Mut<CombatScratch>| {
         world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
             world.resource_scope(|world, mut dmg: Mut<DamageQueue>| {
@@ -612,15 +843,23 @@ pub fn combat_system(world: &mut World) {
                                 &SimHealth,
                                 &SimCombat,
                                 &SimOrderState,
+                                &SimMotion,
                             ), ()>();
                             if let Ok(iter) = query.contiguous_iter(world) {
                                 let mut base = 0usize;
-                                for (identities, poses, healths, combats, orders) in iter {
+                                for (identities, poses, healths, combats, orders, motions) in iter {
                                     for i in 0..identities.len() {
                                         if matches!(
                                             identities[i].kind,
                                             UnitKind::RoseKnight | UnitKind::HorseArcher
                                         ) {
+                                            continue;
+                                        }
+                                        let combat = combats[i];
+                                        if orders[i].target.is_none()
+                                            && combat.attack_cooldown == 0.0
+                                            && combat.attack_phase == AttackPhase::Idle
+                                        {
                                             continue;
                                         }
                                         decide_combat_unit(
@@ -631,12 +870,14 @@ pub fn combat_system(world: &mut World) {
                                             healths,
                                             combats,
                                             orders,
+                                            motions,
                                             &dense_index,
                                             &mut dmg,
                                             &mut projectiles,
                                             &params,
                                             &mut scratch.actions,
                                             &ranges,
+                                            &terrain,
                                             dt,
                                             tick,
                                         );
@@ -650,17 +891,20 @@ pub fn combat_system(world: &mut World) {
                         // 3) 应用动作 + 伤害队列。
                         let t2 = Instant::now();
                         if !scratch.actions.is_empty() {
-                            let mut query = world.query_filtered::<
-                                (&mut SimPose, &mut SimCombat, &mut SimOrderState),
-                                (),
-                            >();
+                            let mut query = world.query_filtered::<(
+                                &mut SimPose,
+                                &mut SimCombat,
+                                &mut SimOrderState,
+                                &mut SimMotion,
+                            ), ()>();
                             if let Ok(iter) = query.contiguous_iter_mut(world) {
                                 let mut action_idx = 0usize;
                                 let mut base = 0usize;
-                                for (mut poses, mut combats, mut orders) in iter {
+                                for (mut poses, mut combats, mut orders, mut motions) in iter {
                                     let poses = poses.bypass_change_detection();
                                     let combats = combats.bypass_change_detection();
                                     let orders = orders.bypass_change_detection();
+                                    let motions = motions.bypass_change_detection();
                                     let table_end = base + poses.len();
                                     while action_idx < scratch.actions.len() {
                                         let action = scratch.actions[action_idx];
@@ -678,6 +922,9 @@ pub fn combat_system(world: &mut World) {
                                         }
                                         if action.clear_target {
                                             orders[local].target = None;
+                                        }
+                                        if action.reset_charge {
+                                            motions[local].charge = 0.0;
                                         }
                                         action_idx += 1;
                                     }

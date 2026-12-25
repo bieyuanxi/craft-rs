@@ -10,14 +10,17 @@ use craft_core::{SquadId, TeamId, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
 use craft_sim_api::UnitState;
 use craft_sim_kernel::UnitKind;
+use craft_voxel::{BlockRegistry, VoxelWorld, WorldGenConfig};
 use serde::Deserialize;
 
+use crate::ai::{SimAiState, SimBattleGroup, role_for_kind};
 use crate::components::{
     HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod, SimMotion,
     SimOrderState, SimPose,
 };
 use crate::resources::{
-    SimClock, SimDenseIndex, SimIndex, SimNav, SimParams, SimSpecialUnits, SimSquads, SquadEcsState,
+    SimClock, SimDenseIndex, SimIndex, SimNav, SimParams, SimSpecialUnits, SimSquads, SimTerrain,
+    SquadEcsState,
 };
 use crate::separation::SepScratch;
 use crate::{SimPool, spawn_unit_bundle};
@@ -35,8 +38,39 @@ pub struct SceneConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct MapConfig {
+    #[serde(default)]
+    pub seed: u64,
     pub size_x: usize,
     pub size_z: usize,
+    #[serde(default = "default_max_height")]
+    pub max_height: usize,
+    #[serde(default = "default_base_height")]
+    pub base_height: f32,
+    #[serde(default = "default_hill_amplitude")]
+    pub hill_amplitude: f32,
+}
+
+fn default_max_height() -> usize {
+    48
+}
+fn default_base_height() -> f32 {
+    10.0
+}
+fn default_hill_amplitude() -> f32 {
+    3.0
+}
+
+impl Default for MapConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            size_x: 64,
+            size_z: 64,
+            max_height: default_max_height(),
+            base_height: default_base_height(),
+            hill_amplitude: default_hill_amplitude(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -216,14 +250,18 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         clock.dt = 1.0 / tick_hz as f32;
     }
 
-    let grid = NavGrid::from_surface_heights(
-        width,
-        depth,
-        1.0,
-        Vec2::ZERO,
-        1.0,
-        vec![Some(0.0); width * depth],
-    );
+    // 与主线同源：体素噪声地形 → 导航高度（允许 ≤3 格高差连通）。
+    let world_cfg = WorldGenConfig {
+        seed: scene.map.seed,
+        size_x: width,
+        size_z: depth,
+        max_height: scene.map.max_height.max(1),
+        base_height: scene.map.base_height,
+        hill_amplitude: scene.map.hill_amplitude,
+    };
+    let voxel = VoxelWorld::generate(BlockRegistry::default_blocks(), &world_cfg);
+    let heights = voxel.nav_heights(0, 0, width, depth, 1, scene.map.max_height as i32);
+    let grid = NavGrid::from_surface_heights(width, depth, 1.0, Vec2::ZERO, 3.0, heights);
 
     // 收集唯一目标格并预计算共享流场。
     let mut target_cells: Vec<(i32, i32)> = Vec::new();
@@ -276,6 +314,8 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     let mut squad_states: Vec<SquadEcsState> = Vec::new();
     let mut rose_knights: Vec<UnitId> = Vec::new();
     let mut horse_archers: Vec<UnitId> = Vec::new();
+    let mut battle_groups: Vec<SimBattleGroup> = Vec::new();
+    let mut team_advance_acc: BTreeMap<u8, (Vec2, f32)> = BTreeMap::new();
     for dep in &scene.deployments {
         let team = TeamId(dep.team);
         let stats = dep.kind.default_stats();
@@ -295,6 +335,11 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         } else {
             UnitState::Idle
         };
+        let serial_start = squad_serial;
+        let ai_managed = matches!(
+            dep.order,
+            OrderConfig::AttackMove(..) | OrderConfig::Charge(..) | OrderConfig::Move(..)
+        );
         for iz in 0..dep.squads_z.max(1) {
             for ix in 0..dep.squads_x.max(1) {
                 let center = Vec2::new(
@@ -318,8 +363,16 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                 let squad_id = SquadId(squad_serial as u32);
                 let first_dense = next_id;
                 let member_count = offsets.len() as u32;
+                let order_offset = Vec2::new(
+                    (ix as f32 - (dep.squads_x.max(1) - 1) as f32 * 0.5) * dep.stride.0,
+                    (iz as f32 - (dep.squads_z.max(1) - 1) as f32 * 0.5) * dep.stride.1,
+                );
+                let charge_order = matches!(dep.order, OrderConfig::Charge(..));
+                let attack_move = matches!(dep.order, OrderConfig::AttackMove(..));
                 for offset in &offsets {
-                    let pos = center + *offset;
+                    let slot_offset = *offset;
+                    let pos = center + slot_offset;
+                    let y = grid.surface_height_at_world(pos).unwrap_or(0.0);
                     let sim_id = UnitId(next_id);
                     next_id = next_id.wrapping_add(1);
                     let entity = spawn_unit_bundle(
@@ -332,7 +385,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                             speed: stats.speed,
                         },
                         SimPose {
-                            pos: Vec3::new(pos.x, 0.0, pos.y),
+                            pos: Vec3::new(pos.x, y, pos.y),
                             yaw: 0.0,
                         },
                         SimMotion::default(),
@@ -340,6 +393,8 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                             state,
                             order_target: target,
                             flow_slot,
+                            slot_offset,
+                            charge_order,
                             target: None,
                             squad: Some(squad_id),
                             manual_order: false,
@@ -384,9 +439,52 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                     calm_ticks: 0,
                     order_target: target,
                     flow_slot,
+                    order_offset,
+                    reached_dest: false,
+                    cleanup_sweep: None,
+                    attack_move,
+                    manual_control: false,
                 });
                 squad_serial += 1;
             }
+        }
+        if ai_managed && let Some(objective) = target {
+            let sx = dep.squads_x.max(1);
+            let sz = dep.squads_z.max(1);
+            let home = Vec2::new(
+                dep.origin.0 + (sx as f32 - 1.0) * 0.5 * dep.stride.0,
+                dep.origin.1 + (sz as f32 - 1.0) * 0.5 * dep.stride.1,
+            );
+            let squads: Vec<SquadId> = (serial_start..squad_serial)
+                .map(|sid| SquadId(sid as u32))
+                .collect();
+            let offsets: Vec<Vec2> = (0..squads.len())
+                .map(|idx| {
+                    let ix = (idx % sx) as f32;
+                    let iz = (idx / sx) as f32;
+                    Vec2::new(
+                        (ix - (sx as f32 - 1.0) * 0.5) * dep.stride.0,
+                        (iz - (sz as f32 - 1.0) * 0.5) * dep.stride.1,
+                    )
+                })
+                .collect();
+            let weight = squads.len() as f32;
+            let entry = team_advance_acc
+                .entry(dep.team)
+                .or_insert((Vec2::ZERO, 0.0));
+            entry.0 += objective * weight;
+            entry.1 += weight;
+            battle_groups.push(SimBattleGroup {
+                team: TeamId(dep.team),
+                role: role_for_kind(dep.kind),
+                squads,
+                objective,
+                home,
+                offsets,
+                next_decision_tick: serial_start % 32,
+                committed: false,
+                hold_until: 0,
+            });
         }
     }
     world.resource_mut::<SimIndex>().clear_for_setup();
@@ -394,6 +492,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     // （spawn_unit_bundle 仅负责生成实体，索引由 setup_scene 统一重建，避免每次插入扩容开销。）
     rebuild_index_from_entities(world, next_id);
     world.insert_resource(SimNav { grid, flows });
+    world.insert_resource(SimTerrain(std::sync::Arc::new(voxel)));
     if let Some(mut sep) = world.get_resource_mut::<SepScratch>() {
         sep.max_radius = max_radius;
     }
@@ -404,6 +503,24 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     world.insert_resource(SimSpecialUnits {
         rose_knights,
         horse_archers,
+    });
+    world.insert_resource(SimAiState {
+        groups: battle_groups,
+        team_advance: team_advance_acc
+            .into_iter()
+            .map(|(team, (sum, weight))| {
+                (
+                    TeamId(team),
+                    if weight > 0.0 {
+                        sum / weight
+                    } else {
+                        Vec2::ZERO
+                    },
+                )
+            })
+            .collect(),
+        decisions: 0,
+        orders_issued: 0,
     });
     {
         let mut params = world.resource_mut::<SimParams>();

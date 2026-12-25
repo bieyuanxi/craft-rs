@@ -691,6 +691,12 @@ pub fn separate_units(world: &mut World) {
                         let pose = &mut slice[dense_idx];
                         pose.pos.x += disp.x;
                         pose.pos.z += disp.y;
+                        if let Some(h) = nav
+                            .grid
+                            .surface_height_at_world(Vec2::new(pose.pos.x, pose.pos.z))
+                        {
+                            pose.pos.y = h;
+                        }
                         bits &= bits - 1;
                     }
                 }

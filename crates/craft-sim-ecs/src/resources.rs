@@ -6,10 +6,12 @@ use bevy_tasks::{TaskPool, TaskPoolBuilder};
 use craft_core::{TeamId, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
 use craft_sim_api::UnitState;
-use craft_sim_kernel::UnitKind;
+use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
+use craft_voxel::{BlockRegistry, VoxelWorld};
+use std::sync::Arc;
 
 /// v3 状态哈希 schema 版本；旧 v1 hash 不作为兼容目标。
-pub const ECS_STATE_HASH_VERSION: u32 = 3;
+pub const ECS_STATE_HASH_VERSION: u32 = 4;
 
 /// 模拟时钟：固定 tick 手动推进，不依赖 Bevy `FixedUpdate` 或系统墙钟。
 #[derive(Resource, Clone, Copy, Debug)]
@@ -52,6 +54,22 @@ impl SimPool {
 impl Default for SimPool {
     fn default() -> Self {
         Self::new(4)
+    }
+}
+
+/// 权威体素地形（纯数据 + TerrainQuery 实现；供单位高度、视线、弹丸 raycast）。
+#[derive(Resource, Clone)]
+pub struct SimTerrain(pub Arc<VoxelWorld>);
+
+impl SimTerrain {
+    pub fn empty() -> Self {
+        Self(Arc::new(VoxelWorld::new(BlockRegistry::default_blocks())))
+    }
+}
+
+impl Default for SimTerrain {
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -201,6 +219,16 @@ pub struct SquadEcsState {
     /// 部署时的原始移动目标与流场槽位（溃逃结束后恢复）。
     pub order_target: Option<Vec2>,
     pub flow_slot: u16,
+    /// 小队相对部署块中心的初始站位偏移（保持群内阵列车道）。
+    pub order_offset: Vec2,
+    /// AttackMove 是否已抵达目标阵位（进入清剿/追击阶段）。
+    pub reached_dest: bool,
+    /// 抵达目标且附近无可达敌人时的集结点（地图中心）。
+    pub cleanup_sweep: Option<Vec2>,
+    /// 是否为 AttackMove 指令（启用抵达后的清剿/集结）。
+    pub attack_move: bool,
+    /// 玩家手动接管标记：为 true 时跳过 AI 清剿/集结重规划，保留显式指令。
+    pub manual_control: bool,
 }
 
 #[derive(Resource, Default, Debug)]
@@ -245,6 +273,105 @@ pub struct EcsUnitSnapshot {
     pub state: UnitState,
     pub lod_stride: u8,
     pub lod_phase: u8,
+    pub morale: f32,
+    pub burn_ratio: f32,
+    pub attack_cooldown: f32,
+    pub attack_phase: AttackPhase,
+    pub windup_progress: f32,
+    pub spin_progress: f32,
+    pub weapon_mode: WeaponMode,
+    pub weapon_swap_progress: f32,
+}
+
+/// 快照辅助稀疏字段缓存（Burning/能力组件按稠密行号打点，未打点取默认值）。
+#[derive(Resource, Default)]
+pub struct SnapshotExtras {
+    epoch: u32,
+    stamps: Vec<u32>,
+    burn_ratio: Vec<f32>,
+    spin_progress: Vec<f32>,
+    weapon_mode: Vec<u8>,
+    weapon_swap_progress: Vec<f32>,
+}
+
+impl SnapshotExtras {
+    pub fn begin_tick(&mut self, dense: usize) {
+        if self.stamps.len() != dense {
+            self.stamps.clear();
+            self.stamps.resize(dense, 0);
+            self.burn_ratio.clear();
+            self.burn_ratio.resize(dense, 0.0);
+            self.spin_progress.clear();
+            self.spin_progress.resize(dense, 0.0);
+            self.weapon_mode.clear();
+            self.weapon_mode.resize(dense, 0);
+            self.weapon_swap_progress.clear();
+            self.weapon_swap_progress.resize(dense, 0.0);
+            self.epoch = 0;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    pub fn touch(&mut self, dense: usize) {
+        if dense >= self.stamps.len() || self.stamps[dense] == self.epoch {
+            return;
+        }
+        self.stamps[dense] = self.epoch;
+        self.burn_ratio[dense] = 0.0;
+        self.spin_progress[dense] = 0.0;
+        self.weapon_mode[dense] = 0;
+        self.weapon_swap_progress[dense] = 0.0;
+    }
+
+    #[inline]
+    pub fn set_burn_ratio(&mut self, dense: usize, value: f32) {
+        self.touch(dense);
+        if dense < self.burn_ratio.len() {
+            self.burn_ratio[dense] = value;
+        }
+    }
+
+    #[inline]
+    pub fn set_spin_progress(&mut self, dense: usize, value: f32) {
+        self.touch(dense);
+        if dense < self.spin_progress.len() {
+            self.spin_progress[dense] = value;
+        }
+    }
+
+    #[inline]
+    pub fn set_weapon(&mut self, dense: usize, mode: u8, progress: f32) {
+        self.touch(dense);
+        if dense < self.weapon_mode.len() {
+            self.weapon_mode[dense] = mode;
+            self.weapon_swap_progress[dense] = progress;
+        }
+    }
+
+    #[inline]
+    fn has(&self, dense: usize) -> bool {
+        self.stamps.get(dense).copied().unwrap_or(0) == self.epoch
+    }
+
+    /// 返回 (burn_ratio, spin_progress, weapon_mode_tag, weapon_swap_progress)。
+    #[inline]
+    pub fn values(&self, dense: usize) -> (f32, f32, u8, f32) {
+        if self.has(dense) {
+            (
+                self.burn_ratio[dense],
+                self.spin_progress[dense],
+                self.weapon_mode[dense],
+                self.weapon_swap_progress[dense],
+            )
+        } else {
+            (0.0, 0.0, 0, 0.0)
+        }
+    }
 }
 
 /// 快照输出与新 v3 状态哈希。
@@ -279,6 +406,21 @@ pub fn hash_snapshots(units: &[EcsUnitSnapshot]) -> u64 {
         write_u32(&mut h, u32::from(s.state.tag()));
         write_u32(&mut h, u32::from(s.lod_stride));
         write_u32(&mut h, u32::from(s.lod_phase));
+        write_u32(&mut h, s.morale.to_bits());
+        write_u32(&mut h, s.burn_ratio.to_bits());
+        write_u32(&mut h, s.attack_cooldown.to_bits());
+        write_u32(
+            &mut h,
+            match s.attack_phase {
+                AttackPhase::Idle => 0,
+                AttackPhase::Windup => 1,
+                AttackPhase::Recovery => 2,
+            },
+        );
+        write_u32(&mut h, s.windup_progress.to_bits());
+        write_u32(&mut h, s.spin_progress.to_bits());
+        write_u32(&mut h, u32::from(s.weapon_mode.tag()));
+        write_u32(&mut h, s.weapon_swap_progress.to_bits());
     }
     h
 }

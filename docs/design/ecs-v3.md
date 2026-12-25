@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1 热路径优化完成，Phase 2.0 接入 Acquire/Combat/Projectile，Phase 2.1 优化弹丸/战斗/索敌，Phase 2.2 补齐追击/停步与火场，Phase 2.3 接入玫瑰骑士/弓骑兵能力，Phase 2.4 接入小队士气/溃逃/重整（见第 11–16 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.4 依次完成弹丸/索敌/战斗/士气/能力，Phase 2.5 补齐体素地形/视线/弹道、阵型/冲锋/清剿集结、侧后/炮兵士气、能力二次效果与快照 v4 schema（见第 11–17 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -287,3 +287,25 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - **行为联动**：Movement/弓骑兵风筝/Special 能力系统均识别 Routing；基础 Combat 因 target 清空不再攻击；Snapshot state 包含 Routing；
 - **验证**：alpha 四档 200t 哈希与 Phase 2.3 逐位相同、性能基本持平（500k 9.17ms、100k 2.40ms、300k 5.64ms、10k 0.39ms）；新增 `phase24_squad_morale_routs_and_rallies_deterministically` 与玫瑰士气冲击断言，测试 8 passed；`fire_pot_demo` 因灼烧士气溃逃阵亡 13→4（w1/w4 一致）；
 - 仍缺：侧后攻击/炮兵士气冲击细化、AI 层级指令与清剿/集结、地形高度/视线/raycast、完整阵型/steering/冲锋；能力/灼烧/士气未纳入快照/哈希 schema；下一步 Phase 2.5 补齐地形/完整移动与 AI 层级后做正式 Go/No-Go。
+
+## 17. Phase 2.5 地形/完整移动/快照 v4（2026-12-25）
+
+详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-5.md`](../perf/records/2026-12-25-ecs-v3-phase2-5.md)：
+
+- **体素地形**：`craft-sim-ecs` 引入纯 crate `craft-voxel`（仍无渲染/winit/wgpu）；`MapConfig` 解析 `seed/max_height/base_height/hill_amplitude`；场景用 `VoxelWorld::generate` + `nav_heights` 建真实 NavGrid(max_step=3) 并插入 `SimTerrain(Arc<VoxelWorld>)`；单位出生/移动/分离/弓骑兵后同步地表 y；Projectile 子步先做地形 raycast；Combat/Special 能力增加近战 0.6m/远程 1.2m 视线 LOS（高抛跳过直线 LOS）；
+- **完整移动/阵型/冲锋/清剿**：`SimOrderState` 新增 `slot_offset/charge_order`；`SquadEcsState` 新增 `order_offset/reached_dest/cleanup_sweep/attack_move/manual_control`；非追击按阵型槽位推进，AttackMove 到达后进入 64m 清剿/地图中心集结，Charge 加速度 1.4×/冲势累积 1.2s/重骑速度与伤害加成/命中消耗；击退与失调写入 `SimMotion` 并作用 Movement；Hold/Stop 射程外待命；
+- **士气/能力二次效果**：侧后攻击额外士气（按 8/initial_members 缩放）、炮兵 1.8× 溅射半径按小队去重 0.03 士气冲击；玫瑰旋转径向击退/失调/0.05 士气、玫瑰重斩 0.4 失调/0.08 士气；弓骑兵移动射击速度比例散布；
+- **快照/哈希 v4**：`EcsUnitSnapshot` 新增 `morale/burn_ratio/attack_cooldown/attack_phase/windup_progress/spin_progress/weapon_mode/weapon_swap_progress`；`SnapshotExtras` 从 SparseSet 稀疏打点填充；`ECS_STATE_HASH_VERSION=4`；基础 Combat 增加 clean-idle 快路径；
+- **AI 元数据/玩家接管**：新增 `SimAiState/SimBattleGroup/team_advance` 与 `issue_squad_manual_order`/`manual_control`；部署块→战斗群角色目标→小队清剿/集结结构就位（阵营/战斗群周期性动态重算仍使用部署目标加权）；
+- **结果（macOS M4 release，交替 3 轮中位，200t，workers=4）**：
+
+| 场景 | v3 tick_ms（含 snapshot） | v3 sim_ms | v3 acquire | v3 movement | v3 separation | v3 combat | v3 snapshot | v1 tick_ms | v1 tick+snap | v3 阵亡/v1 阵亡 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 0.372 | 0.314 | 0.075 | 0.078 | 0.108 | 0.036 | 0.057 | 0.579 | 0.617 | 96/96 |
+| 100k | 2.125 | 1.518 | 0.294 | 0.297 | 0.680 | 0.228 | 0.607 | 2.097 | 2.504 | 62/95 |
+| 300k | 6.003 | 4.207 | 0.916 | 0.871 | 1.709 | 0.672 | 1.799 | 6.415 | 7.640 | 236/589 |
+| 500k | 10.024 | 7.018 | 1.550 | 1.425 | 2.865 | 1.126 | 3.012 | 10.919 | 12.982 | 632/683 |
+
+- 完整 tick 四档仍快于主线（-39.7%/-15.1%/-21.4%/-22.8%），10k 存活/阵亡与主线完全一致（9904/96）；separation 四档均已快于主线（此前小图差距消除）；snapshot（schema v4）与 combat（LOS/SimMotion）仍高于主线；
+- 确定性：四档 200t/100t workers 1/4/1-8 哈希一致（新 schema v4：10k `0x068e...`、100k `0x4d6a...`、300k 100t `0x6ef4...`、500k 100t `0x0e24...`）；演示/全兵种 w1/w4 一致；8 tests passed；clippy/fmt/perf_records 通过；无渲染/winit/wgpu 依赖；
+- 仍存边界：动态阵营/战斗群目标重算（集火/侧翼/预备队）、完整生产 steering 避让/卡死/预取、`SkirmisherState` 避让侧表、地形爆炸开坑与导航重建、投射物/火场进入状态哈希；snapshot/combat 性能仍略低于主线，可继续在 Phase 2.6 处理并做 GUI worker 竞争与正式 Go/No-Go。

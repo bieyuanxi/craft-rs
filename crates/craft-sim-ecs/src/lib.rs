@@ -8,6 +8,7 @@
 
 pub mod abilities;
 pub mod acquire;
+pub mod ai;
 pub mod combat;
 pub mod components;
 pub mod fire;
@@ -22,11 +23,12 @@ pub mod skirmish;
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
-use craft_core::{TeamId, UnitId, Vec2, Vec3};
-use craft_sim_kernel::UnitKind;
+use craft_core::{SquadId, TeamId, UnitId, Vec2, Vec3};
+use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
 
 pub use abilities::{SpecialScratch, special_combat_system};
 pub use acquire::{EcsAcquireGrid, acquire_targets};
+pub use ai::{SimAiState, SimBattleGroup, issue_squad_manual_order, role_for_kind};
 pub use combat::{CombatScratch, DamageQueue, SimProjectile, SimProjectiles, combat_system};
 pub use components::{
     Burning, HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod,
@@ -36,7 +38,7 @@ pub use projectile::projectile_system;
 pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
     SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSpecialUnits, SimSquads,
-    SquadEcsState, StageTimings, hash_snapshots,
+    SimTerrain, SnapshotExtras, SquadEcsState, StageTimings, hash_snapshots,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -76,6 +78,9 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<SimProjectiles>()
             .init_resource::<SimFireState>()
             .init_resource::<SimSpecialUnits>()
+            .init_resource::<SimTerrain>()
+            .init_resource::<SnapshotExtras>()
+            .init_resource::<ai::SimAiState>()
             .insert_resource(SimPool::new(self.workers));
         app.init_schedule(SimTick);
         app.configure_sets(
@@ -140,43 +145,132 @@ pub fn tick_begin(mut clock: ResMut<SimClock>) {
 pub fn snapshot_units(world: &mut World) {
     let started = std::time::Instant::now();
     world.resource_scope(|world, mut out: Mut<EcsSnapshotBuffer>| {
-        let mut query = world
-            .query_filtered::<(&SimIdentity, &SimPose, &SimHealth, &SimOrderState, &SimLod), ()>();
-        out.units.clear();
-        let mut last_id = None;
-        let mut sorted = true;
-        let Ok(iter) = query.contiguous_iter(world) else {
-            return;
-        };
-        for (identities, poses, healths, orders, lods) in iter {
-            out.units.reserve(identities.len());
-            for i in 0..identities.len() {
-                if healths[i].hp <= 0.0 {
-                    continue;
-                }
-                let id = identities[i].sim_id;
-                if let Some(prev) = last_id
-                    && id.0 < prev
-                {
-                    sorted = false;
-                }
-                last_id = Some(id.0);
-                out.units.push(EcsUnitSnapshot {
-                    id,
-                    team: identities[i].team,
-                    kind: identities[i].kind,
-                    pos: poses[i].pos,
-                    yaw: poses[i].yaw,
-                    hp: healths[i].hp,
-                    state: orders[i].state,
-                    lod_stride: lods[i].stride,
-                    lod_phase: lods[i].phase,
+        world.resource_scope(|world, mut extras: Mut<SnapshotExtras>| {
+            world.resource_scope(|world, squads: Mut<SimSquads>| {
+                world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
+                    let dense = dense_index.map_len();
+                    extras.begin_tick(dense);
+                    // 稀疏能力/灼烧组件 → 稠密快照辅助字段。
+                    {
+                        let mut query = world.query_filtered::<(&SimIdentity, &Burning), ()>();
+                        for (id, burning) in query.iter(world) {
+                            if let Some(d) = dense_index.get(id.sim_id) {
+                                extras.set_burn_ratio(d, burning.burn_ratio);
+                            }
+                        }
+                    }
+                    {
+                        let mut query =
+                            world.query_filtered::<(&SimIdentity, &RoseKnightSkill), ()>();
+                        for (id, skill) in query.iter(world) {
+                            if let Some(d) = dense_index.get(id.sim_id) {
+                                extras.set_spin_progress(d, skill.spin_progress);
+                            }
+                        }
+                    }
+                    {
+                        let mut query =
+                            world.query_filtered::<(&SimIdentity, &HorseArcherState), ()>();
+                        for (id, state) in query.iter(world) {
+                            if let Some(d) = dense_index.get(id.sim_id) {
+                                extras.set_weapon(
+                                    d,
+                                    state.weapon_mode.tag(),
+                                    state.weapon_swap_progress,
+                                );
+                            }
+                        }
+                    }
+
+                    let mut query = world.query_filtered::<(
+                        &SimIdentity,
+                        &SimPose,
+                        &SimHealth,
+                        &SimOrderState,
+                        &SimCombat,
+                        &SimLod,
+                    ), ()>();
+                    out.units.clear();
+                    let mut last_id = None;
+                    let mut sorted = true;
+                    let Ok(iter) = query.contiguous_iter(world) else {
+                        return;
+                    };
+                    let mut base = 0usize;
+                    let mut last_squad: Option<(SquadId, f32)> = None;
+                    for (identities, poses, healths, orders, combats, lods) in iter {
+                        out.units.reserve(identities.len());
+                        for i in 0..identities.len() {
+                            if healths[i].hp <= 0.0 {
+                                continue;
+                            }
+                            let id = identities[i].sim_id;
+                            if let Some(prev) = last_id
+                                && id.0 < prev
+                            {
+                                sorted = false;
+                            }
+                            last_id = Some(id.0);
+                            let morale = match orders[i].squad {
+                                Some(sid) => {
+                                    if let Some((cached_sid, morale)) = last_squad
+                                        && cached_sid == sid
+                                    {
+                                        morale
+                                    } else {
+                                        let m = squads
+                                            .states
+                                            .get(sid.0 as usize)
+                                            .map_or(1.0, |s| s.morale.clamp(0.0, 1.0));
+                                        last_squad = Some((sid, m));
+                                        m
+                                    }
+                                }
+                                None => 1.0,
+                            };
+                            let (burn_ratio, spin_progress, weapon_tag, swap_progress) =
+                                extras.values(base + i);
+                            let weapon_mode = if weapon_tag == 0 {
+                                WeaponMode::Bow
+                            } else {
+                                WeaponMode::Sword
+                            };
+                            let windup_progress = if combats[i].attack_phase == AttackPhase::Windup
+                                && combats[i].windup_total > 0.0
+                            {
+                                (1.0 - combats[i].windup_timer / combats[i].windup_total)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            out.units.push(EcsUnitSnapshot {
+                                id,
+                                team: identities[i].team,
+                                kind: identities[i].kind,
+                                pos: poses[i].pos,
+                                yaw: poses[i].yaw,
+                                hp: healths[i].hp,
+                                state: orders[i].state,
+                                lod_stride: lods[i].stride,
+                                lod_phase: lods[i].phase,
+                                morale,
+                                burn_ratio,
+                                attack_cooldown: combats[i].attack_cooldown,
+                                attack_phase: combats[i].attack_phase,
+                                windup_progress,
+                                spin_progress,
+                                weapon_mode,
+                                weapon_swap_progress: swap_progress,
+                            });
+                        }
+                        base += identities.len();
+                    }
+                    if !sorted {
+                        out.units.sort_unstable_by_key(|s| s.id.0);
+                    }
                 });
-            }
-        }
-        if !sorted {
-            out.units.sort_unstable_by_key(|s| s.id.0);
-        }
+            });
+        });
     });
     world.resource_mut::<StageTimings>().snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
 }
@@ -422,6 +516,7 @@ mod tests {
             map: MapConfig {
                 size_x: 64,
                 size_z: 64,
+                ..MapConfig::default()
             },
             lod: LodConfig {
                 l0_quota: 64,
@@ -462,7 +557,18 @@ mod tests {
                 step_fixed_tick(world);
             }
             let hash = update_state_hash(world);
-            let len = world.resource::<EcsSnapshotBuffer>().units.len();
+            let snap = world.resource::<EcsSnapshotBuffer>();
+            let inside: Vec<_> = snap
+                .units
+                .iter()
+                .filter(|u| (0.0..64.0).contains(&u.pos.x) && (0.0..64.0).contains(&u.pos.z))
+                .collect();
+            assert!(!inside.is_empty());
+            assert!(
+                inside.iter().all(|u| u.pos.y > 1.0),
+                "地图内单位高度应贴合体素地形表面而非平面 y=0"
+            );
+            let len = snap.units.len();
             (hash, len)
         };
         let a = run(1);
@@ -483,6 +589,7 @@ mod tests {
             map: MapConfig {
                 size_x: 64,
                 size_z: 64,
+                ..MapConfig::default()
             },
             lod: LodConfig::default(),
             deployments: vec![
@@ -542,6 +649,7 @@ mod tests {
             map: MapConfig {
                 size_x: 64,
                 size_z: 64,
+                ..MapConfig::default()
             },
             lod: LodConfig::default(),
             deployments: vec![
@@ -569,7 +677,7 @@ mod tests {
                 },
             ],
         };
-        let run = |workers: usize| -> (u64, usize, usize, f32) {
+        let run = |workers: usize| -> (u64, usize, usize, f32, f32, f32) {
             let mut app = App::new();
             app.add_plugins(EcsSimPlugin::new(workers));
             setup_scene(app.world_mut(), &scene);
@@ -590,7 +698,9 @@ mod tests {
                 .map(|u| u.hp)
                 .fold(f32::INFINITY, f32::min);
             let patches = world.resource::<SimFireState>().patches.len();
-            (hash, burning, patches, min_enemy_hp)
+            let max_burn = snap.units.iter().map(|u| u.burn_ratio).fold(0.0, f32::max);
+            let min_morale = snap.units.iter().map(|u| u.morale).fold(1.0, f32::min);
+            (hash, burning, patches, min_enemy_hp, max_burn, min_morale)
         };
         let a = run(1);
         let b = run(4);
@@ -598,6 +708,8 @@ mod tests {
         assert!(a.1 > 0, "火场应点燃至少一个敌方单位 Burning");
         assert!(a.2 > 0, "火油罐命中后应存在火场补丁");
         assert!(a.3 < 100.0, "灼烧/爆燃应降低目标生命，min_hp={}", a.3);
+        assert!(a.4 > 0.0, "快照 burn_ratio 应反映灼烧状态");
+        assert!(a.5 < 1.0, "快照 morale 应反映灼烧士气冲击");
     }
     #[test]
     fn phase23_rose_knight_spin_and_horse_archer_swap_are_deterministic() {
@@ -614,6 +726,9 @@ mod tests {
             map: MapConfig {
                 size_x: 64,
                 size_z: 64,
+                base_height: 10.0,
+                hill_amplitude: 0.0,
+                ..MapConfig::default()
             },
             lod: LodConfig::default(),
             deployments: vec![
@@ -635,7 +750,7 @@ mod tests {
                     count: 4,
                     squads_x: 1,
                     squads_z: 1,
-                    origin: (20.0, 22.5),
+                    origin: (20.0, 22.0),
                     stride: (0.0, 0.0),
                     order: OrderConfig::Hold,
                 },
@@ -667,7 +782,8 @@ mod tests {
                 step_fixed_tick(world);
             }
             let hash = update_state_hash(world);
-            let alive = world.resource::<EcsSnapshotBuffer>().units.len();
+            let snap = world.resource::<EcsSnapshotBuffer>();
+            let alive = snap.units.len();
             (hash, alive, spin_timer, spin_cd, enemy_morale)
         };
         let rose_a = run_rose(1);
@@ -686,6 +802,7 @@ mod tests {
             map: MapConfig {
                 size_x: 64,
                 size_z: 64,
+                ..MapConfig::default()
             },
             lod: LodConfig::default(),
             deployments: vec![
@@ -743,6 +860,7 @@ mod tests {
             map: MapConfig {
                 size_x: 64,
                 size_z: 64,
+                ..MapConfig::default()
             },
             lod: LodConfig::default(),
             deployments: vec![
@@ -816,6 +934,7 @@ mod tests {
             map: MapConfig {
                 size_x: 128,
                 size_z: 128,
+                ..MapConfig::default()
             },
             lod: LodConfig::default(),
             deployments: vec![
@@ -843,7 +962,7 @@ mod tests {
                 },
             ],
         };
-        let run = |workers: usize| -> (u64, bool, bool, f32, usize) {
+        let run = |workers: usize| -> (u64, bool, bool, f32, usize, f32) {
             let mut app = App::new();
             app.add_plugins(EcsSimPlugin::new(workers));
             setup_scene(app.world_mut(), &scene);
@@ -873,6 +992,13 @@ mod tests {
                 .iter()
                 .filter(|u| u.team == TeamId(0) && u.state == UnitState::Routing)
                 .count();
+            let routed_morale = world
+                .resource::<EcsSnapshotBuffer>()
+                .units
+                .iter()
+                .filter(|u| u.team == TeamId(0))
+                .map(|u| u.morale)
+                .fold(1.0, f32::min);
             // 无后续伤害：经过 ROUT_CALM_TICKS(96) 后重整。
             for _ in 0..100 {
                 step_fixed_tick(world);
@@ -903,6 +1029,7 @@ mod tests {
                         .map_or(0.0, |s| s.morale)
                 },
                 routing_units.saturating_sub(routing_after),
+                routed_morale,
             )
         };
         let a = run(1);
@@ -910,6 +1037,7 @@ mod tests {
         assert_eq!(a, b, "士气溃逃/重整结果与哈希必须与 worker 数无关");
         assert!(a.1, "士气 <=0.30 的大队应进入溃逃");
         assert!(a.4 > 0, "溃逃成员热状态应变为 Routing（数量 {}）", a.4);
+        assert!(a.5 <= 0.30, "快照 morale 应反映低士气，morale={}", a.5);
         assert!(a.2, "脱离交火 96 tick 后应重整且士气 >=0.55");
     }
 }

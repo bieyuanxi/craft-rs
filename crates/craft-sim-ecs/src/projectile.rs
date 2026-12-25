@@ -8,16 +8,18 @@
 use std::time::Instant;
 
 use bevy_ecs::prelude::*;
-use craft_core::{TeamId, Vec2, Vec3};
+use craft_core::{TeamId, TerrainQuery, Vec2, Vec3};
 use craft_sim_kernel::{ProjectileKind, UnitKind, effective_damage};
 
-use crate::combat::{DamageQueue, SimProjectile, SimProjectiles, apply_damage_queue};
-use crate::components::{SimHealth, SimIdentity, SimPose};
+use crate::combat::{
+    ARTILLERY_MORALE_SHOCK, DamageQueue, SimProjectile, SimProjectiles, apply_damage_queue,
+};
+use crate::components::{SimHealth, SimIdentity, SimOrderState, SimPose};
 use crate::fire::{
     FIRE_IMPACT_DAMAGE, FIRE_IMPACT_RADIUS, FIRE_PATCH_RADIUS, FIRE_PATCH_SECONDS,
     MAX_FIRE_PATCHES, seconds_to_ticks,
 };
-use crate::resources::{SimClock, SimFirePatch, SimFireState, SimParams, StageTimings};
+use crate::resources::{SimClock, SimFirePatch, SimFireState, SimParams, SimTerrain, StageTimings};
 use crate::separation::{SEP_MAX_SPEED, SepScratch};
 
 const SEP_CELL_EMPTY: u32 = u32::MAX;
@@ -228,6 +230,7 @@ fn apply_impact(
     identities: &[SimIdentity],
     poses: &[SimPose],
     healths: &[SimHealth],
+    orders: &[SimOrderState],
     proj: &SimProjectile,
     hit: Option<usize>,
     impact_pos: Vec3,
@@ -281,6 +284,32 @@ fn apply_impact(
         return;
     }
     if proj.splash_radius > 0.0 {
+        // 炮兵威慑：冲击半径 1.8× 溅射半径，按小队去重各扣一次士气。
+        let shock_radius = (proj.splash_radius * 1.8).max(proj.splash_radius);
+        let mut shock_buf: Vec<usize> = Vec::new();
+        splash_candidates(
+            scratch,
+            identities,
+            poses,
+            healths,
+            dmg,
+            Vec2::new(impact_pos.x, impact_pos.z),
+            shock_radius,
+            proj.team,
+            slack,
+            &mut shock_buf,
+        );
+        let mut shocked: Vec<(u16, usize)> = Vec::new();
+        for &dense in &shock_buf {
+            if let Some(sid) = orders.get(dense).and_then(|o| o.squad) {
+                shocked.push((sid.0 as u16, dense));
+            }
+        }
+        shocked.sort_unstable();
+        shocked.dedup_by_key(|(sid, _)| *sid);
+        for &(_, dense) in &shocked {
+            dmg.add_morale(dense, ARTILLERY_MORALE_SHOCK);
+        }
         splash_candidates(
             scratch,
             identities,
@@ -345,6 +374,7 @@ pub fn projectile_system(world: &mut World) {
         let clock = world.resource::<SimClock>();
         (clock.dt, clock.tick)
     };
+    let terrain = world.resource::<SimTerrain>().0.clone();
     world.resource_scope(|world, mut dmg: Mut<DamageQueue>| {
         world.resource_scope(|world, mut projectiles: Mut<SimProjectiles>| {
             world.resource_scope(|world, params: Mut<SimParams>| {
@@ -356,17 +386,26 @@ pub fn projectile_system(world: &mut World) {
                         let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
                         let mut splash_buf: Vec<usize> = Vec::new();
                         {
-                            let mut query =
-                                world.query_filtered::<(&SimIdentity, &SimPose, &SimHealth), ()>();
+                            let mut query = world.query_filtered::<(
+                                &SimIdentity,
+                                &SimPose,
+                                &SimHealth,
+                                &SimOrderState,
+                            ), ()>();
                             let Ok(iter) = query.contiguous_iter(world) else {
                                 return;
                             };
-                            let tables: Vec<(&[SimIdentity], &[SimPose], &[SimHealth])> =
-                                iter.collect();
+                            #[allow(clippy::type_complexity)]
+                            let tables: Vec<(
+                                &[SimIdentity],
+                                &[SimPose],
+                                &[SimHealth],
+                                &[SimOrderState],
+                            )> = iter.collect();
                             if tables.len() != 1 {
                                 return;
                             }
-                            let (identities, poses, healths) = tables[0];
+                            let (identities, poses, healths, orders) = tables[0];
                             let dense = identities.len();
                             if dense == 0 {
                                 projectiles.items.clear();
@@ -410,6 +449,37 @@ pub fn projectile_system(world: &mut World) {
                                         break;
                                     }
                                     let impact_speed = vel.length();
+                                    // 地形体素扫掠（先于单位命中，与主线顺序一致）。
+                                    let delta = next - prev;
+                                    let len = delta.length();
+                                    if len > 1e-6 {
+                                        let dir = delta / len;
+                                        if let Some(hit) = terrain.raycast(prev, dir, len)
+                                            && hit.distance >= -1e-4
+                                            && hit.distance <= len + 1e-4
+                                            && hit.point.is_finite()
+                                        {
+                                            apply_impact(
+                                                &scratch,
+                                                identities,
+                                                poses,
+                                                healths,
+                                                orders,
+                                                proj,
+                                                None,
+                                                hit.point,
+                                                impact_speed,
+                                                slack,
+                                                params.tick_hz,
+                                                &mut dmg,
+                                                &mut fire,
+                                                &mut splash_buf,
+                                            );
+                                            proj.alive = false;
+                                            resolved = true;
+                                            break;
+                                        }
+                                    }
                                     if let Some((hit_dense, hit_pos)) = segment_hit(
                                         &scratch, identities, poses, healths, &dmg, prev, next,
                                         proj.team, slack,
@@ -419,6 +489,7 @@ pub fn projectile_system(world: &mut World) {
                                             identities,
                                             poses,
                                             healths,
+                                            orders,
                                             proj,
                                             Some(hit_dense),
                                             hit_pos,
@@ -441,6 +512,7 @@ pub fn projectile_system(world: &mut World) {
                                             identities,
                                             poses,
                                             healths,
+                                            orders,
                                             proj,
                                             None,
                                             impact_pos,

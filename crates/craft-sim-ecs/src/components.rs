@@ -43,6 +43,10 @@ pub struct SimOrderState {
     pub order_target: Option<Vec2>,
     /// 预计算共享流场槽位（由场景目标格映射到 `SimNav::flows`）。
     pub flow_slot: u16,
+    /// 单位在所属小队阵型中的局部槽位偏移（XZ，随小队共享目标平移）。
+    pub slot_offset: Vec2,
+    /// 初始指令是否为 Charge（追击/冲锋加速语义）。
+    pub charge_order: bool,
     pub target: Option<UnitId>,
     pub squad: Option<SquadId>,
     pub manual_order: bool,
@@ -54,6 +58,8 @@ impl Default for SimOrderState {
             state: UnitState::Idle,
             order_target: None,
             flow_slot: 0,
+            slot_offset: Vec2::ZERO,
+            charge_order: false,
             target: None,
             squad: None,
             manual_order: false,

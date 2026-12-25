@@ -2427,6 +2427,7 @@ dependencies = [
  "craft-nav",
  "craft-sim-api",
  "craft-sim-kernel",
+ "craft-voxel",
  "ron",
  "serde",
  "serde_json",
