@@ -125,17 +125,40 @@ pub struct Burning {
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(storage = "SparseSet")]
 pub struct RoseKnightSkill {
+    /// 旋转大剑进度（0..=1，仅旋转中非零；展示用）。
     pub spin_progress: f32,
+    /// 玫瑰重斩是否就绪（heavy_cooldown <= 0）。
     pub heavy_strike_ready: bool,
+    /// 旋转大剑剩余持续时间（秒；>0 时跳过普通攻击）。
+    pub spin_timer: f32,
+    /// 旋转大剑冷却剩余（秒）。
+    pub spin_cooldown: f32,
+    /// 玫瑰重斩冷却剩余（秒）。
+    pub heavy_cooldown: f32,
 }
 
 /// 弓骑兵双武器/骑射状态（稀有组件，SparseSet）。
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[component(storage = "SparseSet")]
 pub struct HorseArcherState {
+    /// 当前武器模式（弓/短剑）。
     pub weapon_mode: WeaponMode,
+    /// 换武器进度（0..=1，展示用）。
     pub weapon_swap_progress: f32,
+    /// 换武器锁定剩余时间（秒；>0 时不能攻击）。
+    pub weapon_swap_timer: f32,
+    /// 本次换武器锁定总时长（秒）。
+    pub weapon_swap_total: f32,
+    /// 最近威胁缓存（骑射风筝用）。
     pub kite_target: Option<UnitId>,
+    /// 下次刷新威胁缓存的 tick。
+    pub next_threat_refresh: u64,
+    /// 风筝后撤滞回状态：进入 kite_start 开启，退到 kite_stop 或受阻解除。
+    pub kite_retreating: bool,
+    /// 后撤受阻（贴边/无位移）标记。
+    pub kite_blocked: bool,
+    /// 风筝锚点（未后撤时随当前位置更新，限制最大后撤距离）。
+    pub kite_anchor: Vec2,
 }
 
 impl Default for HorseArcherState {
@@ -143,7 +166,23 @@ impl Default for HorseArcherState {
         Self {
             weapon_mode: WeaponMode::Bow,
             weapon_swap_progress: 0.0,
+            weapon_swap_timer: 0.0,
+            weapon_swap_total: 0.0,
             kite_target: None,
+            next_threat_refresh: 0,
+            kite_retreating: false,
+            kite_blocked: false,
+            kite_anchor: Vec2::ZERO,
+        }
+    }
+}
+
+impl HorseArcherState {
+    pub fn new(unit_id: UnitId, pos: Vec2) -> Self {
+        Self {
+            next_threat_refresh: u64::from(unit_id.0).wrapping_add(7) % 4,
+            kite_anchor: pos,
+            ..Self::default()
         }
     }
 }

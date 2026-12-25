@@ -408,7 +408,12 @@ impl EcsAcquireGrid {
     }
 
     /// 从中心粗格按环向外查找最近敌方单位；平距取更小 UnitId。
-    fn nearest_enemy(&self, own_team: TeamId, center: Vec2, max_radius: f32) -> Option<(u32, f32)> {
+    pub(crate) fn nearest_enemy(
+        &self,
+        own_team: TeamId,
+        center: Vec2,
+        max_radius: f32,
+    ) -> Option<(u32, f32)> {
         if self.total == 0
             || self.cols == 0
             || self.rows == 0

@@ -530,6 +530,12 @@ pub fn combat_system(world: &mut World) {
                                 let mut base = 0usize;
                                 for (identities, poses, healths, combats, orders) in iter {
                                     for i in 0..identities.len() {
+                                        if matches!(
+                                            identities[i].kind,
+                                            UnitKind::RoseKnight | UnitKind::HorseArcher
+                                        ) {
+                                            continue;
+                                        }
                                         decide_combat_unit(
                                             base + i,
                                             i,

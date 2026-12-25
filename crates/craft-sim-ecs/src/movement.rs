@@ -16,18 +16,18 @@ use crate::resources::{SimClock, SimDenseIndex, SimNav, SimPool, StageTimings};
 
 /// 固定逻辑分片数，与物理 worker 数解耦；仅影响任务切分，不改变每单位结果。
 const MOVEMENT_SHARDS: usize = 64;
-const TURN_RATE: f32 = 10.0;
+pub(crate) const TURN_RATE: f32 = 10.0;
 const DIRECT_NEAR: f32 = 4.0;
 
 #[derive(Clone, Copy)]
-struct MoveCtx<'a> {
-    dense_index: &'a SimDenseIndex,
-    acquire: &'a EcsAcquireGrid,
-    ranges: &'a [f32; UnitKind::COUNT],
+pub(crate) struct MoveCtx<'a> {
+    pub(crate) dense_index: &'a SimDenseIndex,
+    pub(crate) acquire: &'a EcsAcquireGrid,
+    pub(crate) ranges: &'a [f32; UnitKind::COUNT],
 }
 
 #[inline]
-fn wrap_angle(mut a: f32) -> f32 {
+pub(crate) fn wrap_angle(mut a: f32) -> f32 {
     let pi = std::f32::consts::PI;
     let tau = std::f32::consts::TAU;
     a = (a + pi).rem_euclid(tau) - pi;
@@ -58,7 +58,7 @@ fn move_segment(grid: &NavGrid, cur: Vec2, cur_cell: (i32, i32), desired: Vec2) 
 }
 
 #[inline]
-fn try_move_xz(grid: &NavGrid, cur: Vec2, desired: Vec2) -> Vec2 {
+pub(crate) fn try_move_xz(grid: &NavGrid, cur: Vec2, desired: Vec2) -> Vec2 {
     if !cur.is_finite() || !desired.is_finite() {
         return cur;
     }
@@ -103,7 +103,7 @@ fn try_move_xz(grid: &NavGrid, cur: Vec2, desired: Vec2) -> Vec2 {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn move_one(
+pub(crate) fn move_one(
     identity: &SimIdentity,
     pose: &mut SimPose,
     motion: &mut SimMotion,
@@ -215,7 +215,7 @@ fn move_range(
     tick: u64,
 ) {
     for i in 0..identities.len() {
-        if healths[i].hp <= 0.0 {
+        if healths[i].hp <= 0.0 || identities[i].kind == UnitKind::HorseArcher {
             continue;
         }
         let lod = &lods[i];

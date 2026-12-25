@@ -220,6 +220,59 @@ pub(crate) fn sep_cell_span(
     ))
 }
 
+/// 复用分离网格查询圆形范围内存活单位稠密下标（按稠密下标升序去重）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sep_query_radius_indices(
+    scratch: &SepScratch,
+    identities: &[SimIdentity],
+    poses: &[SimPose],
+    healths: &[SimHealth],
+    center: Vec2,
+    radius: f32,
+    slack: f32,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    if radius <= 0.0 || !radius.is_finite() || scratch.cols == 0 || scratch.rows == 0 {
+        return;
+    }
+    let margin = radius + slack + 0.05;
+    let Some((x0, x1, z0, z1)) = sep_cell_span(
+        scratch,
+        center.x - margin,
+        center.x + margin,
+        center.y - margin,
+        center.y + margin,
+    ) else {
+        return;
+    };
+    let r2 = radius * radius;
+    let cols = scratch.cols;
+    for cz in z0..=z1 {
+        for cx in x0..=x1 {
+            let mut raw = scratch.heads[cz * cols + cx];
+            while raw != u32::MAX {
+                let dense = raw as usize;
+                raw = scratch.next[dense];
+                let Some(id) = identities.get(dense) else {
+                    continue;
+                };
+                let _ = id;
+                if healths.get(dense).is_none_or(|h| h.hp <= 0.0) {
+                    continue;
+                }
+                let pose = &poses[dense];
+                let p = Vec2::new(pose.pos.x, pose.pos.z);
+                if (p - center).length_squared() <= r2 + 1e-4 {
+                    out.push(dense);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
 /// 对一个无序单位对施加对称质量加权分离推力。
 /// 绝大多数候选对不重叠：筛选强制内联，重叠后的质量/除法结算拆到 out-of-line。
 #[inline(always)]

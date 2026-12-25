@@ -13,10 +13,11 @@ use craft_sim_kernel::UnitKind;
 use serde::Deserialize;
 
 use crate::components::{
-    SimCombat, SimHealth, SimIdentity, SimLod, SimMotion, SimOrderState, SimPose,
+    HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod, SimMotion,
+    SimOrderState, SimPose,
 };
 use crate::resources::{
-    SimClock, SimDenseIndex, SimIndex, SimNav, SimParams, SimSquads, SquadEcsState,
+    SimClock, SimDenseIndex, SimIndex, SimNav, SimParams, SimSpecialUnits, SimSquads, SquadEcsState,
 };
 use crate::separation::SepScratch;
 use crate::{SimPool, spawn_unit_bundle};
@@ -273,6 +274,8 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     let mut squad_serial = 0u64;
     let mut max_radius = 0.0_f32;
     let mut squad_states: Vec<SquadEcsState> = Vec::new();
+    let mut rose_knights: Vec<UnitId> = Vec::new();
+    let mut horse_archers: Vec<UnitId> = Vec::new();
     for dep in &scene.deployments {
         let team = TeamId(dep.team);
         let stats = dep.kind.default_stats();
@@ -348,7 +351,19 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                             phase: lod_phase,
                         },
                     );
-                    let _ = entity;
+                    match dep.kind {
+                        UnitKind::RoseKnight => {
+                            world.entity_mut(entity).insert(RoseKnightSkill::default());
+                            rose_knights.push(sim_id);
+                        }
+                        UnitKind::HorseArcher => {
+                            world
+                                .entity_mut(entity)
+                                .insert(HorseArcherState::new(sim_id, pos));
+                            horse_archers.push(sim_id);
+                        }
+                        _ => {}
+                    }
                 }
                 squad_states.push(SquadEcsState {
                     team: TeamId(dep.team),
@@ -377,6 +392,10 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     rebuild_dense_index(world);
     world.insert_resource(SimSquads {
         states: squad_states,
+    });
+    world.insert_resource(SimSpecialUnits {
+        rose_knights,
+        horse_archers,
     });
     {
         let mut params = world.resource_mut::<SimParams>();

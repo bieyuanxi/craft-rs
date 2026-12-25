@@ -109,11 +109,13 @@ fn main() {
     let mut acquire_grid_ms = 0.0f64;
     let mut acquire_refresh_ms = 0.0f64;
     let mut acquire_assign_ms = 0.0f64;
+    let mut skirmish_ms = 0.0f64;
     let mut movement_ms = 0.0f64;
     let mut separation_ms = 0.0f64;
     let mut combat_ms = 0.0f64;
     let mut combat_decide_ms = 0.0f64;
     let mut combat_apply_ms = 0.0f64;
+    let mut combat_special_ms = 0.0f64;
     let mut projectile_ms = 0.0f64;
     let mut fire_ms = 0.0f64;
     let mut snapshot_ms = 0.0f64;
@@ -131,11 +133,13 @@ fn main() {
         acquire_grid_ms += timings.acquire_grid_ms;
         acquire_refresh_ms += timings.acquire_refresh_ms;
         acquire_assign_ms += timings.acquire_assign_ms;
+        skirmish_ms += timings.skirmish_ms;
         movement_ms += timings.movement_ms;
         separation_ms += timings.separation_ms;
         combat_ms += timings.combat_ms;
         combat_decide_ms += timings.combat_decide_ms;
         combat_apply_ms += timings.combat_apply_ms;
+        combat_special_ms += timings.combat_special_ms;
         projectile_ms += timings.projectile_ms;
         fire_ms += timings.fire_ms;
         snapshot_ms += timings.snapshot_ms;
@@ -162,11 +166,13 @@ fn main() {
             "acquire_grid_avg": acquire_grid_ms / n,
             "acquire_refresh_avg": acquire_refresh_ms / n,
             "acquire_assign_avg": acquire_assign_ms / n,
+            "skirmish_avg": skirmish_ms / n,
             "movement_avg": movement_ms / n,
             "separation_avg": separation_ms / n,
             "combat_avg": combat_ms / n,
             "combat_decide_avg": combat_decide_ms / n,
             "combat_apply_avg": combat_apply_ms / n,
+            "combat_special_avg": combat_special_ms / n,
             "projectile_avg": projectile_ms / n,
             "fire_avg": fire_ms / n,
             "snapshot_avg": snapshot_ms / n,

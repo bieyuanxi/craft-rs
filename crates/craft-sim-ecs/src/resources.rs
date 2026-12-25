@@ -89,11 +89,13 @@ pub struct StageTimings {
     pub acquire_grid_ms: f64,
     pub acquire_refresh_ms: f64,
     pub acquire_assign_ms: f64,
+    pub skirmish_ms: f64,
     pub movement_ms: f64,
     pub separation_ms: f64,
     pub combat_ms: f64,
     pub combat_decide_ms: f64,
     pub combat_apply_ms: f64,
+    pub combat_special_ms: f64,
     pub projectile_ms: f64,
     pub fire_ms: f64,
     pub snapshot_ms: f64,
@@ -189,6 +191,13 @@ pub struct SquadEcsState {
 #[derive(Resource, Default, Debug)]
 pub struct SimSquads {
     pub states: Vec<SquadEcsState>,
+}
+
+/// 具备 SparseSet 特殊能力组件的单位 id 列表（Phase 2.3 场景静态部署；避免无特殊单位时全表查询）。
+#[derive(Resource, Default, Debug)]
+pub struct SimSpecialUnits {
+    pub rose_knights: Vec<UnitId>,
+    pub horse_archers: Vec<UnitId>,
 }
 
 /// 地面火场补丁（火油罐命中生成）。

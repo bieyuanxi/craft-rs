@@ -6,6 +6,7 @@
 //! Phase 0 仅提供组件/资源/Schedule 骨架与机制单测；Movement/Separation 生产内核接入与
 //! 与主线的 A/B 留给 Phase 1（详见 `docs/design/ecs-v3.md`）。
 
+pub mod abilities;
 pub mod acquire;
 pub mod combat;
 pub mod components;
@@ -16,13 +17,15 @@ pub mod resources;
 pub mod scene;
 pub mod schedule;
 pub mod separation;
+pub mod skirmish;
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
-use craft_core::{TeamId, UnitId, Vec3};
+use craft_core::{TeamId, UnitId, Vec2, Vec3};
 use craft_sim_kernel::UnitKind;
 
+pub use abilities::{SpecialScratch, special_combat_system};
 pub use acquire::{EcsAcquireGrid, acquire_targets};
 pub use combat::{CombatScratch, DamageQueue, SimProjectile, SimProjectiles, combat_system};
 pub use components::{
@@ -32,8 +35,8 @@ pub use components::{
 pub use projectile::projectile_system;
 pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex,
-    SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSquads, SquadEcsState,
-    StageTimings, hash_snapshots,
+    SimFirePatch, SimFireState, SimIndex, SimNav, SimParams, SimPool, SimSpecialUnits, SimSquads,
+    SquadEcsState, StageTimings, hash_snapshots,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -69,8 +72,10 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<EcsAcquireGrid>()
             .init_resource::<DamageQueue>()
             .init_resource::<CombatScratch>()
+            .init_resource::<SpecialScratch>()
             .init_resource::<SimProjectiles>()
             .init_resource::<SimFireState>()
+            .init_resource::<SimSpecialUnits>()
             .insert_resource(SimPool::new(self.workers));
         app.init_schedule(SimTick);
         app.configure_sets(
@@ -99,12 +104,22 @@ impl Plugin for EcsSimPlugin {
         }
         app.add_systems(SimTick, tick_begin.in_set(SimSet::TickBegin));
         app.add_systems(SimTick, acquire::acquire_targets.in_set(SimSet::Acquire));
-        app.add_systems(SimTick, movement::move_units.in_set(SimSet::Movement));
+        app.add_systems(
+            SimTick,
+            (skirmish::update_skirmishers, movement::move_units)
+                .chain()
+                .in_set(SimSet::Movement),
+        );
         app.add_systems(
             SimTick,
             separation::separate_units.in_set(SimSet::Separation),
         );
-        app.add_systems(SimTick, combat::combat_system.in_set(SimSet::Combat));
+        app.add_systems(
+            SimTick,
+            (combat::combat_system, abilities::special_combat_system)
+                .chain()
+                .in_set(SimSet::Combat),
+        );
         app.add_systems(
             SimTick,
             projectile::projectile_system.in_set(SimSet::Projectile),
@@ -203,6 +218,25 @@ pub fn spawn_unit(
         SimCombat::default(),
         SimLod::default(),
     );
+    match kind {
+        UnitKind::RoseKnight => {
+            world.entity_mut(entity).insert(RoseKnightSkill::default());
+            world
+                .resource_mut::<SimSpecialUnits>()
+                .rose_knights
+                .push(sim_id);
+        }
+        UnitKind::HorseArcher => {
+            world
+                .entity_mut(entity)
+                .insert(HorseArcherState::new(sim_id, Vec2::new(pos.x, pos.z)));
+            world
+                .resource_mut::<SimSpecialUnits>()
+                .horse_archers
+                .push(sim_id);
+        }
+        _ => {}
+    }
     world.resource_mut::<SimIndex>().insert(sim_id, entity);
     let dense = world.entity(entity).location().table_row.index_u32();
     world.resource_mut::<SimDenseIndex>().set(sim_id, dense);
@@ -315,7 +349,10 @@ mod tests {
             },
             RoseKnightSkill {
                 spin_progress: 0.0,
-                heavy_strike_ready: false,
+                heavy_strike_ready: true,
+                spin_timer: 0.0,
+                spin_cooldown: 0.0,
+                heavy_cooldown: 0.0,
             },
         ));
         assert_eq!(
@@ -561,5 +598,201 @@ mod tests {
         assert!(a.1 > 0, "火场应点燃至少一个敌方单位 Burning");
         assert!(a.2 > 0, "火油罐命中后应存在火场补丁");
         assert!(a.3 < 100.0, "灼烧/爆燃应降低目标生命，min_hp={}", a.3);
+    }
+    #[test]
+    fn phase23_rose_knight_spin_and_horse_archer_swap_are_deterministic() {
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+        use craft_sim_kernel::WeaponMode;
+
+        // 玫瑰骑士：贴近 4 剑士，首 tick 触发旋转大剑范围伤害并进入技能冷却。
+        let rose_scene = SceneConfig {
+            name: "v3 phase23 rose".into(),
+            seed: 21,
+            tick_hz: 32,
+            map: MapConfig {
+                size_x: 64,
+                size_z: 64,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::RoseKnight,
+                    formation: FormationConfig::Square,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 20.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Square,
+                    count: 4,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 22.5),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+            ],
+        };
+        let run_rose = |workers: usize| -> (u64, usize, f32, f32) {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            setup_scene(app.world_mut(), &rose_scene);
+            let world = app.world_mut();
+            step_fixed_tick(world);
+            let spin_timer = world
+                .query_filtered::<&RoseKnightSkill, ()>()
+                .iter(world)
+                .next()
+                .map_or(0.0, |s| s.spin_timer);
+            let spin_cd = world
+                .query_filtered::<&RoseKnightSkill, ()>()
+                .iter(world)
+                .next()
+                .map_or(0.0, |s| s.spin_cooldown);
+            for _ in 0..39 {
+                step_fixed_tick(world);
+            }
+            let hash = update_state_hash(world);
+            let alive = world.resource::<EcsSnapshotBuffer>().units.len();
+            (hash, alive, spin_timer, spin_cd)
+        };
+        let rose_a = run_rose(1);
+        let rose_b = run_rose(4);
+        assert_eq!(rose_a, rose_b, "玫瑰骑士能力结果/哈希必须与 worker 数无关");
+        assert!(rose_a.2 > 0.0, "首 tick 应触发旋转大剑 spin_timer>0");
+        assert!(rose_a.3 > 0.0, "旋转大剑应进入冷却 spin_cooldown>0");
+        assert!(rose_a.1 < 5, "旋转大剑+重斩应在 40 tick 内造成阵亡");
+
+        // 弓骑兵：2m 内目标触发切短剑；8m 内目标触发后撤风筝。
+        let horse_scene = SceneConfig {
+            name: "v3 phase23 horse".into(),
+            seed: 22,
+            tick_hz: 32,
+            map: MapConfig {
+                size_x: 64,
+                size_z: 64,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::HorseArcher,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 20.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 22.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+            ],
+        };
+        let run_swap = |workers: usize| -> (u64, bool, f32) {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            setup_scene(app.world_mut(), &horse_scene);
+            let world = app.world_mut();
+            step_fixed_tick(world);
+            let weapon_sword = world
+                .query_filtered::<&HorseArcherState, ()>()
+                .iter(world)
+                .next()
+                .is_some_and(|s| s.weapon_mode == WeaponMode::Sword);
+            for _ in 0..39 {
+                step_fixed_tick(world);
+            }
+            let hash = update_state_hash(world);
+            let alive = world.resource::<EcsSnapshotBuffer>().units.len() as f32;
+            (hash, weapon_sword, alive)
+        };
+        let swap_a = run_swap(1);
+        let swap_b = run_swap(4);
+        assert_eq!(swap_a, swap_b, "弓骑兵换武器结果/哈希必须与 worker 数无关");
+        assert!(swap_a.1, "弓骑兵贴近目标应切换到短剑模式");
+
+        let kite_scene = SceneConfig {
+            name: "v3 phase23 kite".into(),
+            seed: 23,
+            tick_hz: 32,
+            map: MapConfig {
+                size_x: 64,
+                size_z: 64,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::HorseArcher,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 20.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 1,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 28.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::Hold,
+                },
+            ],
+        };
+        let run_kite = |workers: usize| -> (u64, bool, f32) {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            setup_scene(app.world_mut(), &kite_scene);
+            let world = app.world_mut();
+            // 威胁缓存按 (UnitId + 兵种索引) % 4 错峰，第 4 tick 前完成首轮刷新。
+            for _ in 0..4 {
+                step_fixed_tick(world);
+            }
+            let retreating = world
+                .query_filtered::<&HorseArcherState, ()>()
+                .iter(world)
+                .next()
+                .is_some_and(|s| s.kite_retreating);
+            let z = world
+                .resource::<EcsSnapshotBuffer>()
+                .units
+                .iter()
+                .find(|u| u.team == TeamId(0))
+                .map_or(0.0, |u| u.pos.z);
+            for _ in 0..36 {
+                step_fixed_tick(world);
+            }
+            let hash = update_state_hash(world);
+            (hash, retreating, z)
+        };
+        let kite_a = run_kite(1);
+        let kite_b = run_kite(4);
+        assert_eq!(kite_a, kite_b, "弓骑兵风筝结果/哈希必须与 worker 数无关");
+        assert!(kite_a.1, "8m 威胁应开启 kite_retreating");
+        assert!(kite_a.2 < 20.0, "弓骑兵应后撤离开威胁，z={}", kite_a.2);
     }
 }
