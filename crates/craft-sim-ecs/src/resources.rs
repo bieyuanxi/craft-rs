@@ -564,6 +564,7 @@ pub struct StageTimings {
     pub combat_in_range: u32,
     pub combat_melee_in_range: u32,
     pub combat_actions: u32,
+    pub combat_shots: [u32; 9],
     pub projectile_ms: f64,
     pub flow_ms: f64,
     pub flow_sync_ms: f64,

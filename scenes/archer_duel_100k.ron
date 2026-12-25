@@ -1,4 +1,4 @@
-// 弓箭对射基准：双方各 50112 名 Archer（共 100224），阵线间距 8m，全员开局在射程/视野内，Hold 持续对射；用于压测弹丸与远程 Combat。
+// 弓箭对射基准：双方各 50112 名 Archer（共 100224），阵线间距 4m，确保三排小队全员都在 28m 射程/42m 视野内，Hold 持续对射；用于压测弹丸与远程 Combat。
 SceneConfig(
     name: "Archer Duel 100k",
     seed: 20261225,
@@ -28,7 +28,7 @@ SceneConfig(
             count: 32,
             squads_x: 522,
             squads_z: 3,
-            origin: (70.00, 25.25),
+            origin: (70.00, 27.25),
             stride: (7.5, 8.0),
             order: Hold,
         ),
@@ -39,7 +39,7 @@ SceneConfig(
             count: 32,
             squads_x: 522,
             squads_z: 3,
-            origin: (70.00, 54.75),
+            origin: (70.00, 52.75),
             stride: (7.5, 8.0),
             order: Hold,
         ),

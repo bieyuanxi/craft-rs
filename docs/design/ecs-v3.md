@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1.1–2.14 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v7/流场 due-tick 预取/基准口径审计，Phase 2.15 补齐开局即接触的交战期基准场景与 Combat/Projectile 交战性能修复，Phase 2.16 重排交战场景使近战首 tick 多单位接战并新增弓箭/高抛弓对射专项场景（见第 11–28 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1–2.14 完成核心模拟循环/指令姿态/地形与碰撞/避让侧表/手动接管/卡死闭环/地形摘要/状态哈希 v7/流场 due-tick 预取/基准口径审计，Phase 2.15 补齐开局即接触的交战期基准场景与 Combat/Projectile 交战性能修复，Phase 2.16 重排交战场景使近战首 tick 多单位接战并新增弓箭/高抛弓对射专项场景，Phase 2.17 逐场景核对并修复弓箭手射程/站位与开火参与度诊断（见第 11–29 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -454,3 +454,17 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 新增 `archer_duel_10k`（10,240 弓手）、`archer_duel_100k`（100,224 弓手）、`higharc_duel_10k`（10,240 高抛弓）平地 Hold 对射场景：100k 弓手活跃弹丸峰值 86,534 / 平均 27,572，v3 4.890 vs 18.889ms（-74.7%，p95 8.628/26.266）；10k 弓手 0.637 vs 2.066ms（-69.8%）；10k 高抛 0.888 vs 1.387ms（-38.5%）。
 - 基准新增 `StageTimings.combat_melee_in_range` 与 bench `contact`（首个射程/近战接战/动作/阵亡/弹丸 tick、活跃弹丸均/峰），A/B 脚本输出 `v3_contact`。
 - 所有新场景 workers 1/4 哈希一致；模拟核心行为未改，alpha/demo 哈希保持 Phase 2.15。边界：battle 场景因缩小近战小队改变 squad 粒度（单位数与兵种仍与 alpha 一致）；acquire 在新场景仍慢于主线（10k/100k battle +115%/+28%，弓手场景约 2x），高抛 combat 略慢（0.130/0.122ms），双方阵亡/弹丸结果仍不完全一致，非等行为 Go/No-Go。
+
+## 29. Phase 2.17 逐场景弓箭手参与度核对与修复（2026-12-25）
+
+详细审计与基线见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-17.md`](../perf/records/2026-12-25-ecs-v3-phase2-17.md)：
+
+- 新增开火诊断：`StageTimings.combat_shots[9]`、`CombatScratch` 累计 unique shooters/total shots、bench `initial_by_kind`/`unique_shooters_by_kind`/`total_shots`/`combat_shots_*`、`contact.first_shot_tick/last_shot_tick/ticks_with_shots/zero_shot_ticks/mean_shots_per_shot_tick`。
+- 逐个核对并修复：
+  - `battle_10k`：弓箭手改为 16 人紧凑小队贴近近战后沿，参与率 630/1024（30t）→ **1024/1024**（t13 前），总计 5536 发达到 200t 理论最大；
+  - `battle_100k`：修正剑士/骑兵小队 stride 边缘重叠并重排弓/炮带，**10240 弓手 + 96 火炮全员开火**；
+  - `archer_duel_10k`：改单排 160 队/方、18m 间距（首阵亡 tick9→19），**10240/10240 全员开火**；
+  - `archer_duel_100k`：阵线间距 8m→4m 使三排均在 28m 射程内，参与率 89.5%→**99.84%**（160 个在 13-tick 索敌批次完成前被 tick5 首轮箭矢击杀）；
+  - `higharc_duel_10k`：核对无位置缺陷，**10240/10240 全员开火**。
+- 说明：攻速 2.2s/2.5s 与索敌按 `squad_serial % 13` 分批导致 13-tick 齐射窗口 + 静默期（200t 中 143–164 tick 无开火、峰值每 tick 开火约占远程 15–16%），属机制而非场景漏人；若需持续箭雨需另行设计错峰/机制方案。
+- 性能（5 轮中位）：battle_10k 0.657 vs 1.423ms（-53.8%）、battle_100k 4.572 vs 8.744ms（-47.7%）、archer_duel_10k 0.629 vs 2.454ms（-74.4%）、archer_duel_100k 5.065 vs 20.347ms（-75.1%）、higharc_duel_10k 0.886 vs 1.442ms（-38.6%）；workers 1/4 哈希一致；alpha/demo 哈希不变（仅新增只读诊断）；acquire 仍慢于主线，结果不等行为，Go/No-Go 仍未通过。

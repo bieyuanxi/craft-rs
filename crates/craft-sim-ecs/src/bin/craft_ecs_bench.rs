@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 //! ECS v3 headless benchmark：与 `craft-tools --headless` 对齐的关键 JSON 指标，
 //! 并补充 warmup、RSS/CPU、流场预取隐藏成本与各阶段分布，避免只比较主线程平均值。
 
@@ -6,8 +8,8 @@ use std::time::Instant;
 
 use bevy_app::App;
 use craft_sim_ecs::{
-    EcsSimPlugin, EcsSnapshotBuffer, SimFlowPrefetch, SimNav, SimProjectiles, StageTimings,
-    load_scene, setup_scene, step_fixed_tick, update_state_hash,
+    CombatScratch, EcsSimPlugin, EcsSnapshotBuffer, SimFlowPrefetch, SimNav, SimProjectiles,
+    StageTimings, load_scene, setup_scene, step_fixed_tick, update_state_hash,
 };
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -312,6 +314,43 @@ fn main() {
     let in_range_units = avg_of(&stage_samples, |s| f64::from(s.combat_in_range));
     let melee_in_range_units = avg_of(&stage_samples, |s| f64::from(s.combat_melee_in_range));
     let combat_actions = avg_of(&stage_samples, |s| f64::from(s.combat_actions));
+    let shots_avg_by_kind: Vec<f64> = (0..9)
+        .map(|k| avg_of(&stage_samples, |s| f64::from(s.combat_shots[k])))
+        .collect();
+    let shots_total_avg: f64 = (0..args.ticks as usize)
+        .map(|i| stage_samples[i].combat_shots.iter().sum::<u32>() as f64)
+        .sum::<f64>()
+        / args.ticks.max(1) as f64;
+    let shots_total_peak = (0..args.ticks as usize)
+        .map(|i| stage_samples[i].combat_shots.iter().sum::<u32>())
+        .max()
+        .unwrap_or(0);
+    let unique_shooters = world.resource::<CombatScratch>().unique_shooters_by_kind();
+    let total_shots = world.resource::<CombatScratch>().total_shots();
+    let shot_totals: Vec<u32> = (0..args.ticks as usize)
+        .map(|i| stage_samples[i].combat_shots.iter().sum::<u32>())
+        .collect();
+    let first_shot_tick = shot_totals
+        .iter()
+        .position(|&n| n > 0)
+        .map(|i| i as u64 + 1);
+    let last_shot_tick = shot_totals
+        .iter()
+        .rposition(|&n| n > 0)
+        .map(|i| i as u64 + 1);
+    let ticks_with_shots = shot_totals.iter().filter(|&&n| n > 0).count() as u64;
+    let mean_shots_per_shot_tick = if ticks_with_shots == 0 {
+        0.0
+    } else {
+        total_shots as f64 / ticks_with_shots as f64
+    };
+    let mut initial_by_kind = std::collections::BTreeMap::new();
+    for dep in &scene.deployments {
+        let n = dep.count * dep.squads_x.max(1) * dep.squads_z.max(1);
+        *initial_by_kind
+            .entry(dep.kind.tag().to_string())
+            .or_insert(0usize) += n;
+    }
     let first_tick_with = |pred: &dyn Fn(usize) -> bool| -> Option<u64> {
         (0..args.ticks as usize)
             .find(|&i| pred(i))
@@ -356,17 +395,28 @@ fn main() {
         "combat_in_range_avg": in_range_units,
         "combat_melee_in_range_avg": melee_in_range_units,
         "combat_actions_avg": combat_actions,
+        "combat_shots_avg_by_kind": shots_avg_by_kind,
+        "combat_shots_total_avg": shots_total_avg,
+        "combat_shots_total_peak": shots_total_peak,
+        "unique_shooters_by_kind": unique_shooters,
+        "total_shots": total_shots,
         "contact": {
             "first_in_range_tick": first_in_range_tick,
             "first_melee_in_range_tick": first_melee_in_range_tick,
             "first_action_tick": first_action_tick,
             "first_death_tick": first_death_tick,
+            "first_shot_tick": first_shot_tick,
+            "last_shot_tick": last_shot_tick,
+            "ticks_with_shots": ticks_with_shots,
+            "zero_shot_ticks": args.ticks.saturating_sub(ticks_with_shots),
+            "mean_shots_per_shot_tick": mean_shots_per_shot_tick,
             "first_projectile_tick": first_projectile_tick,
             "peak_projectiles": peak_projectiles,
             "avg_projectiles": avg_projectiles,
         },
         "alive_units": snap.units.len(),
         "alive_by_kind": alive_by_kind,
+        "initial_by_kind": initial_by_kind,
         "alive_by_state": alive_by_state,
         "deaths": setup.units.saturating_sub(snap.units.len()),
         "projectiles": world.resource::<SimProjectiles>().items.len(),

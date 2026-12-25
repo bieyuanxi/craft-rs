@@ -310,6 +310,21 @@ pub struct CombatScratch {
     active: u32,
     in_range: u32,
     melee_in_range: u32,
+    shots: [u32; 9],
+    shot_seen: Vec<bool>,
+    unique_shooters_by_kind: [u32; 9],
+    total_shots: u64,
+}
+
+impl CombatScratch {
+    /// 累计参与过开火的单位数（按兵种）与总开火次数；仅诊断，不进入状态哈希。
+    pub fn unique_shooters_by_kind(&self) -> [u32; 9] {
+        self.unique_shooters_by_kind
+    }
+
+    pub fn total_shots(&self) -> u64 {
+        self.total_shots
+    }
 }
 
 /// 弹丸实体（资源内 Vec，按发射顺序确定性推进/结算）。
@@ -967,6 +982,16 @@ fn decide_combat_unit(
     };
     let shot_pitch = launch_pitch(velocity);
     let kind_proj = projectile_kind_for(kind, &stats);
+    scratch.shots[kind.index()] = scratch.shots[kind.index()].saturating_add(1);
+    if scratch.shot_seen.len() <= dense {
+        scratch.shot_seen.resize(dense + 1, false);
+    }
+    if !scratch.shot_seen[dense] {
+        scratch.shot_seen[dense] = true;
+        scratch.unique_shooters_by_kind[kind.index()] =
+            scratch.unique_shooters_by_kind[kind.index()].saturating_add(1);
+    }
+    scratch.total_shots = scratch.total_shots.saturating_add(1);
     projectiles.items.push(SimProjectile {
         kind: kind_proj,
         owner: identity.sim_id,
@@ -1018,6 +1043,7 @@ pub fn combat_system(world: &mut World) {
                             scratch.active = 0;
                             scratch.in_range = 0;
                             scratch.melee_in_range = 0;
+                            scratch.shots = [0; 9];
 
                             // 1) 只读列切片决策（冷却/收招也惰性在决策中推进并随动作写回）。
                             let ranges: [f32; UnitKind::COUNT] = std::array::from_fn(|idx| {
@@ -1312,13 +1338,14 @@ pub fn combat_system(world: &mut World) {
             });
         }
     }
-    let (active_count, in_range_count, melee_in_range_count, action_count) = {
+    let (active_count, in_range_count, melee_in_range_count, action_count, shots) = {
         let scratch = world.resource::<CombatScratch>();
         (
             scratch.active,
             scratch.in_range,
             scratch.melee_in_range,
             scratch.actions.len() as u32,
+            scratch.shots,
         )
     };
     {
@@ -1327,6 +1354,7 @@ pub fn combat_system(world: &mut World) {
         timings.combat_in_range = in_range_count;
         timings.combat_melee_in_range = melee_in_range_count;
         timings.combat_actions = action_count;
+        timings.combat_shots = shots;
         timings.combat_ms = started.elapsed().as_secs_f64() * 1000.0;
         timings.combat_decide_ms = decide_ms;
         timings.combat_apply_ms = apply_ms;

@@ -81,6 +81,9 @@ def load_v3(raw: dict) -> dict:
         "deaths": raw.get("deaths"),
         "projectiles": raw.get("projectiles"),
         "contact": raw.get("contact"),
+        "unique_shooters_by_kind": raw.get("unique_shooters_by_kind"),
+        "initial_by_kind": raw.get("initial_by_kind"),
+        "total_shots": raw.get("total_shots"),
         "state_hash": raw.get("state_hash"),
         "hash_ms": raw.get("hash_ms"),
     }
@@ -191,6 +194,9 @@ def main() -> int:
             "hash": v3_rows[0]["state_hash"],
             "projectiles": med(v3_rows, "projectiles"),
             "contact": v3_rows[0].get("contact"),
+            "unique_shooters_by_kind": v3_rows[0].get("unique_shooters_by_kind"),
+            "initial_by_kind": v3_rows[0].get("initial_by_kind"),
+            "total_shots": med(v3_rows, "total_shots"),
             "stage": {k: med_stage(v3_rows, k) for k in ("ai", "acquire", "movement", "separation", "combat", "projectile", "snapshot")},
             "flow_prefetch": v3_rows[0]["flow_prefetch"],
             "flow_reserved": v3_rows[0]["flow_reserved"],
@@ -273,7 +279,7 @@ def main() -> int:
             f"- {label}: outcomes_match={summary[label]['outcomes_match']} "
             f"v3_hash={a['hash']} v1_hash={b['hash']} "
             f"v3_flow_reserved/computed={a['flow_reserved']}/{a['flow_computed']} "
-            f"projectiles_v3/v1={a['projectiles']}/{b['projectiles']} v3_contact={a.get('contact')} prefetch={pf} v3_hash_ms={a['hash_ms']}"
+            f"projectiles_v3/v1={a['projectiles']}/{b['projectiles']} v3_initial={a.get('initial_by_kind')} v3_unique_shooters={a.get('unique_shooters_by_kind')} v3_total_shots={a.get('total_shots')} v3_contact={a.get('contact')} prefetch={pf} v3_hash_ms={a['hash_ms']}"
         )
     return 0
 
