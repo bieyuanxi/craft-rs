@@ -6,7 +6,7 @@ use bevy_ecs::prelude::*;
 use bevy_tasks::{TaskPool, TaskPoolBuilder};
 use craft_core::{IVec3, TeamId, UnitId, Vec2, Vec3};
 use craft_nav::{FlowField, NavGrid};
-use craft_sim_api::UnitState;
+use craft_sim_api::{SimEvent, UnitState};
 use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
 use craft_voxel::{BlockRegistry, VoxelWorld};
 use std::collections::BTreeMap;
@@ -745,6 +745,8 @@ pub struct EcsUnitSnapshot {
     pub yaw: f32,
     pub hp: f32,
     pub state: UnitState,
+    /// 冲锋值（0..=1），供表现层姿态；不参与既有 v7 状态哈希字段。
+    pub charge: f32,
     pub lod_stride: u8,
     pub lod_phase: u8,
     pub morale: f32,
@@ -853,6 +855,19 @@ impl SnapshotExtras {
 pub struct EcsSnapshotBuffer {
     pub units: Vec<EcsUnitSnapshot>,
     pub state_hash: u64,
+}
+
+/// 当前 tick 累积的玩法事件（死亡/爆炸等），供 GUI/无头适配层在步进后取出。
+/// 不进入状态哈希；每 tick TickBegin 清空，死亡和地形系统追加。
+#[derive(Resource, Default, Debug)]
+pub struct SimEventBuffer {
+    pub events: Vec<SimEvent>,
+}
+
+/// 当前 tick 地形移除方块列表（供 GUI 同步渲染侧地形副本），不进入状态哈希。
+#[derive(Resource, Default, Debug)]
+pub struct SimTerrainPatchBuffer {
+    pub removed_blocks: Vec<IVec3>,
 }
 
 /// 地形状态摘要：初始导航高度 + 爆炸移除方块事件链，供状态哈希 v6 覆盖地形变化。

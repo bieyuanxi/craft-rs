@@ -51,6 +51,27 @@ fn retain_alive_selection(
     });
 }
 
+/// GUI 模拟后端选择：默认 v1 主线；通过 `CRAFT_SIM_BACKEND=ecs-v3` 启用 ECS v3。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimBackend {
+    V1,
+    EcsV3,
+}
+
+impl SimBackend {
+    pub fn from_env() -> Self {
+        match std::env::var("CRAFT_SIM_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "ecs" | "ecs-v3" | "ecs_v3" | "v3" => Self::EcsV3,
+            _ => Self::V1,
+        }
+    }
+}
+
 pub const MAP_SIZE: usize = craft_game::DEMO_MAP_SIZE;
 pub const PLAYER_TEAM: TeamId = craft_game::DEMO_PLAYER_TEAM;
 pub const ENEMY_TEAM: TeamId = craft_game::DEMO_ENEMY_TEAM;
@@ -240,6 +261,8 @@ pub struct GameState {
     pub world_height: usize,
     /// 场景显示名（HUD 展示）。
     pub scene_name: String,
+    /// 当前 GUI 模拟后端（v1 主线或 ECS v3 opt-in）。
+    pub backend: SimBackend,
     /// 由 RON 场景构建时保留配置，用于按 R 重开同一场景。
     scene_cfg: Option<SceneConfig>,
     /// 回放源：按 tick 在模拟步开始前应用指令。
@@ -253,6 +276,13 @@ pub struct GameState {
 
 impl GameState {
     fn build() -> Self {
+        if SimBackend::from_env() == SimBackend::EcsV3 {
+            eprintln!("[sim] CRAFT_SIM_BACKEND=ecs-v3 当前需通过 --scene 指定 RON 场景；内置演示回退 v1");
+        }
+        Self::build_demo_v1()
+    }
+
+    fn build_demo_v1() -> Self {
         Self::from_setup(
             build_demo_scene(),
             MAP_SIZE,
@@ -270,6 +300,20 @@ impl GameState {
     }
 
     pub fn from_scene(scene: &SceneConfig) -> Result<Self, String> {
+        Self::from_scene_with_backend(scene, SimBackend::from_env())
+    }
+
+    pub(crate) fn from_scene_with_backend(
+        scene: &SceneConfig,
+        backend: SimBackend,
+    ) -> Result<Self, String> {
+        match backend {
+            SimBackend::V1 => Self::from_scene_v1(scene),
+            SimBackend::EcsV3 => Self::from_scene_ecs(scene),
+        }
+    }
+
+    fn from_scene_v1(scene: &SceneConfig) -> Result<Self, String> {
         let setup = build_scene(scene).map_err(|e| e.to_string())?;
         Ok(Self::from_setup(
             setup,
@@ -279,6 +323,70 @@ impl GameState {
             scene.victory.clone(),
             Some(scene.clone()),
         ))
+    }
+
+    fn from_scene_ecs(scene: &SceneConfig) -> Result<Self, String> {
+        let ecs_scene = crate::ecs_sim::scene_to_ecs(scene);
+        let teams: Vec<TeamId> = scene.teams.iter().map(|t| TeamId(t.id)).collect();
+        let (worker, init) = SimWorker::spawn_ecs(ecs_scene, scene.victory.clone(), teams);
+        let crate::ecs_sim::EcsInitData {
+            world,
+            units,
+            tick_hz,
+            team_stats,
+            ai_stats,
+            battle_groups,
+        } = init;
+        let prev_units = units.clone();
+        let burning_units = collect_burning_units(&units);
+        Ok(Self {
+            world,
+            terrain_version: INITIAL_TERRAIN_VERSION,
+            worker,
+            units,
+            prev_units,
+            burning_units,
+            projectiles: Vec::new(),
+            fire_patches: Vec::new(),
+            selection: BTreeSet::new(),
+            accumulator: 0.0,
+            interp_time: 0.0,
+            interp_span: 1.0 / tick_hz.max(1) as f32,
+            render_clock: 0.0,
+            last_snapshot_clock: None,
+            arrival_interval: 0.0,
+            paused: false,
+            speed: 1.0,
+            winner: None,
+            tick_count: 0,
+            next_dispatch_tick: 0,
+            in_flight_steps: 0,
+            pending_orders: Vec::new(),
+            tick_hz,
+            cached_ai_stats: ai_stats,
+            cached_battle_groups: battle_groups,
+            cached_team_stats: team_stats,
+            last_sim_ms: 0.0,
+            current_formation: Formation::Line,
+            current_stance: Stance::Aggressive,
+            marker: None,
+            explosion_count: 0,
+            death_count: 0,
+            generation: 0,
+            explosion_fx: VecDeque::new(),
+            death_fx: VecDeque::new(),
+            next_death_fx_key: 0,
+            map_size_x: scene.map.size_x,
+            map_size_z: scene.map.size_z,
+            world_height: scene.map.max_height,
+            scene_name: scene.name.clone(),
+            backend: SimBackend::EcsV3,
+            scene_cfg: Some(scene.clone()),
+            replay_log: None,
+            replay_cursor: 0,
+            record_log: None,
+            record_path: None,
+        })
     }
 
     /// 由场景构建产物创建窗口对局（内置演示与 RON 场景共用）。
@@ -352,6 +460,7 @@ impl GameState {
             map_size_z,
             world_height,
             scene_name,
+            backend: SimBackend::V1,
             scene_cfg,
             replay_log: None,
             replay_cursor: 0,
@@ -845,12 +954,16 @@ pub fn advance_simulation(time: Res<Time>, mut game: ResMut<GameState>) {
 
 pub fn restart_battle(game: &mut GameState) {
     let generation = game.generation.wrapping_add(1);
-    let mut fresh = match &game.scene_cfg {
-        Some(scene) => match GameState::from_scene(scene) {
+    let mut fresh = match (&game.scene_cfg, game.backend) {
+        (Some(scene), SimBackend::EcsV3) => match GameState::from_scene_ecs(scene) {
             Ok(state) => state,
             Err(_) => GameState::build(),
         },
-        None => GameState::build(),
+        (Some(scene), SimBackend::V1) => match GameState::from_scene_v1(scene) {
+            Ok(state) => state,
+            Err(_) => GameState::build(),
+        },
+        (None, _) => GameState::build(),
     };
     fresh.generation = generation;
     // 重开时保留回放源从头应用；录制日志按同一输出路径重置，避免 tick 回退后序列非法。

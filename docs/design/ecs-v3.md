@@ -468,3 +468,16 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
   - `higharc_duel_10k`：核对无位置缺陷，**10240/10240 全员开火**。
 - 说明：攻速 2.2s/2.5s 与索敌按 `squad_serial % 13` 分批导致 13-tick 齐射窗口 + 静默期（200t 中 143–164 tick 无开火、峰值每 tick 开火约占远程 15–16%），属机制而非场景漏人；若需持续箭雨需另行设计错峰/机制方案。
 - 性能（5 轮中位）：battle_10k 0.657 vs 1.423ms（-53.8%）、battle_100k 4.572 vs 8.744ms（-47.7%）、archer_duel_10k 0.629 vs 2.454ms（-74.4%）、archer_duel_100k 5.065 vs 20.347ms（-75.1%）、higharc_duel_10k 0.886 vs 1.442ms（-38.6%）；workers 1/4 哈希一致；alpha/demo 哈希不变（仅新增只读诊断）；acquire 仍慢于主线，结果不等行为，Go/No-Go 仍未通过。
+
+## 30. Phase 3 启动：GUI ECS v3 opt-in 后端接入（2026-12-26）
+
+- `craft-app` 新增 `SimBackend`（`CRAFT_SIM_BACKEND=ecs-v3` opt-in；默认仍为 v1 主线）。`GameState::from_scene` 可按后端选择 v1 或 ECS v3；`--scene` RON 场景在 ECS 后端下由 `craft-sim-ecs` 独立线程 `App` 固定 `SimTick` 驱动。
+- 新增 `crates/craft-app/src/ecs_sim.rs` 适配层：
+  - `scene_to_ecs`：`craft_game::SceneConfig` → ECS v3 `SceneConfig`（地图/兵力/阵型/姿态/指令/部署坐标保持一致）；
+  - 运行时指令 `Order → SquadOrder` 转换、整队/选区指令映射到 `issue_order`；
+  - `EcsSnapshotProjector`：ECS 热表快照 → GUI `UnitSnapshot`，补齐 hp 比例、攻击动画计时、瞄准角、冲锋值、LOD 平滑与武器/灼烧/旋转字段；
+  - 模拟线程转换 `ProjectileSnapshot`、`FirePatchSnapshot`、`SimEvent`（UnitDied/Explosion）、`TerrainPatch`、队伍统计、AI 统计和胜负；
+  - 地形补丁缓冲 `SimTerrainPatchBuffer` 与事件缓冲 `SimEventBuffer` 只在步进收尾被适配层取出，不进入状态哈希；初始渲染世界克隆后 `mark_all_dirty()`。
+- 实测（Apple M4 Metal，`archer_duel_100k`）：GUI 模拟 worker `sim_ms` 从 v1 的约 20.6–21.0ms 降到 ECS v3 的约 3.6–3.9ms（约 5.5x），tick 进度保持 32Hz；`battle_100k` ECS v3 `sim_ms≈5.3ms`，UI 显示战斗群/爆炸/阵亡事件正常，实机截图确认地形/单位渲染正常。
+- 验证：`cargo test --release -p craft-app --lib` 85 passed（含 ECS 后端指令/事件/地形补丁两测试），`cargo test --release -p craft-sim-ecs` 19 passed；GUI 实机烟雾覆盖 battle_10k/100k、archer_duel_100k、alpha_100k、fire_pot/horse_archer/rose_knight 演示，无控制台警告/漂移。
+- 当前边界：无 `--scene` 的内置演示在 ECS 后端下仍回退 v1 并打印提示；ECS 后端默认未切换；`craft-tools --headless`/回放校验仍使用 v1；行为结果/哈希与主线不等价，Windows/worker 竞争 Go/No-Go 未完成。

@@ -27,7 +27,7 @@ pub struct WorkerOrder {
     pub order: Order,
 }
 
-enum WorkerCommand {
+pub(crate) enum WorkerCommand {
     Step { orders: Vec<WorkerOrder> },
     Shutdown,
 }
@@ -47,12 +47,12 @@ const MAX_POOL_BUFFERS: usize = 4;
 
 /// 模拟线程侧的缓冲池：优先消费主线程归还的 Vec 容量，避免每 tick 重新分配整块快照。
 #[derive(Default)]
-struct BufferPool {
+pub(crate) struct BufferPool {
     free: Vec<RecycledBuffers>,
 }
 
 impl BufferPool {
-    fn take(&mut self, recycle_rx: &Receiver<RecycledBuffers>) -> RecycledBuffers {
+    pub(crate) fn take(&mut self, recycle_rx: &Receiver<RecycledBuffers>) -> RecycledBuffers {
         for buffers in recycle_rx.try_iter() {
             if self.free.len() < MAX_POOL_BUFFERS {
                 self.free.push(buffers);
@@ -61,7 +61,7 @@ impl BufferPool {
         self.free.pop().unwrap_or_default()
     }
 
-    fn put(&mut self, buffers: RecycledBuffers) {
+    pub(crate) fn put(&mut self, buffers: RecycledBuffers) {
         if self.free.len() < MAX_POOL_BUFFERS {
             self.free.push(buffers);
         }
@@ -133,6 +133,44 @@ impl SimWorker {
                 handle: Some(handle),
             }),
         }
+    }
+
+    /// 启动 ECS v3 后台模拟线程（opt-in）。线程内构建 ECS App 并回传初始世界/快照数据。
+    pub(crate) fn spawn_ecs(
+        scene: craft_sim_ecs::SceneConfig,
+        victory: VictoryConfig,
+        teams: Vec<TeamId>,
+    ) -> (Self, crate::ecs_sim::EcsInitData) {
+        let (tx, cmd_rx) = channel::<WorkerCommand>();
+        let (res_tx, rx) = channel::<StepOutput>();
+        let (recycle_tx, recycle_rx) = channel::<RecycledBuffers>();
+        let (init_tx, init_rx) = channel::<crate::ecs_sim::EcsInitData>();
+        let handle = thread::Builder::new()
+            .name("craft-ecs-sim-worker".into())
+            .spawn(move || {
+                crate::ecs_sim::ecs_worker_main(
+                    scene,
+                    victory,
+                    teams,
+                    cmd_rx,
+                    res_tx,
+                    recycle_rx,
+                    init_tx,
+                )
+            })
+            .expect("启动 ECS v3 模拟工作线程失败");
+        let init = init_rx.recv().expect("ECS v3 场景初始化失败");
+        (
+            Self {
+                inner: Mutex::new(WorkerInner {
+                    tx,
+                    rx,
+                    recycle_tx,
+                    handle: Some(handle),
+                }),
+            },
+            init,
+        )
     }
 
     /// 归还主线程不再使用的快照/事件缓冲，供后台下一步复用。

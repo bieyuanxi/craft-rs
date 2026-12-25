@@ -11,12 +11,14 @@ use std::time::Instant;
 
 use bevy_ecs::prelude::*;
 use craft_core::{TeamId, Vec2, Vec3};
-use craft_sim_api::UnitState;
+use craft_sim_api::{SimEvent, UnitState};
 use craft_sim_kernel::{UnitKind, effective_damage};
 
 use crate::combat::{DEATH_MORALE_COST, HIT_MORALE_COEF};
 use crate::components::{Burning, SimCombat, SimHealth, SimIdentity, SimOrderState, SimPose};
-use crate::resources::{SimClock, SimFireState, SimIndex, SimParams, SimSquads, StageTimings};
+use crate::resources::{
+    SimClock, SimEventBuffer, SimFireState, SimIndex, SimParams, SimSquads, StageTimings,
+};
 use crate::separation::{SEP_MAX_SPEED, SepScratch, sep_cell_span};
 
 pub(crate) const FIRE_PATCH_SECONDS: f32 = 4.0;
@@ -200,6 +202,7 @@ pub fn fire_system(world: &mut World) {
 
     // 2) 灼烧跳伤与生命周期（所有 Burning 实体按 SparseSet 迭代；死亡/到期移除组件）。
     let mut to_remove: Vec<Entity> = Vec::new();
+    let mut burn_deaths: Vec<SimEvent> = Vec::new();
     let mut kept_burning = false;
     world.resource_scope(|world, mut squads: Mut<SimSquads>| {
         let mut query = world.query_filtered::<(
@@ -209,8 +212,9 @@ pub fn fire_system(world: &mut World) {
             &mut SimOrderState,
             &mut SimCombat,
             &SimIdentity,
+            &SimPose,
         ), With<Burning>>();
-        for (entity, mut burning, mut health, mut order, mut combat, identity) in
+        for (entity, mut burning, mut health, mut order, mut combat, identity, pose) in
             query.iter_mut(world)
         {
             let should_damage = burning.tick_timer == 0;
@@ -235,6 +239,12 @@ pub fn fire_system(world: &mut World) {
                     order.state = UnitState::Dead;
                     order.target = None;
                     *combat = SimCombat::default();
+                    burn_deaths.push(SimEvent::UnitDied {
+                        id: identity.sim_id,
+                        team: identity.team,
+                        kind: identity.kind,
+                        pos: pose.pos,
+                    });
                     if let Some(sid) = squad_id
                         && let Some(sq) = squads.states.get_mut(sid.0 as usize)
                     {
@@ -278,6 +288,12 @@ pub fn fire_system(world: &mut World) {
     });
     for entity in to_remove {
         world.entity_mut(entity).remove::<Burning>();
+    }
+    if !burn_deaths.is_empty() {
+        world
+            .resource_mut::<SimEventBuffer>()
+            .events
+            .extend(burn_deaths);
     }
     world.resource_mut::<SimFireState>().burning_active = kept_burning;
 

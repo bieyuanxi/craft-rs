@@ -4,6 +4,7 @@ pub mod anim_lab;
 pub mod app;
 pub mod camera;
 pub mod cli;
+pub(crate) mod ecs_sim;
 pub mod game;
 pub mod input;
 pub mod presentation;

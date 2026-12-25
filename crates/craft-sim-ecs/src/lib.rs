@@ -45,8 +45,8 @@ pub use resources::{
     ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, FlowPrefetchMetrics, SimClock,
     SimDenseIndex, SimFirePatch, SimFireState, SimFlowPrefetch, SimIndex, SimNav, SimParams,
     SimPool, SimSpecialUnits, SimSquads, SimTerrain, SimTerrainDigest, SimTerrainEvents,
-    SnapshotExtras, SnapshotScratch, SquadEcsState, StageTimings, StateHasher, hash_snapshots,
-    hash_world_state,
+    SimEventBuffer, SimTerrainPatchBuffer, SnapshotExtras, SnapshotScratch, SquadEcsState,
+    StageTimings, StateHasher, hash_snapshots, hash_world_state,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -90,6 +90,8 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<SimTerrain>()
             .init_resource::<SimTerrainEvents>()
             .init_resource::<SimTerrainDigest>()
+            .init_resource::<SimEventBuffer>()
+            .init_resource::<SimTerrainPatchBuffer>()
             .init_resource::<SimFlowPrefetch>()
             .init_resource::<SnapshotExtras>()
             .init_resource::<SnapshotScratch>()
@@ -175,9 +177,10 @@ pub fn warmup_sim_runtime(world: &mut World) {
     *world.resource_mut::<StageTimings>() = StageTimings::default();
 }
 
-/// 固定 tick 开始：推进 tick 计数（不读取墙钟）。
-pub fn tick_begin(mut clock: ResMut<SimClock>) {
+/// 固定 tick 开始：推进 tick 计数（不读取墙钟）并清空本 tick 事件缓冲。
+pub fn tick_begin(mut clock: ResMut<SimClock>, mut events: ResMut<SimEventBuffer>) {
     clock.tick = clock.tick.wrapping_add(1);
+    events.events.clear();
 }
 
 const SNAPSHOT_SHARDS: usize = 64;
@@ -190,6 +193,7 @@ type SnapshotTable<'a> = (
     &'a [SimOrderState],
     &'a [SimCombat],
     &'a [SimLod],
+    &'a [SimMotion],
 );
 
 /// 单段快照写出：读取连续热列切片并写入指定输出缓冲；返回该段内 `SimId` 是否升序。
@@ -202,6 +206,7 @@ fn snapshot_range(
     orders: &[SimOrderState],
     combats: &[SimCombat],
     lods: &[SimLod],
+    motions: &[SimMotion],
     squads: &SimSquads,
     extras: &SnapshotExtras,
     has_sparse_extras: bool,
@@ -263,6 +268,7 @@ fn snapshot_range(
             yaw: poses[i].yaw,
             hp: healths[i].hp,
             state: orders[i].state,
+            charge: motions[i].charge,
             lod_stride: lods[i].stride,
             lod_phase: lods[i].phase,
             morale,
@@ -344,6 +350,7 @@ pub fn snapshot_units(world: &mut World) {
                                 &SimOrderState,
                                 &SimCombat,
                                 &SimLod,
+                                &SimMotion,
                             ), ()>();
                             out.units.clear();
                             let Ok(iter) = query.contiguous_iter(world) else {
@@ -357,7 +364,8 @@ pub fn snapshot_units(world: &mut World) {
                                 && pool.workers > 1
                                 && total_units >= SNAPSHOT_PARALLEL_MIN_UNITS
                             {
-                                let (identities, poses, healths, orders, combats, lods) = tables[0];
+                                let (identities, poses, healths, orders, combats, lods, motions) =
+                                    tables[0];
                                 let len = identities.len();
                                 let chunk_size = len.div_ceil(SNAPSHOT_SHARDS).max(1);
                                 let shard_count = len.div_ceil(chunk_size);
@@ -380,6 +388,7 @@ pub fn snapshot_units(world: &mut World) {
                                         let os = &orders[start..end];
                                         let cs = &combats[start..end];
                                         let ls = &lods[start..end];
+                                        let ms = &motions[start..end];
                                         let base = start;
                                         scope.spawn(async move {
                                             let sorted = snapshot_range(
@@ -390,6 +399,7 @@ pub fn snapshot_units(world: &mut World) {
                                                 os,
                                                 cs,
                                                 ls,
+                                                ms,
                                                 squads_ref,
                                                 extras_ref,
                                                 has_sparse_extras,
@@ -430,7 +440,9 @@ pub fn snapshot_units(world: &mut World) {
                             } else {
                                 let mut sorted = true;
                                 let mut base = 0usize;
-                                for (identities, poses, healths, orders, combats, lods) in tables {
+                                for (identities, poses, healths, orders, combats, lods, motions) in
+                                    tables
+                                {
                                     let len = identities.len();
                                     out.units.reserve(len);
                                     let range_sorted = snapshot_range(
@@ -441,6 +453,7 @@ pub fn snapshot_units(world: &mut World) {
                                         orders,
                                         combats,
                                         lods,
+                                        motions,
                                         squads_ref,
                                         extras_ref,
                                         has_sparse_extras,
@@ -1376,6 +1389,21 @@ mod tests {
         // 平坦地形仅高度变化、can_step 拓扑未变，共享流场保持有效。
         assert!(nav.flows.iter().any(Option::is_some));
         assert!(!nav.flow_cells.is_empty());
+        assert!(
+            !world
+                .resource::<SimTerrainPatchBuffer>()
+                .removed_blocks
+                .is_empty(),
+            "地形补丁缓冲应输出本 tick 被移除方块"
+        );
+        assert!(
+            world
+                .resource::<SimEventBuffer>()
+                .events
+                .iter()
+                .any(|e| matches!(e, craft_sim_api::SimEvent::Explosion { .. })),
+            "爆炸应记录到事件缓冲"
+        );
     }
     #[test]
     fn phase28_manual_order_reserves_budgeted_flow_field() {

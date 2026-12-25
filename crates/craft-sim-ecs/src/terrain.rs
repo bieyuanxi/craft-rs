@@ -12,8 +12,12 @@ use std::time::Instant;
 
 use bevy_ecs::prelude::*;
 use craft_core::{IVec3, Vec2};
+use craft_sim_api::SimEvent;
 
-use crate::resources::{SimNav, SimTerrain, SimTerrainDigest, SimTerrainEvents, StageTimings};
+use crate::resources::{
+    SimEventBuffer, SimNav, SimTerrain, SimTerrainDigest, SimTerrainEvents,
+    SimTerrainPatchBuffer, StageTimings,
+};
 
 type NavEdgeCheck = ((i32, i32), (i32, i32), bool);
 
@@ -24,6 +28,10 @@ pub fn explosion_carve_radius(splash_radius: f32) -> f32 {
 /// 消费本 tick 爆炸请求：移除体素并增量同步 NavGrid 高度。
 pub fn terrain_update_system(world: &mut World) {
     let started = Instant::now();
+    world
+        .resource_mut::<SimTerrainPatchBuffer>()
+        .removed_blocks
+        .clear();
     let explosions = {
         let Some(mut events) = world.get_resource_mut::<SimTerrainEvents>() else {
             return;
@@ -34,6 +42,12 @@ pub fn terrain_update_system(world: &mut World) {
         }
         std::mem::take(&mut events.explosions)
     };
+    if !explosions.is_empty() {
+        let mut event_buf = world.resource_mut::<SimEventBuffer>();
+        for &(pos, radius) in &explosions {
+            event_buf.events.push(SimEvent::Explosion { pos, radius });
+        }
+    }
     world.resource_scope(|world, mut terrain: Mut<SimTerrain>| {
         let voxel = Arc::make_mut(&mut terrain.0);
         let mut removed_columns: Vec<(i32, i32)> = Vec::new();
@@ -130,6 +144,10 @@ pub fn terrain_update_system(world: &mut World) {
         world
             .resource_mut::<SimTerrainDigest>()
             .record_removed(&removed_blocks);
+        world
+            .resource_mut::<SimTerrainPatchBuffer>()
+            .removed_blocks
+            .extend_from_slice(&removed_blocks);
     });
     world.resource_mut::<StageTimings>().terrain_ms = started.elapsed().as_secs_f64() * 1000.0;
 }

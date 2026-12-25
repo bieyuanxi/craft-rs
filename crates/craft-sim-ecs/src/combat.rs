@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use bevy_ecs::prelude::*;
 use craft_core::{Rng, TeamId, TerrainQuery, UnitId, Vec2, Vec3};
-use craft_sim_api::UnitState;
+use craft_sim_api::{SimEvent, UnitState};
 use craft_sim_kernel::{
     AttackPhase, EYE_HEIGHT, ProjectileKind, UnitKind, UnitTraits, WeaponMode, apply_spread,
     apply_spread_with_speed, effective_damage, launch_pitch, solve_high_arc_velocity,
@@ -26,7 +26,8 @@ use crate::components::{
 };
 use crate::orders::Stance;
 use crate::resources::{
-    SimClock, SimDenseIndex, SimIndex, SimParams, SimPool, SimSquads, SimTerrain, StageTimings,
+    SimClock, SimDenseIndex, SimEventBuffer, SimIndex, SimParams, SimPool, SimSquads, SimTerrain,
+    StageTimings,
 };
 
 const TURN_RATE: f32 = 10.0;
@@ -383,9 +384,11 @@ pub(crate) fn apply_damage_queue(world: &mut World, dmg: &DamageQueue) {
         return;
     }
     let tick = world.resource::<SimClock>().tick;
+    let mut deaths: Vec<SimEvent> = Vec::new();
     world.resource_scope(|world, mut squads: Mut<SimSquads>| {
         let mut query = world.query_filtered::<(
             &SimIdentity,
+            &SimPose,
             &mut SimHealth,
             &mut SimCombat,
             &mut SimOrderState,
@@ -395,7 +398,7 @@ pub(crate) fn apply_damage_queue(world: &mut World, dmg: &DamageQueue) {
             return;
         };
         let mut base = 0usize;
-        for (identities, mut healths, mut combats, mut orders, mut motions) in iter {
+        for (identities, poses, mut healths, mut combats, mut orders, mut motions) in iter {
             let healths = healths.bypass_change_detection();
             let combats = combats.bypass_change_detection();
             let orders = orders.bypass_change_detection();
@@ -429,6 +432,12 @@ pub(crate) fn apply_damage_queue(world: &mut World, dmg: &DamageQueue) {
                     orders[i].state = UnitState::Dead;
                     orders[i].target = None;
                     combats[i] = SimCombat::default();
+                    deaths.push(SimEvent::UnitDied {
+                        id: identities[i].sim_id,
+                        team: identities[i].team,
+                        kind: identities[i].kind,
+                        pos: poses[i].pos,
+                    });
                     if let Some(sid) = squad_id
                         && let Some(sq) = squads.states.get_mut(sid.0 as usize)
                     {
@@ -495,6 +504,12 @@ pub(crate) fn apply_damage_queue(world: &mut World, dmg: &DamageQueue) {
             base += len;
         }
     });
+    if !deaths.is_empty() {
+        world
+            .resource_mut::<SimEventBuffer>()
+            .events
+            .extend(deaths);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

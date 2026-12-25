@@ -2365,6 +2365,7 @@ dependencies = [
  "craft-game",
  "craft-nav",
  "craft-sim",
+ "craft-sim-ecs",
  "craft-voxel",
  "wgpu",
 ]
