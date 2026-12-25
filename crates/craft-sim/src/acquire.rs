@@ -364,6 +364,10 @@ impl AcquireGrid {
         radius: f32,
         out: &mut Vec<u32>,
     ) {
+        if self.sharded {
+            self.collect_enemies_sharded(own_team, center, radius, out);
+            return;
+        }
         out.clear();
         if self.total == 0
             || !center.is_finite()
@@ -379,8 +383,52 @@ impl AcquireGrid {
         }
         let radius2 = radius * radius;
         let cols = self.cols;
-        let rows = self.rows.max(1);
-        let cell_count = cols.max(1) * rows;
+        for team in &self.teams {
+            if team.team == own_team {
+                continue;
+            }
+            for cz in cmin.1..=cmax.1 {
+                let row = cz * cols;
+                for cx in cmin.0..=cmax.0 {
+                    let cell = &team.cells[row + cx];
+                    if cell.is_empty() {
+                        continue;
+                    }
+                    for &(id, p) in cell {
+                        let dx = p.x - center.x;
+                        let dz = p.y - center.y;
+                        if dx * dx + dz * dz <= radius2 {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_enemies_sharded(
+        &self,
+        own_team: TeamId,
+        center: Vec2,
+        radius: f32,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        if self.total == 0
+            || !center.is_finite()
+            || !radius.is_finite()
+            || radius < 0.0
+            || self.teams.is_empty()
+        {
+            return;
+        }
+        let (cmin, cmax) = self.cell_span(center, radius);
+        if !self.rect_has_enemy(own_team, cmin, cmax) {
+            return;
+        }
+        let radius2 = radius * radius;
+        let cols = self.cols;
+        let cell_count = self.cols.max(1) * self.rows.max(1);
         for (team_idx, team) in self.teams.iter().enumerate() {
             if team.team == own_team {
                 continue;
@@ -390,23 +438,8 @@ impl AcquireGrid {
                 let row = cz * cols;
                 for cx in cmin.0..=cmax.0 {
                     let cell_idx = row + cx;
-                    if self.sharded {
-                        for buckets in &self.shard_buckets {
-                            let cell = &buckets[base + cell_idx];
-                            for &(id, p) in cell {
-                                let dx = p.x - center.x;
-                                let dz = p.y - center.y;
-                                if dx * dx + dz * dz <= radius2 {
-                                    out.push(id);
-                                }
-                            }
-                        }
-                    } else {
-                        let cell = &team.cells[cell_idx];
-                        if cell.is_empty() {
-                            continue;
-                        }
-                        for &(id, p) in cell {
+                    for buckets in &self.shard_buckets {
+                        for &(id, p) in &buckets[base + cell_idx] {
                             let dx = p.x - center.x;
                             let dz = p.y - center.y;
                             if dx * dx + dz * dz <= radius2 {
@@ -424,6 +457,20 @@ impl AcquireGrid {
     /// 允许调用方忽略短暂 LOS 避让。`accept` 用于过滤不可达/不合条件的候选。
     /// 返回 `(最近敌人 id, 距离)`，平距取更小 id。
     pub(crate) fn nearest_enemy(
+        &self,
+        own_team: TeamId,
+        center: Vec2,
+        max_radius: f32,
+        exclude: Option<(&[(UnitId, u64)], u64)>,
+        accept: impl FnMut(u32, Vec2) -> bool,
+    ) -> Option<(u32, f32)> {
+        if self.sharded {
+            return self.nearest_enemy_sharded(own_team, center, max_radius, exclude, accept);
+        }
+        self.nearest_enemy_serial(own_team, center, max_radius, exclude, accept)
+    }
+
+    fn nearest_enemy_serial(
         &self,
         own_team: TeamId,
         center: Vec2,
@@ -447,14 +494,12 @@ impl AcquireGrid {
         let (ccx, ccz) = self.cell_of(center);
         let edge_ring = (ccx.max(self.cols - 1 - ccx))
             .max(ccz.max(self.rows - 1 - ccz)) as i32;
-        // 半径为 max_radius 的查询无需扫描更远的粗格（环 r 的最近可能距离 ≥ (r-1)*cell）。
         let radius_ring = (max_radius / self.cell_size).ceil() as i32 + 1;
         let max_ring = edge_ring.min(radius_ring);
         let cols_i = self.cols as i32;
         let rows_i = self.rows as i32;
         let mut best: Option<(f32, u32)> = None;
         for ring in 0..=max_ring {
-            // 环 r 内任意点到中心点的距离至少为 (r-1)*cell_size；已找到更近目标即可停止。
             if let Some((bd, _)) = best {
                 let min_d = ((ring as f32) - 1.0).max(0.0) * self.cell_size;
                 if min_d * min_d > bd + 1e-3 {
@@ -472,7 +517,96 @@ impl AcquireGrid {
             if x0 > x1 || z0 > z1 {
                 continue;
             }
-            let cell_count = self.cols.max(1) * self.rows.max(1);
+            for team in &self.teams {
+                if team.team == own_team {
+                    continue;
+                }
+                for cz in z0..=z1 {
+                    let row = cz as usize * self.cols;
+                    for cx in x0..=x1 {
+                        if cx != rx0 && cx != rx1 && cz != rz0 && cz != rz1 {
+                            continue;
+                        }
+                        for &(id, p) in &team.cells[row + cx as usize] {
+                            if let Some((list, threshold)) = exclude
+                                && list
+                                    .iter()
+                                    .any(|&(uid, expires)| uid.0 == id && expires > threshold)
+                            {
+                                continue;
+                            }
+                            let dx = p.x - center.x;
+                            let dz = p.y - center.y;
+                            let d2 = dx * dx + dz * dz;
+                            if !d2.is_finite() || d2 > max_r2 {
+                                continue;
+                            }
+                            if !accept(id, p) {
+                                continue;
+                            }
+                            let better = match best {
+                                None => true,
+                                Some((bd, bid)) => d2 < bd || (d2 == bd && id < bid),
+                            };
+                            if better {
+                                best = Some((d2, id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(d2, id)| (id, d2.sqrt()))
+    }
+
+    fn nearest_enemy_sharded(
+        &self,
+        own_team: TeamId,
+        center: Vec2,
+        max_radius: f32,
+        exclude: Option<(&[(UnitId, u64)], u64)>,
+        mut accept: impl FnMut(u32, Vec2) -> bool,
+    ) -> Option<(u32, f32)> {
+        if self.total == 0
+            || self.cols == 0
+            || self.rows == 0
+            || !center.is_finite()
+            || !max_radius.is_finite()
+            || max_radius < 0.0
+            || !self.cell_size.is_finite()
+            || self.cell_size <= 0.0
+            || self.teams.is_empty()
+        {
+            return None;
+        }
+        let max_r2 = max_radius * max_radius;
+        let (ccx, ccz) = self.cell_of(center);
+        let edge_ring = (ccx.max(self.cols - 1 - ccx))
+            .max(ccz.max(self.rows - 1 - ccz)) as i32;
+        let radius_ring = (max_radius / self.cell_size).ceil() as i32 + 1;
+        let max_ring = edge_ring.min(radius_ring);
+        let cols_i = self.cols as i32;
+        let rows_i = self.rows as i32;
+        let cell_count = self.cols.max(1) * self.rows.max(1);
+        let mut best: Option<(f32, u32)> = None;
+        for ring in 0..=max_ring {
+            if let Some((bd, _)) = best {
+                let min_d = ((ring as f32) - 1.0).max(0.0) * self.cell_size;
+                if min_d * min_d > bd + 1e-3 {
+                    break;
+                }
+            }
+            let rx0 = ccx as i32 - ring;
+            let rx1 = ccx as i32 + ring;
+            let rz0 = ccz as i32 - ring;
+            let rz1 = ccz as i32 + ring;
+            let x0 = rx0.max(0);
+            let x1 = rx1.min(cols_i - 1);
+            let z0 = rz0.max(0);
+            let z1 = rz1.min(rows_i - 1);
+            if x0 > x1 || z0 > z1 {
+                continue;
+            }
             for (team_idx, team) in self.teams.iter().enumerate() {
                 if team.team == own_team {
                     continue;
@@ -481,13 +615,12 @@ impl AcquireGrid {
                 for cz in z0..=z1 {
                     let row = cz as usize * self.cols;
                     for cx in x0..=x1 {
-                        // 仅扫描本环外框；环编号基于未裁剪坐标，避免边界裁剪后重复扫描。
                         if cx != rx0 && cx != rx1 && cz != rz0 && cz != rz1 {
                             continue;
                         }
                         let cell_idx = row + cx as usize;
-                        let mut process = |entries: &[(u32, Vec2)]| {
-                            for &(id, p) in entries {
+                        for buckets in &self.shard_buckets {
+                            for &(id, p) in &buckets[base + cell_idx] {
                                 if let Some((list, threshold)) = exclude
                                     && list
                                         .iter()
@@ -512,13 +645,6 @@ impl AcquireGrid {
                                     best = Some((d2, id));
                                 }
                             }
-                        };
-                        if self.sharded {
-                            for buckets in &self.shard_buckets {
-                                process(&buckets[base + cell_idx]);
-                            }
-                        } else {
-                            process(&team.cells[cell_idx]);
                         }
                     }
                 }
