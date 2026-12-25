@@ -462,22 +462,12 @@ impl AcquireGrid {
         center: Vec2,
         max_radius: f32,
         exclude: Option<(&[(UnitId, u64)], u64)>,
-        accept: impl FnMut(u32, Vec2) -> bool,
+        mut accept: impl FnMut(u32, Vec2) -> bool,
     ) -> Option<(u32, f32)> {
         if self.sharded {
             return self.nearest_enemy_sharded(own_team, center, max_radius, exclude, accept);
         }
-        self.nearest_enemy_serial(own_team, center, max_radius, exclude, accept)
-    }
 
-    fn nearest_enemy_serial(
-        &self,
-        own_team: TeamId,
-        center: Vec2,
-        max_radius: f32,
-        exclude: Option<(&[(UnitId, u64)], u64)>,
-        mut accept: impl FnMut(u32, Vec2) -> bool,
-    ) -> Option<(u32, f32)> {
         if self.total == 0
             || self.cols == 0
             || self.rows == 0
@@ -557,7 +547,7 @@ impl AcquireGrid {
             }
         }
         best.map(|(d2, id)| (id, d2.sqrt()))
-    }
+        }
 
     fn nearest_enemy_sharded(
         &self,
