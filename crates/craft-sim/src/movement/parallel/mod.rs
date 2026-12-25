@@ -52,6 +52,8 @@ pub(super) struct OptFlow<'a> {
     budget_available: bool,
     /// 分片内连续单位（通常同小队同目标）复用的最近一次流场查询。
     last_field: Option<((i32, i32), &'a FlowField)>,
+    /// 最近一次 (流场目标格, 采样格) -> 方向查询结果复用（同小队阵型锚点常落同格）。
+    last_step: FlowStepCache,
     pub(super) first_miss: Option<(i32, i32)>,
     pub(super) replanned: bool,
 }
@@ -63,6 +65,7 @@ impl<'a> OptFlow<'a> {
             cache,
             budget_available,
             last_field: None,
+            last_step: None,
             first_miss: None,
             replanned: false,
         }
@@ -80,6 +83,15 @@ impl<'a> OptFlow<'a> {
         cell: (i32, i32),
         cur_cell: (i32, i32),
     ) -> Option<(bool, Vec2)> {
+        let key = (cell, cur_cell);
+        if let Some((cached_key, result)) = self.last_step
+            && cached_key == key
+        {
+            if result.is_none() && self.budget_available && self.first_miss.is_none() {
+                self.first_miss = Some(cell);
+            }
+            return result;
+        }
         let field = if let Some((last_cell, field)) = self.last_field
             && last_cell == cell
         {
@@ -94,7 +106,7 @@ impl<'a> OptFlow<'a> {
                 None => None,
             }
         };
-        match field {
+        let result = match field {
             Some(field) => Some(flow_step_from_field(field, cur_cell)),
             None => {
                 if self.budget_available && self.first_miss.is_none() {
@@ -102,7 +114,9 @@ impl<'a> OptFlow<'a> {
                 }
                 None
             }
-        }
+        };
+        self.last_step = Some((key, result));
+        result
     }
 
     #[inline]
@@ -115,6 +129,10 @@ impl<'a> OptFlow<'a> {
 pub(super) type FlowTargetCache = Option<((u64, u64), Option<(i32, i32)>)>;
 /// 目标单元 NavReach 标签缓存：(目标单元, 连通标签)。
 pub(super) type TargetLabelCache = Option<((i32, i32), u32)>;
+/// 流场 `(目标格, 采样格)` 步进方向结果缓存。
+type FlowStepKey = ((i32, i32), (i32, i32));
+type FlowStepResult = Option<(bool, Vec2)>;
+type FlowStepCache = Option<(FlowStepKey, FlowStepResult)>;
 
 /// 单个单位并行计算期间的可变状态（与权威 `Unit` 解耦，便于按分片复用）。
 pub(super) struct MoveState {

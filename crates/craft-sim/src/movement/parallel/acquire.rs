@@ -307,7 +307,7 @@ impl MoveView<'_> {
         selected
     }
 
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn acquire_auto(
         &self,
