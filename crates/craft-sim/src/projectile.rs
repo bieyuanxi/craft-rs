@@ -62,10 +62,16 @@ pub(crate) fn projectile_kind_for(kind: UnitKind, stats: &UnitStats) -> Projecti
 
 impl SimWorld {
     pub(crate) fn rebuild_spatial(&mut self) {
-        let Self { spatial, units, .. } = self;
+        let Self {
+            spatial,
+            units,
+            hot_units,
+            ..
+        } = self;
         spatial.rebuild(units.iter().enumerate().filter_map(|(idx, u)| {
             if u.alive {
-                Some((idx as u32, Vec2::new(u.pos.x, u.pos.z)))
+                let pos = hot_units.pos[idx];
+                Some((idx as u32, Vec2::new(pos.x, pos.z)))
             } else {
                 None
             }
@@ -206,7 +212,8 @@ impl SimWorld {
             if !u.alive || u.team == team {
                 continue;
             }
-            let center = Vec2::new(u.pos.x, u.pos.z);
+            let upos = self.hot_units.pos[uid as usize];
+            let center = Vec2::new(upos.x, upos.z);
             let r = u.stats().radius.max(0.0);
             let t = if seg_len2 > 1e-12 {
                 let f = p0 - center;
@@ -236,7 +243,7 @@ impl SimWorld {
                 continue;
             };
             let y = prev.y + (next.y - prev.y) * t;
-            let base = u.pos.y;
+            let base = upos.y;
             if !y.is_finite() || y < base - 0.05 || y > base + UNIT_HIT_HEIGHT {
                 continue;
             }
@@ -300,14 +307,15 @@ impl SimWorld {
             if !u.alive || u.team == impact.team {
                 continue;
             }
-            let dx = u.pos.x - center.x;
-            let dz = u.pos.z - center.y;
+            let upos = self.hot_units.pos[uid as usize];
+            let dx = upos.x - center.x;
+            let dz = upos.z - center.y;
             let d2 = dx * dx + dz * dz;
             if d2 > shock2 + 1e-4 {
                 continue;
             }
             // 高度差约束同时作用于伤害与士气冲击，避免爆炸跨高台/深坑影响不同高度单位。
-            let base = u.pos.y;
+            let base = upos.y;
             let top = base + UNIT_HIT_HEIGHT;
             let vertical_gap = if impact.pos.y < base {
                 base - impact.pos.y
@@ -395,7 +403,7 @@ mod tests {
             let tgt = w.spawn_unit(UnitKind::Spearman, TeamId(1), Vec2::new(5.0, 5.0));
             let hp_before = w.units[tgt.0 as usize].hp;
             let spec = ImpactSpec {
-                pos: w.units[tgt.0 as usize].pos,
+                pos: w.hot_units.pos[tgt.0 as usize],
                 kind: ProjectileKind::LongArrow,
                 attacker: UnitKind::HighArcArcher,
                 team: TeamId(0),

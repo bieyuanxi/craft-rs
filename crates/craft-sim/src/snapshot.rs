@@ -195,7 +195,7 @@ impl SimWorld {
         if !u.alive {
             return None;
         }
-        Some(u.pos)
+        Some(self.hot_units.pos[id.0 as usize])
     }
 
     /// 单位当前动量向量（质量 × 速度的等效值；无效/已死亡返回 None）。
@@ -345,7 +345,7 @@ impl SimWorld {
                 id: UnitId(uid),
                 team: u.team,
                 kind: u.kind,
-                pos: u.pos,
+                pos: self.hot_units.pos[idx],
                 yaw: u.yaw,
                 hp_ratio,
                 morale,
@@ -482,8 +482,9 @@ impl SimWorld {
             }
             checked += 1;
             out.clear();
+            let pos = self.hot_units.pos[idx];
             self.spatial
-                .query_radius(Vec2::new(u.pos.x, u.pos.z), radius, &mut out);
+                .query_radius(Vec2::new(pos.x, pos.z), radius, &mut out);
             if !out.contains(&(idx as u32)) {
                 errors.push(format!("空间哈希未命中存活单位 {idx}"));
             }

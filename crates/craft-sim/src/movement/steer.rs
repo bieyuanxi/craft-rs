@@ -137,12 +137,13 @@ impl SimWorld {
     pub(crate) fn escape_unwalkable(&mut self, idx: usize, dt: f32) -> bool {
         let (alive, cur, yaw, speed, old_y) = {
             let u = &self.units[idx];
+            let pos = self.hot_units.pos[idx];
             (
                 u.alive,
-                Vec2::new(u.pos.x, u.pos.z),
+                Vec2::new(pos.x, pos.z),
                 u.yaw,
                 u.stats().speed,
-                u.pos.y,
+                pos.y,
             )
         };
         if !alive || !cur.is_finite() {
@@ -187,11 +188,11 @@ impl SimWorld {
         let new_yaw = smooth_yaw(yaw, target_yaw, TURN_RATE * dt);
         {
             let u = &mut self.units[idx];
-            u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
             u.yaw = new_yaw;
             u.stuck_ticks = 0;
         }
-        self.hot_units.set_pos(idx, new_xz);
+        self.hot_units
+            .set_pos(idx, Vec3::new(new_xz.x, new_y, new_xz.y));
         true
     }
 
@@ -286,10 +287,10 @@ impl SimWorld {
         let target_yaw = moved_vec.x.atan2(moved_vec.y);
         let new_yaw = smooth_yaw(yaw, target_yaw, TURN_RATE * dt);
         let u = &mut self.units[idx];
-        u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
         u.yaw = new_yaw;
         u.stuck_ticks = 0;
-        self.hot_units.set_pos(idx, new_xz);
+        self.hot_units
+            .set_pos(idx, Vec3::new(new_xz.x, new_y, new_xz.y));
         SteerOutcome::Moved
     }
 
@@ -308,7 +309,8 @@ impl SimWorld {
     ) -> SteerOutcome {
         let (alive, cur, yaw, old_y) = {
             let u = &self.units[idx];
-            (u.alive, Vec2::new(u.pos.x, u.pos.z), u.yaw, u.pos.y)
+            let pos = self.hot_units.pos[idx];
+            (u.alive, Vec2::new(pos.x, pos.z), u.yaw, pos.y)
         };
         if !alive || !dest.is_finite() || !cur.is_finite() {
             return SteerOutcome::Blocked;
@@ -480,8 +482,9 @@ impl SimWorld {
     /// 根据本 tick 实际位移更新单位动量，并衰减撞击失调与撞击冷却。
     #[inline]
     pub(crate) fn update_unit_momentum(&mut self, idx: usize, start_xz: Vec2, step: MomentumStep) {
+        let cur_pos = self.hot_units.pos[idx];
         let u = &mut self.units[idx];
-        let cur = Vec2::new(u.pos.x, u.pos.z);
+        let cur = Vec2::new(cur_pos.x, cur_pos.z);
         let delta = cur - start_xz;
         if delta.length_squared() <= 1e-12
             && u.momentum.length_squared() <= 1e-6

@@ -713,7 +713,8 @@ impl SimWorld {
             if let Some(u) = self.units.get(id.0 as usize)
                 && u.alive
             {
-                sum += Vec2::new(u.pos.x, u.pos.z);
+                let pos = self.hot_units.pos[id.0 as usize];
+                sum += Vec2::new(pos.x, pos.z);
                 count += 1;
             }
         }

@@ -698,7 +698,7 @@ impl SimWorld {
             }
             max_radius = max_radius.max(radius);
             sep_units.push(SepUnit {
-                pos,
+                pos: Vec2::new(pos.x, pos.z),
                 radius,
                 unit_idx: idx as u32,
             });
@@ -898,14 +898,13 @@ impl SimWorld {
             if !moved.is_finite() {
                 self.hot_units.knockback[idx] = Vec2::ZERO;
             } else if moved.length_squared() > 1e-12 {
-                let old_y = self.units[idx].pos.y;
+                let old_y = self.hot_units.pos[idx].y;
                 let new_y = match self.nav_grid.surface_height_at_world(new_xz) {
                     Some(h) if h.is_finite() => h,
                     _ => old_y,
                 };
-                let u = &mut self.units[idx];
-                u.pos = Vec3::new(new_xz.x, new_y, new_xz.y);
-                self.hot_units.set_pos(idx, new_xz);
+                self.hot_units
+                    .set_pos(idx, Vec3::new(new_xz.x, new_y, new_xz.y));
                 // 同步紧凑快照位置，供后续弹丸命中网格重建使用。
                 sep_units[dense_idx].pos = new_xz;
                 changed = true;
@@ -965,9 +964,9 @@ mod tests {
             mix(&mut hash, idx as u64);
             mix(&mut hash, u.alive as u64);
             for value in [
-                u.pos.x,
-                u.pos.y,
-                u.pos.z,
+                world.hot_units.pos[idx].x,
+                world.hot_units.pos[idx].y,
+                world.hot_units.pos[idx].z,
                 u.yaw,
                 u.hp,
                 u.momentum.x,

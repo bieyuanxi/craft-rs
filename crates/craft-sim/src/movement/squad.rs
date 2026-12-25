@@ -5,6 +5,7 @@ use crate::util::*;
 /// 汇总附近敌人的最近距离与远离合力方向（用于溃逃选向）。
 pub(crate) fn nearby_enemies_summary(
     units: &[Unit],
+    hot_pos: &[Vec3],
     candidates: &[u32],
     team: TeamId,
     pos: Vec2,
@@ -15,11 +16,12 @@ pub(crate) fn nearby_enemies_summary(
         let Some(u) = units.get(uid as usize) else {
             continue;
         };
-        if !u.alive || u.team == team || !u.pos.is_finite() {
+        let upos = hot_pos[uid as usize];
+        if !u.alive || u.team == team || !upos.is_finite() {
             continue;
         }
-        let dx = pos.x - u.pos.x;
-        let dz = pos.y - u.pos.z;
+        let dx = pos.x - upos.x;
+        let dz = pos.y - upos.z;
         let d2 = dx * dx + dz * dz;
         if !d2.is_finite() {
             continue;
@@ -150,7 +152,7 @@ impl SimWorld {
             };
             let (team, leader_pos, stats) = {
                 let u = &self.units[leader_idx];
-                (u.team, u.pos, u.stats())
+                (u.team, self.hot_units.pos[leader_idx], u.stats())
             };
             let leader_pos2 = Vec2::new(leader_pos.x, leader_pos.z);
             let (routing, due, initial, morale) = {
@@ -172,7 +174,7 @@ impl SimWorld {
                 self.acquire_grid
                     .collect_enemies(team, leader_pos2, scan_radius, scratch);
                 let (nearest, repulse) =
-                    nearby_enemies_summary(&self.units, scratch, team, leader_pos2);
+                    nearby_enemies_summary(&self.units, &self.hot_units.pos, scratch, team, leader_pos2);
                 let (retarget_due, last_damage) = {
                     let sq = &self.squads[sid];
                     (tick_index >= sq.rout_next_retarget, sq.last_damage_tick)
@@ -192,7 +194,7 @@ impl SimWorld {
                         Some(repulse.normalize())
                     } else {
                         nearest.and_then(|(enemy_id, _)| {
-                            let epos = self.units[enemy_id.0 as usize].pos;
+                            let epos = self.hot_units.pos[enemy_id.0 as usize];
                             let d = leader_pos2 - Vec2::new(epos.x, epos.z);
                             let len = d.length();
                             (len.is_finite() && len > 1e-4).then(|| d / len)
@@ -206,7 +208,7 @@ impl SimWorld {
                         // 但若原目标正朝向最近敌人（威胁换侧/被包围），立即改向。
                         let toward_nearest = nearest
                             .map(|(enemy_id, _)| {
-                                let epos = self.units[enemy_id.0 as usize].pos;
+                                let epos = self.hot_units.pos[enemy_id.0 as usize];
                                 let to_enemy = Vec2::new(epos.x, epos.z) - leader_pos2;
                                 to_target.dot(to_enemy) > 0.0
                             })
@@ -238,12 +240,12 @@ impl SimWorld {
                 self.acquire_grid
                     .collect_enemies(team, leader_pos2, scan_radius, scratch);
                 let (nearest, repulse) =
-                    nearby_enemies_summary(&self.units, scratch, team, leader_pos2);
+                    nearby_enemies_summary(&self.units, &self.hot_units.pos, scratch, team, leader_pos2);
                 let flee_dir = if repulse.length_squared() > 0.04 {
                     Some(repulse.normalize())
                 } else {
                     nearest.and_then(|(enemy_id, _)| {
-                        let epos = self.units[enemy_id.0 as usize].pos;
+                        let epos = self.hot_units.pos[enemy_id.0 as usize];
                         let d = leader_pos2 - Vec2::new(epos.x, epos.z);
                         let len = d.length();
                         (len.is_finite() && len > 1e-4).then(|| d / len)
@@ -307,7 +309,8 @@ impl SimWorld {
             let stats = self.units[leader_idx].stats();
             let (leader_team, leader_pos2) = {
                 let u = &self.units[leader_idx];
-                (u.team, Vec2::new(u.pos.x, u.pos.z))
+                let pos = self.hot_units.pos[leader_idx];
+                (u.team, Vec2::new(pos.x, pos.z))
             };
             let order = self.squads[sid].order;
             let order_offset = self.squads[sid].order_offset;
@@ -379,8 +382,8 @@ impl SimWorld {
                             tick_index,
                         )
                         && {
-                            let u = &self.units[t.0 as usize];
-                            let cpos = Vec2::new(u.pos.x, u.pos.z);
+                            let cpos3 = self.hot_units.pos[t.0 as usize];
+                            let cpos = Vec2::new(cpos3.x, cpos3.z);
                             (cpos - leader_pos2).length() <= CLEANUP_LEASH_RADIUS
                         }
                 });

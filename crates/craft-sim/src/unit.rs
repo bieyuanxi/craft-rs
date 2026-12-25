@@ -3,8 +3,6 @@ use super::*;
 pub(crate) struct Unit {
     pub(crate) team: TeamId,
     pub(crate) kind: UnitKind,
-    /// 脚底中心坐标；y 为地表高度。
-    pub(crate) pos: Vec3,
     pub(crate) yaw: f32,
     pub(crate) hp: f32,
     pub(crate) state: UnitState,
@@ -89,8 +87,8 @@ impl Unit {
 /// 避免逐单位加载大结构体缓存行；后续可逐步把更多热字段迁入并按列直接供各阶段使用。
 #[derive(Default, Debug)]
 pub(crate) struct UnitHotColumns {
-    /// 单位脚底世界坐标 XZ（与 `Unit::pos.x/z` 同步）。
-    pub(crate) pos: Vec<Vec2>,
+    /// 单位脚底世界坐标（权威列；`x/z` 为平面位置，`y` 为地表高度）。
+    pub(crate) pos: Vec<Vec3>,
     /// 阵营原始 tag（与 `Unit::team.0` 同步；阵营创建后不变）。
     pub(crate) team: Vec<u8>,
     /// 存活标记（1=alive，0=dead；与 `Unit::alive` 同步）。
@@ -103,7 +101,7 @@ pub(crate) struct UnitHotColumns {
 
 impl UnitHotColumns {
     #[inline]
-    pub(crate) fn push(&mut self, pos: Vec2, team: TeamId, alive: bool, radius: f32) {
+    pub(crate) fn push(&mut self, pos: Vec3, team: TeamId, alive: bool, radius: f32) {
         self.pos.push(pos);
         self.team.push(team.0);
         self.alive.push(u8::from(alive));
@@ -117,13 +115,13 @@ impl UnitHotColumns {
     }
 
     #[inline]
-    pub(crate) fn set_pos(&mut self, idx: usize, pos: Vec2) {
+    pub(crate) fn set_pos(&mut self, idx: usize, pos: Vec3) {
         self.pos[idx] = pos;
     }
 
     #[inline]
-    pub(crate) fn set_pos_from_vec3(&mut self, idx: usize, pos: Vec3) {
-        self.pos[idx] = Vec2::new(pos.x, pos.z);
+    pub(crate) fn set_pos_y(&mut self, idx: usize, y: f32) {
+        self.pos[idx].y = y;
     }
 
     #[inline]

@@ -41,7 +41,7 @@ impl SimWorld {
     ) {
         let pos = match hit_unit {
             Some(uid) => match self.units.get(uid as usize) {
-                Some(u) if u.alive => Vec3::new(u.pos.x, u.pos.y, u.pos.z),
+                Some(u) if u.alive => self.hot_units.pos[uid as usize],
                 _ => impact.pos,
             },
             None => impact.pos,
@@ -63,12 +63,13 @@ impl SimWorld {
             if !self.config.fire_friendly_fire && u.team == impact.team {
                 continue;
             }
-            let dx = u.pos.x - pos.x;
-            let dz = u.pos.z - pos.z;
+            let upos = self.hot_units.pos[uid as usize];
+            let dx = upos.x - pos.x;
+            let dz = upos.z - pos.z;
             if dx * dx + dz * dz > FIRE_IMPACT_RADIUS * FIRE_IMPACT_RADIUS + 1e-4 {
                 continue;
             }
-            if (u.pos.y - pos.y).abs() > FIRE_VERTICAL_TOLERANCE {
+            if (upos.y - pos.y).abs() > FIRE_VERTICAL_TOLERANCE {
                 continue;
             }
             targets.push(uid);
@@ -156,12 +157,13 @@ impl SimWorld {
                     if !self.config.fire_friendly_fire && u.team == owner_team {
                         continue;
                     }
-                    let dx = u.pos.x - pos.x;
-                    let dz = u.pos.z - pos.z;
+                    let upos = self.hot_units.pos[uid as usize];
+                    let dx = upos.x - pos.x;
+                    let dz = upos.z - pos.z;
                     if dx * dx + dz * dz > radius2 + 1e-4 {
                         continue;
                     }
-                    if (u.pos.y - pos.y).abs() > FIRE_VERTICAL_TOLERANCE {
+                    if (upos.y - pos.y).abs() > FIRE_VERTICAL_TOLERANCE {
                         continue;
                     }
                     targets.push(uid);
@@ -311,7 +313,7 @@ mod tests {
         w.units[uid as usize].lod_stride = 4;
         w.rebuild_spatial();
         let mut scratch = Vec::new();
-        let pos = w.units[uid as usize].pos;
+        let pos = w.hot_units.pos[uid as usize];
         w.handle_fire_pot_impact(impact_at(pos, TeamId(0)), Some(uid), &mut scratch);
         assert_eq!(w.fire_patch_count(), 1);
         w.update_fire(&mut scratch);
@@ -353,7 +355,7 @@ mod tests {
                 .0;
             w.rebuild_spatial();
             let mut scratch = Vec::new();
-            let pos = w.units[uid as usize].pos;
+            let pos = w.hot_units.pos[uid as usize];
             w.handle_fire_pot_impact(impact_at(pos, TeamId(0)), Some(uid), &mut scratch);
             if two_patches {
                 w.handle_fire_pot_impact(impact_at(pos, TeamId(0)), Some(uid), &mut scratch);
@@ -446,8 +448,7 @@ mod tests {
             Formation::Line,
         );
         let uid = w.squad_members(sid)[0].0;
-        w.units[uid as usize].pos = Vec3::new(12.0, 0.0, 10.0);
-        w.sync_hot_unit(uid as usize);
+        w.hot_units.pos[uid as usize] = Vec3::new(12.0, 0.0, 10.0);
         w.rebuild_spatial();
         let mut scratch = Vec::new();
         // 爆心 (10,10)，骑兵距 2.0m：不吃 1.5m 爆燃，仅进入 2.8m 火场灼烧。
@@ -528,14 +529,13 @@ mod tests {
             .0;
         w.rebuild_spatial();
         let mut scratch = Vec::new();
-        let pos = w.units[uid as usize].pos;
+        let pos = w.hot_units.pos[uid as usize];
         w.handle_fire_pot_impact(impact_at(pos, TeamId(0)), Some(uid), &mut scratch);
         for _ in 0..8 {
             w.update_fire(&mut scratch);
         }
         // 离开火场并持续观察：余烬应继续 1.5s 内跳伤后停止。
-        w.units[uid as usize].pos = Vec3::new(30.0, 0.0, 10.0);
-        w.sync_hot_unit(uid as usize);
+        w.hot_units.pos[uid as usize] = Vec3::new(30.0, 0.0, 10.0);
         let hp_leave = w.units[uid as usize].hp;
         let mut hits_after_leave = 0u32;
         let mut last_hp = hp_leave;

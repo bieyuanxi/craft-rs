@@ -274,6 +274,7 @@ impl AcquireGrid {
                 .zip(&hot_team[range])
                 .enumerate()
             {
+                let pos = Vec2::new(pos.x, pos.z);
                 if alive == 0 || !pos.is_finite() {
                     continue;
                 }
@@ -725,7 +726,10 @@ mod tests {
             .enumerate()
             .take(64)
             .filter(|(_, u)| u.alive)
-            .map(|(idx, u)| (idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
+            .map(|(idx, u)| {
+                let pos = world.hot_units.pos[idx];
+                (idx as u32, u.team, Vec2::new(pos.x, pos.z))
+            })
             .collect();
         serial.rebuild(seed_items.iter().copied());
         serial_shadow.rebuild(seed_items.iter().copied());
@@ -734,7 +738,10 @@ mod tests {
             .iter()
             .enumerate()
             .filter(|(_, u)| u.alive)
-            .map(|(idx, u)| (idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
+            .map(|(idx, u)| {
+                let pos = world.hot_units.pos[idx];
+                (idx as u32, u.team, Vec2::new(pos.x, pos.z))
+            })
             .collect();
         serial.rebuild(items.iter().copied());
         serial_shadow.rebuild(items.iter().copied());

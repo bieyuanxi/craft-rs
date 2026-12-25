@@ -107,26 +107,20 @@ impl SimWorld {
         self.stage_pool.workers()
     }
 
-    /// 将单个单位的位置/阵营/存活热列同步到 `Unit` 当前值（测试直接改 Unit 后使用）。
+    /// 将单个单位的阵营/存活/半径热列同步到 `Unit` 当前值（位置热列为权威存储）。
     #[cfg(test)]
     pub(crate) fn sync_hot_unit(&mut self, idx: usize) {
         let u = &self.units[idx];
-        self.hot_units.pos[idx] = Vec2::new(u.pos.x, u.pos.z);
         self.hot_units.team[idx] = u.team.0;
         self.hot_units.alive[idx] = u8::from(u.alive);
         self.hot_units.radius[idx] = u.kind.def().stats.radius.max(0.0);
     }
 
-    /// 调试构建下核对热列镜像与 `Unit` 一致，防止遗漏新增的位置/死亡写路径。
+    /// 调试构建下核对热列镜像与 `Unit` 一致，防止遗漏新增的阵营/死亡/半径写路径。
     #[cfg(debug_assertions)]
     pub(crate) fn debug_verify_hot_columns(&self) {
         assert_eq!(self.hot_units.len(), self.units.len());
         for (idx, u) in self.units.iter().enumerate() {
-            assert_eq!(
-                self.hot_units.pos[idx],
-                Vec2::new(u.pos.x, u.pos.z),
-                "hot pos mismatch at unit {idx}"
-            );
             assert_eq!(self.hot_units.team[idx], u.team.0, "hot team mismatch at unit {idx}");
             assert_eq!(
                 self.hot_units.alive[idx],
@@ -158,12 +152,13 @@ impl SimWorld {
         for idx in 0..self.units.len() {
             let unit = &mut self.units[idx];
             if unit.alive {
-                let p = Vec2::new(unit.pos.x, unit.pos.z);
+                let pos = self.hot_units.pos[idx];
+                let p = Vec2::new(pos.x, pos.z);
                 // 无地表高度（不可行走/界外）时保留原 y，避免静默埋到 0。
                 if let Some(h) = grid.surface_height_at_world(p)
                     && h.is_finite()
                 {
-                    unit.pos.y = h;
+                    self.hot_units.set_pos_y(idx, h);
                 }
                 unit.stuck_ticks = 0;
                 unit.has_avoid_targets = false;
@@ -249,19 +244,20 @@ impl SimWorld {
         let wz1 = origin.y + (max_z as f32 + 2.0) * cs;
         let grid = &self.nav_grid;
         for idx in 0..self.units.len() {
-            let unit = &mut self.units[idx];
-            if !unit.alive {
+            if !self.units[idx].alive {
                 continue;
             }
-            if unit.pos.x < wx0 || unit.pos.x > wx1 || unit.pos.z < wz0 || unit.pos.z > wz1 {
+            let pos = self.hot_units.pos[idx];
+            if pos.x < wx0 || pos.x > wx1 || pos.z < wz0 || pos.z > wz1 {
                 continue;
             }
-            let p = Vec2::new(unit.pos.x, unit.pos.z);
+            let p = Vec2::new(pos.x, pos.z);
             if let Some(h) = grid.surface_height_at_world(p)
                 && h.is_finite()
             {
-                unit.pos.y = h;
+                self.hot_units.set_pos_y(idx, h);
             }
+            let unit = &mut self.units[idx];
             unit.stuck_ticks = 0;
             unit.has_avoid_targets = false;
             unit.momentum = Vec2::ZERO;
@@ -488,7 +484,8 @@ impl SimWorld {
                 if let Some(u) = self.units.get(mid.0 as usize)
                     && u.alive
                 {
-                    c += Vec2::new(u.pos.x, u.pos.z);
+                    let pos = self.hot_units.pos[mid.0 as usize];
+                    c += Vec2::new(pos.x, pos.z);
                     n += 1;
                 }
             }
@@ -584,11 +581,12 @@ impl SimWorld {
             }
             alive_units += 1;
             *team_alive.entry(u.team).or_insert(0) += 1;
-            if (!(u.pos.x.is_finite() && u.pos.y.is_finite() && u.pos.z.is_finite())
+            let pos = self.hot_units.pos[idx];
+            if (!(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite())
                 || !u.yaw.is_finite())
                 && errors.len() < MAX_ERRORS
             {
-                errors.push(format!("单位 {idx} 状态非有限值: pos={:?} yaw={}", u.pos, u.yaw));
+                errors.push(format!("单位 {idx} 状态非有限值: pos={:?} yaw={}", pos, u.yaw));
             }
             if (!(u.momentum.x.is_finite() && u.momentum.y.is_finite())
                 || !(self.hot_units.knockback[idx].x.is_finite()
@@ -741,7 +739,6 @@ impl SimWorld {
         self.units.push(Unit {
             team,
             kind,
-            pos: spawn_pos,
             yaw: 0.0,
             hp: stats.max_hp,
             state: UnitState::Idle,
@@ -770,12 +767,7 @@ impl SimWorld {
             charge_arrived: false,
             has_avoid_targets: false,
         });
-        self.hot_units.push(
-            Vec2::new(spawn_pos.x, spawn_pos.z),
-            team,
-            true,
-            stats.radius.max(0.0),
-        );
+        self.hot_units.push(spawn_pos, team, true, stats.radius.max(0.0));
         self.unit_rng.push(rng);
         self.unit_orders.push(None);
         self.init_unit_capabilities(kind, id, pos);

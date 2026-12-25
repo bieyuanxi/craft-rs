@@ -122,7 +122,7 @@ impl SimWorld {
             }
             let dt = dt * stride as f32;
             let momentum_step = momentum_steps[((stride as usize).saturating_sub(1)).min(2)];
-            let start_pos = self.units[idx].pos;
+            let start_pos = self.hot_units.pos[idx];
             let start_xz = Vec2::new(start_pos.x, start_pos.z);
             if self.escape_unwalkable(idx, dt) {
                 self.update_unit_momentum(idx, start_xz, momentum_step);
@@ -396,7 +396,7 @@ impl SimWorld {
                             );
                             let mut can_hit = false;
                             if let Some(enemy) = enemy {
-                                let epos3 = self.units[enemy.0 as usize].pos;
+                                let epos3 = self.hot_units.pos[enemy.0 as usize];
                                 let epos = Vec2::new(epos3.x, epos3.z);
                                 let dist = (epos - pos2).length();
                                 can_hit = !pressing
@@ -447,7 +447,7 @@ impl SimWorld {
                                 None => (None, false),
                             };
                             if let Some(enemy) = enemy {
-                                let epos3 = self.units[enemy.0 as usize].pos;
+                                let epos3 = self.hot_units.pos[enemy.0 as usize];
                                 let epos = Vec2::new(epos3.x, epos3.z);
                                 let dist = (epos - pos2).length();
                                 let can_hit = !(pressing && stance == Stance::Aggressive)
@@ -520,7 +520,7 @@ impl SimWorld {
                     Some(Order::AttackTarget { target: tid }) => {
                         if is_valid_enemy_target(&self.units, team, *tid) {
                             new_target = Some(*tid);
-                            let tpos3 = self.units[tid.0 as usize].pos;
+                            let tpos3 = self.hot_units.pos[tid.0 as usize];
                             let tpos = Vec2::new(tpos3.x, tpos3.z);
                             let dist = (tpos - pos2).length();
                             let can_hit = !pressing
@@ -601,7 +601,7 @@ impl SimWorld {
                                 scratch,
                             );
                             if let Some(enemy) = enemy {
-                                let epos3 = self.units[enemy.0 as usize].pos;
+                                let epos3 = self.hot_units.pos[enemy.0 as usize];
                                 let epos = Vec2::new(epos3.x, epos3.z);
                                 let dist = (epos - pos2).length();
                                 let line_clear =
@@ -707,7 +707,7 @@ impl SimWorld {
                             if let Some(enemy) = enemy
                                 && stance == Stance::Aggressive
                             {
-                                let epos3 = self.units[enemy.0 as usize].pos;
+                                let epos3 = self.hot_units.pos[enemy.0 as usize];
                                 let epos = Vec2::new(epos3.x, epos3.z);
                                 let dist = (epos - pos2).length();
                                 let can_hit = !pressing

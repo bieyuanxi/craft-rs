@@ -333,7 +333,7 @@ impl SimWorld {
                 order_is_charge,
                 team: u.team,
                 kind: u.kind,
-                pos: u.pos,
+                pos: self.hot_units.pos[idx],
                 yaw: u.yaw,
                 target: u.target,
                 cooldown: u.attack_cooldown,
@@ -377,7 +377,7 @@ impl SimWorld {
             }
             let target_dist = target.and_then(|tid| {
                 is_valid_enemy_target(&self.units, team, tid).then(|| {
-                    let tp = self.units[tid.0 as usize].pos;
+                    let tp = self.hot_units.pos[tid.0 as usize];
                     let dx = tp.x - pos.x;
                     let dz = tp.z - pos.z;
                     (dx * dx + dz * dz).sqrt()
@@ -424,7 +424,7 @@ impl SimWorld {
                 self.clear_attack_phase(idx);
                 return;
             }
-            let target_pos = self.units[tid.0 as usize].pos;
+            let target_pos = self.hot_units.pos[tid.0 as usize];
             let dx = target_pos.x - pos.x;
             let dz = target_pos.z - pos.z;
             let dist = (dx * dx + dz * dz).sqrt();
@@ -462,7 +462,7 @@ impl SimWorld {
         if !is_valid_enemy_target(&self.units, team, tid) {
             return;
         }
-        let target_pos = self.units[tid.0 as usize].pos;
+        let target_pos = self.hot_units.pos[tid.0 as usize];
         let dx = target_pos.x - pos.x;
         let dz = target_pos.z - pos.z;
         let dist = (dx * dx + dz * dz).sqrt();
@@ -656,15 +656,16 @@ impl SimWorld {
             if !v.alive || v.team == team || vidx as usize == idx {
                 continue;
             }
-            let dx = v.pos.x - pos.x;
-            let dz = v.pos.z - pos.z;
+            let vpos = self.hot_units.pos[vidx as usize];
+            let dx = vpos.x - pos.x;
+            let dz = vpos.z - pos.z;
             if dx * dx + dz * dz > radius_sq {
                 continue;
             }
-            if (v.pos.y - pos.y).abs() > SPLASH_VERTICAL_TOLERANCE {
+            if (vpos.y - pos.y).abs() > SPLASH_VERTICAL_TOLERANCE {
                 continue;
             }
-            if !attack_line_clear(terrain, false, pos, v.pos) {
+            if !attack_line_clear(terrain, false, pos, vpos) {
                 continue;
             }
             scratch[write] = vidx;
@@ -677,8 +678,9 @@ impl SimWorld {
                 continue;
             }
             let target_kind = victim.kind;
-            let dx = victim.pos.x - pos.x;
-            let dz = victim.pos.z - pos.z;
+            let victim_pos = self.hot_units.pos[vidx as usize];
+            let dx = victim_pos.x - pos.x;
+            let dz = victim_pos.z - pos.z;
             let dist = (dx * dx + dz * dz).sqrt();
             let raw = stats.attack_damage * spin.damage_mult;
             let final_damage = effective_damage(kind, target_kind, raw, false);
@@ -771,7 +773,7 @@ impl SimWorld {
             }
             let (team, kind, pos) = {
                 let u = &self.units[idx];
-                (u.team, u.kind, u.pos)
+                (u.team, u.kind, self.hot_units.pos[idx])
             };
             self.alive_unit_count = self.alive_unit_count.saturating_sub(1);
             if let Some(stats) = self.teams.get_mut(&team) {
@@ -926,9 +928,10 @@ mod tests {
                 out.push(u.hp.to_bits() as u64);
                 out.push(u.state as u64);
                 out.push(u.target.map_or(u32::MAX as u64, |id| id.0 as u64));
-                out.push(u.pos.x.to_bits() as u64);
-                out.push(u.pos.y.to_bits() as u64);
-                out.push(u.pos.z.to_bits() as u64);
+                let pos = world.hot_units.pos[idx];
+                out.push(pos.x.to_bits() as u64);
+                out.push(pos.y.to_bits() as u64);
+                out.push(pos.z.to_bits() as u64);
                 out.push(u.yaw.to_bits() as u64);
                 out.push(u.charge.to_bits() as u64);
                 out.push(u.stagger.to_bits() as u64);
@@ -1023,8 +1026,7 @@ mod tests {
         );
 
         // 弓模式：目标移出 2.2m 切武器区间；1.2m 眼位可越过 1m 矮墙正常开火。
-        world.units[enemy.0 as usize].pos = Vec3::new(20.0, 0.0, 25.0);
-        world.sync_hot_unit(enemy.0 as usize);
+        world.hot_units.pos[enemy.0 as usize] = Vec3::new(20.0, 0.0, 25.0);
         {
             let ha_idx = ha.0 as usize;
             let state = world
@@ -1071,8 +1073,8 @@ mod tests {
             Vec2::new(-IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
         let moved = world.apply_separation(dt);
         assert!(moved, "击退位移应更新单位位置");
-        let knight_pos = world.units[knight.0 as usize].pos;
-        let target_pos = world.units[target.0 as usize].pos;
+        let knight_pos = world.hot_units.pos[knight.0 as usize];
+        let target_pos = world.hot_units.pos[target.0 as usize];
         let dist = (target_pos.x - knight_pos.x).abs();
         assert!(
             (ROSE_SPIN_RADIUS - 0.02..=ROSE_SPIN_RADIUS).contains(&dist),
@@ -1195,8 +1197,7 @@ mod tests {
         assert!(started, "贴身并完成换武器后应进入短剑前摇");
         let hp_before = w.units[tgt.0 as usize].hp;
         // 命中帧前把目标移到 2.5m：仍在 3.0m 切弓滞回内，但超出短剑 2.0m 射程。
-        w.units[tgt.0 as usize].pos = Vec3::new(20.0, 0.0, 22.5);
-        w.sync_hot_unit(tgt.0 as usize);
+        w.hot_units.pos[tgt.0 as usize] = Vec3::new(20.0, 0.0, 22.5);
         let mut whiffed = false;
         for _ in 0..8 {
             w.tick(&terrain);
@@ -1238,8 +1239,7 @@ mod tests {
         let hp_before = w.units[tgt.0 as usize].hp;
         // 命中帧前把目标拉开到射程外（仍在自动索敌半径内，避免移动层直接清目标），
         // 模拟目标走位脱离；命中帧重新校验射程失败应挥空。
-        w.units[tgt.0 as usize].pos = Vec3::new(20.0, 0.0, 25.4);
-        w.sync_hot_unit(tgt.0 as usize);
+        w.hot_units.pos[tgt.0 as usize] = Vec3::new(20.0, 0.0, 25.4);
         let mut whiffed = false;
         for _ in 0..10 {
             w.tick(&terrain);

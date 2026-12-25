@@ -19,10 +19,11 @@ impl SimWorld {
     ) -> KiteCommand {
         let (team, pos2, retreating, next_refresh) = {
             let u = &self.units[idx];
+            let pos = self.hot_units.pos[idx];
             let state = self.horse_archer_state(idx);
             (
                 u.team,
-                Vec2::new(u.pos.x, u.pos.z),
+                Vec2::new(pos.x, pos.z),
                 state.is_some_and(|s| s.kite_retreating),
                 state.map_or(0, |s| s.next_threat_refresh),
             )
@@ -38,11 +39,12 @@ impl SimWorld {
                 let Some(v) = self.units.get(uid as usize) else {
                     continue;
                 };
-                if !v.alive || v.team == team || !v.pos.is_finite() {
+                let vpos = self.hot_units.pos[uid as usize];
+                if !v.alive || v.team == team || !vpos.is_finite() {
                     continue;
                 }
-                let dx = v.pos.x - pos2.x;
-                let dz = v.pos.z - pos2.y;
+                let dx = vpos.x - pos2.x;
+                let dz = vpos.z - pos2.y;
                 let d2 = dx * dx + dz * dz;
                 if !d2.is_finite() || d2 > sk.kite_stop * sk.kite_stop {
                     continue;
@@ -69,9 +71,10 @@ impl SimWorld {
             && let Some(v) = self.units.get(tid.0 as usize)
             && v.alive
             && v.team != team
-            && v.pos.is_finite()
+            && self.hot_units.pos[tid.0 as usize].is_finite()
         {
-            let tp = Vec2::new(v.pos.x, v.pos.z);
+            let vpos = self.hot_units.pos[tid.0 as usize];
+            let tp = Vec2::new(vpos.x, vpos.z);
             let dist = (tp - pos2).length();
             if dist.is_finite() && dist < sk.kite_stop && (retreating || dist <= sk.kite_start) {
                 threat = Some((tid, dist, tp));

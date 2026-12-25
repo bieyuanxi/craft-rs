@@ -137,7 +137,8 @@ impl MoveView<'_> {
         let Some(t) = self.units.get(target.0 as usize) else {
             return false;
         };
-        if !t.alive || t.team == origin.team || !t.pos.is_finite() {
+        let tpos = self.hot_pos[target.0 as usize];
+        if !t.alive || t.team == origin.team || !tpos.is_finite() {
             return false;
         }
         if !state.has_avoid_targets {
@@ -160,9 +161,9 @@ impl MoveView<'_> {
         if !self.shared_target_usable(state, target, tick_index) {
             return false;
         }
-        let t = &self.units[target.0 as usize];
-        let dx = t.pos.x - state.pos.x;
-        let dz = t.pos.z - state.pos.z;
+        let tpos = self.hot_pos[target.0 as usize];
+        let dx = tpos.x - state.pos.x;
+        let dz = tpos.z - state.pos.z;
         let d2 = dx * dx + dz * dz;
         d2.is_finite() && d2 <= radius * radius
     }
@@ -203,7 +204,7 @@ impl MoveView<'_> {
         if let Some(t) = cur_target
             && self.quick_target_usable(state, t, radius, tick_index)
         {
-            let tp = self.units[t.0 as usize].pos;
+            let tp = self.hot_pos[t.0 as usize];
             if attack_los_clear(self.terrain, &stats, active, cur_pos, tp) {
                 return Some(t);
             }
@@ -219,6 +220,7 @@ impl MoveView<'_> {
 
         let nearest = {
             let units = self.units;
+            let hot_pos = self.hot_pos;
             let avoid = state.avoid_targets();
             let avoid_empty = avoid.is_empty();
             let mut best: Option<(f32, u32)> = None;
@@ -229,8 +231,9 @@ impl MoveView<'_> {
                 if !u.alive || u.team == team {
                     continue;
                 }
-                let dx = u.pos.x - pos2.x;
-                let dz = u.pos.z - pos2.y;
+                let upos = hot_pos[uid as usize];
+                let dx = upos.x - pos2.x;
+                let dz = upos.z - pos2.y;
                 let d2 = dx * dx + dz * dz;
                 if !d2.is_finite() || d2 > radius2 {
                     continue;
@@ -249,7 +252,7 @@ impl MoveView<'_> {
             best.map(|(_, uid)| uid)
         };
         if let Some(uid) = nearest {
-            let tp = self.units[uid as usize].pos;
+            let tp = self.hot_pos[uid as usize];
             if attack_los_clear(self.terrain, &stats, active, cur_pos, tp) {
                 return Some(UnitId(uid));
             }
@@ -257,11 +260,13 @@ impl MoveView<'_> {
 
         {
             let units = self.units;
+            let hot_pos = self.hot_pos;
             let dist2_of = |uid: u32| -> f32 {
                 match units.get(uid as usize) {
-                    Some(u) => {
-                        let dx = u.pos.x - pos2.x;
-                        let dz = u.pos.z - pos2.y;
+                    Some(_) => {
+                        let upos = hot_pos[uid as usize];
+                        let dx = upos.x - pos2.x;
+                        let dz = upos.z - pos2.y;
                         dx * dx + dz * dz
                     }
                     None => f32::INFINITY,
@@ -281,8 +286,9 @@ impl MoveView<'_> {
             if !u.alive || u.team == team {
                 continue;
             }
-            let dx = u.pos.x - pos2.x;
-            let dz = u.pos.z - pos2.y;
+            let upos = self.hot_pos[uid as usize];
+            let dx = upos.x - pos2.x;
+            let dz = upos.z - pos2.y;
             let d2 = dx * dx + dz * dz;
             if !d2.is_finite() || d2 > radius2 {
                 continue;
@@ -291,7 +297,7 @@ impl MoveView<'_> {
             if avoid_active(state.avoid_targets(), tid, tick_index) {
                 continue;
             }
-            if !attack_los_clear(self.terrain, &stats, active, cur_pos, u.pos) {
+            if !attack_los_clear(self.terrain, &stats, active, cur_pos, upos) {
                 if blocked_len < blocked.len() {
                     blocked[blocked_len] = tid;
                     blocked_len += 1;
@@ -371,7 +377,7 @@ impl MoveView<'_> {
                 .as_ref()
                 .map_or(WeaponMode::Bow, |h| h.weapon_mode);
             let active = u.kind.active_weapon(weapon_mode);
-            let tp = self.units[target.0 as usize].pos;
+            let tp = self.hot_pos[target.0 as usize];
             attack_los_clear(self.terrain, &stats, active, cur_pos, tp)
         };
 
@@ -454,11 +460,12 @@ impl MoveView<'_> {
                 let Some(v) = self.units.get(uid as usize) else {
                     continue;
                 };
-                if !v.alive || v.team == team || !v.pos.is_finite() {
+                let vpos = self.hot_pos[uid as usize];
+                if !v.alive || v.team == team || !vpos.is_finite() {
                     continue;
                 }
-                let dx = v.pos.x - pos2.x;
-                let dz = v.pos.z - pos2.y;
+                let dx = vpos.x - pos2.x;
+                let dz = vpos.z - pos2.y;
                 let d2 = dx * dx + dz * dz;
                 if !d2.is_finite() || d2 > sk.kite_stop * sk.kite_stop {
                     continue;
@@ -484,9 +491,10 @@ impl MoveView<'_> {
             && let Some(v) = self.units.get(tid.0 as usize)
             && v.alive
             && v.team != team
-            && v.pos.is_finite()
+            && self.hot_pos[tid.0 as usize].is_finite()
         {
-            let tp = Vec2::new(v.pos.x, v.pos.z);
+            let vpos = self.hot_pos[tid.0 as usize];
+            let tp = Vec2::new(vpos.x, vpos.z);
             let dist = (tp - pos2).length();
             if dist.is_finite() && dist < sk.kite_stop && (retreating || dist <= sk.kite_start) {
                 threat = Some((tid, dist, tp));

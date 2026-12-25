@@ -32,6 +32,7 @@ use unit::compute_shard;
 /// 移动阶段并行计算的只读世界视图（不含任何可变共享状态）。
 pub(super) struct MoveView<'a> {
     pub(super) units: &'a [Unit],
+    pub(super) hot_pos: &'a [Vec3],
     pub(super) squads: &'a [Squad],
     pub(super) nav_grid: &'a NavGrid,
     pub(super) reach: &'a NavReach,
@@ -200,7 +201,7 @@ impl MoveState {
     pub(super) fn load(&mut self, view: &MoveView<'_>, idx: usize) {
         let u = &view.units[idx];
         self.idx = idx;
-        self.pos = u.pos;
+        self.pos = view.hot_pos[idx];
         self.yaw = u.yaw;
         self.target = u.target;
         self.state = u.state;
@@ -307,6 +308,7 @@ impl SimWorld {
             {
                 let Self {
                     units,
+                    hot_units,
                     squads,
                     nav_grid,
                     reach,
@@ -322,6 +324,7 @@ impl SimWorld {
                 } = self;
                 let view = MoveView {
                     units,
+                    hot_pos: &hot_units.pos,
                     squads,
                     nav_grid,
                     reach,
@@ -419,8 +422,7 @@ fn apply_outputs(
     for shard in &move_shards[..shards] {
         for out in &shard.units {
             let u = &mut units[out.idx as usize];
-            u.pos = out.pos;
-            hot_units.set_pos_from_vec3(out.idx as usize, out.pos);
+            hot_units.set_pos(out.idx as usize, out.pos);
             u.yaw = out.yaw;
             u.target = out.target;
             u.state = out.state;

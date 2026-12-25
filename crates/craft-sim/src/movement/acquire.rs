@@ -101,7 +101,8 @@ impl SimWorld {
         let Some(t) = self.units.get(target.0 as usize) else {
             return false;
         };
-        if !t.alive || t.team == origin.team || !t.pos.is_finite() {
+        let tpos = self.hot_units.pos[target.0 as usize];
+        if !t.alive || t.team == origin.team || !tpos.is_finite() {
             return false;
         }
         if !origin.has_avoid_targets {
@@ -124,10 +125,10 @@ impl SimWorld {
         if !self.shared_target_usable(origin_idx, target, tick_index) {
             return false;
         }
-        let origin = &self.units[origin_idx];
-        let t = &self.units[target.0 as usize];
-        let dx = t.pos.x - origin.pos.x;
-        let dz = t.pos.z - origin.pos.z;
+        let origin_pos = self.hot_units.pos[origin_idx];
+        let target_pos = self.hot_units.pos[target.0 as usize];
+        let dx = target_pos.x - origin_pos.x;
+        let dz = target_pos.z - origin_pos.z;
         let d2 = dx * dx + dz * dz;
         d2.is_finite() && d2 <= radius * radius
     }
@@ -150,7 +151,7 @@ impl SimWorld {
             let u = self.units.get(origin_idx)?;
             (
                 u.team,
-                u.pos,
+                self.hot_units.pos[origin_idx],
                 u.stats(),
                 u.alive,
                 self.weapon_mode(origin_idx),
@@ -167,7 +168,7 @@ impl SimWorld {
         if let Some(t) = cur_target
             && self.quick_target_usable(origin_idx, t, radius, tick_index)
         {
-            let tp = self.units[t.0 as usize].pos;
+            let tp = self.hot_units.pos[t.0 as usize];
             if attack_los_clear(terrain, &stats, active, cur_pos, tp) {
                 return Some(t);
             }
@@ -185,6 +186,7 @@ impl SimWorld {
         // 常见路径：不排序，直接单遍找最近候选，LOS 通过即返回。
         let nearest = {
             let units = &self.units;
+            let hot_pos = &self.hot_units.pos;
             let avoid = self.avoid_targets_for(origin_idx);
             let avoid_empty = avoid.is_empty();
             let mut best: Option<(f32, u32)> = None;
@@ -195,8 +197,9 @@ impl SimWorld {
                 if !u.alive || u.team == team {
                     continue;
                 }
-                let dx = u.pos.x - pos2.x;
-                let dz = u.pos.z - pos2.y;
+                let upos = hot_pos[uid as usize];
+                let dx = upos.x - pos2.x;
+                let dz = upos.z - pos2.y;
                 let d2 = dx * dx + dz * dz;
                 if !d2.is_finite() || d2 > radius2 {
                     continue;
@@ -215,7 +218,7 @@ impl SimWorld {
             best.map(|(_, uid)| uid)
         };
         if let Some(uid) = nearest {
-            let tp = self.units[uid as usize].pos;
+            let tp = self.hot_units.pos[uid as usize];
             if attack_los_clear(terrain, &stats, active, cur_pos, tp) {
                 return Some(UnitId(uid));
             }
@@ -224,11 +227,13 @@ impl SimWorld {
         // 3. 最近候选被遮挡（少见）：按距离+id 排序后线性扫描，最多记录 8 个遮挡目标。
         {
             let units = &self.units;
+            let hot_pos = &self.hot_units.pos;
             let dist2_of = |uid: u32| -> f32 {
                 match units.get(uid as usize) {
-                    Some(u) => {
-                        let dx = u.pos.x - pos2.x;
-                        let dz = u.pos.z - pos2.y;
+                    Some(_) => {
+                        let upos = hot_pos[uid as usize];
+                        let dx = upos.x - pos2.x;
+                        let dz = upos.z - pos2.y;
                         dx * dx + dz * dz
                     }
                     None => f32::INFINITY,
@@ -248,8 +253,9 @@ impl SimWorld {
             if !u.alive || u.team == team {
                 continue;
             }
-            let dx = u.pos.x - pos2.x;
-            let dz = u.pos.z - pos2.y;
+            let upos = self.hot_units.pos[uid as usize];
+            let dx = upos.x - pos2.x;
+            let dz = upos.z - pos2.y;
             let d2 = dx * dx + dz * dz;
             if !d2.is_finite() || d2 > radius2 {
                 continue;
@@ -258,7 +264,7 @@ impl SimWorld {
             if avoid_active(self.avoid_targets_for(origin_idx), tid, tick_index) {
                 continue;
             }
-            if !attack_los_clear(terrain, &stats, active, cur_pos, u.pos) {
+            if !attack_los_clear(terrain, &stats, active, cur_pos, upos) {
                 if blocked_len < blocked.len() {
                     blocked[blocked_len] = tid;
                     blocked_len += 1;
@@ -295,7 +301,7 @@ impl SimWorld {
         let (cur_pos, stats, squad, manual_targeting, weapon_mode) = {
             let u = &self.units[idx];
             (
-                u.pos,
+                self.hot_units.pos[idx],
                 u.stats(),
                 u.squad,
                 u.manual_order || u.manual_stance.is_some(),
@@ -318,7 +324,7 @@ impl SimWorld {
                     let los_due = active_tick
                         .wrapping_add((idx as u64).wrapping_mul(7))
                         .is_multiple_of(MEMBER_LOS_CHECK_STRIDE);
-                    let tp = self.units[t.0 as usize].pos;
+                    let tp = self.hot_units.pos[t.0 as usize];
                     if !(los_due && !attack_los_clear(terrain, &stats, active, cur_pos, tp)) {
                         return Some(t);
                     }
@@ -331,7 +337,7 @@ impl SimWorld {
                     if !refresh {
                         return Some(t);
                     }
-                    let tp = self.units[t.0 as usize].pos;
+                    let tp = self.hot_units.pos[t.0 as usize];
                     if attack_los_clear(terrain, &stats, active, cur_pos, tp) {
                         return Some(t);
                     }
@@ -354,7 +360,7 @@ impl SimWorld {
             if !refresh {
                 return Some(t);
             }
-            let tp = self.units[t.0 as usize].pos;
+            let tp = self.hot_units.pos[t.0 as usize];
             if attack_los_clear(terrain, &stats, active, cur_pos, tp) {
                 return Some(t);
             }
@@ -386,7 +392,8 @@ impl SimWorld {
         let rebuild_serial = |acquire_grid: &mut AcquireGrid| {
             acquire_grid.rebuild(units.iter().enumerate().filter_map(|(idx, u)| {
                 if u.alive {
-                    Some((idx as u32, u.team, Vec2::new(u.pos.x, u.pos.z)))
+                    let pos = hot_units.pos[idx];
+                    Some((idx as u32, u.team, Vec2::new(pos.x, pos.z)))
                 } else {
                     None
                 }

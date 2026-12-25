@@ -422,7 +422,7 @@ fn compute_unit_inner(
                     );
                     let mut can_hit = false;
                     if let Some(enemy) = enemy {
-                        let epos3 = view.units[enemy.0 as usize].pos;
+                        let epos3 = view.hot_pos[enemy.0 as usize];
                         let epos = Vec2::new(epos3.x, epos3.z);
                         let dist = (epos - pos2).length();
                         can_hit = !pressing
@@ -472,7 +472,7 @@ fn compute_unit_inner(
                         None => (None, false),
                     };
                     if let Some(enemy) = enemy {
-                        let epos3 = view.units[enemy.0 as usize].pos;
+                        let epos3 = view.hot_pos[enemy.0 as usize];
                         let epos = Vec2::new(epos3.x, epos3.z);
                         let dist = (epos - pos2).length();
                         let can_hit = !(pressing && stance == Stance::Aggressive)
@@ -552,7 +552,7 @@ fn compute_unit_inner(
             Some(Order::AttackTarget { target: tid }) => {
                 if is_valid_enemy_target(view.units, team, *tid) {
                     new_target = Some(*tid);
-                    let tpos3 = view.units[tid.0 as usize].pos;
+                    let tpos3 = view.hot_pos[tid.0 as usize];
                     let tpos = Vec2::new(tpos3.x, tpos3.z);
                     let dist = (tpos - pos2).length();
                     let can_hit = !pressing
@@ -624,7 +624,7 @@ fn compute_unit_inner(
                         scratch,
                     );
                     if let Some(enemy) = enemy {
-                        let epos3 = view.units[enemy.0 as usize].pos;
+                        let epos3 = view.hot_pos[enemy.0 as usize];
                         let epos = Vec2::new(epos3.x, epos3.z);
                         let dist = (epos - pos2).length();
                         let line_clear =
@@ -724,7 +724,7 @@ fn compute_unit_inner(
                     if let Some(enemy) = enemy
                         && stance == Stance::Aggressive
                     {
-                        let epos3 = view.units[enemy.0 as usize].pos;
+                        let epos3 = view.hot_pos[enemy.0 as usize];
                         let epos = Vec2::new(epos3.x, epos3.z);
                         let dist = (epos - pos2).length();
                         let can_hit = !pressing

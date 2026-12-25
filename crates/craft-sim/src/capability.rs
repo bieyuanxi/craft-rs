@@ -207,8 +207,8 @@ impl SimWorld {
             return;
         }
         let pos = {
-            let u = &self.units[idx];
-            Vec2::new(u.pos.x, u.pos.z)
+            let p = self.hot_units.pos[idx];
+            Vec2::new(p.x, p.z)
         };
         if let Some(state) = self.horse_archer_states.get_mut(&(idx as u32)) {
             state.skirmish_threat = None;
