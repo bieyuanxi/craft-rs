@@ -9,7 +9,7 @@ use bevy_ecs::prelude::*;
 use craft_core::Vec2;
 use craft_nav::{FlowField, NavGrid};
 
-use crate::components::{SimIdentity, SimLod, SimMotion, SimOrderState, SimPose};
+use crate::components::{SimHealth, SimIdentity, SimLod, SimMotion, SimOrderState, SimPose};
 use crate::resources::{SimClock, SimNav, SimPool, StageTimings};
 
 /// 固定逻辑分片数，与物理 worker 数解耦；仅影响任务切分，不改变每单位结果。
@@ -149,6 +149,7 @@ fn move_one(
 #[allow(clippy::too_many_arguments)]
 fn move_range(
     identities: &[SimIdentity],
+    healths: &[SimHealth],
     poses: &mut [SimPose],
     motions: &mut [SimMotion],
     orders: &[SimOrderState],
@@ -159,6 +160,9 @@ fn move_range(
     tick: u64,
 ) {
     for i in 0..identities.len() {
+        if healths[i].hp <= 0.0 {
+            continue;
+        }
         let lod = &lods[i];
         let stride = lod.stride.max(1) as u64;
         if stride > 1 && tick % stride != u64::from(lod.phase) {
@@ -193,6 +197,7 @@ pub fn move_units(world: &mut World) {
         world.resource_scope(|world, pool: Mut<SimPool>| {
             let mut query = world.query_filtered::<(
                 &SimIdentity,
+                &SimHealth,
                 &mut SimPose,
                 &mut SimMotion,
                 &SimOrderState,
@@ -201,7 +206,7 @@ pub fn move_units(world: &mut World) {
             let Ok(iter) = query.contiguous_iter_mut(world) else {
                 return;
             };
-            for (identities, mut poses, mut motions, orders, lods) in iter {
+            for (identities, healths, mut poses, mut motions, orders, lods) in iter {
                 let poses = poses.bypass_change_detection();
                 let motions = motions.bypass_change_detection();
                 let len = identities.len();
@@ -210,7 +215,8 @@ pub fn move_units(world: &mut World) {
                 }
                 if pool.workers <= 1 || len < 4096 {
                     move_range(
-                        identities, poses, motions, orders, lods, &nav.grid, &nav.flows, dt, tick,
+                        identities, healths, poses, motions, orders, lods, &nav.grid, &nav.flows,
+                        dt, tick,
                     );
                     continue;
                 }
@@ -232,12 +238,14 @@ pub fn move_units(world: &mut World) {
                         let id_slice = &identities[base..base + chunk_len];
                         let order_slice = &orders[base..base + chunk_len];
                         let lod_slice = &lods[base..base + chunk_len];
+                        let health_slice = &healths[base..base + chunk_len];
                         scope.spawn(async move {
                             let slice_len = id_slice.len();
                             debug_assert_eq!(p_chunk.len(), slice_len);
                             debug_assert_eq!(m_chunk.len(), slice_len);
                             move_range(
                                 id_slice,
+                                health_slice,
                                 p_chunk,
                                 m_chunk,
                                 order_slice,

@@ -6,8 +6,11 @@
 //! Phase 0 仅提供组件/资源/Schedule 骨架与机制单测；Movement/Separation 生产内核接入与
 //! 与主线的 A/B 留给 Phase 1（详见 `docs/design/ecs-v3.md`）。
 
+pub mod acquire;
+pub mod combat;
 pub mod components;
 pub mod movement;
+pub mod projectile;
 pub mod resources;
 pub mod scene;
 pub mod schedule;
@@ -19,13 +22,16 @@ use bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
 use craft_core::{TeamId, UnitId, Vec3};
 use craft_sim_kernel::UnitKind;
 
+pub use acquire::{EcsAcquireGrid, acquire_targets};
+pub use combat::{CombatScratch, DamageQueue, SimProjectile, SimProjectiles, combat_system};
 pub use components::{
     Burning, HorseArcherState, RoseKnightSkill, SimCombat, SimHealth, SimIdentity, SimLod,
     SimMotion, SimOrderState, SimPose, SkirmisherState,
 };
+pub use projectile::{ProjectileGrid, projectile_system};
 pub use resources::{
-    ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimIndex, SimNav,
-    SimPool, StageTimings, hash_snapshots,
+    ECS_STATE_HASH_VERSION, EcsSnapshotBuffer, EcsUnitSnapshot, SimClock, SimDenseIndex, SimIndex,
+    SimNav, SimParams, SimPool, SimSquads, SquadEcsState, StageTimings, hash_snapshots,
 };
 pub use scene::{SceneConfig, SceneSetupStats, load_scene, parse_scene, setup_scene};
 pub use schedule::{SimSet, SimTick};
@@ -55,6 +61,14 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<EcsSnapshotBuffer>()
             .init_resource::<StageTimings>()
             .init_resource::<SepScratch>()
+            .init_resource::<SimParams>()
+            .init_resource::<SimDenseIndex>()
+            .init_resource::<SimSquads>()
+            .init_resource::<EcsAcquireGrid>()
+            .init_resource::<DamageQueue>()
+            .init_resource::<CombatScratch>()
+            .init_resource::<SimProjectiles>()
+            .init_resource::<ProjectileGrid>()
             .insert_resource(SimPool::new(self.workers));
         app.init_schedule(SimTick);
         app.configure_sets(
@@ -82,10 +96,16 @@ impl Plugin for EcsSimPlugin {
             });
         }
         app.add_systems(SimTick, tick_begin.in_set(SimSet::TickBegin));
+        app.add_systems(SimTick, acquire::acquire_targets.in_set(SimSet::Acquire));
         app.add_systems(SimTick, movement::move_units.in_set(SimSet::Movement));
         app.add_systems(
             SimTick,
             separation::separate_units.in_set(SimSet::Separation),
+        );
+        app.add_systems(SimTick, combat::combat_system.in_set(SimSet::Combat));
+        app.add_systems(
+            SimTick,
+            projectile::projectile_system.in_set(SimSet::Projectile),
         );
         app.add_systems(SimTick, snapshot_units.in_set(SimSet::Snapshot));
     }
@@ -113,6 +133,9 @@ pub fn snapshot_units(world: &mut World) {
         for (identities, poses, healths, orders, lods) in iter {
             out.units.reserve(identities.len());
             for i in 0..identities.len() {
+                if healths[i].hp <= 0.0 {
+                    continue;
+                }
                 let id = identities[i].sim_id;
                 if let Some(prev) = last_id
                     && id.0 < prev
@@ -178,6 +201,8 @@ pub fn spawn_unit(
         SimLod::default(),
     );
     world.resource_mut::<SimIndex>().insert(sim_id, entity);
+    let dense = world.entity(entity).location().table_row.index_u32();
+    world.resource_mut::<SimDenseIndex>().set(sim_id, dense);
     entity
 }
 
@@ -396,7 +421,66 @@ mod tests {
         };
         let a = run(1);
         let b = run(4);
-        assert_eq!(a, b, "1/4 worker 必须生成相同 v3 状态哈希与单位数");
-        assert_eq!(a.1, 512);
+        assert_eq!(a, b, "1/4 worker 必须生成相同 v3 状态哈希与存活单位数");
+        assert!((1..=512).contains(&a.1), "存活单位数应在 1..=512 内");
+    }
+    #[test]
+    fn phase2_acquire_combat_projectile_kills_and_worker_hash_matches() {
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+        };
+
+        let scene = SceneConfig {
+            name: "v3 phase2 combat".into(),
+            seed: 7,
+            tick_hz: 32,
+            map: MapConfig {
+                size_x: 64,
+                size_z: 64,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Archer,
+                    formation: FormationConfig::Square,
+                    count: 8,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (24.0, 20.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::AttackMove(24.0, 40.0),
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Archer,
+                    formation: FormationConfig::Square,
+                    count: 8,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (24.0, 36.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::AttackMove(24.0, 20.0),
+                },
+            ],
+        };
+        let run = |workers: usize| -> (u64, usize) {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            let setup = setup_scene(app.world_mut(), &scene);
+            assert_eq!(setup.units, 16);
+            let world = app.world_mut();
+            for _ in 0..200 {
+                step_fixed_tick(world);
+            }
+            let hash = update_state_hash(world);
+            let snap = world.resource::<EcsSnapshotBuffer>();
+            assert!(snap.units.iter().all(|u| u.hp > 0.0));
+            (hash, snap.units.len())
+        };
+        let a = run(1);
+        let b = run(4);
+        assert_eq!(a, b, "1/4 worker 战斗/弹丸结果与哈希必须一致");
+        assert!(a.1 < 16, "200 tick 远程交战后应出现阵亡，alive={}", a.1);
     }
 }

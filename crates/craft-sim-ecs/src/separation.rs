@@ -15,7 +15,7 @@ use bevy_ecs::prelude::*;
 use craft_core::Vec2;
 use craft_nav::NavGrid;
 
-use crate::components::{SimIdentity, SimPose};
+use crate::components::{SimHealth, SimIdentity, SimPose};
 use crate::resources::{SimClock, SimNav, SimPool, StageTimings};
 
 const SEP_CELL_EMPTY: u32 = u32::MAX;
@@ -426,20 +426,21 @@ pub fn separate_units(world: &mut World) {
         world.resource_scope(|world, pool: Mut<SimPool>| {
             world.resource_scope(|world, mut scratch: Mut<SepScratch>| {
                 scratch.configure(&nav.grid, max_radius);
-                let mut read_query = world.query_filtered::<(&SimIdentity, &SimPose), ()>();
+                let mut read_query =
+                    world.query_filtered::<(&SimIdentity, &SimPose, &SimHealth), ()>();
                 let Ok(read_iter) = read_query.contiguous_iter(world) else {
                     return;
                 };
-                let tables: Vec<(&[SimIdentity], &[SimPose])> = read_iter.collect();
+                let tables: Vec<(&[SimIdentity], &[SimPose], &[SimHealth])> = read_iter.collect();
                 if tables.len() != 1 {
                     // Phase 1 垂直切片只支持单一稳定热 Table。
                     return;
                 }
-                let dense: usize = tables.iter().map(|(ids, _)| ids.len()).sum();
+                let dense: usize = tables.iter().map(|(ids, _, _)| ids.len()).sum();
                 if dense == 0 {
                     return;
                 }
-                let (identities, poses) = tables[0];
+                let (identities, poses, healths) = tables[0];
 
                 // 1) 抽取紧凑几何数组并构建链式桶网格（按稠密索引升序单遍追加）。
                 if scratch.units.len() != dense {
@@ -467,7 +468,7 @@ pub fn separate_units(world: &mut World) {
                     let radius = identities[i].radius.max(0.0);
                     units[i] = SepUnit { pos, radius };
                     next[i] = SEP_CELL_EMPTY;
-                    if !pos.is_finite() {
+                    if healths[i].hp <= 0.0 || !pos.is_finite() {
                         continue;
                     }
                     let fx = ((pos.x - ox) * inv).floor();

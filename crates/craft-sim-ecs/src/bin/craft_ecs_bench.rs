@@ -105,8 +105,14 @@ fn main() {
 
     let mut tick_ms = Vec::with_capacity(args.ticks as usize);
     let mut sim_ms = Vec::with_capacity(args.ticks as usize);
+    let mut acquire_ms = 0.0f64;
+    let mut acquire_grid_ms = 0.0f64;
+    let mut acquire_refresh_ms = 0.0f64;
+    let mut acquire_assign_ms = 0.0f64;
     let mut movement_ms = 0.0f64;
     let mut separation_ms = 0.0f64;
+    let mut combat_ms = 0.0f64;
+    let mut projectile_ms = 0.0f64;
     let mut snapshot_ms = 0.0f64;
     for _ in 0..args.ticks {
         let started = Instant::now();
@@ -118,8 +124,14 @@ fn main() {
         tick_ms.push(total_ms);
         let timings = *app.world().resource::<StageTimings>();
         sim_ms.push((total_ms - timings.snapshot_ms).max(0.0));
+        acquire_ms += timings.acquire_ms;
+        acquire_grid_ms += timings.acquire_grid_ms;
+        acquire_refresh_ms += timings.acquire_refresh_ms;
+        acquire_assign_ms += timings.acquire_assign_ms;
         movement_ms += timings.movement_ms;
         separation_ms += timings.separation_ms;
+        combat_ms += timings.combat_ms;
+        projectile_ms += timings.projectile_ms;
         snapshot_ms += timings.snapshot_ms;
     }
     let n = args.ticks.max(1) as f64;
@@ -140,11 +152,19 @@ fn main() {
         "tick_ms": summarize(tick_ms),
         "sim_ms": summarize(sim_ms),
         "stage_ms": {
+            "acquire_avg": acquire_ms / n,
+            "acquire_grid_avg": acquire_grid_ms / n,
+            "acquire_refresh_avg": acquire_refresh_ms / n,
+            "acquire_assign_avg": acquire_assign_ms / n,
             "movement_avg": movement_ms / n,
             "separation_avg": separation_ms / n,
+            "combat_avg": combat_ms / n,
+            "projectile_avg": projectile_ms / n,
             "snapshot_avg": snapshot_ms / n,
         },
         "alive_units": snap.units.len(),
+        "deaths": setup.units.saturating_sub(snap.units.len()),
+        "projectiles": world.resource::<craft_sim_ecs::SimProjectiles>().items.len(),
         "hash_ms": hash_ms,
         "state_hash": format!("0x{:016x}", state_hash),
         "hash_schema": craft_sim_ecs::ECS_STATE_HASH_VERSION,

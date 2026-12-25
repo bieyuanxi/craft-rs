@@ -3,7 +3,7 @@
 - 关联 issue：#138（重启 Bevy ECS 模拟侧重设计）
 - 前序评估：#71 / `v2/bevy-poc`（全量迁移 No-Go，经验与失败实验见 `docs/design/v2-go-no-go-decision.md`）
 - 同期主线路线：#134 / #135（`SimWorld` SoA 热列镜像与热冷拆分，允许新稳定哈希）
-- 状态：Phase 1 垂直切片已落地并完成首轮试验（见第 10 节）；不替换主线模拟，不阻塞 #134/#135
+- 状态：Phase 1.1 热路径优化完成，Phase 2.0 已接入 Acquire/Combat/Projectile 基础战斗闭环（见第 11/12 节）；不替换主线模拟，不阻塞 #134/#135
 - 原型 crate：`crates/craft-sim-ecs`（仅 `bevy_app` + `bevy_ecs` + `bevy_tasks`，无渲染/winit/`craft-sim` 依赖）
 
 ## 1. 背景与重新探索的理由
@@ -206,3 +206,23 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 相比 Phase 1 首轮：500k `tick_ms` 18.406→6.216ms（-66.2%），separation 9.472→3.364ms（-64.5%），snapshot 7.615→1.639ms（-78.5%）；100k `tick_ms` 3.574→1.754ms（-50.9%）；
 - 确定性：四档 200 tick 的 workers=1/2/4/8 或 1/4 哈希一致，且与 Phase 1 首轮四档哈希逐位相同；
 - 需谨慎解读：v3 movement 仍为简化内核，缺少 Acquire/Combat/AI/Projectile/Fire，且与主线运动轨迹不同导致分离候选密度不同；10k/100k separation 仍略慢于主线（固定分片任务启动开销）；下一步 Phase 2 补齐完整系统并优化小规模阈值/分片策略后再做 Go/No-Go 完整 A/B。
+
+## 12. Phase 2.0 基础战斗闭环试验（2026-12-25）
+
+在 Phase 1.1 基础上首次接入 Acquire / Combat / Projectile（详细数据见 [`docs/perf/records/2026-12-25-ecs-v3-phase2-0.md`](../perf/records/2026-12-25-ecs-v3-phase2-0.md)）：
+
+- **Acquire**：32m 阵营粗网格 + 中心环最近敌人 + 小队共享目标（stride=13 错峰刷新）；`SimSquads` 记录队长稠密行号与成员区间，队长阵亡后重选；大场景（>=32,768 单位）使用私有 `TaskPool` 4 固定分片并行重建桶并按分片顺序合并，100k 200t 并行前后哈希一致；
+- **Combat**：连续列切片只读快照 + 顺序决策；近战前摇/命中、远程弹道（`craft-sim-kernel` 低伸/高抛/散布/长箭系数）生成 `SimProjectile`；伤害统一进稀疏 `DamageQueue`，死亡单位保持热 Table 行、仅 `hp=0/state=Dead`，Snapshot 过滤死亡；
+- **Projectile**：活跃弹丸存在时重建 4m 细网格，子步扫掠命中、平坦地面命中、直接/溅射伤害；
+- **确定性**：10k/100k/300k/500k 的 1/4 worker 哈希一致（100k 200t 1/2/4/8 也一致）；新增弓手 200 tick 交战测试通过；
+- **性能（同机交替 3 轮中位，200 tick，workers=4）**：
+
+| 场景 | v3 tick_ms（含 snapshot） | v3 sim_ms | v3 acquire | v3 movement | v3 separation | v3 combat | v3 projectile | v3 snapshot | v1 tick_ms | v3 阵亡 | v1 阵亡 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 0.416 | 0.377 | 0.082 | 0.075 | 0.173 | 0.038 | 0.000 | 0.039 | 0.576 | 25 | 96 |
+| 100k | 2.810 | 2.389 | 0.342 | 0.281 | 1.141 | 0.351 | 0.258 | 0.421 | 2.024 | 88 | 95 |
+| 300k | 6.834 | 5.677 | 1.059 | 0.765 | 2.100 | 0.989 | 0.744 | 1.155 | 6.148 | 253 | 589 |
+| 500k | 11.175 | 9.248 | 1.801 | 1.241 | 3.284 | 1.647 | 1.261 | 1.928 | 10.475 | 426 | 683 |
+
+- 当前缺口：仍未接入完整 AI/士气/溃逃/能力/火场/地形高度与视线/完整 steering；v3 比主线慢的主要阶段已定位为 projectile 网格重建、combat 串行快照、acquire 与 10k/100k separation 小场景启动开销；未通过 Go/No-Go 门槛；
+- 下一步 Phase 2.1：Projectile 复用 Separation 网格（含位移 slack）或增量索引；Combat 列式/活跃集合优化；补齐完整玩法语义后做完整多轮 A/B 与 GUI worker 竞争测试。

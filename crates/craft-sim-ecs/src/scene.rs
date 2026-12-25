@@ -15,7 +15,9 @@ use serde::Deserialize;
 use crate::components::{
     SimCombat, SimHealth, SimIdentity, SimLod, SimMotion, SimOrderState, SimPose,
 };
-use crate::resources::{SimClock, SimIndex, SimNav};
+use crate::resources::{
+    SimClock, SimDenseIndex, SimIndex, SimNav, SimParams, SimSquads, SquadEcsState,
+};
 use crate::separation::SepScratch;
 use crate::{SimPool, spawn_unit_bundle};
 
@@ -270,6 +272,7 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     let mut next_id = 0u32;
     let mut squad_serial = 0u64;
     let mut max_radius = 0.0_f32;
+    let mut squad_states: Vec<SquadEcsState> = Vec::new();
     for dep in &scene.deployments {
         let team = TeamId(dep.team);
         let stats = dep.kind.default_stats();
@@ -310,6 +313,8 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                 };
                 let (lod_stride, lod_phase) = lod_stride_phase(squad_serial, stride);
                 let squad_id = SquadId(squad_serial as u32);
+                let first_dense = next_id;
+                let member_count = offsets.len() as u32;
                 for offset in &offsets {
                     let pos = center + *offset;
                     let sim_id = UnitId(next_id);
@@ -345,6 +350,18 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
                     );
                     let _ = entity;
                 }
+                squad_states.push(SquadEcsState {
+                    team: TeamId(dep.team),
+                    target: None,
+                    next_refresh: squad_serial % 13,
+                    leader_dense: if member_count > 0 {
+                        first_dense
+                    } else {
+                        crate::resources::INVALID_DENSE
+                    },
+                    first_dense,
+                    member_count,
+                });
                 squad_serial += 1;
             }
         }
@@ -357,6 +374,14 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
     if let Some(mut sep) = world.get_resource_mut::<SepScratch>() {
         sep.max_radius = max_radius;
     }
+    rebuild_dense_index(world);
+    world.insert_resource(SimSquads {
+        states: squad_states,
+    });
+    {
+        let mut params = world.resource_mut::<SimParams>();
+        params.seed = scene.seed;
+    }
     let _ = world.resource::<SimPool>();
     SceneSetupStats {
         units: next_id as usize,
@@ -364,6 +389,27 @@ pub fn setup_scene(world: &mut World, scene: &SceneConfig) -> SceneSetupStats {
         unique_flow_targets: target_cells.len(),
         max_radius,
         build_ms: started.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn rebuild_dense_index(world: &mut World) {
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    {
+        let mut query = world.query_filtered::<&SimIdentity, ()>();
+        if let Ok(iter) = query.contiguous_iter(world) {
+            let mut base = 0u32;
+            for identities in iter {
+                for (i, identity) in identities.iter().enumerate() {
+                    pairs.push((identity.sim_id.0, base + i as u32));
+                }
+                base += identities.len() as u32;
+            }
+        }
+    }
+    let mut index = world.resource_mut::<SimDenseIndex>();
+    index.clear();
+    for (id, dense) in pairs {
+        index.set(UnitId(id), dense);
     }
 }
 

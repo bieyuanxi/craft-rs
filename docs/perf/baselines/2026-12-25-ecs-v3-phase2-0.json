@@ -1,0 +1,139 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units_alive": 9975,
+      "deaths": 25,
+      "tick_avg_ms": 0.416,
+      "sim_avg_ms": 0.377,
+      "tick_p95_ms": 0.537,
+      "acquire_avg_ms": 0.082,
+      "movement_avg_ms": 0.075,
+      "separation_avg_ms": 0.173,
+      "combat_avg_ms": 0.038,
+      "projectile_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.039,
+      "hash_ms_final": 0.107,
+      "state_hash": "0x1d394641ba759184"
+    },
+    "100k": {
+      "units_alive": 99912,
+      "deaths": 88,
+      "tick_avg_ms": 2.81,
+      "sim_avg_ms": 2.389,
+      "tick_p95_ms": 3.595,
+      "acquire_avg_ms": 0.342,
+      "movement_avg_ms": 0.281,
+      "separation_avg_ms": 1.141,
+      "combat_avg_ms": 0.351,
+      "projectile_avg_ms": 0.258,
+      "snapshot_avg_ms": 0.421,
+      "hash_ms_final": 1.09,
+      "state_hash": "0x17064b030c64a5ca"
+    },
+    "300k": {
+      "units_alive": 299747,
+      "deaths": 253,
+      "tick_avg_ms": 6.834,
+      "sim_avg_ms": 5.677,
+      "tick_p95_ms": 8.193,
+      "acquire_avg_ms": 1.059,
+      "movement_avg_ms": 0.765,
+      "separation_avg_ms": 2.1,
+      "combat_avg_ms": 0.989,
+      "projectile_avg_ms": 0.744,
+      "snapshot_avg_ms": 1.155,
+      "hash_ms_final": 2.997,
+      "state_hash": "0x76179a5a614c930e"
+    },
+    "500k": {
+      "units_alive": 499574,
+      "deaths": 426,
+      "tick_avg_ms": 11.175,
+      "sim_avg_ms": 9.248,
+      "tick_p95_ms": 13.265,
+      "acquire_avg_ms": 1.801,
+      "movement_avg_ms": 1.241,
+      "separation_avg_ms": 3.284,
+      "combat_avg_ms": 1.647,
+      "projectile_avg_ms": 1.261,
+      "snapshot_avg_ms": 1.928,
+      "hash_ms_final": 5.007,
+      "state_hash": "0x358c8b9ea67276a2"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.576,
+      "tick_p95_ms": 0.649,
+      "ai_avg_ms": 0.004,
+      "acquire_avg_ms": 0.028,
+      "movement_avg_ms": 0.391,
+      "separation_avg_ms": 0.125,
+      "combat_avg_ms": 0.028,
+      "projectile_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.037,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_avg_ms": 2.024,
+      "tick_p95_ms": 2.663,
+      "ai_avg_ms": 0.033,
+      "acquire_avg_ms": 0.23,
+      "movement_avg_ms": 0.801,
+      "separation_avg_ms": 0.845,
+      "combat_avg_ms": 0.087,
+      "projectile_avg_ms": 0.007,
+      "snapshot_avg_ms": 0.403,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_avg_ms": 6.148,
+      "tick_p95_ms": 7.81,
+      "ai_avg_ms": 0.108,
+      "acquire_avg_ms": 0.7,
+      "movement_avg_ms": 2.537,
+      "separation_avg_ms": 2.294,
+      "combat_avg_ms": 0.396,
+      "projectile_avg_ms": 0.016,
+      "snapshot_avg_ms": 1.215,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_avg_ms": 10.475,
+      "tick_p95_ms": 13.009,
+      "ai_avg_ms": 0.19,
+      "acquire_avg_ms": 1.218,
+      "movement_avg_ms": 4.271,
+      "separation_avg_ms": 3.86,
+      "combat_avg_ms": 0.702,
+      "projectile_avg_ms": 0.024,
+      "snapshot_avg_ms": 2.026,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0x1d394641ba759184",
+    "100k_200t_workers_1_2_4_8": "0x17064b030c64a5ca",
+    "300k_100t_workers_1_4": "0x349c77a98ab76721",
+    "500k_100t_workers_1_4": "0xd52b89c71ad8b4a7"
+  },
+  "notes": [
+    "Phase 2.0 adds Acquire/Combat/Projectile but movement/AI/terrain/morale/abilities/fire are still simplified or absent",
+    "v3 projectile rebuilds a fine grid each active tick; production reuses separation grid (main optimization target)",
+    "v3 state hash schema v3 is intentionally different from v1; hash computed once at final tick",
+    "v3 shot spread RNG is stateless per shot (seed ^ sim_id ^ tick ^ kind); full parity with v1 RNG streams not claimed"
+  ]
+}

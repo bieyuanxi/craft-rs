@@ -62,11 +62,35 @@ pub struct SimNav {
     pub flows: Vec<FlowField>,
 }
 
+/// 场景级模拟参数（种子/重力/弹丸寿命）。
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct SimParams {
+    pub seed: u64,
+    pub gravity: f32,
+    pub max_projectile_time: f32,
+}
+
+impl Default for SimParams {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            gravity: 9.8,
+            max_projectile_time: 12.0,
+        }
+    }
+}
+
 /// 阶段计时（仅诊断；每 tick 覆盖，不参与状态哈希）。
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct StageTimings {
+    pub acquire_ms: f64,
+    pub acquire_grid_ms: f64,
+    pub acquire_refresh_ms: f64,
+    pub acquire_assign_ms: f64,
     pub movement_ms: f64,
     pub separation_ms: f64,
+    pub combat_ms: f64,
+    pub projectile_ms: f64,
     pub snapshot_ms: f64,
 }
 
@@ -110,6 +134,56 @@ impl SimIndex {
     pub fn clear_for_setup(&mut self) {
         self.slots.clear();
     }
+}
+
+/// 稳定 `UnitId` → 热 Table 稠密行号（供 Acquire/Combat/Projectile 列切片交叉查表）。
+pub const INVALID_DENSE: u32 = u32::MAX;
+
+#[derive(Resource, Default, Debug)]
+pub struct SimDenseIndex {
+    map: Vec<u32>,
+}
+
+impl SimDenseIndex {
+    pub fn set(&mut self, id: UnitId, dense: u32) {
+        let idx = id.0 as usize;
+        if self.map.len() <= idx {
+            self.map.resize(idx + 1, INVALID_DENSE);
+        }
+        self.map[idx] = dense;
+    }
+
+    #[inline]
+    pub fn get(&self, id: UnitId) -> Option<usize> {
+        let dense = *self.map.get(id.0 as usize)?;
+        (dense != INVALID_DENSE).then_some(dense as usize)
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    pub fn map_len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// 小队级索敌共享状态（Phase 2.0：小队共享目标 + 错峰刷新）。
+#[derive(Clone, Copy, Debug)]
+pub struct SquadEcsState {
+    pub team: TeamId,
+    pub target: Option<UnitId>,
+    pub next_refresh: u64,
+    /// 当前队长稠密行号（死亡后从本小队成员稠密区间重选）。
+    pub leader_dense: u32,
+    /// 本小队成员在稳定热 Table 中的稠密区间（Phase 2.0 无动态增删/重排）。
+    pub first_dense: u32,
+    pub member_count: u32,
+}
+
+#[derive(Resource, Default, Debug)]
+pub struct SimSquads {
+    pub states: Vec<SquadEcsState>,
 }
 
 /// 按稳定 `UnitId` 排序的单单位快照（Phase 0 占位契约，不包含 SparseSet 能力字段）。
