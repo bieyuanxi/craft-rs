@@ -217,7 +217,7 @@ impl SimWorld {
             return None;
         }
         if u.manual_order || u.squad.is_none() {
-            return u.order.as_ref();
+            return self.unit_orders.get(id.0 as usize).and_then(|o| o.as_ref());
         }
         let sid = u.squad?;
         self.squads

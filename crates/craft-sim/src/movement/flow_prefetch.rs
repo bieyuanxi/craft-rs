@@ -261,8 +261,7 @@ impl SimWorld {
             }
         }
         for &uid in &self.solo_units {
-            if let Some(u) = self.units.get(uid as usize)
-                && let Some(order) = &u.order
+            if let Some(Some(order)) = self.unit_orders.get(uid as usize)
                 && let Some(p) = order_flow_point(order)
             {
                 push_unique(p);

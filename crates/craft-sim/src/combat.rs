@@ -302,14 +302,14 @@ impl SimWorld {
             });
             let (routing, order_is_charge) = if u.uses_solo_order() {
                 // 独立单位/单兵独立指令：按自身指令判断冲锋，且不受小队溃逃状态压制。
-                (false, matches!(u.order, Some(Order::Charge { .. })))
+                (false, matches!(self.unit_orders[idx], Some(Order::Charge { .. })))
             } else if let Some(sq) = squad {
                 (
                     sq.routing,
                     matches!(sq.order, Some(Order::Charge { .. })),
                 )
             } else {
-                (false, matches!(u.order, Some(Order::Charge { .. })))
+                (false, matches!(self.unit_orders[idx], Some(Order::Charge { .. })))
             };
             let (spin_timer, spin_cooldown) = if kind == UnitKind::RoseKnight {
                 self.rose_states
@@ -555,13 +555,13 @@ impl SimWorld {
                 solve_launch_velocity(origin, aim, stats.projectile_speed, gravity)
             };
             let velocity = {
-                let u = &mut self.units[idx];
+                let rng = &mut self.unit_rng[idx];
                 if stats.high_arc {
                     apply_spread_with_speed(
                         velocity,
                         stats.spread,
                         stats.speed_spread,
-                        &mut u.rng,
+                        rng,
                     )
                 } else {
                     // 骑射移动射击惩罚：按实际速度/基础速度比例叠加移动散布。
@@ -572,7 +572,7 @@ impl SimWorld {
                         0.0
                     };
                     let spread = effective_shot_spread(&stats, skirmisher, ratio);
-                    apply_spread(velocity, spread, &mut u.rng)
+                    apply_spread(velocity, spread, rng)
                 }
             };
             // 发射瞬间记录权威俯仰角（含下射负号），供表现层投影直接使用。
@@ -693,9 +693,8 @@ impl SimWorld {
             };
             {
                 let u = &mut self.units[vidx as usize];
-                u.knockback += dir * spin.knockback;
-                let kb = u.knockback;
-                self.hot_units.set_knockback(vidx as usize, kb);
+                let kb = self.hot_units.knockback[vidx as usize] + dir * spin.knockback;
+                self.hot_units.knockback[vidx as usize] = kb;
                 u.stagger = (u.stagger + spin.stagger).clamp(0.0, 1.0);
             }
             self.apply_morale_damage_to_unit(vidx, spin.morale_shock);
@@ -915,7 +914,7 @@ mod tests {
         parallel.update_combat(&terrain, dt, &mut scratch);
         let digest = |world: &SimWorld| {
             let mut out = Vec::with_capacity(world.units.len() * 22);
-            for u in &world.units {
+            for (idx, u) in world.units.iter().enumerate() {
                 out.push(u.alive as u64);
                 out.push(u.attack_cooldown.to_bits() as u64);
                 out.push(u.attack_phase as u64);
@@ -936,8 +935,8 @@ mod tests {
                 out.push(u.impact_cooldown.to_bits() as u64);
                 out.push(u.momentum.x.to_bits() as u64);
                 out.push(u.momentum.y.to_bits() as u64);
-                out.push(u.knockback.x.to_bits() as u64);
-                out.push(u.knockback.y.to_bits() as u64);
+                out.push(world.hot_units.knockback[idx].x.to_bits() as u64);
+                out.push(world.hot_units.knockback[idx].y.to_bits() as u64);
             }
             out
         };
@@ -1066,10 +1065,10 @@ mod tests {
             TeamId(1),
             Vec2::new(target_old_x, 20.0),
         );
-        world.units[knight.0 as usize].knockback = Vec2::new(IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
-        world.units[target.0 as usize].knockback = Vec2::new(-IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
-        world.sync_hot_unit(knight.0 as usize);
-        world.sync_hot_unit(target.0 as usize);
+        world.hot_units.knockback[knight.0 as usize] =
+            Vec2::new(IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
+        world.hot_units.knockback[target.0 as usize] =
+            Vec2::new(-IMPACT_MAX_KNOCKBACK_SPEED, 0.0);
         let moved = world.apply_separation(dt);
         assert!(moved, "击退位移应更新单位位置");
         let knight_pos = world.units[knight.0 as usize].pos;

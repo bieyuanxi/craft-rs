@@ -174,7 +174,7 @@ fn compute_unit_inner(
         let solo_control = u.uses_solo_order();
         let (order, formation_radius, routing, rout_target, order_offset, reached_dest) =
             if solo_control {
-                (u.order, 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
+                (view.orders[idx], 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
             } else if let Some(sq) = squad {
                 (
                     sq.order,
@@ -185,7 +185,7 @@ fn compute_unit_inner(
                     sq.reached_dest,
                 )
             } else {
-                (u.order, 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
+                (view.orders[idx], 0.0, false, Vec2::ZERO, Vec2::ZERO, false)
             };
         let slot = if u.manual_order {
             Vec2::ZERO

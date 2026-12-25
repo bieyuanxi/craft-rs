@@ -80,6 +80,8 @@ impl SimWorld {
             stage_samples: Vec::new(),
             combat_active_shards: Vec::new(),
             hot_units: UnitHotColumns::default(),
+            unit_rng: Vec::new(),
+            unit_orders: Vec::new(),
         }
     }
 
@@ -113,7 +115,6 @@ impl SimWorld {
         self.hot_units.team[idx] = u.team.0;
         self.hot_units.alive[idx] = u8::from(u.alive);
         self.hot_units.radius[idx] = u.kind.def().stats.radius.max(0.0);
-        self.hot_units.knockback[idx] = u.knockback;
     }
 
     /// 调试构建下核对热列镜像与 `Unit` 一致，防止遗漏新增的位置/死亡写路径。
@@ -136,16 +137,6 @@ impl SimWorld {
                 self.hot_units.radius[idx].to_bits(),
                 u.kind.def().stats.radius.max(0.0).to_bits(),
                 "hot radius mismatch at unit {idx}"
-            );
-            assert_eq!(
-                self.hot_units.knockback[idx].x.to_bits(),
-                u.knockback.x.to_bits(),
-                "hot knockback.x mismatch at unit {idx}"
-            );
-            assert_eq!(
-                self.hot_units.knockback[idx].y.to_bits(),
-                u.knockback.y.to_bits(),
-                "hot knockback.y mismatch at unit {idx}"
             );
         }
     }
@@ -177,7 +168,6 @@ impl SimWorld {
                 unit.stuck_ticks = 0;
                 unit.has_avoid_targets = false;
                 unit.momentum = Vec2::ZERO;
-                unit.knockback = Vec2::ZERO;
                 self.hot_units.set_knockback(idx, Vec2::ZERO);
                 unit.stagger = 0.0;
                 self.avoid_targets.remove(&(idx as u32));
@@ -275,7 +265,6 @@ impl SimWorld {
             unit.stuck_ticks = 0;
             unit.has_avoid_targets = false;
             unit.momentum = Vec2::ZERO;
-            unit.knockback = Vec2::ZERO;
             self.hot_units.set_knockback(idx, Vec2::ZERO);
             unit.stagger = 0.0;
             self.avoid_targets.remove(&(idx as u32));
@@ -547,7 +536,7 @@ impl SimWorld {
             };
             if clear_order && u.manual_order {
                 u.manual_order = false;
-                u.order = None;
+                self.unit_orders[uid.0 as usize] = None;
                 u.charge_arrived = false;
             }
             if clear_stance {
@@ -568,7 +557,7 @@ impl SimWorld {
                 continue;
             };
             u.manual_order = false;
-            u.order = None;
+            self.unit_orders[idx] = None;
             u.manual_stance = None;
             u.charge_arrived = false;
             self.reset_skirmish_state(idx);
@@ -602,7 +591,8 @@ impl SimWorld {
                 errors.push(format!("单位 {idx} 状态非有限值: pos={:?} yaw={}", u.pos, u.yaw));
             }
             if (!(u.momentum.x.is_finite() && u.momentum.y.is_finite())
-                || !(u.knockback.x.is_finite() && u.knockback.y.is_finite())
+                || !(self.hot_units.knockback[idx].x.is_finite()
+                    && self.hot_units.knockback[idx].y.is_finite())
                 || !u.stagger.is_finite()
                 || !u.impact_cooldown.is_finite()
                 || !self.rose_knight_state(idx).is_none_or(|s| {
@@ -616,7 +606,10 @@ impl SimWorld {
             {
                 errors.push(format!(
                     "单位 {idx} 动量状态非有限值: p={:?} kb={:?} stagger={} cd={}",
-                    u.momentum, u.knockback, u.stagger, u.impact_cooldown
+                    u.momentum,
+                    self.hot_units.knockback[idx],
+                    u.stagger,
+                    u.impact_cooldown
                 ));
             }
         }
@@ -755,7 +748,6 @@ impl SimWorld {
             alive: true,
             squad,
             slot_offset,
-            order: None,
             stance: Stance::Aggressive,
             target: None,
             attack_cooldown: 0.0,
@@ -769,10 +761,8 @@ impl SimWorld {
             lod_stride: 1,
             lod_phase: 0,
             momentum: Vec2::ZERO,
-            knockback: Vec2::ZERO,
             stagger: 0.0,
             impact_cooldown: 0.0,
-            rng,
             stuck_ticks: 0,
             manual_order: false,
             manual_stance: None,
@@ -786,6 +776,8 @@ impl SimWorld {
             true,
             stats.radius.max(0.0),
         );
+        self.unit_rng.push(rng);
+        self.unit_orders.push(None);
         self.init_unit_capabilities(kind, id, pos);
         self.alive_unit_count += 1;
         if squad.is_none() {
@@ -986,7 +978,7 @@ impl SimWorld {
                 Order::SetStance(stance) => unit.stance = *stance,
                 Order::SetFormation(_) => {}
                 Order::Stop => {
-                    unit.order = Some(Order::Stop);
+                    self.unit_orders[idx] = Some(Order::Stop);
                     unit.target = None;
                     unit.state = UnitState::Idle;
                     unit.stuck_ticks = 0;
@@ -994,7 +986,7 @@ impl SimWorld {
                     clear_avoid = true;
                 }
                 Order::Hold => {
-                    unit.order = Some(Order::Hold);
+                    self.unit_orders[idx] = Some(Order::Hold);
                     unit.target = None;
                     unit.state = UnitState::Idle;
                     unit.stuck_ticks = 0;
@@ -1002,7 +994,7 @@ impl SimWorld {
                     clear_avoid = true;
                 }
                 other => {
-                    unit.order = Some(*other);
+                    self.unit_orders[idx] = Some(*other);
                     unit.target = None;
                     unit.stuck_ticks = 0;
                     unit.charge_arrived = false;
@@ -1040,7 +1032,7 @@ impl SimWorld {
                 }
                 Order::Stop | Order::Hold => {
                     unit.manual_order = true;
-                    unit.order = Some(order);
+                    self.unit_orders[idx] = Some(order);
                     unit.target = None;
                     unit.state = UnitState::Idle;
                     unit.stuck_ticks = 0;
@@ -1048,7 +1040,7 @@ impl SimWorld {
                 }
                 other => {
                     unit.manual_order = true;
-                    unit.order = Some(*other);
+                    self.unit_orders[idx] = Some(*other);
                     unit.target = None;
                     unit.state = UnitState::Idle;
                     unit.stuck_ticks = 0;
@@ -1088,14 +1080,14 @@ impl SimWorld {
                 continue;
             }
             let team = u.team;
-            let invalid = match &u.order {
+            let invalid = match &self.unit_orders[idx] {
                 Some(Order::AttackTarget { target }) => {
                     !is_valid_enemy_target(&self.units, team, *target)
                 }
                 _ => false,
             };
             if invalid {
-                self.units[idx].order = None;
+                self.unit_orders[idx] = None;
             }
         }
     }
