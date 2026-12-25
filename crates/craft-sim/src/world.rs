@@ -79,6 +79,7 @@ impl SimWorld {
             stage_profiling: false,
             stage_samples: Vec::new(),
             combat_active_shards: Vec::new(),
+            hot_units: UnitHotColumns::default(),
         }
     }
 
@@ -102,6 +103,51 @@ impl SimWorld {
     /// 本世界解析后的阶段并行物理 worker 数（仅影响调度，不影响模拟结果与 state_hash）。
     pub fn parallel_workers(&self) -> usize {
         self.stage_pool.workers()
+    }
+
+    /// 将单个单位的位置/阵营/存活热列同步到 `Unit` 当前值（测试直接改 Unit 后使用）。
+    #[cfg(test)]
+    pub(crate) fn sync_hot_unit(&mut self, idx: usize) {
+        let u = &self.units[idx];
+        self.hot_units.pos[idx] = Vec2::new(u.pos.x, u.pos.z);
+        self.hot_units.team[idx] = u.team.0;
+        self.hot_units.alive[idx] = u8::from(u.alive);
+        self.hot_units.radius[idx] = u.kind.def().stats.radius.max(0.0);
+        self.hot_units.knockback[idx] = u.knockback;
+    }
+
+    /// 调试构建下核对热列镜像与 `Unit` 一致，防止遗漏新增的位置/死亡写路径。
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_verify_hot_columns(&self) {
+        assert_eq!(self.hot_units.len(), self.units.len());
+        for (idx, u) in self.units.iter().enumerate() {
+            assert_eq!(
+                self.hot_units.pos[idx],
+                Vec2::new(u.pos.x, u.pos.z),
+                "hot pos mismatch at unit {idx}"
+            );
+            assert_eq!(self.hot_units.team[idx], u.team.0, "hot team mismatch at unit {idx}");
+            assert_eq!(
+                self.hot_units.alive[idx],
+                u8::from(u.alive),
+                "hot alive mismatch at unit {idx}"
+            );
+            assert_eq!(
+                self.hot_units.radius[idx].to_bits(),
+                u.kind.def().stats.radius.max(0.0).to_bits(),
+                "hot radius mismatch at unit {idx}"
+            );
+            assert_eq!(
+                self.hot_units.knockback[idx].x.to_bits(),
+                u.knockback.x.to_bits(),
+                "hot knockback.x mismatch at unit {idx}"
+            );
+            assert_eq!(
+                self.hot_units.knockback[idx].y.to_bits(),
+                u.knockback.y.to_bits(),
+                "hot knockback.y mismatch at unit {idx}"
+            );
+        }
     }
 
     pub fn nav_grid(&self) -> &NavGrid {
@@ -132,6 +178,7 @@ impl SimWorld {
                 unit.has_avoid_targets = false;
                 unit.momentum = Vec2::ZERO;
                 unit.knockback = Vec2::ZERO;
+                self.hot_units.set_knockback(idx, Vec2::ZERO);
                 unit.stagger = 0.0;
                 self.avoid_targets.remove(&(idx as u32));
             }
@@ -229,6 +276,7 @@ impl SimWorld {
             unit.has_avoid_targets = false;
             unit.momentum = Vec2::ZERO;
             unit.knockback = Vec2::ZERO;
+            self.hot_units.set_knockback(idx, Vec2::ZERO);
             unit.stagger = 0.0;
             self.avoid_targets.remove(&(idx as u32));
         }
@@ -302,6 +350,8 @@ impl SimWorld {
             self.stage_samples.push(stages);
         }
         self.scratch_ids = scratch;
+        #[cfg(debug_assertions)]
+        self.debug_verify_hot_columns();
     }
 
     /// 在地面生成单个单位；`pos` 为世界 XZ。
@@ -730,6 +780,12 @@ impl SimWorld {
             charge_arrived: false,
             has_avoid_targets: false,
         });
+        self.hot_units.push(
+            Vec2::new(spawn_pos.x, spawn_pos.z),
+            team,
+            true,
+            stats.radius.max(0.0),
+        );
         self.init_unit_capabilities(kind, id, pos);
         self.alive_unit_count += 1;
         if squad.is_none() {

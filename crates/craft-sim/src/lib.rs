@@ -60,7 +60,7 @@ use movement::{FlowCacheMap, FlowPrefetch, MoveShardOut, NavReach};
 use parallel::StagePool;
 use projectile::Projectile;
 use separation::{SepGrid, SepSparseAccum, SepUnit, SepUnitAccum};
-use unit::{Squad, Unit};
+use unit::{Squad, Unit, UnitHotColumns};
 
 // ---------------------------------------------------------------------------
 // 公开常量
@@ -154,4 +154,6 @@ pub struct SimWorld {
     stage_samples: Vec<StageDurations>,
     /// 复用缓冲：战斗阶段并行扫描得到的活跃单位下标分片（按 UnitId 升序处理）。
     combat_active_shards: Vec<Vec<u32>>,
+    /// 单位热列（SoA 迁移基础）：位置/阵营/存活/半径/击退紧凑列，与 `units` 同步维护。
+    hot_units: UnitHotColumns,
 }

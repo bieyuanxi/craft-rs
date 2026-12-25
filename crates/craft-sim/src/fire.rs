@@ -447,6 +447,7 @@ mod tests {
         );
         let uid = w.squad_members(sid)[0].0;
         w.units[uid as usize].pos = Vec3::new(12.0, 0.0, 10.0);
+        w.sync_hot_unit(uid as usize);
         w.rebuild_spatial();
         let mut scratch = Vec::new();
         // 爆心 (10,10)，骑兵距 2.0m：不吃 1.5m 爆燃，仅进入 2.8m 火场灼烧。
@@ -534,6 +535,7 @@ mod tests {
         }
         // 离开火场并持续观察：余烬应继续 1.5s 内跳伤后停止。
         w.units[uid as usize].pos = Vec3::new(30.0, 0.0, 10.0);
+        w.sync_hot_unit(uid as usize);
         let hp_leave = w.units[uid as usize].hp;
         let mut hits_after_leave = 0u32;
         let mut last_hp = hp_leave;

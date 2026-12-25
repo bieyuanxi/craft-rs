@@ -361,12 +361,14 @@ impl SimWorld {
                     units,
                     avoid_targets,
                     horse_archer_states,
+                    hot_units,
                     ..
                 } = self;
                 apply_outputs(
                     move_shards,
                     shards,
                     units,
+                    hot_units,
                     avoid_targets,
                     horse_archer_states,
                 );
@@ -407,6 +409,7 @@ fn apply_outputs(
     move_shards: &[MoveShardOut],
     shards: usize,
     units: &mut [Unit],
+    hot_units: &mut crate::unit::UnitHotColumns,
     avoid_targets: &mut HashMap<u32, Vec<(UnitId, u64)>>,
     horse_archer_states: &mut HashMap<u32, HorseArcherState>,
 ) {
@@ -414,6 +417,7 @@ fn apply_outputs(
         for out in &shard.units {
             let u = &mut units[out.idx as usize];
             u.pos = out.pos;
+            hot_units.set_pos_from_vec3(out.idx as usize, out.pos);
             u.yaw = out.yaw;
             u.target = out.target;
             u.state = out.state;

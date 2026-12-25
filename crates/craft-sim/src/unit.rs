@@ -89,6 +89,60 @@ impl Unit {
     }
 }
 
+/// 单位热列（SoA 迁移第一步）：仅保存高频空间索引/索敌所需的紧凑字段。
+///
+/// 当前作为 `Unit` 的镜像维护，用于让 acquire 重建等热路径按连续数组扫描，
+/// 避免逐单位加载大结构体缓存行；后续可逐步把更多热字段迁入并按列直接供各阶段使用。
+#[derive(Default, Debug)]
+pub(crate) struct UnitHotColumns {
+    /// 单位脚底世界坐标 XZ（与 `Unit::pos.x/z` 同步）。
+    pub(crate) pos: Vec<Vec2>,
+    /// 阵营原始 tag（与 `Unit::team.0` 同步；阵营创建后不变）。
+    pub(crate) team: Vec<u8>,
+    /// 存活标记（1=alive，0=dead；与 `Unit::alive` 同步）。
+    pub(crate) alive: Vec<u8>,
+    /// 碰撞半径（与 `kind.def().stats.radius.max(0.0)` 同步；兵种不变时静态）。
+    pub(crate) radius: Vec<f32>,
+    /// 击退残余速度（与 `Unit::knockback` 同步；仅 separation/combat 写入）。
+    pub(crate) knockback: Vec<Vec2>,
+}
+
+impl UnitHotColumns {
+    #[inline]
+    pub(crate) fn push(&mut self, pos: Vec2, team: TeamId, alive: bool, radius: f32) {
+        self.pos.push(pos);
+        self.team.push(team.0);
+        self.alive.push(u8::from(alive));
+        self.radius.push(radius);
+        self.knockback.push(Vec2::ZERO);
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.pos.len()
+    }
+
+    #[inline]
+    pub(crate) fn set_pos(&mut self, idx: usize, pos: Vec2) {
+        self.pos[idx] = pos;
+    }
+
+    #[inline]
+    pub(crate) fn set_pos_from_vec3(&mut self, idx: usize, pos: Vec3) {
+        self.pos[idx] = Vec2::new(pos.x, pos.z);
+    }
+
+    #[inline]
+    pub(crate) fn set_alive(&mut self, idx: usize, alive: bool) {
+        self.alive[idx] = u8::from(alive);
+    }
+
+    #[inline]
+    pub(crate) fn set_knockback(&mut self, idx: usize, knockback: Vec2) {
+        self.knockback[idx] = knockback;
+    }
+}
+
 pub(crate) struct Squad {
     pub(crate) team: TeamId,
     pub(crate) members: Vec<UnitId>,
