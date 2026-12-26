@@ -12,6 +12,7 @@ use craft_core::{TeamId, TerrainQuery, Vec2, Vec3};
 use craft_sim_kernel::{ProjectileKind, UnitKind, effective_damage};
 use craft_voxel::VoxelWorld;
 
+use crate::arrows::{ScheduledArrow, SimArrowShots};
 use crate::combat::{
     ARTILLERY_MORALE_SHOCK, DamageQueue, SimProjectile, SimProjectiles, apply_damage_queue,
 };
@@ -21,7 +22,7 @@ use crate::fire::{
     MAX_FIRE_PATCHES, seconds_to_ticks,
 };
 use crate::resources::{
-    SimClock, SimFirePatch, SimFireState, SimNav, SimParams, SimPool, SimTerrain,
+    SimClock, SimDenseIndex, SimFirePatch, SimFireState, SimNav, SimParams, SimPool, SimTerrain,
     SimTerrainEvents, StageTimings,
 };
 use crate::separation::{SEP_MAX_SPEED, SepScratch};
@@ -580,243 +581,412 @@ fn out_of_bounds(scratch: &SepScratch, pos: Vec3) -> bool {
         || pos.z > scratch.origin.y + depth_m + margin
 }
 
-/// Projectile 阶段：复用 Separation 网格推进弹丸子步、处理单位/地面命中并应用伤害队列。
-/// 推进/地形/候选命中探测按固定分片并行，命中结算按原始弹丸顺序串行，保持 pending damage 语义与确定性。
+/// 箭矢落点邻近覆盖半径：同队齐射会在同一 tick 集中命中同一目标，目标 pending 死亡后
+/// 将剩余箭矢按落点就近分配给周围敌方单位，近似原逐箭穿越阵型后的再命中；超过该半径则记 miss。
+const ARROW_IMPACT_PAD: f32 = 2.25;
+
+#[inline]
+fn arrow_hits_unit(id: &SimIdentity, pose: &SimPose, impact_pos: Vec3) -> bool {
+    if !impact_pos.is_finite() {
+        return false;
+    }
+    let dx = pose.pos.x - impact_pos.x;
+    let dz = pose.pos.z - impact_pos.z;
+    let radius = id.radius.max(0.0) + ARROW_IMPACT_PAD;
+    let y = impact_pos.y;
+    dx * dx + dz * dz <= radius * radius
+        && y >= pose.pos.y - 0.05
+        && y <= pose.pos.y + UNIT_HIT_HEIGHT
+}
+
+/// 落点解析：优先检查预定目标，其后在落点附近复用 Separation 网格选择最近存活敌方单位。
+#[allow(clippy::too_many_arguments)]
+fn resolve_arrow_impact(
+    scratch: &SepScratch,
+    identities: &[SimIdentity],
+    poses: &[SimPose],
+    healths: &[SimHealth],
+    dmg: &DamageQueue,
+    dense_index: &SimDenseIndex,
+    shot: &ScheduledArrow,
+    slack: f32,
+) -> Option<usize> {
+    if let Some(dense) = dense_index.get(shot.target) {
+        if let (Some(id), Some(pose)) = (identities.get(dense), poses.get(dense))
+            && id.team != shot.team
+            && alive_effective(healths, dmg, dense)
+            && arrow_hits_unit(id, pose, shot.impact_pos)
+        {
+            return Some(dense);
+        }
+    }
+    let impact = shot.impact_pos;
+    if !impact.is_finite() || scratch.grid_tick == 0 || identities.is_empty() {
+        return None;
+    }
+    let margin = scratch.max_radius.max(0.0) + ARROW_IMPACT_PAD + slack + 0.05;
+    let Some((x0, x1, z0, z1)) = cell_span(
+        scratch,
+        impact.x - margin,
+        impact.x + margin,
+        impact.z - margin,
+        impact.z + margin,
+    ) else {
+        return None;
+    };
+    let cols = scratch.cols;
+    let mut best: Option<(f32, u32, usize)> = None;
+    for cz in z0..=z1 {
+        for cx in x0..=x1 {
+            let mut raw = scratch.heads[cz * cols + cx];
+            while raw != SEP_CELL_EMPTY {
+                let dense = raw as usize;
+                raw = scratch.next[dense];
+                let Some(id) = identities.get(dense) else {
+                    continue;
+                };
+                if id.team == shot.team || !alive_effective(healths, dmg, dense) {
+                    continue;
+                }
+                let Some(pose) = poses.get(dense) else {
+                    continue;
+                };
+                if !arrow_hits_unit(id, pose, impact) {
+                    continue;
+                }
+                let dx = pose.pos.x - impact.x;
+                let dz = pose.pos.z - impact.z;
+                let dist2 = dx * dx + dz * dz;
+                let sim_id = id.sim_id.0;
+                let better = match best {
+                    None => true,
+                    Some((bd, bid, _)) => dist2 < bd || (dist2 == bd && sim_id < bid),
+                };
+                if better {
+                    best = Some((dist2, sim_id, dense));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, dense)| dense)
+}
+
+/// Projectile 阶段：先结算到期普通箭矢延迟命中，再推进保留的少量物理弹丸（炮弹/火油罐等）。
+/// 物理弹丸仍按固定分片并行预计算、原始弹丸顺序串行结算，共享同一 DamageQueue pending 语义。
 pub fn projectile_system(world: &mut World) {
     let started = Instant::now();
-    let projectile_count = world
-        .get_resource::<SimProjectiles>()
-        .map_or(0, |p| p.items.len());
-    if projectile_count == 0 {
-        world.resource_mut::<StageTimings>().projectile_ms = 0.0;
-        return;
-    }
     let (dt, tick) = {
         let clock = world.resource::<SimClock>();
         (clock.dt, clock.tick)
     };
+    let projectile_count = world
+        .get_resource::<SimProjectiles>()
+        .map_or(0, |p| p.items.len());
+    let due_arrow_count = world
+        .get_resource::<SimArrowShots>()
+        .and_then(|a| a.pending.get(&tick))
+        .map_or(0, Vec::len);
+    if projectile_count == 0 && due_arrow_count == 0 {
+        world.resource_mut::<StageTimings>().projectile_ms = 0.0;
+        return;
+    }
     let terrain = world.resource::<SimTerrain>().0.clone();
     world.resource_scope(|world, mut dmg: Mut<DamageQueue>| {
-        world.resource_scope(|world, mut projectiles: Mut<SimProjectiles>| {
-            world.resource_scope(|world, params: Mut<SimParams>| {
-                world.resource_scope(|world, mut fire: Mut<SimFireState>| {
-                    world.resource_scope(|world, mut terrain_events: Mut<SimTerrainEvents>| {
-                        world.resource_scope(|world, nav: Mut<SimNav>| {
-                            world.resource_scope(|world, scratch: Mut<SepScratch>| {
-                                world.resource_scope(|world, pool: Mut<SimPool>| {
-                                    if scratch.grid_tick != tick {
-                                        return;
-                                    }
-                                    let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
-                                    let mut splash_buf: Vec<usize> = Vec::new();
-                                    let identities: &[SimIdentity];
-                                    let poses: &[SimPose];
-                                    let healths: &[SimHealth];
-                                    let orders: &[SimOrderState];
-                                    {
-                                        let mut query = world.query_filtered::<(
-                                            &SimIdentity,
-                                            &SimPose,
-                                            &SimHealth,
-                                            &SimOrderState,
-                                        ), ()>();
-                                        let Ok(iter) = query.contiguous_iter(world) else {
-                                            return;
-                                        };
-                                        let tables: Vec<(
-                                            &[SimIdentity],
-                                            &[SimPose],
-                                            &[SimHealth],
-                                            &[SimOrderState],
-                                        )> = iter.collect();
-                                        if tables.len() != 1 {
-                                            return;
-                                        }
-                                        (identities, poses, healths, orders) = tables[0];
-                                    }
-                                    let dense = identities.len();
-                                    if dense == 0 {
-                                        projectiles.items.clear();
-                                        return;
-                                    }
-                                    let len = projectiles.items.len();
-                                    let threads = pool.workers.max(1);
-                                    let shard_count = if threads > 1 && len >= 512 {
-                                        threads.min(len)
-                                    } else {
-                                        1
-                                    };
-                                    let chunk_size = len.div_ceil(shard_count).max(1);
-                                    let actual_shards = len.div_ceil(chunk_size);
-                                    let mut shard_plans: Vec<Option<ProjectileShardPlan>> =
-                                        (0..actual_shards).map(|_| None).collect();
-                                    if actual_shards > 1 && threads > 1 {
-                                        let pool_ref = pool.pool();
-                                        let projectiles_ref: &[SimProjectile] = &projectiles.items;
-                                        let scratch_ref: &SepScratch = &scratch;
-                                        let nav_ref: &SimNav = &nav;
-                                        let terrain_ref: &VoxelWorld = &terrain;
-                                        let params_ref: &SimParams = &params;
-                                        pool_ref.scope(|scope| {
-                                            for (shard_idx, out) in
-                                                shard_plans.iter_mut().enumerate()
-                                            {
-                                                let start = shard_idx * chunk_size;
-                                                let end = (start + chunk_size).min(len);
-                                                scope.spawn(async move {
-                                                    *out = Some(build_projectile_shard(
-                                                        start,
-                                                        end,
-                                                        projectiles_ref,
-                                                        identities,
-                                                        poses,
-                                                        healths,
-                                                        scratch_ref,
-                                                        nav_ref,
-                                                        terrain_ref,
-                                                        params_ref,
-                                                        dt,
-                                                        slack,
-                                                    ));
-                                                });
-                                            }
-                                        });
-                                    } else {
-                                        for shard_idx in 0..actual_shards {
-                                            let start = shard_idx * chunk_size;
-                                            let end = (start + chunk_size).min(len);
-                                            shard_plans[shard_idx] = Some(build_projectile_shard(
-                                                start,
-                                                end,
-                                                &projectiles.items,
-                                                identities,
-                                                poses,
-                                                healths,
-                                                &scratch,
-                                                &nav,
-                                                &terrain,
-                                                &params,
-                                                dt,
-                                                slack,
-                                            ));
-                                        }
-                                    }
+        world.resource_scope(|world, mut arrows: Mut<SimArrowShots>| {
+            world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
+                world.resource_scope(|world, mut projectiles: Mut<SimProjectiles>| {
+                    world.resource_scope(|world, params: Mut<SimParams>| {
+                        world.resource_scope(|world, mut fire: Mut<SimFireState>| {
+                            world.resource_scope(
+                                |world, mut terrain_events: Mut<SimTerrainEvents>| {
+                                    world.resource_scope(|world, nav: Mut<SimNav>| {
+                                        world.resource_scope(|world, scratch: Mut<SepScratch>| {
+                                            world.resource_scope(|world, pool: Mut<SimPool>| {
+                                                if scratch.grid_tick != tick {
+                                                    return;
+                                                }
+                                                let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
+                                                let mut splash_buf: Vec<usize> = Vec::new();
+                                                let identities: &[SimIdentity];
+                                                let poses: &[SimPose];
+                                                let healths: &[SimHealth];
+                                                let orders: &[SimOrderState];
+                                                {
+                                                    let mut query = world.query_filtered::<(
+                                                        &SimIdentity,
+                                                        &SimPose,
+                                                        &SimHealth,
+                                                        &SimOrderState,
+                                                    ), ()>();
+                                                    let Ok(iter) = query.contiguous_iter(world)
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let tables: Vec<(
+                                                        &[SimIdentity],
+                                                        &[SimPose],
+                                                        &[SimHealth],
+                                                        &[SimOrderState],
+                                                    )> = iter.collect();
+                                                    if tables.len() != 1 {
+                                                        return;
+                                                    }
+                                                    (identities, poses, healths, orders) =
+                                                        tables[0];
+                                                }
+                                                let dense = identities.len();
+                                                if dense == 0 {
+                                                    projectiles.items.clear();
+                                                    arrows.pending.clear();
+                                                    return;
+                                                }
+                                                dmg.begin_tick(dense);
 
-                                    dmg.begin_tick(dense);
-                                    for shard in shard_plans.into_iter().flatten() {
-                                        for (offset, plan) in shard.plans.iter().enumerate() {
-                                            let idx = shard.start + offset;
-                                            if plan.state == PLAN_SKIP {
-                                                continue;
-                                            }
-                                            let mut proj = projectiles.items[idx];
-                                            proj.age += dt;
-                                            if plan.state == PLAN_DEAD {
-                                                proj.alive = false;
-                                                projectiles.items[idx] = proj;
-                                                continue;
-                                            }
-                                            let start = plan.substep_start as usize;
-                                            let end = start + plan.substep_count as usize;
-                                            let mut resolved = false;
-                                            for substep in &shard.substeps[start..end] {
-                                                if substep.invalid {
-                                                    proj.alive = false;
-                                                    resolved = true;
-                                                    break;
-                                                }
-                                                if let Some(hit_pos) = substep.terrain_hit {
-                                                    apply_impact(
-                                                        &scratch,
-                                                        identities,
-                                                        poses,
-                                                        healths,
-                                                        orders,
-                                                        &mut terrain_events,
-                                                        &proj,
-                                                        None,
-                                                        hit_pos,
-                                                        substep.impact_speed,
-                                                        slack,
-                                                        params.tick_hz,
-                                                        &mut dmg,
-                                                        &mut fire,
-                                                        &mut splash_buf,
-                                                    );
-                                                    proj.alive = false;
-                                                    resolved = true;
-                                                    break;
-                                                }
-                                                if substep.candidate_count > 0 {
-                                                    let cs = substep.candidate_start as usize;
-                                                    let ce = cs + substep.candidate_count as usize;
-                                                    if let Some((hit_dense, t)) = choose_hit_candidate(
-                                                        &shard.candidates[cs..ce],
-                                                        identities,
-                                                        healths,
-                                                        &dmg,
-                                                    ) {
-                                                        let hit_pos =
-                                                            substep.prev + substep.delta * t;
-                                                        apply_impact(
-                                                            &scratch,
-                                                            identities,
-                                                            poses,
-                                                            healths,
-                                                            orders,
-                                                            &mut terrain_events,
-                                                            &proj,
-                                                            Some(hit_dense),
-                                                            hit_pos,
-                                                            substep.impact_speed,
-                                                            slack,
-                                                            params.tick_hz,
-                                                            &mut dmg,
-                                                            &mut fire,
-                                                            &mut splash_buf,
-                                                        );
-                                                        proj.alive = false;
-                                                        resolved = true;
-                                                        break;
+                                                // 1) 普通箭矢延迟命中：仅处理当前 tick 桶，按入桶顺序结算。
+                                                if let Some(shots) = arrows.pending.remove(&tick) {
+                                                    for shot in shots {
+                                                        if let Some(hit_dense) =
+                                                            resolve_arrow_impact(
+                                                                &scratch,
+                                                                identities,
+                                                                poses,
+                                                                healths,
+                                                                &dmg,
+                                                                &dense_index,
+                                                                &shot,
+                                                                slack,
+                                                            )
+                                                        {
+                                                            let target_kind =
+                                                                identities[hit_dense].kind;
+                                                            let final_damage = effective_damage(
+                                                                shot.attacker,
+                                                                target_kind,
+                                                                shot.raw_damage,
+                                                                true,
+                                                            );
+                                                            dmg.add(hit_dense, final_damage);
+                                                            arrows.total_impacted =
+                                                                arrows.total_impacted.saturating_add(1);
+                                                        } else {
+                                                            arrows.total_missed =
+                                                                arrows.total_missed.saturating_add(1);
+                                                        }
                                                     }
                                                 }
-                                                if let Some(impact_pos) = substep.ground_hit {
-                                                    apply_impact(
-                                                        &scratch,
-                                                        identities,
-                                                        poses,
-                                                        healths,
-                                                        orders,
-                                                        &mut terrain_events,
-                                                        &proj,
-                                                        None,
-                                                        impact_pos,
-                                                        substep.impact_speed,
-                                                        slack,
-                                                        params.tick_hz,
-                                                        &mut dmg,
-                                                        &mut fire,
-                                                        &mut splash_buf,
-                                                    );
-                                                    proj.alive = false;
-                                                    resolved = true;
-                                                    break;
+
+                                                // 2) 保留的物理弹丸（炮弹/火油罐等）原并行预计算 + 顺序结算路径。
+                                                let len = projectiles.items.len();
+                                                if len > 0 {
+                                                    let threads = pool.workers.max(1);
+                                                    let shard_count = if threads > 1 && len >= 512 {
+                                                        threads.min(len)
+                                                    } else {
+                                                        1
+                                                    };
+                                                    let chunk_size = len.div_ceil(shard_count).max(1);
+                                                    let actual_shards = len.div_ceil(chunk_size);
+                                                    let mut shard_plans: Vec<
+                                                        Option<ProjectileShardPlan>,
+                                                    > = (0..actual_shards).map(|_| None).collect();
+                                                    if actual_shards > 1 && threads > 1 {
+                                                        let pool_ref = pool.pool();
+                                                        let projectiles_ref: &[SimProjectile] =
+                                                            &projectiles.items;
+                                                        let scratch_ref: &SepScratch = &scratch;
+                                                        let nav_ref: &SimNav = &nav;
+                                                        let terrain_ref: &VoxelWorld = &terrain;
+                                                        let params_ref: &SimParams = &params;
+                                                        pool_ref.scope(|scope| {
+                                                            for (shard_idx, out) in
+                                                                shard_plans.iter_mut().enumerate()
+                                                            {
+                                                                let start = shard_idx * chunk_size;
+                                                                let end =
+                                                                    (start + chunk_size).min(len);
+                                                                scope.spawn(async move {
+                                                                    *out = Some(
+                                                                        build_projectile_shard(
+                                                                            start,
+                                                                            end,
+                                                                            projectiles_ref,
+                                                                            identities,
+                                                                            poses,
+                                                                            healths,
+                                                                            scratch_ref,
+                                                                            nav_ref,
+                                                                            terrain_ref,
+                                                                            params_ref,
+                                                                            dt,
+                                                                            slack,
+                                                                        ),
+                                                                    );
+                                                                });
+                                                            }
+                                                        });
+                                                    } else {
+                                                        for shard_idx in 0..actual_shards {
+                                                            let start = shard_idx * chunk_size;
+                                                            let end =
+                                                                (start + chunk_size).min(len);
+                                                            shard_plans[shard_idx] = Some(
+                                                                build_projectile_shard(
+                                                                    start,
+                                                                    end,
+                                                                    &projectiles.items,
+                                                                    identities,
+                                                                    poses,
+                                                                    healths,
+                                                                    &scratch,
+                                                                    &nav,
+                                                                    &terrain,
+                                                                    &params,
+                                                                    dt,
+                                                                    slack,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+
+                                                    for shard in shard_plans.into_iter().flatten()
+                                                    {
+                                                        for (offset, plan) in
+                                                            shard.plans.iter().enumerate()
+                                                        {
+                                                            let idx = shard.start + offset;
+                                                            if plan.state == PLAN_SKIP {
+                                                                continue;
+                                                            }
+                                                            let mut proj = projectiles.items[idx];
+                                                            proj.age += dt;
+                                                            if plan.state == PLAN_DEAD {
+                                                                proj.alive = false;
+                                                                projectiles.items[idx] = proj;
+                                                                continue;
+                                                            }
+                                                            let start =
+                                                                plan.substep_start as usize;
+                                                            let end = start
+                                                                + plan.substep_count as usize;
+                                                            let mut resolved = false;
+                                                            for substep in
+                                                                &shard.substeps[start..end]
+                                                            {
+                                                                if substep.invalid {
+                                                                    proj.alive = false;
+                                                                    resolved = true;
+                                                                    break;
+                                                                }
+                                                                if let Some(hit_pos) =
+                                                                    substep.terrain_hit
+                                                                {
+                                                                    apply_impact(
+                                                                        &scratch,
+                                                                        identities,
+                                                                        poses,
+                                                                        healths,
+                                                                        orders,
+                                                                        &mut terrain_events,
+                                                                        &proj,
+                                                                        None,
+                                                                        hit_pos,
+                                                                        substep.impact_speed,
+                                                                        slack,
+                                                                        params.tick_hz,
+                                                                        &mut dmg,
+                                                                        &mut fire,
+                                                                        &mut splash_buf,
+                                                                    );
+                                                                    proj.alive = false;
+                                                                    resolved = true;
+                                                                    break;
+                                                                }
+                                                                if substep.candidate_count > 0 {
+                                                                    let cs =
+                                                                        substep.candidate_start
+                                                                            as usize;
+                                                                    let ce = cs
+                                                                        + substep.candidate_count
+                                                                            as usize;
+                                                                    if let Some((hit_dense, t)) =
+                                                                        choose_hit_candidate(
+                                                                            &shard.candidates
+                                                                                [cs..ce],
+                                                                            identities,
+                                                                            healths,
+                                                                            &dmg,
+                                                                        )
+                                                                    {
+                                                                        let hit_pos = substep.prev
+                                                                            + substep.delta * t;
+                                                                        apply_impact(
+                                                                            &scratch,
+                                                                            identities,
+                                                                            poses,
+                                                                            healths,
+                                                                            orders,
+                                                                            &mut terrain_events,
+                                                                            &proj,
+                                                                            Some(hit_dense),
+                                                                            hit_pos,
+                                                                            substep.impact_speed,
+                                                                            slack,
+                                                                            params.tick_hz,
+                                                                            &mut dmg,
+                                                                            &mut fire,
+                                                                            &mut splash_buf,
+                                                                        );
+                                                                        proj.alive = false;
+                                                                        resolved = true;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                if let Some(impact_pos) =
+                                                                    substep.ground_hit
+                                                                {
+                                                                    apply_impact(
+                                                                        &scratch,
+                                                                        identities,
+                                                                        poses,
+                                                                        healths,
+                                                                        orders,
+                                                                        &mut terrain_events,
+                                                                        &proj,
+                                                                        None,
+                                                                        impact_pos,
+                                                                        substep.impact_speed,
+                                                                        slack,
+                                                                        params.tick_hz,
+                                                                        &mut dmg,
+                                                                        &mut fire,
+                                                                        &mut splash_buf,
+                                                                    );
+                                                                    proj.alive = false;
+                                                                    resolved = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                            if !resolved && proj.alive {
+                                                                proj.pos = plan.end_pos;
+                                                                proj.velocity = plan.end_vel;
+                                                                if out_of_bounds(
+                                                                    &scratch,
+                                                                    proj.pos,
+                                                                ) {
+                                                                    proj.alive = false;
+                                                                }
+                                                            }
+                                                            projectiles.items[idx] = proj;
+                                                        }
+                                                    }
+                                                    projectiles.items.retain(|p| p.alive);
                                                 }
-                                            }
-                                            if !resolved && proj.alive {
-                                                proj.pos = plan.end_pos;
-                                                proj.velocity = plan.end_vel;
-                                                if out_of_bounds(&scratch, proj.pos) {
-                                                    proj.alive = false;
-                                                }
-                                            }
-                                            projectiles.items[idx] = proj;
-                                        }
-                                    }
-                                    projectiles.items.retain(|p| p.alive);
-                                    apply_damage_queue(world, &dmg);
-                                });
-                            });
+                                                apply_damage_queue(world, &dmg);
+                                            });
+                                        });
+                                    });
+                                },
+                            );
                         });
                     });
                 });

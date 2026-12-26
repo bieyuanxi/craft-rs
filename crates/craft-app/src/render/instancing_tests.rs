@@ -1131,3 +1131,67 @@
         let sun_y = f32::from_le_bytes(bytes[17 * 4..17 * 4 + 4].try_into().unwrap());
         assert!(sun_y > 0.0, "太阳方向应朝上照亮顶面");
     }
+    #[test]
+    fn gpu_arrow_pack_culls_lods_and_assigns_part_offsets() {
+        use crate::visual_arrows::{VisualArrow, VisualArrowStore};
+        let camera = RenderCamera {
+            eye: Vec3::new(0.0, 10.0, -50.0),
+            forward: Vec3::Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            tan_half_v: 1.0,
+            tan_half_h: 1.0,
+            lod0_depth: 170.0,
+            lod1_depth: 300.0,
+        };
+        let mut store = VisualArrowStore::default();
+        let make = |x: f32, z: f32| VisualArrow {
+            kind: ProjectileKind::Arrow,
+            origin: Vec3::new(x, 10.0, z),
+            velocity: Vec3::new(0.0, 0.0, 5.0),
+            gravity: 0.0,
+            launch_tick: 4,
+            flight_time: 1.0,
+        };
+        store.insert(10, make(0.0, 0.0)); // 近景 6 部件
+        store.insert(10, make(0.0, 100.0)); // 中景 2 部件
+        store.insert(10, make(0.0, 350.0)); // 远景 1 部件
+        store.insert(10, make(500.0, 0.0)); // 视锥外剔除
+        let mut descriptor_bytes = Vec::new();
+        let (count, parts) = pack_gpu_arrows_into(
+            &store,
+            5,
+            0.1,
+            0.0,
+            Some(camera),
+            17,
+            &mut descriptor_bytes,
+        );
+        assert_eq!(count, 3);
+        assert_eq!(
+            parts,
+            (ARROW_MODEL_PARTS + ARROW_MID_MODEL_PARTS + ARROW_FAR_MODEL_PARTS) as u32
+        );
+        assert_eq!(descriptor_bytes.len(), 3 * GPU_ARROW_STRIDE);
+        let meta = |index: usize| -> [u32; 4] {
+            let base = index * GPU_ARROW_STRIDE + 32;
+            std::array::from_fn(|i| {
+                u32::from_le_bytes(
+                    descriptor_bytes[base + i * 4..base + i * 4 + 4]
+                        .try_into()
+                        .unwrap(),
+                )
+            })
+        };
+        assert_eq!(meta(0), [0, 0, 17, 0]);
+        assert_eq!(meta(1), [0, 1, 17 + ARROW_MODEL_PARTS as u32, 0]);
+        assert_eq!(
+            meta(2),
+            [
+                0,
+                2,
+                17 + (ARROW_MODEL_PARTS + ARROW_MID_MODEL_PARTS) as u32,
+                0
+            ]
+        );
+    }

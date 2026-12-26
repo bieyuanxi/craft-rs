@@ -768,6 +768,42 @@
     }
 
     #[test]
+    fn ecs_backend_emits_visual_arrow_stream_without_active_projectile_entities() {
+        let ron = r#"SceneConfig(
+            name: "ECS v3 视觉箭矢事件流烟测",
+            seed: 17,
+            tick_hz: 32,
+            map: MapConfig(seed: 7, size_x: 64, size_z: 64, max_height: 24, base_height: 8.0, hill_amplitude: 0.0),
+            teams: [
+                TeamConfig(id: 0, name: "A", color: (0.2, 0.4, 0.9)),
+                TeamConfig(id: 1, name: "B", color: (0.9, 0.2, 0.2)),
+            ],
+            deployments: [
+                DeploymentConfig(team: 0, kind: Swordsman, formation: Line, count: 4, squads_x: 1, squads_z: 1, origin: (20.0, 20.0), stride: (6.0, 6.0), order: Hold),
+                DeploymentConfig(team: 1, kind: Archer, formation: Line, count: 4, squads_x: 1, squads_z: 1, origin: (30.0, 20.0), stride: (6.0, 6.0), order: Hold),
+            ],
+        )"#;
+        let scene = craft_game::parse_scene(ron).expect("测试场景应可解析");
+        let mut game = GameState::from_scene_with_backend(&scene, SimBackend::EcsV3)
+            .expect("ECS v3 场景应可构建");
+        assert!(game.visual_arrows.is_empty());
+        let mut max_visual_arrows = 0usize;
+        for _ in 0..220 {
+            game.step_tick();
+            max_visual_arrows = max_visual_arrows.max(game.visual_arrows.len());
+        }
+        assert!(
+            max_visual_arrows > 0,
+            "ECS v3 应通过开火事件流产生视觉箭矢"
+        );
+        assert!(
+            game.projectiles.is_empty(),
+            "普通箭矢不应再进入逐 tick 物理弹丸列表"
+        );
+        assert!(game.death_count > 0, "延迟命中箭矢应产生阵亡事件");
+    }
+
+    #[test]
     fn ecs_backend_applies_terrain_patch_and_explosion_events() {
         let ron = r#"SceneConfig(
             name: "ECS v3 爆炸地形烟测",

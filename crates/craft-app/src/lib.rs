@@ -12,3 +12,4 @@ pub mod render;
 pub mod sim_worker;
 pub mod snapshot_projection;
 pub mod ui;
+pub(crate) mod visual_arrows;

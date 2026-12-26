@@ -21,6 +21,7 @@ use craft_sim_kernel::{
 };
 use craft_voxel::VoxelWorld;
 
+use crate::arrows::{ArrowLaunch, SimArrowShots};
 use crate::components::{
     SimCombat, SimHealth, SimIdentity, SimMotion, SimOrderState, SimPose, SkirmisherState,
 };
@@ -673,6 +674,7 @@ fn decide_combat_unit(
     dense_index: &SimDenseIndex,
     dmg: &mut DamageQueue,
     projectiles: &mut SimProjectiles,
+    arrows: &mut SimArrowShots,
     params: &SimParams,
     scratch: &mut CombatScratch,
     ranges: &[f32; UnitKind::COUNT],
@@ -1007,20 +1009,41 @@ fn decide_combat_unit(
             scratch.unique_shooters_by_kind[kind.index()].saturating_add(1);
     }
     scratch.total_shots = scratch.total_shots.saturating_add(1);
-    projectiles.items.push(SimProjectile {
-        kind: kind_proj,
-        owner: identity.sim_id,
-        attacker: kind,
-        team: identity.team,
-        pos: origin,
-        velocity,
-        launch_pitch: shot_pitch,
-        gravity_multiplier: stats.projectile_gravity,
-        damage: active.damage,
-        splash_radius: stats.splash_radius,
-        age: 0.0,
-        alive: true,
-    });
+    if matches!(kind_proj, ProjectileKind::Arrow | ProjectileKind::LongArrow) {
+        let _ = arrows.schedule_arrow(
+            ArrowLaunch {
+                kind: kind_proj,
+                owner: identity.sim_id,
+                attacker: kind,
+                team: identity.team,
+                target: tid,
+                origin,
+                aim,
+                velocity,
+                gravity,
+                damage: active.damage,
+                launch_pitch: shot_pitch,
+            },
+            tick,
+            dt,
+            params.max_projectile_time,
+        );
+    } else {
+        projectiles.items.push(SimProjectile {
+            kind: kind_proj,
+            owner: identity.sim_id,
+            attacker: kind,
+            team: identity.team,
+            pos: origin,
+            velocity,
+            launch_pitch: shot_pitch,
+            gravity_multiplier: stats.projectile_gravity,
+            damage: active.damage,
+            splash_radius: stats.splash_radius,
+            age: 0.0,
+            alive: true,
+        });
+    }
     emit_action(
         actions,
         dense,
@@ -1049,7 +1072,8 @@ pub fn combat_system(world: &mut World) {
         world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
             world.resource_scope(|world, mut dmg: Mut<DamageQueue>| {
                 world.resource_scope(|world, mut projectiles: Mut<SimProjectiles>| {
-                    world.resource_scope(|world, params: Mut<SimParams>| {
+                    world.resource_scope(|world, mut arrows: Mut<SimArrowShots>| {
+                        world.resource_scope(|world, params: Mut<SimParams>| {
                         world.resource_scope(|world, pool: Mut<SimPool>| {
                             let dense = dense_index.map_len();
                             dmg.begin_tick(dense);
@@ -1182,6 +1206,7 @@ pub fn combat_system(world: &mut World) {
                                                     &dense_index,
                                                     &mut dmg,
                                                     &mut projectiles,
+                                                    &mut arrows,
                                                     &params,
                                                     &mut scratch,
                                                     &ranges,
@@ -1264,6 +1289,7 @@ pub fn combat_system(world: &mut World) {
                                                             &dense_index,
                                                             &mut dmg,
                                                             &mut projectiles,
+                                                            &mut arrows,
                                                             &params,
                                                             &mut scratch,
                                                             &ranges,
@@ -1328,6 +1354,7 @@ pub fn combat_system(world: &mut World) {
                             apply_damage_queue(world, &dmg);
                             apply_ms = t2.elapsed().as_secs_f64() * 1000.0;
                         });
+                    });
                     });
                 });
             });

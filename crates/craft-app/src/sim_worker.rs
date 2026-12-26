@@ -12,6 +12,7 @@ use craft_core::{TeamId, UnitId};
 use craft_game::step::step_world;
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch};
 use craft_game::VictoryConfig;
+use craft_sim_ecs::ArrowShotFx;
 use craft_sim::{
     AiStats, FirePatchSnapshot, Order, ProjectileSnapshot, SimEvent, SimWorld, TeamStats,
 };
@@ -37,6 +38,7 @@ pub(crate) enum WorkerCommand {
 pub(crate) struct RecycledBuffers {
     pub units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
+    pub arrow_fx: Vec<ArrowShotFx>,
     pub events: Vec<SimEvent>,
     pub team_stats: Vec<(TeamId, TeamStats)>,
 }
@@ -73,6 +75,8 @@ pub struct StepOutput {
     pub tick_count: u64,
     pub units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
+    /// 本步新开火的普通箭矢表现事件（ECS v3 延迟命中模型；v1 为空）。
+    pub arrow_fx: Vec<ArrowShotFx>,
     pub fire_patches: Vec<FirePatchSnapshot>,
     pub events: Vec<SimEvent>,
     /// 本步权威地形变更补丁；主线程只按补丁更新渲染副本。
@@ -178,6 +182,7 @@ impl SimWorker {
         &self,
         units: Vec<UnitSnapshot>,
         projectiles: Vec<ProjectileSnapshot>,
+        arrow_fx: Vec<ArrowShotFx>,
         events: Vec<SimEvent>,
         team_stats: Vec<(TeamId, TeamStats)>,
     ) {
@@ -185,6 +190,7 @@ impl SimWorker {
         let _ = inner.recycle_tx.send(RecycledBuffers {
             units,
             projectiles,
+            arrow_fx,
             events,
             team_stats,
         });
@@ -260,6 +266,7 @@ fn worker_main(
                 let RecycledBuffers {
                     mut units,
                     mut projectiles,
+                    mut arrow_fx,
                     mut events,
                     mut team_stats,
                 } = pool.take(&recycle_rx);
@@ -267,6 +274,7 @@ fn worker_main(
                 // ownership is handed to step_world (which also contractually clears via
                 // drain_events) so stale data can never leak into the next StepOutput.
                 events.clear();
+                arrow_fx.clear();
                 // 模拟步进、事件分类计数、爆炸地形/导航同步与胜负判定统一走 craft-game 内核；
                 // 主线程只按本步地形补丁更新渲染副本。
                 let outcome = step_world(
@@ -288,6 +296,7 @@ fn worker_main(
                     tick_count,
                     units,
                     projectiles,
+                    arrow_fx,
                     fire_patches,
                     events,
                     terrain_patch: outcome.terrain.patch,
@@ -304,6 +313,7 @@ fn worker_main(
                     pool.put(RecycledBuffers {
                         units: out.units,
                         projectiles: out.projectiles,
+                        arrow_fx: out.arrow_fx,
                         events: out.events,
                         team_stats: out.team_stats,
                     });

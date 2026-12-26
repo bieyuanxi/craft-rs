@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use bevy_app::App;
 use craft_sim_ecs::{
-    CombatScratch, EcsSimPlugin, EcsSnapshotBuffer, SimFlowPrefetch, SimNav, SimProjectiles,
-    StageTimings, load_scene, setup_scene, step_fixed_tick, update_state_hash,
+    CombatScratch, EcsSimPlugin, EcsSnapshotBuffer, SimArrowShots, SimFlowPrefetch, SimNav,
+    SimProjectiles, StageTimings, load_scene, setup_scene, step_fixed_tick, update_state_hash,
 };
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -235,6 +235,7 @@ fn main() {
     let mut stage_samples: Vec<StageTimings> = Vec::with_capacity(args.ticks as usize);
     let mut alive_per_tick: Vec<usize> = Vec::with_capacity(args.ticks as usize);
     let mut projectile_per_tick: Vec<usize> = Vec::with_capacity(args.ticks as usize);
+    let mut arrow_per_tick: Vec<usize> = Vec::with_capacity(args.ticks as usize);
     for _ in 0..args.ticks {
         let started = Instant::now();
         {
@@ -248,6 +249,7 @@ fn main() {
         stage_samples.push(timings);
         alive_per_tick.push(app.world().resource::<EcsSnapshotBuffer>().units.len());
         projectile_per_tick.push(app.world().resource::<SimProjectiles>().items.len());
+        arrow_per_tick.push(app.world().resource::<SimArrowShots>().pending_count());
     }
     let wall_ms = run_start.elapsed().as_secs_f64() * 1000.0;
     let hash_started = Instant::now();
@@ -370,6 +372,16 @@ fn main() {
     } else {
         projectile_per_tick.iter().sum::<usize>() as f64 / projectile_per_tick.len() as f64
     };
+    let peak_arrows = arrow_per_tick.iter().copied().max().unwrap_or(0);
+    let avg_arrows = if arrow_per_tick.is_empty() {
+        0.0
+    } else {
+        arrow_per_tick.iter().sum::<usize>() as f64 / arrow_per_tick.len() as f64
+    };
+    let arrow_totals = {
+        let a = world.resource::<SimArrowShots>();
+        (a.total_fired, a.total_impacted, a.total_missed)
+    };
     let report = serde_json::json!({
         "scene": scene.name,
         "scene_path": args.scene.to_string_lossy(),
@@ -413,6 +425,8 @@ fn main() {
             "first_projectile_tick": first_projectile_tick,
             "peak_projectiles": peak_projectiles,
             "avg_projectiles": avg_projectiles,
+            "peak_arrows": peak_arrows,
+            "avg_arrows": avg_arrows,
         },
         "alive_units": snap.units.len(),
         "alive_by_kind": alive_by_kind,
@@ -420,6 +434,12 @@ fn main() {
         "alive_by_state": alive_by_state,
         "deaths": setup.units.saturating_sub(snap.units.len()),
         "projectiles": world.resource::<SimProjectiles>().items.len(),
+        "arrows_pending": world.resource::<SimArrowShots>().pending_count(),
+        "peak_arrows": peak_arrows,
+        "avg_arrows": avg_arrows,
+        "arrows_fired_total": arrow_totals.0,
+        "arrows_impacted_total": arrow_totals.1,
+        "arrows_missed_total": arrow_totals.2,
         "flow_computed_total": nav.flow_computed_total,
         "flow_reserved_total": nav.flow_reserved_total,
         "flow_prefetch": {

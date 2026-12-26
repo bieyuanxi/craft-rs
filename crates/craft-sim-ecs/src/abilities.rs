@@ -16,6 +16,7 @@ use craft_sim_kernel::{
 };
 use craft_voxel::VoxelWorld;
 
+use crate::arrows::{ArrowLaunch, SimArrowShots};
 use crate::combat::{
     DamageQueue, SimProjectile, SimProjectiles, apply_damage_queue, apply_flank_if_rear,
     attack_los_clear,
@@ -146,6 +147,7 @@ fn decide_special_unit(
     dense_index: &SimDenseIndex,
     dmg: &mut DamageQueue,
     projectiles: &mut SimProjectiles,
+    arrows: &mut SimArrowShots,
     params: &SimParams,
     actions: &mut Vec<SpecialAction>,
     ranges: &[f32; UnitKind::COUNT],
@@ -621,20 +623,41 @@ fn decide_special_unit(
     };
     let shot_pitch = launch_pitch(velocity);
     let kind_proj = projectile_kind_for(kind, &stats);
-    projectiles.items.push(SimProjectile {
-        kind: kind_proj,
-        owner: identity.sim_id,
-        attacker: kind,
-        team: identity.team,
-        pos: origin,
-        velocity,
-        launch_pitch: shot_pitch,
-        gravity_multiplier: stats.projectile_gravity,
-        damage: active.damage,
-        splash_radius: stats.splash_radius,
-        age: 0.0,
-        alive: true,
-    });
+    if matches!(kind_proj, ProjectileKind::Arrow | ProjectileKind::LongArrow) {
+        let _ = arrows.schedule_arrow(
+            ArrowLaunch {
+                kind: kind_proj,
+                owner: identity.sim_id,
+                attacker: kind,
+                team: identity.team,
+                target: tid,
+                origin,
+                aim,
+                velocity,
+                gravity,
+                damage: active.damage,
+                launch_pitch: shot_pitch,
+            },
+            tick,
+            dt,
+            params.max_projectile_time,
+        );
+    } else {
+        projectiles.items.push(SimProjectile {
+            kind: kind_proj,
+            owner: identity.sim_id,
+            attacker: kind,
+            team: identity.team,
+            pos: origin,
+            velocity,
+            launch_pitch: shot_pitch,
+            gravity_multiplier: stats.projectile_gravity,
+            damage: active.damage,
+            splash_radius: stats.splash_radius,
+            age: 0.0,
+            alive: true,
+        });
+    }
     emit_action(
         actions,
         dense,
@@ -668,7 +691,8 @@ pub fn special_combat_system(world: &mut World) {
         world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
             world.resource_scope(|world, mut dmg: Mut<DamageQueue>| {
                 world.resource_scope(|world, mut projectiles: Mut<SimProjectiles>| {
-                    world.resource_scope(|world, params: Mut<SimParams>| {
+                    world.resource_scope(|world, mut arrows: Mut<SimArrowShots>| {
+                        world.resource_scope(|world, params: Mut<SimParams>| {
                         world.resource_scope(|world, sep: Mut<SepScratch>| {
                             world.resource_scope(|world, sim_index: Mut<SimIndex>| {
                                 world.resource_scope(|world, special: Mut<SimSpecialUnits>| {
@@ -813,6 +837,7 @@ pub fn special_combat_system(world: &mut World) {
                                                         &dense_index,
                                                         &mut dmg,
                                                         &mut projectiles,
+                                                        &mut arrows,
                                                         &params,
                                                         actions,
                                                         &ranges,
@@ -892,6 +917,7 @@ pub fn special_combat_system(world: &mut World) {
                                 });
                             });
                         });
+                    });
                     });
                 });
             });

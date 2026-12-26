@@ -19,6 +19,7 @@ use craft_voxel::VoxelWorld;
 
 use crate::presentation::UnitSnapshot;
 use crate::sim_worker::{SimWorker, StepOutput, WorkerOrder};
+use crate::visual_arrows::{VisualArrow, VisualArrowStore};
 
 /// 仅保留仍存活的选区单位。
 ///
@@ -204,6 +205,8 @@ pub struct GameState {
     /// 当前快照中的灼烧单位子集（仅在应用新模拟快照时更新，避免每帧扫描全部单位）。
     pub burning_units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
+    /// ECS v3 普通箭矢视觉描述（解析弹道由渲染层/GPU 展开；v1 为空）。
+    pub visual_arrows: VisualArrowStore,
     /// 当前活跃地面火场（来自权威快照，仅渲染表现使用）。
     pub fire_patches: Vec<craft_sim::FirePatchSnapshot>,
     pub selection: BTreeSet<UnitId>,
@@ -347,6 +350,7 @@ impl GameState {
             prev_units,
             burning_units,
             projectiles: Vec::new(),
+            visual_arrows: VisualArrowStore::default(),
             fire_patches: Vec::new(),
             selection: BTreeSet::new(),
             accumulator: 0.0,
@@ -427,6 +431,7 @@ impl GameState {
             prev_units,
             burning_units,
             projectiles: Vec::new(),
+            visual_arrows: VisualArrowStore::default(),
             fire_patches: Vec::new(),
             selection: BTreeSet::new(),
             accumulator: 0.0,
@@ -727,6 +732,7 @@ impl GameState {
             tick_count,
             units: new_units,
             projectiles: new_projectiles,
+            arrow_fx: new_arrow_fx,
             fire_patches: new_fire_patches,
             events,
             terrain_patch,
@@ -740,6 +746,27 @@ impl GameState {
         self.in_flight_steps = self.in_flight_steps.saturating_sub(1);
         self.last_sim_ms = elapsed_ms;
         self.tick_count = tick_count;
+        self.visual_arrows.expire_through(tick_count);
+        for fx in &new_arrow_fx {
+            if fx.flight_ticks > 0
+                && fx.flight_time.is_finite()
+                && fx.flight_time > 0.0
+                && fx.origin.is_finite()
+                && fx.velocity.is_finite()
+            {
+                self.visual_arrows.insert(
+                    tick_count.saturating_add(u64::from(fx.flight_ticks)),
+                    VisualArrow {
+                        kind: fx.kind,
+                        origin: fx.origin,
+                        velocity: fx.velocity,
+                        gravity: fx.gravity,
+                        launch_tick: tick_count,
+                        flight_time: fx.flight_time,
+                    },
+                );
+            }
+        }
         self.cached_ai_stats = ai_stats;
         self.cached_battle_groups = battle_groups;
         let recycled_team_stats = std::mem::replace(&mut self.cached_team_stats, team_stats);
@@ -827,6 +854,7 @@ impl GameState {
         self.worker.recycle(
             recycled_units,
             recycled_projectiles,
+            new_arrow_fx,
             events,
             recycled_team_stats,
         );

@@ -493,3 +493,14 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - `crates/craft-sim-ecs/src/projectile.rs` 将弹丸推进/地形检测/单位命中候选收集放入 `SimPool` 固定分片并行；随后严格按原始弹丸顺序在顺序阶段用 pending damage 选择首个存活候选并结算 `apply_impact`，保持事件/火场/地形/伤害队列顺序与哈希不变。
 - `archer_duel_100k` 200t workers=4：projectile 平均 `2.18→1.07ms`（p95 `5.15→2.87ms`），总 tick `5.30→4.06ms`（p95 约 `10.0→7.68ms`）；`archer_duel_10k` / `higharc_duel_10k` / `battle_100k` 同步下降；哈希均保持不变（如 `archer_duel_100k 0xdba97c490fedf6d0`）。
 - 已知代价：w1 无并行收益且预计算分配导致略回退（~5.3→6.67ms），后续可加串行快路径或 scratch 复用；详见 [`docs/perf/records/2026-12-26-ecs-v3-phase2-19.md`](../perf/records/2026-12-26-ecs-v3-phase2-19.md)。
+
+## 33. Phase 3.1：普通箭矢聚合调度 + GPU 视觉展开（2026-12-26）
+
+详细记录见 [`docs/perf/records/2026-12-26-ecs-v3-phase3-1.md`](../perf/records/2026-12-26-ecs-v3-phase3-1.md)。
+
+- **权威模拟拆分**：普通箭/高抛箭在开火时由 `craft-sim-ecs/src/arrows.rs` 计算闭式弹道与命中 tick，进入 `SimArrowShots` 的 `BTreeMap<impact_tick, Vec<ScheduledArrow>>` 延迟桶；Per-tick Projectile 阶段只处理当前到期桶（优先目标，pending 死亡后复用 Separation 网格按落点邻近再分配），不再逐 tick 积分/地形 raycast/扫描 8–9 万支在飞箭矢。炮弹/火油罐/子弹继续逐粒物理模拟。
+- **确定性**：桶内保持发射顺序，状态哈希升至 v8 并覆盖 pending 箭矢；`archer_duel_100k` 200t workers 1/2/4/8 哈希一致 `0xfd7eaae557a9b762`。视觉 `fired_fx` 与诊断计数不进入哈希。
+- **表现拆分**：`StepOutput.arrow_fx` 只回传本步新开火事件；`craft-app/src/visual_arrows.rs` 按过期 tick 分桶保存解析弹道参数并由主线程/渲染层计算当前位姿。默认 GPU Compute 路径新增 `GpuArrowRenderData`（48B/可见箭矢）+ `unit_expand.wesl` binding 7，CPU 仅剔除/分级 LOD，GPU 展开 6/2/1 部件箭矢实例；`gpu`/`cpu` 回退路径保留可用渲染。
+- **性能（headless 200t workers=4）**：`archer_duel_100k` projectile `1.07→0.10ms`（p95 `2.87→0.35ms`），tick 中位 `4.06→3.64ms`；在飞箭矢峰值 87,292 / 均值 24,175 通过 bench `peak_arrows`/`avg_arrows`/`arrows_*` 显式暴露；`archer_duel_10k`/`higharc_duel_10k`/`battle_100k` 的 projectile 阶段降至 `0.016–0.018ms`。
+- **边界**：这是行为有意变更的架构切换（箭矢改为开火解析弹道 + 命中 tick 落点邻近再分配，非逐箭连续碰撞），与 v1/v3 旧结果不等价；是否继续校准或接受新语义、默认后端切换与 Go/No-Go 另行评审。
+- **验证**：`craft-sim-ecs` 19 passed；`craft-app --lib` 90 passed（含真实 wgpu compute 箭矢 LOD0/1/2 与 CPU 打包逐实例 parity 测试）；GUI opt-in compute/gpu/cpu 路径烟雾无崩溃。

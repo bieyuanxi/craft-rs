@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use crate::orders::{Formation, OrderMode, Stance};
 
 /// v3 状态哈希 schema 版本；旧 v1 hash 不作为兼容目标。
-pub const ECS_STATE_HASH_VERSION: u32 = 7;
+pub const ECS_STATE_HASH_VERSION: u32 = 8;
 
 /// 模拟时钟：固定 tick 手动推进，不依赖 Bevy `FixedUpdate` 或系统墙钟。
 #[derive(Resource, Clone, Copy, Debug)]
@@ -1036,7 +1036,7 @@ impl StateHasher {
     }
 }
 
-/// 基础世界状态哈希（单位快照 + 弹丸 + 火场），schema v6。
+/// 基础世界状态哈希（单位快照 + 物理弹丸 + 火场），schema v8（延迟箭矢由 state_hash 追加）。
 pub(crate) fn write_world_base(
     h: &mut StateHasher,
     units: &[EcsUnitSnapshot],

@@ -13,9 +13,11 @@ use crate::presentation::UnitSnapshot;
 use crate::render::animation::*;
 use crate::render::models::*;
 use crate::render::profile::{GpuPackTimings, RenderProfile};
+use crate::visual_arrows::{VisualArrowStore, arrow_pose_at};
 
 use super::{
-    GPU_UNIT_STRIDE, GpuUnitRenderData, INSTANCE_STRIDE, InstancedRenderData, RenderBackend,
+    GPU_ARROW_STRIDE, GPU_UNIT_STRIDE, GpuArrowRenderData, GpuUnitRenderData, INSTANCE_STRIDE,
+    InstancedRenderData, RenderBackend,
 };
 
 /// 箭矢精细/中距/远距 LOD 的实例部件数：
@@ -172,6 +174,141 @@ fn pack_arrow_instances<W: InstanceWriter>(
         );
     }
     ARROW_MODEL_PARTS as u32
+}
+
+/// GPU Compute 箭矢展开输入编码：位置/朝向/kind+LOD+输出起始槽位（48 字节）。
+#[inline]
+fn encode_gpu_arrow(
+    dst: &mut [u8],
+    pos: Vec3,
+    rot: Quat,
+    kind: ProjectileKind,
+    lod: u8,
+    part_offset: u32,
+) {
+    debug_assert_eq!(dst.len(), GPU_ARROW_STRIDE);
+    let kind_tag = u32::from(matches!(kind, ProjectileKind::LongArrow));
+    #[repr(C)]
+    struct GpuArrowRaw {
+        pos_kind: [f32; 4],
+        rot: [f32; 4],
+        meta: [u32; 4],
+    }
+    let raw = GpuArrowRaw {
+        pos_kind: [pos.x, pos.y, pos.z, 0.0],
+        rot: [rot.x, rot.y, rot.z, rot.w],
+        meta: [kind_tag, u32::from(lod), part_offset, 0],
+    };
+    #[cfg(target_endian = "little")]
+    {
+        debug_assert_eq!(std::mem::size_of::<GpuArrowRaw>(), GPU_ARROW_STRIDE);
+        // SAFETY: `GpuArrowRaw` 为 #[repr(C)] 且全部字段已初始化、无填充；
+        // 小端平台 f32/u32 原生字节序即 WGSL storage buffer 的小端布局。
+        let bytes = unsafe {
+            std::slice::from_raw_parts((&raw as *const GpuArrowRaw).cast::<u8>(), GPU_ARROW_STRIDE)
+        };
+        dst.copy_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut offset = 0usize;
+        for value in raw.pos_kind.into_iter().chain(raw.rot) {
+            dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            offset += 4;
+        }
+        for value in raw.meta {
+            dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            offset += 4;
+        }
+    }
+}
+
+/// 主线程只做视锥剔除与 LOD 分级，输出紧凑箭矢描述交由 GPU compute 展开部件实例。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_gpu_arrows_into(
+    arrows: &VisualArrowStore,
+    tick_count: u64,
+    tick_dt: f32,
+    interp_time: f32,
+    camera: Option<RenderCamera>,
+    base_output_slot: u32,
+    out: &mut Vec<u8>,
+) -> (u32, u32) {
+    out.clear();
+    if arrows.is_empty() {
+        return (0, 0);
+    }
+    out.reserve(arrows.len().min(65_536) * GPU_ARROW_STRIDE);
+    let mut arrow_count = 0u32;
+    let mut arrow_parts = 0u32;
+    let mut cursor = base_output_slot;
+    for arrow in arrows.iter() {
+        let Some((pos, velocity)) = arrow_pose_at(arrow, tick_count, tick_dt, interp_time) else {
+            continue;
+        };
+        let lod = match camera {
+            Some(cam) => {
+                let Some(depth) = cam.visible_depth(pos) else {
+                    continue;
+                };
+                arrow_lod_for_depth(depth, cam)
+            }
+            None => 0,
+        };
+        let dir = velocity.normalize_or_zero();
+        let rot = if dir.length_squared() > 0.0 {
+            Quat::from_rotation_arc(Vec3::Z, dir)
+        } else {
+            Quat::IDENTITY
+        };
+        let part_count = arrow_part_count(lod) as u32;
+        let mut raw = [0u8; GPU_ARROW_STRIDE];
+        encode_gpu_arrow(&mut raw, pos, rot, arrow.kind, lod, cursor);
+        out.extend_from_slice(&raw);
+        arrow_count += 1;
+        arrow_parts += part_count;
+        cursor = cursor.saturating_add(part_count);
+    }
+    (arrow_count, arrow_parts)
+}
+
+/// 回退实例化路径（`CRAFT_RENDER=gpu`）的视觉箭矢 CPU 打包，直接追加到现有实例字节后。
+fn pack_visual_arrow_instances_cpu(
+    arrows: &VisualArrowStore,
+    tick_count: u64,
+    tick_dt: f32,
+    interp_time: f32,
+    camera: Option<RenderCamera>,
+    bytes: &mut Vec<u8>,
+) -> u32 {
+    if arrows.is_empty() {
+        return 0;
+    }
+    let statics = arrow_statics();
+    let mut count = 0u32;
+    for arrow in arrows.iter() {
+        let Some((pos, velocity)) = arrow_pose_at(arrow, tick_count, tick_dt, interp_time) else {
+            continue;
+        };
+        let lod = match camera {
+            Some(cam) => {
+                let Some(depth) = cam.visible_depth(pos) else {
+                    continue;
+                };
+                arrow_lod_for_depth(depth, cam)
+            }
+            None => 0,
+        };
+        let dir = velocity.normalize_or_zero();
+        let rot = if dir.length_squared() > 0.0 {
+            Quat::from_rotation_arc(Vec3::Z, dir)
+        } else {
+            Quat::IDENTITY
+        };
+        let mut writer = VecWriter { bytes };
+        count += pack_arrow_instances(&mut writer, pos, rot, arrow.kind, lod, statics);
+    }
+    count
 }
 
 /// 把单个实例编码为 64 字节（16 个 LE f32），供 Vec 追加与并行分块切片直写共用。
@@ -1593,12 +1730,15 @@ pub fn pack_instances(
     profile: Res<RenderProfile>,
     mut data: ResMut<InstancedRenderData>,
     mut gpu_units: ResMut<GpuUnitRenderData>,
+    mut gpu_arrows: ResMut<GpuArrowRenderData>,
     mut fire: ResMut<crate::render::fire_fx::FireFxRenderData>,
 ) {
     if *backend == RenderBackend::CpuFallback {
         data.count = 0;
         gpu_units.unit_count = 0;
         gpu_units.unit_part_count = 0;
+        gpu_arrows.arrow_count = 0;
+        gpu_arrows.arrow_part_count = 0;
         fire.count = 0;
         return;
     }
@@ -1667,14 +1807,36 @@ pub fn pack_instances(
         extras_ms = extras_start
             .map(|t| t.elapsed().as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
+        let arrow_start = profile_enabled.then(std::time::Instant::now);
+        let (arrow_count, arrow_part_count) = {
+            let target = gpu_arrows.writable_spare();
+            pack_gpu_arrows_into(
+                &game.visual_arrows,
+                game.tick_count,
+                tick_dt,
+                proj_advance,
+                Some(render_camera),
+                extra_count + unit_part_count,
+                target,
+            )
+        };
+        gpu_arrows.swap_buffers();
+        gpu_arrows.arrow_count = arrow_count;
+        gpu_arrows.arrow_part_count = arrow_part_count;
+        gpu_arrows.pack_ms = arrow_start
+            .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
+        extras_ms += arrow_start
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         data.swap_buffers();
-        data.count = extra_count + unit_part_count;
+        data.count = extra_count + unit_part_count + arrow_part_count;
         data.lod_counts = counts;
     } else {
         let mut counts = [0usize; 3];
         let count = {
             let target = data.writable_spare();
-            pack_scene_into_lod_with_deaths(
+            let count = pack_scene_into_lod_with_deaths(
                 &game.units,
                 &game.prev_units,
                 alpha,
@@ -1686,7 +1848,16 @@ pub fn pack_instances(
                 Some(render_camera),
                 &mut counts,
                 target,
-            )
+            );
+            count
+                + pack_visual_arrow_instances_cpu(
+                    &game.visual_arrows,
+                    game.tick_count,
+                    tick_dt,
+                    proj_advance,
+                    Some(render_camera),
+                    target,
+                )
         };
         data.swap_buffers();
         data.count = count;

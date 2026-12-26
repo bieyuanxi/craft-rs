@@ -1,4 +1,4 @@
-//! 状态哈希 schema v6：完整覆盖快照单位/弹丸/火场 + 指令/姿态/移动/稀疏能力/小队/AI/
+//! 状态哈希 schema v8：完整覆盖快照单位/物理弹丸/延迟箭矢队列/火场 + 指令/姿态/移动/稀疏能力/小队/AI/
 //! 流场缓存/地形摘要与模拟参数。
 //!
 //! 仅逻辑状态进入权威 digest；`StageTimings` 等墙钟遥测、`Entity` 分配号与调度顺序
@@ -8,6 +8,7 @@ use bevy_ecs::prelude::*;
 use craft_sim_kernel::GroupRole;
 
 use crate::ai::{SimAiState, SimGroupOrder};
+use crate::arrows::SimArrowShots;
 use crate::combat::SimProjectiles;
 use crate::components::{
     Burning, HorseArcherState, ManualAttackTarget, RoseKnightSkill, SimCombat, SimHealth,
@@ -91,6 +92,22 @@ pub fn update_state_hash(world: &mut World) -> u64 {
         let projectiles = world.resource::<SimProjectiles>();
         let fire = world.resource::<SimFireState>();
         write_world_base(&mut h, &out.units, &projectiles.items, &fire.patches);
+        let arrows = world.resource::<SimArrowShots>();
+        h.write_u8(0xA7);
+        h.write_u32(arrows.pending_count() as u32);
+        for (&impact_tick, bucket) in &arrows.pending {
+            h.write_u64(impact_tick);
+            h.write_u32(bucket.len() as u32);
+            for a in bucket {
+                h.write_u8(a.kind.tag());
+                h.write_u8(a.attacker.tag());
+                h.write_u8(a.team.0);
+                h.write_u32(a.owner.0);
+                h.write_u32(a.target.0);
+                h.write_f32(a.raw_damage);
+                h.write_vec3(a.impact_pos);
+            }
+        }
     }
     {
         let clock = world.resource::<SimClock>();

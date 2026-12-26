@@ -24,9 +24,10 @@ use craft_sim_ecs::scene::{
     SceneConfig as EcsSceneConfig, StanceConfig as EcsStanceConfig,
 };
 use craft_sim_ecs::{
-    EcsSimPlugin, EcsSnapshotBuffer, EcsUnitSnapshot, SimAiState, SimClock, SimEventBuffer,
-    SimFirePatch, SimFireState, SimHealth, SimIdentity, SimIndex, SimProjectiles, SimTerrain,
-    SimTerrainDigest, SimTerrainPatchBuffer, SquadOrder, issue_order, setup_scene, step_fixed_tick,
+    ArrowShotFx, EcsSimPlugin, EcsSnapshotBuffer, EcsUnitSnapshot, SimAiState, SimArrowShots,
+    SimClock, SimEventBuffer, SimFirePatch, SimFireState, SimHealth, SimIdentity, SimIndex,
+    SimProjectiles, SimTerrain, SimTerrainDigest, SimTerrainPatchBuffer, SquadOrder, issue_order,
+    setup_scene, step_fixed_tick,
 };
 use craft_voxel::VoxelWorld;
 
@@ -236,14 +237,25 @@ impl EcsSnapshotProjector {
         tick: u64,
         units: &[EcsUnitSnapshot],
         projectiles: &[craft_sim_ecs::SimProjectile],
+        arrow_fx: &[ArrowShotFx],
         out: &mut Vec<UnitSnapshot>,
     ) {
         let mut max_id = units.last().map(|u| u.id.0 as usize).unwrap_or(0);
         for p in projectiles {
             max_id = max_id.max(p.owner.0 as usize);
         }
+        for p in arrow_fx {
+            max_id = max_id.max(p.owner.0 as usize);
+        }
         self.ensure_states(max_id);
         for p in projectiles {
+            if p.launch_pitch.is_finite()
+                && let Some(st) = self.states.get_mut(p.owner.0 as usize)
+            {
+                st.aim_pitch = p.launch_pitch;
+            }
+        }
+        for p in arrow_fx {
             if p.launch_pitch.is_finite()
                 && let Some(st) = self.states.get_mut(p.owner.0 as usize)
             {
@@ -374,8 +386,14 @@ fn fill_team_stats(
     out: &mut Vec<(TeamId, TeamStats)>,
 ) {
     out.clear();
-    for &team in teams {
-        let alive = snapshot.iter().filter(|u| u.team == team).count();
+    let mut alive_counts = vec![0usize; teams.len()];
+    for unit in snapshot {
+        if let Some(idx) = teams.iter().position(|&team| team == unit.team) {
+            alive_counts[idx] += 1;
+        }
+    }
+    for (idx, &team) in teams.iter().enumerate() {
+        let alive = alive_counts[idx];
         let total = initial.get(&team).copied().unwrap_or(0);
         out.push((
             team,
@@ -456,7 +474,7 @@ pub(crate) fn ecs_worker_main(
     {
         let world = app.world();
         let snapshot = &world.resource::<EcsSnapshotBuffer>().units;
-        projector.project(0, snapshot, &[], &mut init_units);
+        projector.project(0, snapshot, &[], &[], &mut init_units);
         fill_team_stats(snapshot, &effective_teams, &initial, &mut init_team_stats);
     }
     let (ai_stats, battle_groups) = {
@@ -495,16 +513,22 @@ pub(crate) fn ecs_worker_main(
                 let RecycledBuffers {
                     mut units,
                     mut projectiles,
+                    mut arrow_fx,
                     mut events,
                     mut team_stats,
                 } = pool.take(&recycle_rx);
                 events.clear();
+                arrow_fx.clear();
                 step_fixed_tick(app.world_mut());
                 let world = app.world_mut();
                 let tick_count = world.resource::<SimClock>().tick;
                 {
                     let mut event_buf = world.resource_mut::<SimEventBuffer>();
                     events.extend(event_buf.events.drain(..));
+                }
+                {
+                    let fired = &world.resource::<SimArrowShots>().fired_fx;
+                    arrow_fx.extend_from_slice(fired);
                 }
                 projectiles.clear();
                 for p in &world.resource::<SimProjectiles>().items {
@@ -519,7 +543,13 @@ pub(crate) fn ecs_worker_main(
                 {
                     let snapshot = &world.resource::<EcsSnapshotBuffer>().units;
                     let ecs_projectiles = &world.resource::<SimProjectiles>().items;
-                    projector.project(tick_count, snapshot, ecs_projectiles, &mut units);
+                    projector.project(
+                        tick_count,
+                        snapshot,
+                        ecs_projectiles,
+                        &arrow_fx,
+                        &mut units,
+                    );
                     fill_team_stats(
                         snapshot,
                         &effective_teams,
@@ -565,6 +595,7 @@ pub(crate) fn ecs_worker_main(
                     tick_count,
                     units,
                     projectiles,
+                    arrow_fx,
                     fire_patches,
                     events,
                     terrain_patch,
@@ -580,6 +611,7 @@ pub(crate) fn ecs_worker_main(
                     pool.put(RecycledBuffers {
                         units: out.units,
                         projectiles: out.projectiles,
+                        arrow_fx: out.arrow_fx,
                         events: out.events,
                         team_stats: out.team_stats,
                     });

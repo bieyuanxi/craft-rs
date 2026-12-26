@@ -8,6 +8,7 @@
 
 pub mod abilities;
 pub mod acquire;
+pub mod arrows;
 pub mod ai;
 pub mod combat;
 pub mod components;
@@ -30,6 +31,7 @@ use craft_core::{SquadId, TeamId, UnitId, Vec2, Vec3};
 use craft_sim_kernel::{AttackPhase, UnitKind, WeaponMode};
 
 pub use abilities::{SpecialScratch, special_combat_system};
+pub use arrows::{ArrowLaunch, ArrowShotFx, ScheduledArrow, SimArrowShots};
 pub use acquire::{EcsAcquireGrid, acquire_targets};
 pub use ai::{SimAiState, SimBattleGroup, issue_squad_manual_order, role_for_kind};
 pub use combat::{CombatScratch, DamageQueue, SimProjectile, SimProjectiles, combat_system};
@@ -85,6 +87,7 @@ impl Plugin for EcsSimPlugin {
             .init_resource::<CombatScratch>()
             .init_resource::<SpecialScratch>()
             .init_resource::<SimProjectiles>()
+            .init_resource::<arrows::SimArrowShots>()
             .init_resource::<SimFireState>()
             .init_resource::<SimSpecialUnits>()
             .init_resource::<SimTerrain>()
@@ -178,9 +181,14 @@ pub fn warmup_sim_runtime(world: &mut World) {
 }
 
 /// 固定 tick 开始：推进 tick 计数（不读取墙钟）并清空本 tick 事件缓冲。
-pub fn tick_begin(mut clock: ResMut<SimClock>, mut events: ResMut<SimEventBuffer>) {
+pub fn tick_begin(
+    mut clock: ResMut<SimClock>,
+    mut events: ResMut<SimEventBuffer>,
+    mut arrows: ResMut<arrows::SimArrowShots>,
+) {
     clock.tick = clock.tick.wrapping_add(1);
     events.events.clear();
+    arrows.fired_fx.clear();
 }
 
 const SNAPSHOT_SHARDS: usize = 64;
@@ -2338,12 +2346,12 @@ mod tests {
             step_fixed_tick(app.world_mut());
             app
         };
-        assert_eq!(ECS_STATE_HASH_VERSION, 7);
+        assert_eq!(ECS_STATE_HASH_VERSION, 8);
         let mut app_a = build();
         let mut app_b = build();
         let hash_a = update_state_hash(app_a.world_mut());
         let hash_b = update_state_hash(app_b.world_mut());
-        assert_eq!(hash_a, hash_b, "相同场景与 tick 的 v7 哈希一致");
+        assert_eq!(hash_a, hash_b, "相同场景与 tick 的 v8 哈希一致");
 
         // 指令/姿态/小队状态进入 v6 哈希。
         assert!(issue_squad_order(
@@ -2352,7 +2360,7 @@ mod tests {
             SquadOrder::SetStance(Stance::Aggressive)
         ));
         let hash_b_order = update_state_hash(app_b.world_mut());
-        assert_ne!(hash_a, hash_b_order, "姿态/小队指令变化应改变 v7 哈希");
+        assert_ne!(hash_a, hash_b_order, "姿态/小队指令变化应改变 v8 哈希");
 
         // 地形爆炸摘要进入 v6 哈希（远离单位的爆炸也应被捕获）。
         let version_before = app_a.world().resource::<SimTerrainDigest>().version;
@@ -2366,6 +2374,6 @@ mod tests {
         assert_eq!(digest_after.version, version_before + 1);
         assert!(digest_after.removed_blocks > 0);
         let hash_a_terrain = update_state_hash(app_a.world_mut());
-        assert_ne!(hash_a, hash_a_terrain, "地形爆炸摘要变化应改变 v7 哈希");
+        assert_ne!(hash_a, hash_a_terrain, "地形爆炸摘要变化应改变 v8 哈希");
     }
 }

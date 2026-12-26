@@ -31,6 +31,8 @@ pub const CUBE_VERTEX_COUNT: u32 = 36;
 pub const VIEW_UNIFORM_SIZE: u64 = 112;
 /// GPU 计算展开输入：紧凑单位状态（5 × vec4<f32/u32>）。
 pub(crate) const GPU_UNIT_STRIDE: usize = 80;
+/// GPU 普通箭矢视觉描述字节数（3 × vec4<f32/u32>：位置、旋转、kind/lod/输出槽位）。
+pub(crate) const GPU_ARROW_STRIDE: usize = 48;
 /// GPU 静态模型部件模板字节数（3 × vec4<f32>）。
 pub(crate) const GPU_PART_STRIDE: usize = 48;
 /// GPU 模型模板范围表项字节数（start/count 两个 u32）。
@@ -139,6 +141,30 @@ pub struct GpuUnitRenderData {
 impl GpuUnitRenderData {
     pub(crate) fn writable_spare_with_scratch(&mut self) -> (&mut Vec<u8>, &mut PackGpuScratch) {
         (Arc::make_mut(&mut self.spare), &mut self.scratch)
+    }
+
+    pub(crate) fn swap_buffers(&mut self) {
+        std::mem::swap(&mut self.bytes, &mut self.spare);
+    }
+}
+
+/// GPU Compute 箭矢展开路径的主世界紧凑箭矢描述缓冲（双缓冲 Arc 交接渲染世界）。
+#[derive(Resource, Default)]
+pub struct GpuArrowRenderData {
+    /// 本帧可见箭矢描述字节（`GPU_ARROW_STRIDE`/条）。
+    pub bytes: Arc<Vec<u8>>,
+    spare: Arc<Vec<u8>>,
+    /// 可见普通箭矢数量。
+    pub arrow_count: u32,
+    /// 这些箭矢展开后的部件实例总数（用于输出缓冲容量/绘制实例数）。
+    pub arrow_part_count: u32,
+    /// 本帧箭矢打包耗时（毫秒，仅诊断）。
+    pub pack_ms: f32,
+}
+
+impl GpuArrowRenderData {
+    pub(crate) fn writable_spare(&mut self) -> &mut Vec<u8> {
+        Arc::make_mut(&mut self.spare)
     }
 
     pub(crate) fn swap_buffers(&mut self) {
