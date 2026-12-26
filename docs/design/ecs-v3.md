@@ -481,3 +481,9 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 实测（Apple M4 Metal，`archer_duel_100k`）：GUI 模拟 worker `sim_ms` 从 v1 的约 20.6–21.0ms 降到 ECS v3 的约 3.6–3.9ms（约 5.5x），tick 进度保持 32Hz；`battle_100k` ECS v3 `sim_ms≈5.3ms`，UI 显示战斗群/爆炸/阵亡事件正常，实机截图确认地形/单位渲染正常。
 - 验证：`cargo test --release -p craft-app --lib` 85 passed（含 ECS 后端指令/事件/地形补丁两测试），`cargo test --release -p craft-sim-ecs` 19 passed；GUI 实机烟雾覆盖 battle_10k/100k、archer_duel_100k、alpha_100k、fire_pot/horse_archer/rose_knight 演示，无控制台警告/漂移。
 - 当前边界：无 `--scene` 的内置演示在 ECS 后端下仍回退 v1 并打印提示；ECS 后端默认未切换；`craft-tools --headless`/回放校验仍使用 v1；行为结果/哈希与主线不等价，Windows/worker 竞争 Go/No-Go 未完成。
+
+## 31. GUI 接入补记：弓箭对射残员停火修复（2026-12-26）
+
+- 用户反馈 `archer_duel_100k` 前两排阵亡后弓箭手停止攻击；根因为三排纵深 21.5m + `Hold`，前两排阵亡后后排间距约 36–41.5m 超出 28m 射程且不移动。
+- 三个弓箭对射场景（`archer_duel_10k` / `archer_duel_100k` / `higharc_duel_10k`）由 `Hold` 改为 `SetStance(Aggressive)`：ECS v3 以 `OrderMode::Auto` 自动追击/进近，进入射程后停步开火；400t 复测 `archer_duel_100k` `last_shot_tick=400`、450,709 发、唯一开火 100,064/100,224，GUI 实机 tick216 HUD 活跃弹丸 21,666；主线 `craft-tools` 同样可运行。
+- 详见 [`docs/perf/records/2026-12-26-ecs-v3-phase2-18.md`](../perf/records/2026-12-26-ecs-v3-phase2-18.md)。

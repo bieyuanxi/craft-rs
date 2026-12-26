@@ -1,4 +1,4 @@
-// 高抛弓对射基准：双方各 5120 名 HighArcArcher（共 10240），阵线间距 24m，全员开局在 55m 射程/64m 视野内，Hold 持续高抛对射。
+// 高抛弓对射基准：双方各 5120 名 HighArcArcher（共 10240），阵线间距 24m，全员开局在 55m 射程/64m 视野内，Aggressive 自动索敌/进近持续高抛对射。
 SceneConfig(
     name: "HighArc Duel 10k",
     seed: 20261225,
@@ -30,7 +30,7 @@ SceneConfig(
             squads_z: 2,
             origin: (44.00, 41.25),
             stride: (8.0, 8.0),
-            order: Hold,
+            order: SetStance(Aggressive),
         ),
         DeploymentConfig(
             team: 1,
@@ -41,7 +41,7 @@ SceneConfig(
             squads_z: 2,
             origin: (44.00, 78.75),
             stride: (8.0, 8.0),
-            order: Hold,
+            order: SetStance(Aggressive),
         ),
     ],
 )

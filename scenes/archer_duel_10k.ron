@@ -1,4 +1,4 @@
-// 弓箭对射基准：双方各 5120 名 Archer（共 10240），单排阵线间距 18m，全员开局在 28m 射程/42m 视野内，Hold 持续对射；箭矢飞行约 18 tick，确保全员完成索敌并齐射。
+// 弓箭对射基准：双方各 5120 名 Archer（共 10240），单排阵线间距 18m，全员开局在 28m 射程/42m 视野内，Aggressive 自动索敌/进近对射；箭矢飞行约 18 tick，确保全员完成索敌并齐射。
 SceneConfig(
     name: "Archer Duel 10k",
     seed: 20261225,
@@ -30,7 +30,7 @@ SceneConfig(
             squads_z: 1,
             origin: (64.00, 36.25),
             stride: (8.0, 8.0),
-            order: Hold,
+            order: SetStance(Aggressive),
         ),
         DeploymentConfig(
             team: 1,
@@ -41,7 +41,7 @@ SceneConfig(
             squads_z: 1,
             origin: (64.00, 59.75),
             stride: (8.0, 8.0),
-            order: Hold,
+            order: SetStance(Aggressive),
         ),
     ],
 )
