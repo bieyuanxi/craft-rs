@@ -10,6 +10,7 @@ use std::time::Instant;
 use bevy_ecs::prelude::*;
 use craft_core::{TeamId, TerrainQuery, Vec2, Vec3};
 use craft_sim_kernel::{ProjectileKind, UnitKind, effective_damage};
+use craft_voxel::VoxelWorld;
 
 use crate::combat::{
     ARTILLERY_MORALE_SHOCK, DamageQueue, SimProjectile, SimProjectiles, apply_damage_queue,
@@ -20,8 +21,8 @@ use crate::fire::{
     MAX_FIRE_PATCHES, seconds_to_ticks,
 };
 use crate::resources::{
-    SimClock, SimFirePatch, SimFireState, SimNav, SimParams, SimTerrain, SimTerrainEvents,
-    StageTimings,
+    SimClock, SimFirePatch, SimFireState, SimNav, SimParams, SimPool, SimTerrain,
+    SimTerrainEvents, StageTimings,
 };
 use crate::separation::{SEP_MAX_SPEED, SepScratch};
 
@@ -72,37 +73,38 @@ fn cell_span(
     ))
 }
 
-/// 查询扫掠线段 (prev,next) 最近命中的敌方单位。网格桶按分离前位置建，
-/// 调用方已把 AABB 按 `max_radius + slack` 扩大；候选命中用当前位姿精确判定。
+/// 收集扫掠线段 (prev,next) 所有可能命中的敌方单位候选（不含 pending damage 过滤）。
+/// 并行阶段只做只读空间查询；pending 伤害跳过与最终选择在顺序结算阶段保持原语义。
 #[allow(clippy::too_many_arguments)]
-fn segment_hit(
+fn collect_segment_candidates(
     scratch: &SepScratch,
     identities: &[SimIdentity],
     poses: &[SimPose],
     healths: &[SimHealth],
-    dmg: &DamageQueue,
     prev: Vec3,
     next: Vec3,
     team: TeamId,
     slack: f32,
-) -> Option<(usize, Vec3)> {
+    out: &mut Vec<ProjectileCandidate>,
+) {
     if scratch.grid_tick == 0 || identities.is_empty() {
-        return None;
+        return;
     }
     let p0 = Vec2::new(prev.x, prev.z);
     let p1 = Vec2::new(next.x, next.z);
     let margin = scratch.max_radius.max(0.0) + slack + 0.05;
-    let (x0, x1, z0, z1) = cell_span(
+    let Some((x0, x1, z0, z1)) = cell_span(
         scratch,
         p0.x.min(p1.x) - margin,
         p0.x.max(p1.x) + margin,
         p0.y.min(p1.y) - margin,
         p0.y.max(p1.y) + margin,
-    )?;
+    ) else {
+        return;
+    };
     let seg = p1 - p0;
     let seg_len2 = seg.length_squared();
     let cols = scratch.cols;
-    let mut best: Option<(f32, u32, usize)> = None;
     for cz in z0..=z1 {
         for cx in x0..=x1 {
             let mut raw = scratch.heads[cz * cols + cx];
@@ -112,7 +114,7 @@ fn segment_hit(
                 let Some(id) = identities.get(dense) else {
                     continue;
                 };
-                if id.team == team || !alive_effective(healths, dmg, dense) {
+                if id.team == team || healths.get(dense).is_none_or(|h| h.hp <= 0.0) {
                     continue;
                 }
                 let r = id.radius.max(0.0);
@@ -149,21 +151,229 @@ fn segment_hit(
                 if !y.is_finite() || y < base - 0.05 || y > base + UNIT_HIT_HEIGHT {
                     continue;
                 }
-                let sim_id = id.sim_id.0;
-                let better = match best {
-                    None => true,
-                    Some((bt, bid, _)) => t < bt || (t == bt && sim_id < bid),
-                };
-                if better {
-                    best = Some((t, sim_id, dense));
-                }
+                out.push(ProjectileCandidate {
+                    dense: dense as u32,
+                    t,
+                });
             }
         }
     }
-    best.map(|(t, _, dense)| (dense, prev + (next - prev) * t))
+}
+
+/// 按原始 `segment_hit` 的 (t, SimId) 顺序选择第一个仍存活（含 pending damage 判定）的候选。
+fn choose_hit_candidate(
+    candidates: &[ProjectileCandidate],
+    identities: &[SimIdentity],
+    healths: &[SimHealth],
+    dmg: &DamageQueue,
+) -> Option<(usize, f32)> {
+    let mut best: Option<(f32, u32, usize)> = None;
+    for cand in candidates {
+        let dense = cand.dense as usize;
+        if dense >= identities.len() || !alive_effective(healths, dmg, dense) {
+            continue;
+        }
+        let sim_id = identities[dense].sim_id.0;
+        let better = match best {
+            None => true,
+            Some((bt, bid, _)) => cand.t < bt || (cand.t == bt && sim_id < bid),
+        };
+        if better {
+            best = Some((cand.t, sim_id, dense));
+        }
+    }
+    best.map(|(t, _, dense)| (dense, t))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProjectileCandidate {
+    dense: u32,
+    t: f32,
+}
+
+const PLAN_SKIP: u8 = 0;
+const PLAN_DEAD: u8 = 1;
+const PLAN_ALIVE: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct ProjectilePlan {
+    state: u8,
+    end_pos: Vec3,
+    end_vel: Vec3,
+    substep_start: u32,
+    substep_count: u16,
+}
+
+#[derive(Clone, Copy)]
+struct SubstepPlan {
+    prev: Vec3,
+    delta: Vec3,
+    impact_speed: f32,
+    terrain_hit: Option<Vec3>,
+    ground_hit: Option<Vec3>,
+    candidate_start: u32,
+    candidate_count: u32,
+    invalid: bool,
+}
+
+struct ProjectileShardPlan {
+    start: usize,
+    plans: Vec<ProjectilePlan>,
+    substeps: Vec<SubstepPlan>,
+    candidates: Vec<ProjectileCandidate>,
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_projectile_shard(
+    start: usize,
+    end: usize,
+    projectiles: &[SimProjectile],
+    identities: &[SimIdentity],
+    poses: &[SimPose],
+    healths: &[SimHealth],
+    scratch: &SepScratch,
+    nav: &SimNav,
+    terrain: &VoxelWorld,
+    params: &SimParams,
+    dt: f32,
+    slack: f32,
+) -> ProjectileShardPlan {
+    let len = end - start;
+    let mut result = ProjectileShardPlan {
+        start,
+        plans: Vec::with_capacity(len),
+        substeps: Vec::with_capacity(len.saturating_mul(2)),
+        candidates: Vec::new(),
+    };
+    let max_unit_y = nav.max_height as f32 + 2.3;
+    for proj in &projectiles[start..end] {
+        if !proj.alive {
+            result.plans.push(ProjectilePlan {
+                state: PLAN_SKIP,
+                end_pos: proj.pos,
+                end_vel: proj.velocity,
+                substep_start: 0,
+                substep_count: 0,
+            });
+            continue;
+        }
+        let age = proj.age + dt;
+        if age > params.max_projectile_time {
+            result.plans.push(ProjectilePlan {
+                state: PLAN_DEAD,
+                end_pos: proj.pos,
+                end_vel: proj.velocity,
+                substep_start: 0,
+                substep_count: 0,
+            });
+            continue;
+        }
+        let raw_g = params.gravity * proj.gravity_multiplier;
+        let g = if raw_g.is_finite() { raw_g } else { 0.0 };
+        let speed = proj.velocity.length();
+        if !speed.is_finite() {
+            result.plans.push(ProjectilePlan {
+                state: PLAN_DEAD,
+                end_pos: proj.pos,
+                end_vel: proj.velocity,
+                substep_start: 0,
+                substep_count: 0,
+            });
+            continue;
+        }
+        let total_step = speed * dt;
+        let sub_count = if total_step.is_finite() && total_step > 0.0 {
+            ((total_step / MAX_SUBSTEP_DIST).ceil() as usize).clamp(1, MAX_SUBSTEPS)
+        } else {
+            1
+        };
+        let sub_dt = dt / sub_count as f32;
+        let mut pos = proj.pos;
+        let mut vel = proj.velocity;
+        let substep_start = result.substeps.len() as u32;
+        for _ in 0..sub_count {
+            let prev = pos;
+            vel.y -= g * sub_dt;
+            let next = prev + vel * sub_dt;
+            let impact_speed = vel.length();
+            let mut substep = SubstepPlan {
+                prev,
+                delta: next - prev,
+                impact_speed,
+                terrain_hit: None,
+                ground_hit: None,
+                candidate_start: result.candidates.len() as u32,
+                candidate_count: 0,
+                invalid: false,
+            };
+            if !prev.is_finite() || !next.is_finite() {
+                substep.invalid = true;
+                result.substeps.push(substep);
+                break;
+            }
+            let delta = next - prev;
+            let len = delta.length();
+            let near_terrain = |p: Vec3| -> bool {
+                match nav.grid.surface_height_at_world(Vec2::new(p.x, p.z)) {
+                    Some(h) => p.y <= h + 0.5,
+                    None => p.y <= 0.5,
+                }
+            };
+            let check_terrain = len > 1e-6
+                && (near_terrain(prev)
+                    || near_terrain(next)
+                    || near_terrain(prev + delta * 0.5));
+            if check_terrain {
+                let dir = delta / len;
+                if let Some(hit) = terrain.raycast(prev, dir, len)
+                    && hit.distance >= -1e-4
+                    && hit.distance <= len + 1e-4
+                    && hit.point.is_finite()
+                {
+                    substep.terrain_hit = Some(hit.point);
+                    result.substeps.push(substep);
+                    break;
+                }
+            }
+            let cand_start = result.candidates.len();
+            if prev.y.min(next.y) <= max_unit_y {
+                collect_segment_candidates(
+                    scratch,
+                    identities,
+                    poses,
+                    healths,
+                    prev,
+                    next,
+                    proj.team,
+                    slack,
+                    &mut result.candidates,
+                );
+            }
+            substep.candidate_start = cand_start as u32;
+            substep.candidate_count = (result.candidates.len() - cand_start) as u32;
+            if next.y <= 0.0 && prev.y > 0.0 {
+                let t = (prev.y / (prev.y - next.y)).clamp(0.0, 1.0);
+                substep.ground_hit = Some(prev + delta * t);
+            }
+            let stop = substep.ground_hit.is_some();
+            result.substeps.push(substep);
+            pos = next;
+            if stop {
+                break;
+            }
+        }
+        let substep_count = (result.substeps.len() as u32 - substep_start).min(u16::MAX as u32) as u16;
+        result.plans.push(ProjectilePlan {
+            state: PLAN_ALIVE,
+            end_pos: pos,
+            end_vel: vel,
+            substep_start,
+            substep_count,
+        });
+    }
+    result
+}
+
 fn splash_candidates(
     scratch: &SepScratch,
     identities: &[SimIdentity],
@@ -371,12 +581,13 @@ fn out_of_bounds(scratch: &SepScratch, pos: Vec3) -> bool {
 }
 
 /// Projectile 阶段：复用 Separation 网格推进弹丸子步、处理单位/地面命中并应用伤害队列。
+/// 推进/地形/候选命中探测按固定分片并行，命中结算按原始弹丸顺序串行，保持 pending damage 语义与确定性。
 pub fn projectile_system(world: &mut World) {
     let started = Instant::now();
-    if world
+    let projectile_count = world
         .get_resource::<SimProjectiles>()
-        .is_none_or(|p| p.items.is_empty())
-    {
+        .map_or(0, |p| p.items.len());
+    if projectile_count == 0 {
         world.resource_mut::<StageTimings>().projectile_ms = 0.0;
         return;
     }
@@ -392,101 +603,129 @@ pub fn projectile_system(world: &mut World) {
                     world.resource_scope(|world, mut terrain_events: Mut<SimTerrainEvents>| {
                         world.resource_scope(|world, nav: Mut<SimNav>| {
                             world.resource_scope(|world, scratch: Mut<SepScratch>| {
-                                if scratch.grid_tick != tick {
-                                    return;
-                                }
-                                let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
-                                let mut splash_buf: Vec<usize> = Vec::new();
-                                {
-                                    let mut query = world.query_filtered::<(
-                                        &SimIdentity,
-                                        &SimPose,
-                                        &SimHealth,
-                                        &SimOrderState,
-                                    ), ()>(
-                                    );
-                                    let Ok(iter) = query.contiguous_iter(world) else {
-                                        return;
-                                    };
-                                    #[allow(clippy::type_complexity)]
-                                    let tables: Vec<(
-                                        &[SimIdentity],
-                                        &[SimPose],
-                                        &[SimHealth],
-                                        &[SimOrderState],
-                                    )> = iter.collect();
-                                    if tables.len() != 1 {
+                                world.resource_scope(|world, pool: Mut<SimPool>| {
+                                    if scratch.grid_tick != tick {
                                         return;
                                     }
-                                    let (identities, poses, healths, orders) = tables[0];
+                                    let slack = SEP_MAX_SPEED * dt.max(0.0) + 1e-3;
+                                    let mut splash_buf: Vec<usize> = Vec::new();
+                                    let identities: &[SimIdentity];
+                                    let poses: &[SimPose];
+                                    let healths: &[SimHealth];
+                                    let orders: &[SimOrderState];
+                                    {
+                                        let mut query = world.query_filtered::<(
+                                            &SimIdentity,
+                                            &SimPose,
+                                            &SimHealth,
+                                            &SimOrderState,
+                                        ), ()>();
+                                        let Ok(iter) = query.contiguous_iter(world) else {
+                                            return;
+                                        };
+                                        let tables: Vec<(
+                                            &[SimIdentity],
+                                            &[SimPose],
+                                            &[SimHealth],
+                                            &[SimOrderState],
+                                        )> = iter.collect();
+                                        if tables.len() != 1 {
+                                            return;
+                                        }
+                                        (identities, poses, healths, orders) = tables[0];
+                                    }
                                     let dense = identities.len();
                                     if dense == 0 {
                                         projectiles.items.clear();
                                         return;
                                     }
-                                    dmg.begin_tick(dense);
-                                    for proj in projectiles.items.iter_mut() {
-                                        if !proj.alive {
-                                            continue;
-                                        }
-                                        proj.age += dt;
-                                        if proj.age > params.max_projectile_time {
-                                            proj.alive = false;
-                                            continue;
-                                        }
-                                        let raw_g = params.gravity * proj.gravity_multiplier;
-                                        let g = if raw_g.is_finite() { raw_g } else { 0.0 };
-                                        let speed = proj.velocity.length();
-                                        if !speed.is_finite() {
-                                            proj.alive = false;
-                                            continue;
-                                        }
-                                        let total_step = speed * dt;
-                                        let sub_count =
-                                            if total_step.is_finite() && total_step > 0.0 {
-                                                ((total_step / MAX_SUBSTEP_DIST).ceil() as usize)
-                                                    .clamp(1, MAX_SUBSTEPS)
-                                            } else {
-                                                1
-                                            };
-                                        let sub_dt = dt / sub_count as f32;
-                                        let mut resolved = false;
-                                        for _ in 0..sub_count {
-                                            let prev = proj.pos;
-                                            let mut vel = proj.velocity;
-                                            vel.y -= g * sub_dt;
-                                            let next = prev + vel * sub_dt;
-                                            proj.velocity = vel;
-                                            if !prev.is_finite() || !next.is_finite() {
-                                                proj.alive = false;
-                                                resolved = true;
-                                                break;
+                                    let len = projectiles.items.len();
+                                    let threads = pool.workers.max(1);
+                                    let shard_count = if threads > 1 && len >= 512 {
+                                        threads.min(len)
+                                    } else {
+                                        1
+                                    };
+                                    let chunk_size = len.div_ceil(shard_count).max(1);
+                                    let actual_shards = len.div_ceil(chunk_size);
+                                    let mut shard_plans: Vec<Option<ProjectileShardPlan>> =
+                                        (0..actual_shards).map(|_| None).collect();
+                                    if actual_shards > 1 && threads > 1 {
+                                        let pool_ref = pool.pool();
+                                        let projectiles_ref: &[SimProjectile] = &projectiles.items;
+                                        let scratch_ref: &SepScratch = &scratch;
+                                        let nav_ref: &SimNav = &nav;
+                                        let terrain_ref: &VoxelWorld = &terrain;
+                                        let params_ref: &SimParams = &params;
+                                        pool_ref.scope(|scope| {
+                                            for (shard_idx, out) in
+                                                shard_plans.iter_mut().enumerate()
+                                            {
+                                                let start = shard_idx * chunk_size;
+                                                let end = (start + chunk_size).min(len);
+                                                scope.spawn(async move {
+                                                    *out = Some(build_projectile_shard(
+                                                        start,
+                                                        end,
+                                                        projectiles_ref,
+                                                        identities,
+                                                        poses,
+                                                        healths,
+                                                        scratch_ref,
+                                                        nav_ref,
+                                                        terrain_ref,
+                                                        params_ref,
+                                                        dt,
+                                                        slack,
+                                                    ));
+                                                });
                                             }
-                                            let impact_speed = vel.length();
-                                            // 地形体素扫掠（先于单位命中，与主线顺序一致）；
-                                            // 仅在子步接近地表高度时才做体素 DDA，空中高抛/平射大部分跳过。
-                                            let delta = next - prev;
-                                            let len = delta.length();
-                                            let near_terrain = |p: Vec3| -> bool {
-                                                match nav
-                                                    .grid
-                                                    .surface_height_at_world(Vec2::new(p.x, p.z))
-                                                {
-                                                    Some(h) => p.y <= h + 0.5,
-                                                    None => p.y <= 0.5,
+                                        });
+                                    } else {
+                                        for shard_idx in 0..actual_shards {
+                                            let start = shard_idx * chunk_size;
+                                            let end = (start + chunk_size).min(len);
+                                            shard_plans[shard_idx] = Some(build_projectile_shard(
+                                                start,
+                                                end,
+                                                &projectiles.items,
+                                                identities,
+                                                poses,
+                                                healths,
+                                                &scratch,
+                                                &nav,
+                                                &terrain,
+                                                &params,
+                                                dt,
+                                                slack,
+                                            ));
+                                        }
+                                    }
+
+                                    dmg.begin_tick(dense);
+                                    for shard in shard_plans.into_iter().flatten() {
+                                        for (offset, plan) in shard.plans.iter().enumerate() {
+                                            let idx = shard.start + offset;
+                                            if plan.state == PLAN_SKIP {
+                                                continue;
+                                            }
+                                            let mut proj = projectiles.items[idx];
+                                            proj.age += dt;
+                                            if plan.state == PLAN_DEAD {
+                                                proj.alive = false;
+                                                projectiles.items[idx] = proj;
+                                                continue;
+                                            }
+                                            let start = plan.substep_start as usize;
+                                            let end = start + plan.substep_count as usize;
+                                            let mut resolved = false;
+                                            for substep in &shard.substeps[start..end] {
+                                                if substep.invalid {
+                                                    proj.alive = false;
+                                                    resolved = true;
+                                                    break;
                                                 }
-                                            };
-                                            let check_terrain = len > 1e-6
-                                                && (near_terrain(prev)
-                                                    || near_terrain(next)
-                                                    || near_terrain(prev + (next - prev) * 0.5));
-                                            if check_terrain {
-                                                let dir = delta / len;
-                                                if let Some(hit) = terrain.raycast(prev, dir, len)
-                                                    && hit.distance >= -1e-4
-                                                    && hit.distance <= len + 1e-4
-                                                    && hit.point.is_finite()
-                                                {
+                                                if let Some(hit_pos) = substep.terrain_hit {
                                                     apply_impact(
                                                         &scratch,
                                                         identities,
@@ -494,10 +733,65 @@ pub fn projectile_system(world: &mut World) {
                                                         healths,
                                                         orders,
                                                         &mut terrain_events,
-                                                        proj,
+                                                        &proj,
                                                         None,
-                                                        hit.point,
-                                                        impact_speed,
+                                                        hit_pos,
+                                                        substep.impact_speed,
+                                                        slack,
+                                                        params.tick_hz,
+                                                        &mut dmg,
+                                                        &mut fire,
+                                                        &mut splash_buf,
+                                                    );
+                                                    proj.alive = false;
+                                                    resolved = true;
+                                                    break;
+                                                }
+                                                if substep.candidate_count > 0 {
+                                                    let cs = substep.candidate_start as usize;
+                                                    let ce = cs + substep.candidate_count as usize;
+                                                    if let Some((hit_dense, t)) = choose_hit_candidate(
+                                                        &shard.candidates[cs..ce],
+                                                        identities,
+                                                        healths,
+                                                        &dmg,
+                                                    ) {
+                                                        let hit_pos =
+                                                            substep.prev + substep.delta * t;
+                                                        apply_impact(
+                                                            &scratch,
+                                                            identities,
+                                                            poses,
+                                                            healths,
+                                                            orders,
+                                                            &mut terrain_events,
+                                                            &proj,
+                                                            Some(hit_dense),
+                                                            hit_pos,
+                                                            substep.impact_speed,
+                                                            slack,
+                                                            params.tick_hz,
+                                                            &mut dmg,
+                                                            &mut fire,
+                                                            &mut splash_buf,
+                                                        );
+                                                        proj.alive = false;
+                                                        resolved = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if let Some(impact_pos) = substep.ground_hit {
+                                                    apply_impact(
+                                                        &scratch,
+                                                        identities,
+                                                        poses,
+                                                        healths,
+                                                        orders,
+                                                        &mut terrain_events,
+                                                        &proj,
+                                                        None,
+                                                        impact_pos,
+                                                        substep.impact_speed,
                                                         slack,
                                                         params.tick_hz,
                                                         &mut dmg,
@@ -509,72 +803,19 @@ pub fn projectile_system(world: &mut World) {
                                                     break;
                                                 }
                                             }
-                                            let max_unit_y = nav.max_height as f32 + 2.3;
-                                            if prev.y.min(next.y) <= max_unit_y
-                                                && let Some((hit_dense, hit_pos)) = segment_hit(
-                                                    &scratch, identities, poses, healths, &dmg,
-                                                    prev, next, proj.team, slack,
-                                                )
-                                            {
-                                                apply_impact(
-                                                    &scratch,
-                                                    identities,
-                                                    poses,
-                                                    healths,
-                                                    orders,
-                                                    &mut terrain_events,
-                                                    proj,
-                                                    Some(hit_dense),
-                                                    hit_pos,
-                                                    impact_speed,
-                                                    slack,
-                                                    params.tick_hz,
-                                                    &mut dmg,
-                                                    &mut fire,
-                                                    &mut splash_buf,
-                                                );
-                                                proj.alive = false;
-                                                resolved = true;
-                                                break;
+                                            if !resolved && proj.alive {
+                                                proj.pos = plan.end_pos;
+                                                proj.velocity = plan.end_vel;
+                                                if out_of_bounds(&scratch, proj.pos) {
+                                                    proj.alive = false;
+                                                }
                                             }
-                                            if next.y <= 0.0 && prev.y > 0.0 {
-                                                let t =
-                                                    (prev.y / (prev.y - next.y)).clamp(0.0, 1.0);
-                                                let impact_pos = prev + (next - prev) * t;
-                                                apply_impact(
-                                                    &scratch,
-                                                    identities,
-                                                    poses,
-                                                    healths,
-                                                    orders,
-                                                    &mut terrain_events,
-                                                    proj,
-                                                    None,
-                                                    impact_pos,
-                                                    impact_speed,
-                                                    slack,
-                                                    params.tick_hz,
-                                                    &mut dmg,
-                                                    &mut fire,
-                                                    &mut splash_buf,
-                                                );
-                                                proj.alive = false;
-                                                resolved = true;
-                                                break;
-                                            }
-                                            proj.pos = next;
-                                        }
-                                        if !resolved
-                                            && proj.alive
-                                            && out_of_bounds(&scratch, proj.pos)
-                                        {
-                                            proj.alive = false;
+                                            projectiles.items[idx] = proj;
                                         }
                                     }
-                                    drop(tables);
-                                }
-                                projectiles.items.retain(|p| p.alive);
-                                apply_damage_queue(world, &dmg);
+                                    projectiles.items.retain(|p| p.alive);
+                                    apply_damage_queue(world, &dmg);
+                                });
                             });
                         });
                     });

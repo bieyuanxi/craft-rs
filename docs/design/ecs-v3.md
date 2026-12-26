@@ -487,3 +487,9 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 用户反馈 `archer_duel_100k` 前两排阵亡后弓箭手停止攻击；根因为三排纵深 21.5m + `Hold`，前两排阵亡后后排间距约 36–41.5m 超出 28m 射程且不移动。
 - 三个弓箭对射场景（`archer_duel_10k` / `archer_duel_100k` / `higharc_duel_10k`）由 `Hold` 改为 `SetStance(Aggressive)`：ECS v3 以 `OrderMode::Auto` 自动追击/进近，进入射程后停步开火；400t 复测 `archer_duel_100k` `last_shot_tick=400`、450,709 发、唯一开火 100,064/100,224，GUI 实机 tick216 HUD 活跃弹丸 21,666；主线 `craft-tools` 同样可运行。
 - 详见 [`docs/perf/records/2026-12-26-ecs-v3-phase2-18.md`](../perf/records/2026-12-26-ecs-v3-phase2-18.md)。
+
+## 32. 弹丸阶段确定性并行预计算（2026-12-26）
+
+- `crates/craft-sim-ecs/src/projectile.rs` 将弹丸推进/地形检测/单位命中候选收集放入 `SimPool` 固定分片并行；随后严格按原始弹丸顺序在顺序阶段用 pending damage 选择首个存活候选并结算 `apply_impact`，保持事件/火场/地形/伤害队列顺序与哈希不变。
+- `archer_duel_100k` 200t workers=4：projectile 平均 `2.18→1.07ms`（p95 `5.15→2.87ms`），总 tick `5.30→4.06ms`（p95 约 `10.0→7.68ms`）；`archer_duel_10k` / `higharc_duel_10k` / `battle_100k` 同步下降；哈希均保持不变（如 `archer_duel_100k 0xdba97c490fedf6d0`）。
+- 已知代价：w1 无并行收益且预计算分配导致略回退（~5.3→6.67ms），后续可加串行快路径或 scratch 复用；详见 [`docs/perf/records/2026-12-26-ecs-v3-phase2-19.md`](../perf/records/2026-12-26-ecs-v3-phase2-19.md)。
