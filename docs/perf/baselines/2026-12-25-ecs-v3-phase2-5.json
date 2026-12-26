@@ -1,0 +1,159 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "hash_schema_version": 4,
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.372,
+      "sim_avg_ms": 0.314,
+      "tick_p95_ms": 0.433,
+      "acquire_avg_ms": 0.075,
+      "movement_avg_ms": 0.078,
+      "separation_avg_ms": 0.108,
+      "combat_avg_ms": 0.036,
+      "projectile_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.057,
+      "hash_ms_final": 0.184,
+      "state_hash": "0x068e21aef48503ba"
+    },
+    "100k": {
+      "units_alive": 99938,
+      "deaths": 62,
+      "tick_avg_ms": 2.125,
+      "sim_avg_ms": 1.518,
+      "tick_p95_ms": 2.26,
+      "acquire_avg_ms": 0.294,
+      "movement_avg_ms": 0.297,
+      "separation_avg_ms": 0.68,
+      "combat_avg_ms": 0.228,
+      "projectile_avg_ms": 0.006,
+      "snapshot_avg_ms": 0.607,
+      "hash_ms_final": 2.023,
+      "state_hash": "0x4d6ae924131abbf1"
+    },
+    "300k": {
+      "units_alive": 299764,
+      "deaths": 236,
+      "tick_avg_ms": 6.003,
+      "sim_avg_ms": 4.207,
+      "tick_p95_ms": 6.301,
+      "acquire_avg_ms": 0.916,
+      "movement_avg_ms": 0.871,
+      "separation_avg_ms": 1.709,
+      "combat_avg_ms": 0.672,
+      "projectile_avg_ms": 0.012,
+      "snapshot_avg_ms": 1.799,
+      "hash_ms_final": 6.0,
+      "state_hash": "0x5803ae14cb4d1c96"
+    },
+    "500k": {
+      "units_alive": 499368,
+      "deaths": 632,
+      "tick_avg_ms": 10.024,
+      "sim_avg_ms": 7.018,
+      "tick_p95_ms": 10.467,
+      "acquire_avg_ms": 1.55,
+      "movement_avg_ms": 1.425,
+      "separation_avg_ms": 2.865,
+      "combat_avg_ms": 1.126,
+      "projectile_avg_ms": 0.02,
+      "snapshot_avg_ms": 3.012,
+      "hash_ms_final": 9.858,
+      "state_hash": "0xdbb41cab34d9d67b"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.579,
+      "tick_plus_snapshot_ms": 0.617,
+      "movement_avg_ms": 0.394,
+      "separation_avg_ms": 0.123,
+      "combat_avg_ms": 0.028,
+      "snapshot_avg_ms": 0.037,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_avg_ms": 2.097,
+      "tick_plus_snapshot_ms": 2.504,
+      "movement_avg_ms": 0.818,
+      "separation_avg_ms": 0.879,
+      "combat_avg_ms": 0.093,
+      "snapshot_avg_ms": 0.407,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_avg_ms": 6.415,
+      "tick_plus_snapshot_ms": 7.64,
+      "movement_avg_ms": 2.641,
+      "separation_avg_ms": 2.355,
+      "combat_avg_ms": 0.428,
+      "snapshot_avg_ms": 1.225,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_avg_ms": 10.919,
+      "tick_plus_snapshot_ms": 12.982,
+      "movement_avg_ms": 4.439,
+      "separation_avg_ms": 3.966,
+      "combat_avg_ms": 0.727,
+      "snapshot_avg_ms": 2.062,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "scenario_smoke": {
+    "rose_knight_spin_demo_160t": {
+      "units": 36,
+      "alive": 13,
+      "deaths": 23,
+      "state_hash": "0x2c5d38b3161d028a",
+      "workers_1_4_same_hash": true
+    },
+    "horse_archer_demo_160t": {
+      "units": 108,
+      "alive": 106,
+      "deaths": 2,
+      "state_hash": "0xb67a24349be53cbe",
+      "workers_1_4_same_hash": true
+    },
+    "fire_pot_demo_160t": {
+      "units": 92,
+      "alive": 81,
+      "deaths": 11,
+      "state_hash": "0xe9f7b4488f642e2c",
+      "workers_1_4_same_hash": true
+    },
+    "alpha_100k_all_kinds_200t_workers4": {
+      "units": 100784,
+      "alive": 100850,
+      "deaths": 14,
+      "tick_avg_ms": 2.325,
+      "state_hash": "0xdf59d7dd80e73eb6",
+      "workers_1_4_same_hash": true
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0x068e21aef48503ba",
+    "100k_200t_workers_1_2_4_8": "0x4d6ae924131abbf1",
+    "300k_100t_workers_1_4": "0x6ef4f9ee5a78cc06",
+    "500k_100t_workers_1_4": "0x0e242e80b40821a6"
+  },
+  "notes": [
+    "Hash schema bumped to v4 to include morale, burn_ratio, attack phase/cooldown/windup, spin_progress, weapon mode/swap progress",
+    "Terrain is now generated from map noise into NavGrid + VoxelWorld; LOS and projectile terrain raycasts use it",
+    "SimAiState/SimBattleGroup/team_advance metadata, squad cleanup/sweep, formation/charge/knockback, and issue_squad_manual_order takeover API implemented; periodic dynamic campaign/battle-group retargeting remains static deployment objectives",
+    "Snapshot/combat are slower than main at 100k/500k but complete tick including snapshot remains faster than v1 tick+snapshot"
+  ]
+}

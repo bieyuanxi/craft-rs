@@ -184,7 +184,7 @@ pub fn update_hud(
         fps = fps.smooth,
         sim_ms = game.last_sim_ms,
         units = game.units.len(),
-        proj = game.projectiles.len(),
+        proj = game.projectiles.len() + game.visual_arrows.len(),
         sel = game.selection.len(),
         expl = game.explosion_count,
         deaths = game.death_count,

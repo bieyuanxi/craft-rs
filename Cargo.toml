@@ -9,6 +9,9 @@ edition = "2024"
 [workspace.dependencies]
 glam = "0.33"
 bevy = { version = "0.20.1", features = ["complex_script_segmentation"] }
+bevy_app = "0.20.1"
+bevy_ecs = { version = "0.20.1", features = ["multi_threaded"] }
+bevy_tasks = { version = "0.20.1", features = ["multi_threaded"] }
 libc = "0.2"
 rayon = "1.12"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -20,6 +23,7 @@ craft-voxel = { path = "crates/craft-voxel" }
 craft-nav = { path = "crates/craft-nav" }
 craft-sim = { path = "crates/craft-sim" }
 craft-sim-kernel = { path = "crates/craft-sim-kernel" }
+craft-sim-ecs = { path = "crates/craft-sim-ecs" }
 craft-sim-api = { path = "crates/craft-sim-api" }
 craft-game = { path = "crates/craft-game" }
 

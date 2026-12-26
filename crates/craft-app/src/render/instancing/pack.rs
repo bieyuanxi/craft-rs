@@ -13,13 +13,21 @@ use crate::presentation::UnitSnapshot;
 use crate::render::animation::*;
 use crate::render::models::*;
 use crate::render::profile::{GpuPackTimings, RenderProfile};
+use crate::visual_arrows::{VisualArrowStore, arrow_pose_at};
 
 use super::{
-    GPU_UNIT_STRIDE, GpuUnitRenderData, INSTANCE_STRIDE, InstancedRenderData, RenderBackend,
+    GPU_ARROW_STRIDE, GPU_UNIT_STRIDE, GpuArrowRenderData, GpuUnitRenderData, INSTANCE_STRIDE,
+    InstancedRenderData, RenderBackend,
 };
 
-/// 精细箭矢模型的实例部件数：木箭杆 + 阶梯金属箭头（2 段）+ 三片尾羽。
+/// 箭矢精细/中距/远距 LOD 的实例部件数：
+/// 精细 = 木箭杆 + 阶梯金属箭头(2) + 3 片尾羽；中距 = 箭杆 + 合并箭头；远距 = 单盒。
 const ARROW_MODEL_PARTS: usize = 6;
+const ARROW_MID_MODEL_PARTS: usize = 2;
+const ARROW_FAR_MODEL_PARTS: usize = 1;
+/// 箭矢 LOD 深度阈值：以单位 LOD 基准深度换算（箭矢本体远小于 1.4m 人物模型）。
+const ARROW_LOD0_DEPTH_FACTOR: f32 = 0.45;
+const ARROW_LOD1_DEPTH_FACTOR: f32 = 0.67;
 /// 箭矢模型整体缩放：箭矢本体缩小，提升高速箭雨的视觉密度与清晰度。
 const ARROW_MODEL_SCALE: f32 = 0.62;
 const ARROW_LONG_MODEL_SCALE: f32 = 0.72;
@@ -27,13 +35,82 @@ const ARROW_LONG_MODEL_SCALE: f32 = 0.72;
 const ARROW_SHAFT_COLOR: [f32; 4] = [0.42, 0.18, 0.045, 1.0];
 const ARROW_HEAD_COLOR: [f32; 4] = [0.67, 0.75, 0.86, 1.0];
 
+#[derive(Clone, Copy)]
+struct ArrowVane {
+    unit_offset: Vec3,
+    rot: Quat,
+}
+
+struct ArrowStatics {
+    vanes: [ArrowVane; 3],
+    head_rot: Quat,
+    /// 与 `projectile_index` 顺序一致的线性自发光颜色表，避免每支箭重复做 sRGB→线性转换。
+    colors: [[f32; 4]; 6],
+}
+
+fn arrow_statics() -> &'static ArrowStatics {
+    static STATICS: OnceLock<ArrowStatics> = OnceLock::new();
+    STATICS.get_or_init(|| {
+        let vanes = std::array::from_fn(|i| {
+            let angle = std::f32::consts::TAU * i as f32 / 3.0;
+            let radial = Vec3::new(angle.cos(), angle.sin(), 0.0);
+            ArrowVane {
+                unit_offset: radial * 0.080 + Vec3::new(0.0, 0.0, -0.315),
+                rot: Quat::from_rotation_z(angle),
+            }
+        });
+        let colors = [
+            ProjectileKind::Arrow,
+            ProjectileKind::Bullet,
+            ProjectileKind::Cannonball,
+            ProjectileKind::Shell,
+            ProjectileKind::LongArrow,
+            ProjectileKind::FirePot,
+        ]
+        .map(projectile_color_linear);
+        ArrowStatics {
+            vanes,
+            head_rot: Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
+            colors,
+        }
+    })
+}
+
+fn arrow_part_count(lod: u8) -> usize {
+    match lod {
+        0 => ARROW_MODEL_PARTS,
+        1 => ARROW_MID_MODEL_PARTS,
+        _ => ARROW_FAR_MODEL_PARTS,
+    }
+}
+
+fn projectile_instance_count(kind: ProjectileKind, lod: u8) -> usize {
+    if matches!(kind, ProjectileKind::Arrow | ProjectileKind::LongArrow) {
+        arrow_part_count(lod)
+    } else {
+        1
+    }
+}
+
+fn arrow_lod_for_depth(depth: f32, cam: RenderCamera) -> u8 {
+    if depth <= cam.lod0_depth * ARROW_LOD0_DEPTH_FACTOR {
+        0
+    } else if depth <= cam.lod1_depth * ARROW_LOD1_DEPTH_FACTOR {
+        1
+    } else {
+        2
+    }
+}
+
 /// 打包单支箭矢的精细多部件模型（局部 +Z 为飞行方向）：
 /// 细木箭杆、菱形截面阶梯收尖的金属箭头、绕箭杆 120° 分布的三片尾羽。
-fn pack_arrow_instances(
-    bytes: &mut Vec<u8>,
+fn pack_arrow_instances<W: InstanceWriter>(
+    writer: &mut W,
     pos: Vec3,
     rot: Quat,
     kind: ProjectileKind,
+    lod: u8,
+    statics: &ArrowStatics,
 ) -> u32 {
     // 高抛箭仍略长于普通箭矢，但两者整体都比旧版缩小。
     let scale = if matches!(kind, ProjectileKind::LongArrow) {
@@ -41,46 +118,197 @@ fn pack_arrow_instances(
     } else {
         ARROW_MODEL_SCALE
     };
-    let fletch_color = projectile_color_linear(kind);
-    // 木箭杆：尾端约 -0.43s，前端插入箭头内部。
-    push_instance(
-        bytes,
+    let fletch_color = statics.colors[projectile_index(kind)];
+    if lod == 1 {
+        // 中距 LOD：保留箭杆与合并后的箭头，减少 4 个尾羽/箭头分段实例。
+        writer.write_instance(
+            pos + rot * Vec3::new(0.0, 0.0, -0.04 * scale),
+            rot,
+            ARROW_SHAFT_COLOR,
+            Vec3::new(0.055, 0.055, 0.78 * scale),
+        );
+        writer.write_instance(
+            pos + rot * Vec3::new(0.0, 0.0, 0.36 * scale),
+            rot * statics.head_rot,
+            ARROW_HEAD_COLOR,
+            Vec3::new(0.095, 0.095, 0.28 * scale),
+        );
+        return ARROW_MID_MODEL_PARTS as u32;
+    }
+    if lod >= 2 {
+        // 远距 LOD：单盒代理，保留兵种色以区分普通箭与高抛箭。
+        writer.write_instance(
+            pos + rot * Vec3::new(0.0, 0.0, 0.02 * scale),
+            rot,
+            fletch_color,
+            Vec3::new(0.10, 0.10, 0.95 * scale),
+        );
+        return ARROW_FAR_MODEL_PARTS as u32;
+    }
+    // 近距精细模型：木箭杆、两段收尖金属箭头、三片尾羽。
+    writer.write_instance(
         pos + rot * Vec3::new(0.0, 0.0, -0.04 * scale),
         rot,
         ARROW_SHAFT_COLOR,
         Vec3::new(0.055, 0.055, 0.78 * scale),
     );
-    // 金属箭头：45° 滚转形成菱形截面，前接更窄一段形成收尖轮廓。
-    let head_rot = rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
-    push_instance(
-        bytes,
+    let head_rot = rot * statics.head_rot;
+    writer.write_instance(
         pos + rot * Vec3::new(0.0, 0.0, 0.355 * scale),
         head_rot,
         ARROW_HEAD_COLOR,
         Vec3::new(0.095, 0.095, 0.17 * scale),
     );
-    push_instance(
-        bytes,
+    writer.write_instance(
         pos + rot * Vec3::new(0.0, 0.0, 0.455 * scale),
         head_rot,
         ARROW_HEAD_COLOR,
         Vec3::new(0.052, 0.052, 0.14 * scale),
     );
-    // 三片尾羽：绕箭杆 120° 分布，薄片厚度方向为切向、宽度方向为径向。
-    for i in 0..3 {
-        let angle = std::f32::consts::TAU * i as f32 / 3.0;
-        let radial = Vec3::new(angle.cos(), angle.sin(), 0.0);
-        let vane_rot = rot * Quat::from_rotation_z(angle);
-        let offset = rot * (radial * (0.080 * scale) + Vec3::new(0.0, 0.0, -0.315 * scale));
-        push_instance(
-            bytes,
-            pos + offset,
-            vane_rot,
+    for vane in &statics.vanes {
+        writer.write_instance(
+            pos + rot * (vane.unit_offset * scale),
+            rot * vane.rot,
             fletch_color,
             Vec3::new(0.115 * scale, 0.016, 0.22 * scale),
         );
     }
     ARROW_MODEL_PARTS as u32
+}
+
+/// GPU Compute 箭矢展开输入编码：位置/朝向/kind+LOD+输出起始槽位（48 字节）。
+#[inline]
+fn encode_gpu_arrow(
+    dst: &mut [u8],
+    pos: Vec3,
+    rot: Quat,
+    kind: ProjectileKind,
+    lod: u8,
+    part_offset: u32,
+) {
+    debug_assert_eq!(dst.len(), GPU_ARROW_STRIDE);
+    let kind_tag = u32::from(matches!(kind, ProjectileKind::LongArrow));
+    #[repr(C)]
+    struct GpuArrowRaw {
+        pos_kind: [f32; 4],
+        rot: [f32; 4],
+        meta: [u32; 4],
+    }
+    let raw = GpuArrowRaw {
+        pos_kind: [pos.x, pos.y, pos.z, 0.0],
+        rot: [rot.x, rot.y, rot.z, rot.w],
+        meta: [kind_tag, u32::from(lod), part_offset, 0],
+    };
+    #[cfg(target_endian = "little")]
+    {
+        debug_assert_eq!(std::mem::size_of::<GpuArrowRaw>(), GPU_ARROW_STRIDE);
+        // SAFETY: `GpuArrowRaw` 为 #[repr(C)] 且全部字段已初始化、无填充；
+        // 小端平台 f32/u32 原生字节序即 WGSL storage buffer 的小端布局。
+        let bytes = unsafe {
+            std::slice::from_raw_parts((&raw as *const GpuArrowRaw).cast::<u8>(), GPU_ARROW_STRIDE)
+        };
+        dst.copy_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut offset = 0usize;
+        for value in raw.pos_kind.into_iter().chain(raw.rot) {
+            dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            offset += 4;
+        }
+        for value in raw.meta {
+            dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            offset += 4;
+        }
+    }
+}
+
+/// 主线程只做视锥剔除与 LOD 分级，输出紧凑箭矢描述交由 GPU compute 展开部件实例。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_gpu_arrows_into(
+    arrows: &VisualArrowStore,
+    tick_count: u64,
+    tick_dt: f32,
+    interp_time: f32,
+    camera: Option<RenderCamera>,
+    base_output_slot: u32,
+    out: &mut Vec<u8>,
+) -> (u32, u32) {
+    out.clear();
+    if arrows.is_empty() {
+        return (0, 0);
+    }
+    out.reserve(arrows.len().min(65_536) * GPU_ARROW_STRIDE);
+    let mut arrow_count = 0u32;
+    let mut arrow_parts = 0u32;
+    let mut cursor = base_output_slot;
+    for arrow in arrows.iter() {
+        let Some((pos, velocity)) = arrow_pose_at(arrow, tick_count, tick_dt, interp_time) else {
+            continue;
+        };
+        let lod = match camera {
+            Some(cam) => {
+                let Some(depth) = cam.visible_depth(pos) else {
+                    continue;
+                };
+                arrow_lod_for_depth(depth, cam)
+            }
+            None => 0,
+        };
+        let dir = velocity.normalize_or_zero();
+        let rot = if dir.length_squared() > 0.0 {
+            Quat::from_rotation_arc(Vec3::Z, dir)
+        } else {
+            Quat::IDENTITY
+        };
+        let part_count = arrow_part_count(lod) as u32;
+        let mut raw = [0u8; GPU_ARROW_STRIDE];
+        encode_gpu_arrow(&mut raw, pos, rot, arrow.kind, lod, cursor);
+        out.extend_from_slice(&raw);
+        arrow_count += 1;
+        arrow_parts += part_count;
+        cursor = cursor.saturating_add(part_count);
+    }
+    (arrow_count, arrow_parts)
+}
+
+/// 回退实例化路径（`CRAFT_RENDER=gpu`）的视觉箭矢 CPU 打包，直接追加到现有实例字节后。
+fn pack_visual_arrow_instances_cpu(
+    arrows: &VisualArrowStore,
+    tick_count: u64,
+    tick_dt: f32,
+    interp_time: f32,
+    camera: Option<RenderCamera>,
+    bytes: &mut Vec<u8>,
+) -> u32 {
+    if arrows.is_empty() {
+        return 0;
+    }
+    let statics = arrow_statics();
+    let mut count = 0u32;
+    for arrow in arrows.iter() {
+        let Some((pos, velocity)) = arrow_pose_at(arrow, tick_count, tick_dt, interp_time) else {
+            continue;
+        };
+        let lod = match camera {
+            Some(cam) => {
+                let Some(depth) = cam.visible_depth(pos) else {
+                    continue;
+                };
+                arrow_lod_for_depth(depth, cam)
+            }
+            None => 0,
+        };
+        let dir = velocity.normalize_or_zero();
+        let rot = if dir.length_squared() > 0.0 {
+            Quat::from_rotation_arc(Vec3::Z, dir)
+        } else {
+            Quat::IDENTITY
+        };
+        let mut writer = VecWriter { bytes };
+        count += pack_arrow_instances(&mut writer, pos, rot, arrow.kind, lod, statics);
+    }
+    count
 }
 
 /// 把单个实例编码为 64 字节（16 个 LE f32），供 Vec 追加与并行分块切片直写共用。
@@ -919,6 +1147,159 @@ fn pack_death_fx_instances(
     count
 }
 
+#[derive(Clone, Copy)]
+struct ProjectilePackJob {
+    index: u32,
+    lod: u8,
+}
+
+/// 可见投射物筛选 + 箭矢 LOD 分级。单位已按相机视锥剔除；投射物此前未剔除，
+/// 宽地图/近景时会把大量屏幕外箭矢重复打包上传。
+fn build_projectile_jobs(
+    projectiles: &[ProjectileSnapshot],
+    advance: f32,
+    camera: Option<RenderCamera>,
+) -> Vec<ProjectilePackJob> {
+    let mut jobs = Vec::new();
+    for (index, p) in projectiles.iter().enumerate() {
+        let pos = p.pos + p.velocity * advance;
+        let is_arrow = matches!(p.kind, ProjectileKind::Arrow | ProjectileKind::LongArrow);
+        let lod = match camera {
+            Some(cam) => {
+                let Some(depth) = cam.visible_depth(pos) else {
+                    continue;
+                };
+                if is_arrow {
+                    arrow_lod_for_depth(depth, cam)
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        jobs.push(ProjectilePackJob {
+            index: index as u32,
+            lod,
+        });
+    }
+    jobs
+}
+
+fn pack_projectile_job<W: InstanceWriter>(
+    writer: &mut W,
+    p: &ProjectileSnapshot,
+    advance: f32,
+    lod: u8,
+    statics: &ArrowStatics,
+) -> u32 {
+    let dir = p.velocity.normalize_or_zero();
+    let rot = if dir.length_squared() > 0.0 {
+        Quat::from_rotation_arc(Vec3::Z, dir)
+    } else {
+        Quat::IDENTITY
+    };
+    let pos = p.pos + p.velocity * advance;
+    match p.kind {
+        ProjectileKind::Arrow | ProjectileKind::LongArrow => {
+            pack_arrow_instances(writer, pos, rot, p.kind, lod, statics)
+        }
+        _ => {
+            let idx = projectile_index(p.kind);
+            writer.write_instance(pos, rot, statics.colors[idx], projectile_shape(idx));
+            1
+        }
+    }
+}
+
+fn pack_projectile_jobs_serial(
+    jobs: &[ProjectilePackJob],
+    projectiles: &[ProjectileSnapshot],
+    advance: f32,
+    statics: &ArrowStatics,
+    out: &mut [u8],
+) -> u32 {
+    let expected_bytes = out.len();
+    let mut writer = SliceWriter {
+        buf: out,
+        offset: 0,
+    };
+    for job in jobs {
+        let p = &projectiles[job.index as usize];
+        let _ = pack_projectile_job(&mut writer, p, advance, job.lod, statics);
+    }
+    debug_assert_eq!(writer.offset, expected_bytes, "投射物实例写入超出预估范围");
+    (writer.offset / INSTANCE_STRIDE) as u32
+}
+
+/// 可见箭矢实例数达到阈值后按固定块并行写入切片，字节顺序与串行完全一致。
+const PARALLEL_PROJECTILE_PACK_MIN_INSTANCES: usize = 32_000;
+
+fn pack_projectile_jobs_parallel(
+    jobs: &[ProjectilePackJob],
+    projectiles: &[ProjectileSnapshot],
+    advance: f32,
+    statics: &ArrowStatics,
+    out: &mut [u8],
+    threads: usize,
+) -> u32 {
+    if jobs.is_empty() {
+        return 0;
+    }
+    let target_chunks = (threads * 4).max(1);
+    let chunk_size = jobs.len().div_ceil(target_chunks).max(256);
+    let chunk_count = jobs.len().div_ceil(chunk_size);
+    let mut metas: Vec<(usize, usize, usize)> = Vec::with_capacity(chunk_count);
+    let mut byte_cursor = 0usize;
+    for ci in 0..chunk_count {
+        let start = ci * chunk_size;
+        let end = ((ci + 1) * chunk_size).min(jobs.len());
+        let mut instances = 0usize;
+        for job in &jobs[start..end] {
+            instances += projectile_instance_count(projectiles[job.index as usize].kind, job.lod);
+        }
+        let len = instances * INSTANCE_STRIDE;
+        metas.push((start, end, len));
+        byte_cursor += len;
+    }
+    let total_bytes = out.len();
+    debug_assert_eq!(byte_cursor, total_bytes, "并行投射物分块字节总数与预估不一致");
+    let mut slices: Vec<std::sync::Mutex<&mut [u8]>> = Vec::with_capacity(chunk_count);
+    let mut rest = out;
+    for &(_, _, len) in &metas {
+        let (head, tail) = rest.split_at_mut(len);
+        slices.push(std::sync::Mutex::new(head));
+        rest = tail;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(chunk_count) {
+            let next = &next;
+            let metas = &metas;
+            let slices = &slices;
+            scope.spawn(move || {
+                loop {
+                    let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ci >= chunk_count {
+                        break;
+                    }
+                    let (start, end, expected_len) = metas[ci];
+                    let mut guard = slices[ci].lock().unwrap_or_else(|p| p.into_inner());
+                    let mut writer = SliceWriter {
+                        buf: &mut guard[..],
+                        offset: 0,
+                    };
+                    for job in &jobs[start..end] {
+                        let p = &projectiles[job.index as usize];
+                        let _ = pack_projectile_job(&mut writer, p, advance, job.lod, statics);
+                    }
+                    debug_assert_eq!(writer.offset, expected_len, "并行投射物分块字节数不一致");
+                }
+            });
+        }
+    });
+    (total_bytes / INSTANCE_STRIDE) as u32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_scene_into_lod_inner(
     units: &[UnitSnapshot],
@@ -1008,15 +1389,14 @@ fn pack_scene_into_lod_inner(
         lod_counts[v.lod as usize] += 1;
         total_unit_instances += unit_instance_count(&units[v.idx as usize], v.lod as usize);
     }
+    let advance = proj_advance.max(0.0);
+    let projectile_jobs = build_projectile_jobs(projectiles, advance, camera);
+    let projectile_instances = projectile_jobs
+        .iter()
+        .map(|job| projectile_instance_count(projectiles[job.index as usize].kind, job.lod))
+        .sum::<usize>();
     let unit_bytes = total_unit_instances * INSTANCE_STRIDE;
     let death_instances = death_instance_count(deaths, camera);
-    let projectile_instances = projectiles
-        .iter()
-        .map(|p| match p.kind {
-            ProjectileKind::Arrow | ProjectileKind::LongArrow => ARROW_MODEL_PARTS,
-            _ => 1,
-        })
-        .sum::<usize>();
     let reserve_instances = total_unit_instances
         + death_instances
         + projectile_instances
@@ -1044,24 +1424,33 @@ fn pack_scene_into_lod_inner(
     };
     debug_assert_eq!(bytes.len(), unit_bytes, "单位实例写入字节数与预估不一致");
     count += pack_death_fx_instances(bytes, deaths, camera);
-    for p in projectiles {
-        let dir = p.velocity.normalize_or_zero();
-        let rot = if dir.length_squared() > 0.0 {
-            Quat::from_rotation_arc(Vec3::Z, dir)
-        } else {
-            Quat::IDENTITY
-        };
-        let pos = p.pos + p.velocity * proj_advance.max(0.0);
-        match p.kind {
-            ProjectileKind::Arrow | ProjectileKind::LongArrow => {
-                count += pack_arrow_instances(bytes, pos, rot, p.kind);
-            }
-            _ => {
-                let shape = projectile_shape(projectile_index(p.kind));
-                push_instance(bytes, pos, rot, projectile_color_linear(p.kind), shape);
-                count += 1;
-            }
-        }
+    if !projectile_jobs.is_empty() {
+        let projectile_start = bytes.len();
+        let projectile_bytes = projectile_instances * INSTANCE_STRIDE;
+        bytes.resize(projectile_start + projectile_bytes, 0);
+        let statics = arrow_statics();
+        let proj_threads = threads_override.unwrap_or_else(pack_thread_count);
+        let packed =
+            if proj_threads > 1 && projectile_instances >= PARALLEL_PROJECTILE_PACK_MIN_INSTANCES {
+                pack_projectile_jobs_parallel(
+                    &projectile_jobs,
+                    projectiles,
+                    advance,
+                    statics,
+                    &mut bytes[projectile_start..],
+                    proj_threads,
+                )
+            } else {
+                pack_projectile_jobs_serial(
+                    &projectile_jobs,
+                    projectiles,
+                    advance,
+                    statics,
+                    &mut bytes[projectile_start..],
+                )
+            };
+        debug_assert_eq!(packed as usize, projectile_instances);
+        count += packed;
     }
     for fx in explosions {
         count += pack_explosion_instances(fx, bytes);
@@ -1341,12 +1730,15 @@ pub fn pack_instances(
     profile: Res<RenderProfile>,
     mut data: ResMut<InstancedRenderData>,
     mut gpu_units: ResMut<GpuUnitRenderData>,
+    mut gpu_arrows: ResMut<GpuArrowRenderData>,
     mut fire: ResMut<crate::render::fire_fx::FireFxRenderData>,
 ) {
     if *backend == RenderBackend::CpuFallback {
         data.count = 0;
         gpu_units.unit_count = 0;
         gpu_units.unit_part_count = 0;
+        gpu_arrows.arrow_count = 0;
+        gpu_arrows.arrow_part_count = 0;
         fire.count = 0;
         return;
     }
@@ -1415,14 +1807,36 @@ pub fn pack_instances(
         extras_ms = extras_start
             .map(|t| t.elapsed().as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
+        let arrow_start = profile_enabled.then(std::time::Instant::now);
+        let (arrow_count, arrow_part_count) = {
+            let target = gpu_arrows.writable_spare();
+            pack_gpu_arrows_into(
+                &game.visual_arrows,
+                game.tick_count,
+                tick_dt,
+                proj_advance,
+                Some(render_camera),
+                extra_count + unit_part_count,
+                target,
+            )
+        };
+        gpu_arrows.swap_buffers();
+        gpu_arrows.arrow_count = arrow_count;
+        gpu_arrows.arrow_part_count = arrow_part_count;
+        gpu_arrows.pack_ms = arrow_start
+            .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
+        extras_ms += arrow_start
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         data.swap_buffers();
-        data.count = extra_count + unit_part_count;
+        data.count = extra_count + unit_part_count + arrow_part_count;
         data.lod_counts = counts;
     } else {
         let mut counts = [0usize; 3];
         let count = {
             let target = data.writable_spare();
-            pack_scene_into_lod_with_deaths(
+            let count = pack_scene_into_lod_with_deaths(
                 &game.units,
                 &game.prev_units,
                 alpha,
@@ -1434,7 +1848,16 @@ pub fn pack_instances(
                 Some(render_camera),
                 &mut counts,
                 target,
-            )
+            );
+            count
+                + pack_visual_arrow_instances_cpu(
+                    &game.visual_arrows,
+                    game.tick_count,
+                    tick_dt,
+                    proj_advance,
+                    Some(render_camera),
+                    target,
+                )
         };
         data.swap_buffers();
         data.count = count;

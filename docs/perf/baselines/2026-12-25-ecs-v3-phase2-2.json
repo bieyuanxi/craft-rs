@@ -1,0 +1,151 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units_alive": 9976,
+      "deaths": 24,
+      "tick_avg_ms": 0.381,
+      "sim_avg_ms": 0.343,
+      "tick_p95_ms": 0.465,
+      "acquire_avg_ms": 0.072,
+      "movement_avg_ms": 0.075,
+      "separation_avg_ms": 0.16,
+      "combat_avg_ms": 0.026,
+      "projectile_avg_ms": 0.0,
+      "fire_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.039,
+      "hash_ms_final": 0.107,
+      "state_hash": "0xc33b72e55dd8d9cc"
+    },
+    "100k": {
+      "units_alive": 99926,
+      "deaths": 74,
+      "tick_avg_ms": 2.321,
+      "sim_avg_ms": 1.898,
+      "tick_p95_ms": 2.822,
+      "acquire_avg_ms": 0.255,
+      "movement_avg_ms": 0.282,
+      "separation_avg_ms": 1.14,
+      "combat_avg_ms": 0.207,
+      "projectile_avg_ms": 0.003,
+      "fire_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.423,
+      "hash_ms_final": 1.088,
+      "state_hash": "0x109753cd82ff7e57"
+    },
+    "300k": {
+      "units_alive": 299780,
+      "deaths": 220,
+      "tick_avg_ms": 5.425,
+      "sim_avg_ms": 4.263,
+      "tick_p95_ms": 5.947,
+      "acquire_avg_ms": 0.795,
+      "movement_avg_ms": 0.764,
+      "separation_avg_ms": 2.089,
+      "combat_avg_ms": 0.595,
+      "projectile_avg_ms": 0.005,
+      "fire_avg_ms": 0.0,
+      "snapshot_avg_ms": 1.161,
+      "hash_ms_final": 3.237,
+      "state_hash": "0xdba770fe5b5bb06c"
+    },
+    "500k": {
+      "units_alive": 499637,
+      "deaths": 363,
+      "tick_avg_ms": 8.922,
+      "sim_avg_ms": 6.954,
+      "tick_p95_ms": 9.458,
+      "acquire_avg_ms": 1.384,
+      "movement_avg_ms": 1.247,
+      "separation_avg_ms": 3.307,
+      "combat_avg_ms": 1.003,
+      "projectile_avg_ms": 0.007,
+      "fire_avg_ms": 0.0,
+      "snapshot_avg_ms": 1.968,
+      "hash_ms_final": 5.381,
+      "state_hash": "0x4eb4035724d2a21a"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.574,
+      "tick_plus_snapshot_ms": 0.611,
+      "tick_p95_ms": 0.647,
+      "movement_avg_ms": 0.39,
+      "separation_avg_ms": 0.124,
+      "combat_avg_ms": 0.028,
+      "snapshot_avg_ms": 0.037,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_avg_ms": 2.033,
+      "tick_plus_snapshot_ms": 2.436,
+      "tick_p95_ms": 2.678,
+      "movement_avg_ms": 0.803,
+      "separation_avg_ms": 0.85,
+      "combat_avg_ms": 0.087,
+      "snapshot_avg_ms": 0.403,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_avg_ms": 6.169,
+      "tick_plus_snapshot_ms": 7.382,
+      "tick_p95_ms": 7.764,
+      "movement_avg_ms": 2.54,
+      "separation_avg_ms": 2.29,
+      "combat_avg_ms": 0.398,
+      "snapshot_avg_ms": 1.213,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_avg_ms": 10.526,
+      "tick_plus_snapshot_ms": 12.557,
+      "tick_p95_ms": 13.097,
+      "movement_avg_ms": 4.282,
+      "separation_avg_ms": 3.862,
+      "combat_avg_ms": 0.739,
+      "snapshot_avg_ms": 2.031,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "scenario_smoke": {
+    "fire_pot_demo_120t_workers4": {
+      "units": 92,
+      "tick_avg_ms": 0.055,
+      "fire_avg_ms": 0.0053,
+      "alive": 85,
+      "deaths": 7,
+      "state_hash": "0x4b28e9a9c6174c55"
+    },
+    "alpha_100k_all_kinds_200t_workers4": {
+      "units": 100784,
+      "tick_avg_ms": 2.405,
+      "alive": 100846,
+      "deaths": 18
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0xc33b72e55dd8d9cc",
+    "100k_200t_workers_1_2_4_8": "0x109753cd82ff7e57",
+    "300k_100t_workers_1_4": "0x975cc0e6a607471e",
+    "500k_100t_workers_1_4": "0x87cda1c07c4c19cd"
+  },
+  "notes": [
+    "Phase 2.2 changes behavior (target pursuit/stop-at-range + fire fields/Burning), so v3 hashes intentionally differ from Phase 2.1",
+    "Burning is a SparseSet component; hot table layout unchanged; Burning/burn_ratio is not yet in the v3 snapshot/hash schema",
+    "alpha_10k/100k/300k/500k have no FirePotThrower; fire_pot_demo validates the fire stage",
+    "v3 still lacks AI/morale/RoseKnight/HorseArcher abilities/terrain/complete steering"
+  ]
+}

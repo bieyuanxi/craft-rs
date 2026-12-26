@@ -12,6 +12,7 @@ use craft_core::{TeamId, UnitId};
 use craft_game::step::step_world;
 use craft_game::terrain::{INITIAL_TERRAIN_VERSION, TerrainPatch};
 use craft_game::VictoryConfig;
+use craft_sim_ecs::ArrowShotFx;
 use craft_sim::{
     AiStats, FirePatchSnapshot, Order, ProjectileSnapshot, SimEvent, SimWorld, TeamStats,
 };
@@ -27,7 +28,7 @@ pub struct WorkerOrder {
     pub order: Order,
 }
 
-enum WorkerCommand {
+pub(crate) enum WorkerCommand {
     Step { orders: Vec<WorkerOrder> },
     Shutdown,
 }
@@ -37,6 +38,7 @@ enum WorkerCommand {
 pub(crate) struct RecycledBuffers {
     pub units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
+    pub arrow_fx: Vec<ArrowShotFx>,
     pub events: Vec<SimEvent>,
     pub team_stats: Vec<(TeamId, TeamStats)>,
 }
@@ -47,12 +49,12 @@ const MAX_POOL_BUFFERS: usize = 4;
 
 /// 模拟线程侧的缓冲池：优先消费主线程归还的 Vec 容量，避免每 tick 重新分配整块快照。
 #[derive(Default)]
-struct BufferPool {
+pub(crate) struct BufferPool {
     free: Vec<RecycledBuffers>,
 }
 
 impl BufferPool {
-    fn take(&mut self, recycle_rx: &Receiver<RecycledBuffers>) -> RecycledBuffers {
+    pub(crate) fn take(&mut self, recycle_rx: &Receiver<RecycledBuffers>) -> RecycledBuffers {
         for buffers in recycle_rx.try_iter() {
             if self.free.len() < MAX_POOL_BUFFERS {
                 self.free.push(buffers);
@@ -61,7 +63,7 @@ impl BufferPool {
         self.free.pop().unwrap_or_default()
     }
 
-    fn put(&mut self, buffers: RecycledBuffers) {
+    pub(crate) fn put(&mut self, buffers: RecycledBuffers) {
         if self.free.len() < MAX_POOL_BUFFERS {
             self.free.push(buffers);
         }
@@ -73,6 +75,8 @@ pub struct StepOutput {
     pub tick_count: u64,
     pub units: Vec<UnitSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
+    /// 本步新开火的普通箭矢表现事件（ECS v3 延迟命中模型；v1 为空）。
+    pub arrow_fx: Vec<ArrowShotFx>,
     pub fire_patches: Vec<FirePatchSnapshot>,
     pub events: Vec<SimEvent>,
     /// 本步权威地形变更补丁；主线程只按补丁更新渲染副本。
@@ -135,11 +139,50 @@ impl SimWorker {
         }
     }
 
+    /// 启动 ECS v3 后台模拟线程（opt-in）。线程内构建 ECS App 并回传初始世界/快照数据。
+    pub(crate) fn spawn_ecs(
+        scene: craft_sim_ecs::SceneConfig,
+        victory: VictoryConfig,
+        teams: Vec<TeamId>,
+    ) -> (Self, crate::ecs_sim::EcsInitData) {
+        let (tx, cmd_rx) = channel::<WorkerCommand>();
+        let (res_tx, rx) = channel::<StepOutput>();
+        let (recycle_tx, recycle_rx) = channel::<RecycledBuffers>();
+        let (init_tx, init_rx) = channel::<crate::ecs_sim::EcsInitData>();
+        let handle = thread::Builder::new()
+            .name("craft-ecs-sim-worker".into())
+            .spawn(move || {
+                crate::ecs_sim::ecs_worker_main(
+                    scene,
+                    victory,
+                    teams,
+                    cmd_rx,
+                    res_tx,
+                    recycle_rx,
+                    init_tx,
+                )
+            })
+            .expect("启动 ECS v3 模拟工作线程失败");
+        let init = init_rx.recv().expect("ECS v3 场景初始化失败");
+        (
+            Self {
+                inner: Mutex::new(WorkerInner {
+                    tx,
+                    rx,
+                    recycle_tx,
+                    handle: Some(handle),
+                }),
+            },
+            init,
+        )
+    }
+
     /// 归还主线程不再使用的快照/事件缓冲，供后台下一步复用。
     pub(crate) fn recycle(
         &self,
         units: Vec<UnitSnapshot>,
         projectiles: Vec<ProjectileSnapshot>,
+        arrow_fx: Vec<ArrowShotFx>,
         events: Vec<SimEvent>,
         team_stats: Vec<(TeamId, TeamStats)>,
     ) {
@@ -147,6 +190,7 @@ impl SimWorker {
         let _ = inner.recycle_tx.send(RecycledBuffers {
             units,
             projectiles,
+            arrow_fx,
             events,
             team_stats,
         });
@@ -222,6 +266,7 @@ fn worker_main(
                 let RecycledBuffers {
                     mut units,
                     mut projectiles,
+                    mut arrow_fx,
                     mut events,
                     mut team_stats,
                 } = pool.take(&recycle_rx);
@@ -229,6 +274,7 @@ fn worker_main(
                 // ownership is handed to step_world (which also contractually clears via
                 // drain_events) so stale data can never leak into the next StepOutput.
                 events.clear();
+                arrow_fx.clear();
                 // 模拟步进、事件分类计数、爆炸地形/导航同步与胜负判定统一走 craft-game 内核；
                 // 主线程只按本步地形补丁更新渲染副本。
                 let outcome = step_world(
@@ -250,6 +296,7 @@ fn worker_main(
                     tick_count,
                     units,
                     projectiles,
+                    arrow_fx,
                     fire_patches,
                     events,
                     terrain_patch: outcome.terrain.patch,
@@ -266,6 +313,7 @@ fn worker_main(
                     pool.put(RecycledBuffers {
                         units: out.units,
                         projectiles: out.projectiles,
+                        arrow_fx: out.arrow_fx,
                         events: out.events,
                         team_stats: out.team_stats,
                     });

@@ -244,3 +244,4 @@ git diff --check
 - [docs/performance.md](docs/performance.md)：性能验证方法、基准脚本、默认阈值、release profile 评估与 Windows 排查步骤
 - [docs/perf/README.md](docs/perf/README.md)：性能基线记录规范（`docs/perf/records/` 逐条独立记录、`docs/perf/baselines/` 机器可读 JSON 快照、模板 `docs/perf/TEMPLATE.md` 与校验脚本）
 - [docs/agent-automation.md](docs/agent-automation.md)：`craft-rs-agent` GitHub App、PR 评论命令与自托管 Actions Runner 配置说明
+- [docs/design/ecs-v3.md](docs/design/ecs-v3.md)：Bevy ECS v3 模拟侧重设计 RFC（Phase 0 骨架、组件矩阵、确定性契约与 Phase 1 A/B 方案）

@@ -1,0 +1,174 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units_alive": 9976,
+      "deaths": 24,
+      "tick_avg_ms": 0.388,
+      "sim_avg_ms": 0.349,
+      "tick_p95_ms": 0.48,
+      "acquire_avg_ms": 0.073,
+      "skirmish_avg_ms": 0.0,
+      "movement_avg_ms": 0.073,
+      "separation_avg_ms": 0.16,
+      "combat_avg_ms": 0.025,
+      "combat_special_avg_ms": 0.0,
+      "projectile_avg_ms": 0.0,
+      "fire_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.039,
+      "state_hash": "0xc33b72e55dd8d9cc"
+    },
+    "100k": {
+      "units_alive": 99926,
+      "deaths": 74,
+      "tick_avg_ms": 2.333,
+      "sim_avg_ms": 1.911,
+      "tick_p95_ms": 2.834,
+      "acquire_avg_ms": 0.259,
+      "skirmish_avg_ms": 0.0,
+      "movement_avg_ms": 0.293,
+      "separation_avg_ms": 1.138,
+      "combat_avg_ms": 0.201,
+      "combat_special_avg_ms": 0.0,
+      "projectile_avg_ms": 0.003,
+      "fire_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.422,
+      "state_hash": "0x109753cd82ff7e57"
+    },
+    "300k": {
+      "units_alive": 299780,
+      "deaths": 220,
+      "tick_avg_ms": 5.473,
+      "sim_avg_ms": 4.315,
+      "tick_p95_ms": 6.026,
+      "acquire_avg_ms": 0.812,
+      "skirmish_avg_ms": 0.0,
+      "movement_avg_ms": 0.792,
+      "separation_avg_ms": 2.105,
+      "combat_avg_ms": 0.583,
+      "combat_special_avg_ms": 0.0,
+      "projectile_avg_ms": 0.005,
+      "fire_avg_ms": 0.0,
+      "snapshot_avg_ms": 1.16,
+      "state_hash": "0x76179a5a614c930e"
+    },
+    "500k": {
+      "units_alive": 499637,
+      "deaths": 363,
+      "tick_avg_ms": 9.04,
+      "sim_avg_ms": 7.057,
+      "tick_p95_ms": 9.554,
+      "acquire_avg_ms": 1.406,
+      "skirmish_avg_ms": 0.0,
+      "movement_avg_ms": 1.291,
+      "separation_avg_ms": 3.34,
+      "combat_avg_ms": 0.988,
+      "combat_special_avg_ms": 0.0,
+      "projectile_avg_ms": 0.008,
+      "fire_avg_ms": 0.0,
+      "snapshot_avg_ms": 1.983,
+      "state_hash": "0x4eb4035724d2a21a"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.573,
+      "tick_plus_snapshot_ms": 0.61,
+      "tick_p95_ms": 0.647,
+      "movement_avg_ms": 0.389,
+      "separation_avg_ms": 0.124,
+      "combat_avg_ms": 0.028,
+      "snapshot_avg_ms": 0.037,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_avg_ms": 2.022,
+      "tick_plus_snapshot_ms": 2.425,
+      "tick_p95_ms": 2.671,
+      "movement_avg_ms": 0.799,
+      "separation_avg_ms": 0.845,
+      "combat_avg_ms": 0.086,
+      "snapshot_avg_ms": 0.403,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_avg_ms": 6.182,
+      "tick_plus_snapshot_ms": 7.396,
+      "tick_p95_ms": 7.787,
+      "movement_avg_ms": 2.548,
+      "separation_avg_ms": 2.298,
+      "combat_avg_ms": 0.402,
+      "snapshot_avg_ms": 1.214,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_avg_ms": 10.481,
+      "tick_plus_snapshot_ms": 12.505,
+      "tick_p95_ms": 12.889,
+      "movement_avg_ms": 4.281,
+      "separation_avg_ms": 3.857,
+      "combat_avg_ms": 0.704,
+      "snapshot_avg_ms": 2.024,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "scenario_smoke": {
+    "rose_knight_spin_demo_160t": {
+      "units": 36,
+      "alive": 14,
+      "deaths": 22,
+      "state_hash": "0x7ba0dc365650dc2c",
+      "workers_1_4_same_hash": true
+    },
+    "horse_archer_demo_160t": {
+      "units": 108,
+      "alive": 102,
+      "deaths": 6,
+      "skirmish_avg_ms": 0.0039,
+      "state_hash": "0xa56f1e3fc1f92051",
+      "workers_1_4_same_hash": true
+    },
+    "fire_pot_demo_160t": {
+      "units": 92,
+      "alive": 79,
+      "deaths": 13,
+      "fire_avg_ms": 0.0031,
+      "state_hash": "0xaedbae566f7af84f"
+    },
+    "alpha_100k_all_kinds_200t_workers4": {
+      "units": 100784,
+      "alive": 100834,
+      "deaths": 30,
+      "tick_avg_ms": 2.531,
+      "combat_avg_ms": 0.2,
+      "combat_special_avg_ms": 0.052,
+      "skirmish_avg_ms": 0.03,
+      "state_hash": "0xafbfde3fb0280484",
+      "workers_1_4_same_hash": true
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0xc33b72e55dd8d9cc",
+    "100k_200t_workers_1_2_4_8": "0x109753cd82ff7e57",
+    "300k_100t_workers_1_4": "0x975cc0e6a607471e",
+    "500k_100t_workers_1_4": "0x87cda1c07c4c19cd"
+  },
+  "notes": [
+    "Alpha scenes have no RoseKnight/HorseArcher; hashes are bit-identical to Phase 2.2",
+    "Special ability combat runs in a separate special_combat_system so basic 500k combat hot loop stays at ~1.0ms",
+    "RoseKnight knockback/stagger/morale and HorseArcher moving-spread penalty are not yet implemented",
+    "Morale/routing/AI hierarchy/terrain height/LOS/full formation steering remain Phase 2.4"
+  ]
+}

@@ -1,0 +1,191 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "hash_schema_version": 5,
+  "method": "alternating A/B 3 rounds median, 200 ticks, v3 workers=4",
+  "v3": {
+    "10k": {
+      "units_alive": 9961,
+      "deaths": 39,
+      "tick_avg_ms": 0.345,
+      "sim_avg_ms": 0.29,
+      "tick_p95_ms": 0.384,
+      "ai_avg_ms": 0.001,
+      "acquire_avg_ms": 0.071,
+      "movement_avg_ms": 0.074,
+      "separation_avg_ms": 0.093,
+      "combat_avg_ms": 0.032,
+      "projectile_avg_ms": 0.0,
+      "flow_avg_ms": 0.0,
+      "terrain_avg_ms": 0.0,
+      "snapshot_avg_ms": 0.056,
+      "hash_ms_final": 0.185,
+      "flow_reserved_total": 0,
+      "flow_computed_total": 0,
+      "state_hash": "0x4648e80c0545b3b8"
+    },
+    "100k": {
+      "units_alive": 99937,
+      "deaths": 63,
+      "tick_avg_ms": 2.1,
+      "sim_avg_ms": 1.496,
+      "tick_p95_ms": 2.317,
+      "ai_avg_ms": 0.007,
+      "acquire_avg_ms": 0.28,
+      "movement_avg_ms": 0.266,
+      "separation_avg_ms": 0.669,
+      "combat_avg_ms": 0.243,
+      "projectile_avg_ms": 0.006,
+      "flow_avg_ms": 0.0,
+      "terrain_avg_ms": 0.002,
+      "snapshot_avg_ms": 0.6,
+      "hash_ms_final": 2.026,
+      "flow_reserved_total": 0,
+      "flow_computed_total": 0,
+      "state_hash": "0x92e5cb01b211d553"
+    },
+    "300k": {
+      "units_alive": 299735,
+      "deaths": 265,
+      "tick_avg_ms": 5.902,
+      "sim_avg_ms": 4.104,
+      "tick_p95_ms": 6.453,
+      "ai_avg_ms": 0.021,
+      "acquire_avg_ms": 0.852,
+      "movement_avg_ms": 0.761,
+      "separation_avg_ms": 1.683,
+      "combat_avg_ms": 0.719,
+      "projectile_avg_ms": 0.013,
+      "flow_avg_ms": 0.0,
+      "terrain_avg_ms": 0.006,
+      "snapshot_avg_ms": 1.798,
+      "hash_ms_final": 6.079,
+      "flow_reserved_total": 0,
+      "flow_computed_total": 0,
+      "state_hash": "0x29954cc4a29d72fd"
+    },
+    "500k": {
+      "units_alive": 499434,
+      "deaths": 566,
+      "tick_avg_ms": 9.871,
+      "sim_avg_ms": 6.864,
+      "tick_p95_ms": 10.794,
+      "ai_avg_ms": 0.032,
+      "acquire_avg_ms": 1.47,
+      "movement_avg_ms": 1.264,
+      "separation_avg_ms": 2.821,
+      "combat_avg_ms": 1.199,
+      "projectile_avg_ms": 0.02,
+      "flow_avg_ms": 0.0,
+      "terrain_avg_ms": 0.01,
+      "snapshot_avg_ms": 3.004,
+      "hash_ms_final": 10.114,
+      "flow_reserved_total": 0,
+      "flow_computed_total": 0,
+      "state_hash": "0xda1b65499fabffcc"
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_avg_ms": 0.575,
+      "tick_plus_snapshot_ms": 0.612,
+      "tick_p95_ms": 0.648,
+      "movement_avg_ms": 0.39,
+      "separation_avg_ms": 0.124,
+      "combat_avg_ms": 0.028,
+      "snapshot_avg_ms": 0.037,
+      "state_hash": "0x30e917f82dc33578"
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_avg_ms": 2.045,
+      "tick_plus_snapshot_ms": 2.452,
+      "tick_p95_ms": 2.709,
+      "movement_avg_ms": 0.804,
+      "separation_avg_ms": 0.861,
+      "combat_avg_ms": 0.09,
+      "snapshot_avg_ms": 0.406,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_avg_ms": 6.211,
+      "tick_plus_snapshot_ms": 7.433,
+      "tick_p95_ms": 7.836,
+      "movement_avg_ms": 2.554,
+      "separation_avg_ms": 2.298,
+      "combat_avg_ms": 0.4,
+      "snapshot_avg_ms": 1.222,
+      "state_hash": "0x21b1c221c5283507"
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_avg_ms": 10.639,
+      "tick_plus_snapshot_ms": 12.681,
+      "tick_p95_ms": 13.125,
+      "movement_avg_ms": 4.332,
+      "separation_avg_ms": 3.914,
+      "combat_avg_ms": 0.702,
+      "snapshot_avg_ms": 2.042,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "scenario_smoke": {
+    "rose_knight_spin_demo_160t": {
+      "units": 36,
+      "alive": 12,
+      "deaths": 24,
+      "tick_avg_ms_workers1": 0.026,
+      "tick_avg_ms_workers4": 0.025,
+      "state_hash": "0xd9646ade662f3dd3",
+      "workers_1_4_same_hash": true
+    },
+    "horse_archer_demo_160t": {
+      "units": 108,
+      "alive": 103,
+      "deaths": 5,
+      "tick_avg_ms_workers1": 0.051,
+      "tick_avg_ms_workers4": 0.053,
+      "state_hash": "0x4f5a3b8c856f24d5",
+      "workers_1_4_same_hash": true
+    },
+    "fire_pot_demo_160t": {
+      "units": 92,
+      "alive": 85,
+      "deaths": 7,
+      "tick_avg_ms_workers1": 0.033,
+      "tick_avg_ms_workers4": 0.038,
+      "state_hash": "0xdc6220f31cb4ac56",
+      "workers_1_4_same_hash": true
+    },
+    "alpha_100k_all_kinds_200t": {
+      "units": 100864,
+      "alive": 100815,
+      "deaths": 49,
+      "tick_avg_ms_workers1": 4.044,
+      "tick_avg_ms_workers4": 2.309,
+      "state_hash": "0xf07081cbacad9668",
+      "workers_1_4_same_hash": true
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0x4648e80c0545b3b8",
+    "100k_200t_workers_1_2_4_8": "0x92e5cb01b211d553",
+    "300k_100t_workers_1_4": "0x4ef8bdf42294b05d",
+    "500k_100t_workers_1_4": "0x3c56aa3fd11164ec"
+  },
+  "notes": [
+    "Terrain height-only changes keep shared flow fields valid; can_step topology changes tombstone old slots to None without scanning all orders",
+    "Manual squad orders reserve budgeted dynamic flow slots (1 flow compute/tick); dynamic AI objectives keep direct+NavGrid slide fallback because a 2560x512 flow costs ~17ms and spiked flow average to ~1.4ms",
+    "SkirmisherState SparseSet avoidance side table is populated after 16 in-range blocked-LOS ticks in Combat, then triggers alternative target selection in Acquire and restores squad target on expiry",
+    "Hashes changed from Phase 2.7 due to perpendicular steering slide, blocked-facing semantics, LOS avoidance, and flow retention on height-only craters; hash schema remains v5",
+    "Background flow prefetch, movement-stuck avoid trigger, terrain-in-hash, GUI pool contention and final Go/No-Go remain"
+  ]
+}

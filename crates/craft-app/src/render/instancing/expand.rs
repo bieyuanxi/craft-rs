@@ -41,9 +41,9 @@ use crate::render::models::{
 
 use super::gpu::{layout_descriptor as render_layout_descriptor, view_uniform_bytes};
 use super::{
-    CUBE_VERTEX_COUNT, GPU_PALETTE_STRIDE, GPU_PART_STRIDE, GPU_RANGE_STRIDE, GPU_UNIT_STRIDE,
-    GpuUnitRenderData, INSTANCE_STRIDE, InstancedAssets, InstancedRenderData, RenderBackend,
-    VIEW_UNIFORM_SIZE,
+    CUBE_VERTEX_COUNT, GPU_ARROW_STRIDE, GPU_PALETTE_STRIDE, GPU_PART_STRIDE, GPU_RANGE_STRIDE,
+    GPU_UNIT_STRIDE, GpuArrowRenderData, GpuUnitRenderData, INSTANCE_STRIDE, InstancedAssets,
+    InstancedRenderData, RenderBackend, VIEW_UNIFORM_SIZE,
 };
 use crate::render::profile::{GpuAblation, ProfileHandle, RenderProfile, gpu_profile_stride};
 
@@ -77,9 +77,12 @@ pub(crate) struct ExtractedGpuExpand {
     unit_bytes: Arc<Vec<u8>>,
     unit_count: u32,
     unit_part_count: u32,
+    arrow_count: u32,
+    arrow_part_count: u32,
     alpha: f32,
     elapsed: f32,
     extra_bytes: Arc<Vec<u8>>,
+    arrow_bytes: Arc<Vec<u8>>,
     render_shader: Option<Handle<Shader>>,
     compute_shader: Option<Handle<Shader>>,
     profile: Option<ProfileHandle>,
@@ -108,12 +111,15 @@ struct ExpandSlot {
     unit_buffer: Buffer,
     unit_capacity: u32,
     unit_generation: u64,
+    arrow_buffer: Buffer,
+    arrow_capacity: u32,
+    arrow_generation: u64,
     output_buffer: Buffer,
     output_capacity: u32,
     output_generation: u64,
     params_buffer: Buffer,
     compute_bind_group: Option<BindGroup>,
-    compute_bind_group_key: (u64, u64),
+    compute_bind_group_key: (u64, u64, u64),
 }
 
 struct ExpandStaticBuffers {
@@ -337,7 +343,7 @@ fn build_model_buffers() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 fn compute_layout_descriptor() -> BindGroupLayoutDescriptor {
-    let entries = BindGroupLayoutEntries::<7>::sequential(
+    let entries = BindGroupLayoutEntries::<8>::sequential(
         ShaderStages::COMPUTE,
         (
             uniform_buffer_sized(false, NonZeroU64::new(PARAMS_STRIDE as u64)),
@@ -347,6 +353,7 @@ fn compute_layout_descriptor() -> BindGroupLayoutDescriptor {
             storage_buffer_read_only_sized(false, NonZeroU64::new(GPU_PALETTE_STRIDE as u64)),
             storage_buffer_sized(false, NonZeroU64::new(INSTANCE_STRIDE as u64)),
             storage_buffer_read_only_sized(false, NonZeroU64::new(16)),
+            storage_buffer_read_only_sized(false, NonZeroU64::new(GPU_ARROW_STRIDE as u64)),
         ),
     );
     BindGroupLayoutDescriptor::new("gpu_unit_expand_compute_layout", &entries)
@@ -415,6 +422,7 @@ fn expand_render_pipeline_descriptor(
 fn extract_gpu_expand(
     mut out: ResMut<ExtractedGpuExpand>,
     units: Extract<Res<GpuUnitRenderData>>,
+    arrows: Extract<Res<GpuArrowRenderData>>,
     instanced: Extract<Res<InstancedRenderData>>,
     assets: Extract<Option<Res<InstancedAssets>>>,
     expand_assets: Extract<Option<Res<GpuExpandAssets>>>,
@@ -425,6 +433,9 @@ fn extract_gpu_expand(
     out.unit_bytes = units.bytes.clone();
     out.unit_count = units.unit_count;
     out.unit_part_count = units.unit_part_count;
+    out.arrow_bytes = arrows.bytes.clone();
+    out.arrow_count = arrows.arrow_count;
+    out.arrow_part_count = arrows.arrow_part_count;
     out.alpha = units.alpha;
     out.elapsed = units.elapsed;
     out.extra_bytes = instanced.bytes.clone();
@@ -525,14 +536,22 @@ fn prepare_gpu_expand(
     gpu.active_slot = slot_index;
 
     let unit_needed = data.unit_count.max(1);
+    let arrow_needed = data.arrow_count.max(1);
     let extra_count = (data.extra_bytes.len() / INSTANCE_STRIDE) as u32;
-    let total_needed = extra_count + data.unit_part_count;
+    let total_needed = extra_count + data.unit_part_count + data.arrow_part_count;
     let output_needed = total_needed.max(1);
     if gpu.slots[slot_index].is_none() {
         let unit_capacity = unit_needed.next_power_of_two().max(256);
         let unit_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("gpu_expand_units"),
             size: unit_capacity as u64 * GPU_UNIT_STRIDE as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let arrow_capacity = arrow_needed.next_power_of_two().max(256);
+        let arrow_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("gpu_expand_arrows"),
+            size: arrow_capacity as u64 * GPU_ARROW_STRIDE as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -553,16 +572,27 @@ fn prepare_gpu_expand(
             unit_buffer,
             unit_capacity,
             unit_generation: 1,
+            arrow_buffer,
+            arrow_capacity,
+            arrow_generation: 1,
             output_buffer,
             output_capacity,
             output_generation: 1,
             params_buffer,
             compute_bind_group: None,
-            compute_bind_group_key: (0, 0),
+            compute_bind_group_key: (0, 0, 0),
         });
-        buffer_rebuilds += 2;
+        buffer_rebuilds += 3;
     }
-    let (unit_buffer, output_buffer, params_buffer, unit_generation, output_generation) = {
+    let (
+        unit_buffer,
+        unit_generation,
+        arrow_buffer,
+        arrow_generation,
+        output_buffer,
+        output_generation,
+        params_buffer,
+    ) = {
         let slot = gpu.slots[slot_index].as_mut().expect("active expand slot");
         if slot.unit_capacity < unit_needed {
             let capacity = unit_needed.next_power_of_two().max(256);
@@ -574,6 +604,18 @@ fn prepare_gpu_expand(
             });
             slot.unit_capacity = capacity;
             slot.unit_generation = slot.unit_generation.wrapping_add(1);
+            buffer_rebuilds += 1;
+        }
+        if slot.arrow_capacity < arrow_needed {
+            let capacity = arrow_needed.next_power_of_two().max(256);
+            slot.arrow_buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("gpu_expand_arrows"),
+                size: capacity as u64 * GPU_ARROW_STRIDE as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            slot.arrow_capacity = capacity;
+            slot.arrow_generation = slot.arrow_generation.wrapping_add(1);
             buffer_rebuilds += 1;
         }
         if slot.output_capacity < output_needed {
@@ -590,10 +632,12 @@ fn prepare_gpu_expand(
         }
         (
             slot.unit_buffer.clone(),
-            slot.output_buffer.clone(),
-            slot.params_buffer.clone(),
             slot.unit_generation,
+            slot.arrow_buffer.clone(),
+            slot.arrow_generation,
+            slot.output_buffer.clone(),
             slot.output_generation,
+            slot.params_buffer.clone(),
         )
     };
 
@@ -602,6 +646,13 @@ fn prepare_gpu_expand(
         upload_bytes += unit_bytes_len as u64;
         write_calls += 1;
         queue.write_buffer(&unit_buffer, 0, &data.unit_bytes[..unit_bytes_len]);
+    }
+    let arrow_bytes_len =
+        (data.arrow_count as usize * GPU_ARROW_STRIDE).min(data.arrow_bytes.len());
+    if arrow_bytes_len > 0 {
+        upload_bytes += arrow_bytes_len as u64;
+        write_calls += 1;
+        queue.write_buffer(&arrow_buffer, 0, &data.arrow_bytes[..arrow_bytes_len]);
     }
     if extra_count > 0 {
         let extra_len = extra_count as usize * INSTANCE_STRIDE;
@@ -612,7 +663,14 @@ fn prepare_gpu_expand(
     let mut params = [0u8; PARAMS_STRIDE];
     params[0..4].copy_from_slice(&data.unit_count.to_le_bytes());
     params[4..8].copy_from_slice(&extra_count.to_le_bytes());
-    params[8..12].copy_from_slice(&(gpu.slots[slot_index].as_ref().expect("active expand slot").output_capacity).to_le_bytes());
+    params[8..12].copy_from_slice(
+        &(gpu.slots[slot_index]
+            .as_ref()
+            .expect("active expand slot")
+            .output_capacity)
+            .to_le_bytes(),
+    );
+    params[12..16].copy_from_slice(&data.arrow_count.to_le_bytes());
     params[16..20].copy_from_slice(&data.alpha.to_le_bytes());
     params[20..24].copy_from_slice(&data.elapsed.to_le_bytes());
     upload_bytes += PARAMS_STRIDE as u64;
@@ -622,7 +680,7 @@ fn prepare_gpu_expand(
     gpu.has_work = total_needed > 0;
     gpu.draw_count = total_needed;
 
-    let bind_key = (unit_generation, output_generation);
+    let bind_key = (unit_generation, arrow_generation, output_generation);
     let need_compute_bind = {
         let slot = gpu.slots[slot_index].as_ref().expect("active expand slot");
         slot.compute_bind_group.is_none() || slot.compute_bind_group_key != bind_key
@@ -666,6 +724,10 @@ fn prepare_gpu_expand(
             BindGroupEntry {
                 binding: 6,
                 resource: actions_buffer.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 7,
+                resource: arrow_buffer.as_entire_binding(),
             },
         ];
         let bind_group =
@@ -819,7 +881,7 @@ pub(crate) fn draw_gpu_expanded_units(
     {
         profiler.poll_previous(&device, profile, frame);
         if ablate == GpuAblation::None
-            && data.unit_count > 0
+            && (data.unit_count > 0 || data.arrow_count > 0)
             && should_dispatch
             && frame.is_multiple_of(profiler.stride)
             && profiler.pending_frame.is_none()
@@ -830,7 +892,10 @@ pub(crate) fn draw_gpu_expanded_units(
     // 在同一命令编码器内先执行 compute（每帧一次）再绘制，避免跨命令缓冲区
     // 写后读同步问题（DX12 对 storage buffer UAV barrier 更敏感）。
     let mut compute_dispatched = false;
-    if ablate != GpuAblation::Compute && data.unit_count > 0 && should_dispatch {
+    if ablate != GpuAblation::Compute
+        && (data.unit_count > 0 || data.arrow_count > 0)
+        && should_dispatch
+    {
         let Some(compute_id) = gpu.compute_pipeline else {
             return;
         };
@@ -858,7 +923,8 @@ pub(crate) fn draw_gpu_expanded_units(
             });
             pass.set_pipeline(compute_pipeline);
             pass.set_bind_group(0, &compute_bind_group, &[]);
-            pass.dispatch_workgroups(data.unit_count.div_ceil(UNIT_EXPAND_WORKGROUP), 1, 1);
+            let expand_count = data.unit_count.saturating_add(data.arrow_count);
+            pass.dispatch_workgroups(expand_count.div_ceil(UNIT_EXPAND_WORKGROUP), 1, 1);
         }
         gpu.dispatched_frame = frame;
         compute_dispatched = true;
@@ -882,7 +948,7 @@ pub(crate) fn draw_gpu_expanded_units(
         };
         (prepared.pipeline, entry.bind_group.clone())
     };
-    if data.unit_count > 0 && ablate != GpuAblation::Compute {
+    if (data.unit_count > 0 || data.arrow_count > 0) && ablate != GpuAblation::Compute {
         let Some(compute_id) = gpu.compute_pipeline else {
             return;
         };
@@ -1173,6 +1239,16 @@ mod tests {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(GPU_ARROW_STRIDE as u64),
+                },
+                count: None,
+            },
         ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gpu_expand_test_layout"),
@@ -1219,6 +1295,11 @@ mod tests {
         let ranges = make_buffer("ranges", &ranges_bytes, wgpu::BufferUsages::STORAGE);
         let palette = make_buffer("palette", &palette_bytes, wgpu::BufferUsages::STORAGE);
         let actions = make_buffer("actions", &action_bytes, wgpu::BufferUsages::STORAGE);
+        let arrows = make_buffer(
+            "arrows",
+            &[0u8; GPU_ARROW_STRIDE],
+            wgpu::BufferUsages::STORAGE,
+        );
         let output = make_buffer(
             "output",
             &vec![0u8; unit_parts as usize * INSTANCE_STRIDE],
@@ -1235,6 +1316,7 @@ mod tests {
                 wgpu::BindGroupEntry { binding: 4, resource: palette.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: output.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: actions.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: arrows.as_entire_binding() },
             ],
         });
         let output_readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1331,4 +1413,350 @@ mod tests {
         run_parity(Some(camera));
     }
 
+    #[test]
+    fn gpu_compute_matches_cpu_packed_arrows() {
+        use crate::render::instancing::pack::pack_gpu_arrows_into;
+        use crate::visual_arrows::{VisualArrow, VisualArrowStore};
+        use bevy::tasks::block_on;
+        use craft_sim::{ProjectileKind, ProjectileSnapshot};
+
+        let camera = RenderCamera {
+            eye: Vec3::new(0.0, 10.0, -50.0),
+            forward: Vec3::Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            tan_half_v: 1.0,
+            tan_half_h: 1.0,
+            lod0_depth: 170.0,
+            lod1_depth: 300.0,
+        };
+        let mut store = VisualArrowStore::default();
+        let specs = [
+            (
+                ProjectileKind::Arrow,
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(1.0, 0.5, 20.0),
+            ),
+            (
+                ProjectileKind::LongArrow,
+                Vec3::new(0.0, 10.0, 100.0),
+                Vec3::new(0.0, 8.0, 16.0),
+            ),
+            (
+                ProjectileKind::Arrow,
+                Vec3::new(0.0, 10.0, 350.0),
+                Vec3::new(0.0, 0.0, 20.0),
+            ),
+        ];
+        let mut snapshots = Vec::new();
+        for (kind, origin, velocity) in specs {
+            store.insert(
+                10,
+                VisualArrow {
+                    kind,
+                    origin,
+                    velocity,
+                    gravity: 0.0,
+                    launch_tick: 0,
+                    flight_time: 1.0,
+                },
+            );
+            snapshots.push(ProjectileSnapshot {
+                kind,
+                team: TeamId(0),
+                owner: UnitId(0),
+                attacker: UnitKind::Archer,
+                pos: origin,
+                velocity,
+                launch_pitch: 0.0,
+            });
+        }
+        let mut descriptor_bytes = Vec::new();
+        let (arrow_count, arrow_parts) =
+            pack_gpu_arrows_into(&store, 0, 0.1, 0.0, Some(camera), 0, &mut descriptor_bytes);
+        assert_eq!(arrow_count, 3);
+        assert_eq!(arrow_parts, 9);
+        let mut counts = [0usize; 3];
+        let mut cpu_bytes = Vec::new();
+        let cpu_count = pack_scene_into_lod(
+            &[],
+            &[],
+            0.0,
+            &snapshots,
+            0.0,
+            &std::collections::VecDeque::new(),
+            0.0,
+            Some(camera),
+            &mut counts,
+            &mut cpu_bytes,
+        );
+        assert_eq!(cpu_count, arrow_parts);
+
+        let (parts_bytes, ranges_bytes, palette_bytes, action_bytes) = build_model_buffers();
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("跳过 GPU 箭矢校验：当前环境无可用 GPU adapter");
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("gpu_arrow_parity"),
+            ..Default::default()
+        })) else {
+            eprintln!("跳过 GPU 箭矢校验：请求 GPU 设备失败");
+            return;
+        };
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unit_expand_arrow_parity"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../unit_expand.wesl").into()),
+        });
+        let entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(PARAMS_STRIDE as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(GPU_UNIT_STRIDE as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(GPU_PART_STRIDE as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(GPU_RANGE_STRIDE as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(GPU_PALETTE_STRIDE as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(INSTANCE_STRIDE as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(16),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(GPU_ARROW_STRIDE as u64),
+                },
+                count: None,
+            },
+        ];
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gpu_arrow_test_layout"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gpu_arrow_test_pipeline_layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_arrow_test_pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("cs_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let make_buffer = |label: &str, contents: &[u8], usage: wgpu::BufferUsages| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: contents.len() as u64,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, contents);
+            buffer
+        };
+        let params_bytes = {
+            let mut b = Vec::with_capacity(PARAMS_STRIDE);
+            write_u32(&mut b, 0); // unit_count
+            write_u32(&mut b, 0); // extra_count
+            write_u32(&mut b, arrow_parts); // max_instances
+            write_u32(&mut b, arrow_count);
+            write_f32(&mut b, 0.0);
+            write_f32(&mut b, 0.0);
+            write_f32(&mut b, 0.0);
+            write_f32(&mut b, 0.0);
+            b
+        };
+        let params = make_buffer("params", &params_bytes, wgpu::BufferUsages::UNIFORM);
+        let unit_buffer = make_buffer(
+            "units",
+            &[0u8; GPU_UNIT_STRIDE],
+            wgpu::BufferUsages::STORAGE,
+        );
+        let parts = make_buffer("parts", &parts_bytes, wgpu::BufferUsages::STORAGE);
+        let ranges = make_buffer("ranges", &ranges_bytes, wgpu::BufferUsages::STORAGE);
+        let palette = make_buffer("palette", &palette_bytes, wgpu::BufferUsages::STORAGE);
+        let actions = make_buffer("actions", &action_bytes, wgpu::BufferUsages::STORAGE);
+        let arrows = make_buffer("arrows", &descriptor_bytes, wgpu::BufferUsages::STORAGE);
+        let output = make_buffer(
+            "output",
+            &vec![0u8; arrow_parts as usize * INSTANCE_STRIDE],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_arrow_test_bind_group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: unit_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parts.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: ranges.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: palette.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: actions.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: arrows.as_entire_binding(),
+                },
+            ],
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_arrow_readback"),
+            size: arrow_parts as u64 * INSTANCE_STRIDE as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_arrow_test_encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gpu_arrow_test_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups((0u32 + arrow_count).div_ceil(UNIT_EXPAND_WORKGROUP), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(
+            &output,
+            0,
+            &readback,
+            0,
+            arrow_parts as u64 * INSTANCE_STRIDE as u64,
+        );
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            tx.send(r).unwrap();
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let gpu_bytes = readback.slice(..).get_mapped_range().unwrap().to_vec();
+
+        let parse = |bytes: &[u8], index: usize| -> [f32; 16] {
+            let base = index * INSTANCE_STRIDE;
+            std::array::from_fn(|i| {
+                let off = base + i * 4;
+                f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+            })
+        };
+        let n = arrow_parts as usize;
+        assert_eq!(gpu_bytes.len(), n * INSTANCE_STRIDE);
+        let mut used = vec![false; n];
+        for g in 0..n {
+            let got = parse(&gpu_bytes, g);
+            let mut best = None;
+            let mut best_err = f32::INFINITY;
+            for (c, &already_used) in used.iter().enumerate() {
+                if already_used {
+                    continue;
+                }
+                let exp = parse(&cpu_bytes, c);
+                let mut err = 0.0f32;
+                for k in 0..3 {
+                    err = err.max((got[k] - exp[k]).abs());
+                    err = err.max((got[12 + k] - exp[12 + k]).abs());
+                    err = err.max((got[8 + k] - exp[8 + k]).abs());
+                }
+                let rot_dot: f32 = (4..8).map(|k| got[k] * exp[k]).sum();
+                err = err.max((rot_dot.abs() - 1.0).abs());
+                if err < best_err {
+                    best_err = err;
+                    best = Some(c);
+                }
+            }
+            assert!(
+                best_err < 2e-4,
+                "GPU 箭矢实例 #{g} 未找到匹配的 CPU 实例: best_err={best_err}, got={got:?}"
+            );
+            used[best.unwrap()] = true;
+        }
+    }
 }

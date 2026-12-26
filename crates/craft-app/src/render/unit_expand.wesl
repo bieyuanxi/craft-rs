@@ -1,6 +1,15 @@
 // GPU Compute 部件展开：把紧凑单位状态（80B/单位）按静态模型模板展开为 64B 实例。
 // 部件动画逻辑与 CPU 路径（render/animation/attack.rs、pose.rs）保持一致。
 
+struct GpuArrow {
+    // pos.xyz, pad
+    pos_kind: vec4<f32>,
+    // quat xyzw（局部 +Z = 飞行方向）
+    rot: vec4<f32>,
+    // kind(0=Arrow,1=LongArrow), lod, absolute output slot, pad
+    info: vec4<u32>,
+}
+
 struct GpuUnit {
     // pos.xyz, bob
     a: vec4<f32>,
@@ -32,7 +41,7 @@ struct ExpandParams {
     unit_count: u32,
     extra_count: u32,
     max_instances: u32,
-    pad: u32,
+    arrow_count: u32,
     alpha: f32,
     elapsed: f32,
     pad_f32_a: f32,
@@ -66,6 +75,7 @@ struct PartState {
 @group(0) @binding(4) var<storage, read> palette: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> out_instances: array<Instance>;
 @group(0) @binding(6) var<storage, read> actions: array<ActionParams>;
+@group(0) @binding(7) var<storage, read> arrows: array<GpuArrow>;
 
 const PI: f32 = 3.141592653589793;
 const TAU: f32 = 6.283185307179586;
@@ -590,10 +600,142 @@ fn apply_walk_limbs(
     return p;
 }
 
+fn srgb_to_linear(c_in: f32) -> f32 {
+    if (c_in <= 0.04045) {
+        return c_in / 12.92;
+    }
+    return pow((c_in + 0.055) / 1.055, 2.4);
+}
+
+fn write_arrow_instance(
+    out_slot: u32,
+    arrow_pos: vec3<f32>,
+    arrow_rot: vec4<f32>,
+    local_pos: vec3<f32>,
+    local_rot: vec4<f32>,
+    color: vec4<f32>,
+    shape: vec3<f32>,
+) {
+    if (out_slot < params.max_instances) {
+        let world_pos = arrow_pos + rotate_vec(arrow_rot, local_pos);
+        let world_rot = quat_mul(arrow_rot, local_rot);
+        out_instances[out_slot] = Instance(
+            vec4<f32>(world_pos, 0.0),
+            world_rot,
+            color,
+            vec4<f32>(shape, 0.0),
+        );
+    }
+}
+
+fn expand_arrow(arrow_index: u32) {
+    let a = arrows[arrow_index];
+    let pos = a.pos_kind.xyz;
+    let rot = a.rot;
+    let kind = a.info.x;
+    let lod = a.info.y;
+    let base_slot = a.info.z;
+    var scale = 0.62;
+    var fletch_srgb = vec3<f32>(0.98, 0.82, 0.32);
+    if (kind == 1u) {
+        scale = 0.72;
+        fletch_srgb = vec3<f32>(0.72, 0.95, 0.42);
+    }
+    let fletch = vec4<f32>(
+        srgb_to_linear(fletch_srgb.r),
+        srgb_to_linear(fletch_srgb.g),
+        srgb_to_linear(fletch_srgb.b),
+        1.0,
+    );
+    let shaft = vec4<f32>(0.42, 0.18, 0.045, 1.0);
+    let head = vec4<f32>(0.67, 0.75, 0.86, 1.0);
+    let identity = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (lod >= 2u) {
+        write_arrow_instance(
+            base_slot,
+            pos,
+            rot,
+            vec3<f32>(0.0, 0.0, 0.02 * scale),
+            identity,
+            fletch,
+            vec3<f32>(0.10, 0.10, 0.95 * scale),
+        );
+        return;
+    }
+    if (lod == 1u) {
+        write_arrow_instance(
+            base_slot,
+            pos,
+            rot,
+            vec3<f32>(0.0, 0.0, -0.04 * scale),
+            identity,
+            shaft,
+            vec3<f32>(0.055, 0.055, 0.78 * scale),
+        );
+        write_arrow_instance(
+            base_slot + 1u,
+            pos,
+            rot,
+            vec3<f32>(0.0, 0.0, 0.36 * scale),
+            quat_from_rotation_z(PI * 0.25),
+            head,
+            vec3<f32>(0.095, 0.095, 0.28 * scale),
+        );
+        return;
+    }
+    write_arrow_instance(
+        base_slot,
+        pos,
+        rot,
+        vec3<f32>(0.0, 0.0, -0.04 * scale),
+        identity,
+        shaft,
+        vec3<f32>(0.055, 0.055, 0.78 * scale),
+    );
+    let head_rot = quat_from_rotation_z(PI * 0.25);
+    write_arrow_instance(
+        base_slot + 1u,
+        pos,
+        rot,
+        vec3<f32>(0.0, 0.0, 0.355 * scale),
+        head_rot,
+        head,
+        vec3<f32>(0.095, 0.095, 0.17 * scale),
+    );
+    write_arrow_instance(
+        base_slot + 2u,
+        pos,
+        rot,
+        vec3<f32>(0.0, 0.0, 0.455 * scale),
+        head_rot,
+        head,
+        vec3<f32>(0.052, 0.052, 0.14 * scale),
+    );
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let angle = TAU * f32(i) / 3.0;
+        let radial = vec3<f32>(cos(angle), sin(angle), 0.0);
+        let offset = (radial * 0.080 + vec3<f32>(0.0, 0.0, -0.315)) * scale;
+        write_arrow_instance(
+            base_slot + 3u + i,
+            pos,
+            rot,
+            offset,
+            quat_from_rotation_z(angle),
+            fletch,
+            vec3<f32>(0.115 * scale, 0.016, 0.22 * scale),
+        );
+    }
+}
+
 @compute @workgroup_size(64)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
+    let total_items = params.unit_count + params.arrow_count;
+    if (idx >= total_items) {
+        return;
+    }
     if (idx >= params.unit_count) {
+        expand_arrow(idx - params.unit_count);
         return;
     }
     let u = units[idx];

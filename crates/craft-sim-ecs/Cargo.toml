@@ -1,0 +1,24 @@
+[package]
+name = "craft-sim-ecs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bevy_app.workspace = true
+bevy_ecs.workspace = true
+bevy_tasks.workspace = true
+craft-core.workspace = true
+craft-nav.workspace = true
+craft-sim-api.workspace = true
+craft-sim-kernel.workspace = true
+craft-voxel.workspace = true
+ron.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[[bin]]
+name = "craft-ecs-bench"
+path = "src/bin/craft_ecs_bench.rs"

@@ -1,0 +1,178 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "hash_schema_version": 7,
+  "protocol": {
+    "script": "scripts/bench_ecs_v3_ab.py",
+    "rounds": 5,
+    "ticks": 200,
+    "workers": 4,
+    "order": "alternating v3/v1 vs v1/v3 per round",
+    "cold_start": true,
+    "v1_workers_env": "CRAFT_SIM_WORKERS=4",
+    "comparison_caveat": "same scene/tick, each implementation's own behavior; alive/deaths differ across all scenes"
+  },
+  "v3": {
+    "10k": {
+      "units_alive": 9961,
+      "deaths": 39,
+      "tick_plus_snapshot_ms": 0.317,
+      "sim_tick_ms": 0.276,
+      "p95_ms": 0.366,
+      "p99_ms": 0.391,
+      "max_ms": 0.63,
+      "first_tick_ms": 0.63,
+      "build_ms": 16.4,
+      "rss_kb": 31648,
+      "cpu_per_tick_ms": 0.7,
+      "stage_avg_ms": {"ai": 0.001, "acquire": 0.074, "movement": 0.071, "separation": 0.089, "combat": 0.02, "snapshot": 0.041},
+      "flow_reserved": 0,
+      "flow_computed": 0,
+      "state_hash": "0xfd9914e652d5c575",
+      "hash_ms": 0.46
+    },
+    "100k": {
+      "units_alive": 99937,
+      "deaths": 63,
+      "tick_plus_snapshot_ms": 1.653,
+      "sim_tick_ms": 1.364,
+      "p95_ms": 1.868,
+      "p99_ms": 2.137,
+      "max_ms": 2.35,
+      "first_tick_ms": 2.35,
+      "build_ms": 85.3,
+      "rss_kb": 150448,
+      "cpu_per_tick_ms": 5.29,
+      "stage_avg_ms": {"ai": 0.008, "acquire": 0.277, "movement": 0.274, "separation": 0.681, "combat": 0.092, "snapshot": 0.287},
+      "flow_reserved": 0,
+      "flow_computed": 0,
+      "state_hash": "0x1e6979414cca42f7",
+      "hash_ms": 4.46
+    },
+    "300k": {
+      "units_alive": 299735,
+      "deaths": 265,
+      "tick_plus_snapshot_ms": 4.87,
+      "sim_tick_ms": 3.827,
+      "p95_ms": 5.459,
+      "p99_ms": 6.037,
+      "max_ms": 6.22,
+      "first_tick_ms": 6.05,
+      "build_ms": 246.8,
+      "rss_kb": 404160,
+      "cpu_per_tick_ms": 15.8,
+      "stage_avg_ms": {"ai": 0.021, "acquire": 0.854, "movement": 0.788, "separation": 1.721, "combat": 0.381, "snapshot": 1.043},
+      "flow_reserved": 0,
+      "flow_computed": 0,
+      "state_hash": "0x8b130f141778815d",
+      "hash_ms": 13.16
+    },
+    "500k": {
+      "units_alive": 499434,
+      "deaths": 566,
+      "tick_plus_snapshot_ms": 8.183,
+      "sim_tick_ms": 6.406,
+      "p95_ms": 9.237,
+      "p99_ms": 10.154,
+      "max_ms": 10.52,
+      "first_tick_ms": 9.79,
+      "build_ms": 420.7,
+      "rss_kb": 650400,
+      "cpu_per_tick_ms": 26.68,
+      "stage_avg_ms": {"ai": 0.034, "acquire": 1.454, "movement": 1.301, "separation": 2.887, "combat": 0.64, "snapshot": 1.775},
+      "flow_reserved": 0,
+      "flow_computed": 0,
+      "state_hash": "0x95f0dbaf6145f483",
+      "hash_ms": 21.96
+    }
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "10k": {
+      "units_alive": 9904,
+      "deaths": 96,
+      "tick_ms": 0.585,
+      "tick_plus_snapshot_ms": 0.623,
+      "p95_ms": 0.659,
+      "p99_ms": 0.678,
+      "max_ms": 1.49,
+      "build_ms": 16.5,
+      "rss_kb": 32320,
+      "cpu_per_tick_ms": 0.93,
+      "stage_avg_ms": {"ai": 0.004, "acquire": 0.029, "movement": 0.402, "separation": 0.122, "combat": 0.028, "snapshot": 0.038}
+    },
+    "100k": {
+      "units_alive": 99905,
+      "deaths": 95,
+      "tick_ms": 2.064,
+      "tick_plus_snapshot_ms": 2.472,
+      "p95_ms": 2.712,
+      "p99_ms": 2.926,
+      "max_ms": 6.87,
+      "build_ms": 80.7,
+      "rss_kb": 200016,
+      "cpu_per_tick_ms": 6.9,
+      "stage_avg_ms": {"ai": 0.034, "acquire": 0.237, "movement": 0.809, "separation": 0.863, "combat": 0.091, "snapshot": 0.409}
+    },
+    "300k": {
+      "units_alive": 299411,
+      "deaths": 589,
+      "tick_ms": 6.288,
+      "tick_plus_snapshot_ms": 7.51,
+      "p95_ms": 7.912,
+      "p99_ms": 8.416,
+      "max_ms": 18.93,
+      "build_ms": 235.5,
+      "rss_kb": 567408,
+      "cpu_per_tick_ms": 19.52,
+      "stage_avg_ms": {"ai": 0.11, "acquire": 0.732, "movement": 2.573, "separation": 2.358, "combat": 0.407, "snapshot": 1.222}
+    },
+    "500k": {
+      "units_alive": 499317,
+      "deaths": 683,
+      "tick_ms": 10.657,
+      "tick_plus_snapshot_ms": 12.687,
+      "p95_ms": 13.163,
+      "p99_ms": 13.864,
+      "max_ms": 31.31,
+      "build_ms": 403.5,
+      "rss_kb": 923440,
+      "cpu_per_tick_ms": 32.56,
+      "stage_avg_ms": {"ai": 0.194, "acquire": 1.246, "movement": 4.319, "separation": 3.907, "combat": 0.706, "snapshot": 2.036}
+    }
+  },
+  "worker_curve_100k": {
+    "v3_tick_plus_snapshot_ms": {"1": 3.556, "2": 1.947, "4": 1.661, "8": 1.613},
+    "v1_tick_plus_snapshot_ms": {"1": 4.76, "2": 3.127, "4": 2.47, "8": 2.513},
+    "v3_stage_avg_ms": {
+      "1": {"acquire": 0.672, "movement": 0.907, "separation": 1.433, "combat": 0.105, "snapshot": 0.396},
+      "2": {"acquire": 0.333, "movement": 0.337, "separation": 0.857, "combat": 0.097, "snapshot": 0.281},
+      "4": {"acquire": 0.279, "movement": 0.276, "separation": 0.683, "combat": 0.093, "snapshot": 0.288},
+      "8": {"acquire": 0.268, "movement": 0.233, "separation": 0.68, "combat": 0.096, "snapshot": 0.293}
+    }
+  },
+  "worker_curve_500k": {
+    "v3_tick_plus_snapshot_ms": {"1": 16.482, "4": 8.144},
+    "v1_tick_plus_snapshot_ms": {"1": 22.991, "4": 12.631}
+  },
+  "determinism": {
+    "10k_200t_workers_1_4": "0xfd9914e652d5c575",
+    "100k_200t_workers_1_2_4_8": "0x1e6979414cca42f7",
+    "300k_100t_workers_1_4": "0x39ce40c8e772db2f",
+    "500k_100t_workers_1_4": "0xa03652d21c45f248"
+  },
+  "scenario_smoke": {
+    "rose_knight_spin_demo_160t": {"alive": 12, "deaths": 24, "state_hash": "0xbd5025698a5ec2ab", "workers_1_4_same_hash": true},
+    "horse_archer_demo_160t": {"alive": 101, "deaths": 7, "state_hash": "0x8ee3678a9bee95eb", "workers_1_4_same_hash": true},
+    "fire_pot_demo_160t": {"alive": 85, "deaths": 7, "state_hash": "0x9c336d925eaf0d19", "workers_1_4_same_hash": true},
+    "alpha_100k_all_kinds_200t": {"alive": 100815, "deaths": 49, "state_hash": "0xe0356e743f46e0a6", "workers_1_4_same_hash": true}
+  },
+  "notes": [
+    "Dynamic AI flow fields are disabled by default after Phase 2.13 audit showed 5-8% tick regression at 10k/100k and hidden worker-thread cost; due-tick prefetch remains for explicit manual/partial flow reservations with metrics",
+    "flow_prefetch metrics and process CPU expose hidden background work; flow_sync_ms tracks main-thread fallback compute",
+    "Setup prewarm (snapshot/sep/damage buffers) cuts cold first tick from 15.7ms to 9.79ms at 500k; build_ms increases ~17ms at 500k",
+    "Acquire remains slower than mainline at every scale (17%-156%); 10k snapshot slightly slower; 100k combat tied; Phase 2.12/2.13 comments claiming all stages faster are retracted",
+    "Outcomes differ across all scenes, so this is a same-scene/tick end-to-end comparison, not an equal-workload/parity Go/No-Go"
+  ]
+}

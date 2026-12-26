@@ -27,8 +27,8 @@ use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::shader::Shader;
 
 use super::{
-    CUBE_VERTEX_COUNT, GpuUnitRenderData, INSTANCE_STRIDE, InstancedAssets, InstancedRenderData,
-    RenderBackend, VIEW_UNIFORM_SIZE,
+    CUBE_VERTEX_COUNT, GpuArrowRenderData, GpuUnitRenderData, INSTANCE_STRIDE, InstancedAssets,
+    InstancedRenderData, RenderBackend, VIEW_UNIFORM_SIZE,
 };
 
 // ---------------------------------------------------------------------------
@@ -354,6 +354,7 @@ impl Plugin for InstancedRenderPlugin {
         app.init_resource::<RenderBackend>();
         app.init_resource::<InstancedRenderData>();
         app.init_resource::<GpuUnitRenderData>();
+        app.init_resource::<GpuArrowRenderData>();
         app.init_resource::<crate::render::profile::RenderProfile>();
         if !app.world().contains_resource::<InstancedAssets>() {
             let assets = InstancedAssets::from_world(app.world_mut());

@@ -5,9 +5,11 @@ use bevy::mesh::Indices;
 use bevy::prelude::*;
 use bevy::render::render_resource::PrimitiveTopology;
 
-use craft_sim::{UnitKind, UnitState};
+use craft_core::{TeamId, UnitId};
+use craft_sim::{ProjectileSnapshot, UnitKind, UnitState};
 
 use crate::game::GameState;
+use crate::visual_arrows::arrow_pose_at;
 
 use super::animation::{compute_unit_pose, death_pose};
 use super::instancing::RenderBackend;
@@ -218,7 +220,35 @@ pub fn sync_projectiles(
         state.kinds.clear();
         state.generation = game.generation;
     }
-    let snaps = &game.projectiles;
+    // CPU 回退路径允许按需把解析弹道视觉箭矢转成临时快照（性能不敏感，仅回退调试使用）。
+    let mut visual_snaps: Vec<ProjectileSnapshot> = Vec::new();
+    let snaps: &[ProjectileSnapshot] = if game.visual_arrows.is_empty() {
+        &game.projectiles
+    } else {
+        visual_snaps.reserve(game.projectiles.len() + game.visual_arrows.len());
+        visual_snaps.extend_from_slice(&game.projectiles);
+        let tick_dt = 1.0 / game.tick_hz().max(1) as f32;
+        for arrow in game.visual_arrows.iter() {
+            let Some((pos, velocity)) = arrow_pose_at(
+                arrow,
+                game.tick_count,
+                tick_dt,
+                game.interp_time.clamp(0.0, tick_dt),
+            ) else {
+                continue;
+            };
+            visual_snaps.push(ProjectileSnapshot {
+                kind: arrow.kind,
+                team: TeamId(0),
+                owner: UnitId(0),
+                attacker: UnitKind::Archer,
+                pos,
+                velocity,
+                launch_pitch: 0.0,
+            });
+        }
+        &visual_snaps
+    };
     while state.entities.len() > snaps.len() {
         if let Some(entity) = state.entities.pop() {
             commands.entity(entity).despawn();

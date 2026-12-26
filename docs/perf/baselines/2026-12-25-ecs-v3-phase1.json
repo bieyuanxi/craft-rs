@@ -1,0 +1,79 @@
+{
+  "date": "2026-12-25",
+  "platform": "macOS 27.0.1 / Apple M4 (10 cores) / 16 GB",
+  "profile": "release (lto = thin, codegen-units = 1)",
+  "ticks": 200,
+  "workers": 4,
+  "v3": {
+    "10k": {
+      "units": 10000,
+      "tick_avg_ms": 0.489,
+      "tick_p95_ms": 0.601,
+      "movement_avg_ms": 0.076,
+      "separation_avg_ms": 0.246,
+      "snapshot_avg_ms": 0.152,
+      "build_ms": 14.9,
+      "state_hash": "0xfaa8a52cc3c7d6de"
+    },
+    "100k": {
+      "units": 100000,
+      "tick_avg_ms": 3.574,
+      "tick_p95_ms": 4.257,
+      "movement_avg_ms": 0.285,
+      "separation_avg_ms": 1.796,
+      "snapshot_avg_ms": 1.476,
+      "build_ms": 45.4,
+      "state_hash": "0x11d129ec675616d9"
+    },
+    "300k": {
+      "units": 300000,
+      "tick_avg_ms": 11.383,
+      "tick_p95_ms": 12.469,
+      "movement_avg_ms": 0.8,
+      "separation_avg_ms": 6.025,
+      "snapshot_avg_ms": 4.539,
+      "build_ms": 139.1,
+      "state_hash": "0xc99f28fa9b21aca4"
+    },
+    "500k": {
+      "units": 500000,
+      "tick_avg_ms": 18.406,
+      "tick_p95_ms": 19.596,
+      "movement_avg_ms": 1.297,
+      "separation_avg_ms": 9.472,
+      "snapshot_avg_ms": 7.615,
+      "build_ms": 238.4,
+      "state_hash": "0xb258b7fd2f0b2178"
+    }
+  },
+  "determinism": {
+    "10k_200t_workers_1_2_4_8": "0xfaa8a52cc3c7d6de",
+    "100k_200t_workers_1_2_4_8": "0x11d129ec675616d9",
+    "300k_50t_workers_1_4": "0x570f14ed29d343ab",
+    "500k_50t_workers_1_4": "0xfb744ba0fbf089a7"
+  },
+  "v1_reference": {
+    "commit": "main@8ad7e38",
+    "100k": {
+      "tick_avg_ms": 2.935,
+      "tick_p95_ms": 4.009,
+      "movement_avg_ms": 1.204,
+      "separation_avg_ms": 1.137,
+      "snapshot_avg_ms": 0.421,
+      "state_hash": "0x4dafb9161cf16962"
+    },
+    "500k": {
+      "tick_avg_ms": 11.052,
+      "tick_p95_ms": 15.573,
+      "movement_avg_ms": 4.399,
+      "separation_avg_ms": 3.997,
+      "snapshot_avg_ms": 2.05,
+      "state_hash": "0x34f5a66f9d2facc3"
+    }
+  },
+  "notes": [
+    "Single-run preliminary numbers, not multi-round alternating medians",
+    "v3 movement is simplified (no AI/squad/full steering); v1 tick_ms excludes snapshot extraction",
+    "v3 state hash schema v3 is intentionally different from v1"
+  ]
+}

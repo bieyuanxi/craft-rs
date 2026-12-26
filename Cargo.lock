@@ -2365,6 +2365,7 @@ dependencies = [
  "craft-game",
  "craft-nav",
  "craft-sim",
+ "craft-sim-ecs",
  "craft-voxel",
  "wgpu",
 ]
@@ -2414,6 +2415,24 @@ version = "0.1.0"
 dependencies = [
  "craft-core",
  "craft-sim-kernel",
+]
+
+[[package]]
+name = "craft-sim-ecs"
+version = "0.1.0"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "bevy_tasks",
+ "craft-core",
+ "craft-nav",
+ "craft-sim-api",
+ "craft-sim-kernel",
+ "craft-voxel",
+ "libc",
+ "ron",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
