@@ -513,3 +513,13 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 根因：ECS v3 `move_units` 只更新 `SimPose/SimMotion`，从未像主线 `movement` 那样每 tick 写回 `SimOrderState.state = Moving/Idle`。AI 在 tick32 左右下发小队指令时把状态写为 `Idle`，之后即使单位继续移动，渲染层 `moving_flag` 仍为 false，`apply_walk_limbs` 不执行；攻击动画则由 `attack_elapsed` 驱动，因此仅体现为行走/肢体动画丢失。
 - 修复：新增 `movement::refresh_movement_states` 并在 `SimSet::Movement` 末尾执行：`momentum` 非零写 `Moving`，否则 `Idle`，保留 `Routing/Dead`；不改变热表布局与战斗行为。修复后 `battle_10k` ECS 剑士 Moving 计数恢复至与 v1 同量级（约 5,000 人），攻击动画计数保持。
 - 结果：战斗存活/阵亡与修复前一致，场景快照哈希更新：`battle_10k 0xa5df0e0ea9e861e8`、`archer_duel_100k 0xf7aa0cc6461e5113`，workers 1/4 一致；`craft-sim-ecs` 19 passed、`craft-app --lib` 90 passed。
+
+## 35. Phase 3.3：修复 AttackMove 行军穿过敌阵、不近身交战（2026-12-26）
+
+详细记录见 [`docs/perf/records/2026-12-26-ecs-v3-phase3-3.md`](../perf/records/2026-12-26-ecs-v3-phase3-3.md)。
+
+- 现象：battle 场景里蓝红单位交错穿过彼此，大部分单位继续朝 AttackMove 终点行军而不停下来攻击。
+- 根因：ECS v3 的 Movement 阶段缺少主线“行军途中逐单位射程内索敌并停步”的逻辑，只检查小队共享目标（队长最近敌人）是否在射程内，以及 `reached_dest` 后的追击；阵型中远离共享目标的单位因此一路穿过敌阵。
+- 修复：新增 `engage_local_enemy_attack_move`：`OrderMode::AttackMove + Stance::Aggressive` 存活单位每 4 tick 错峰查询上一 tick `SepScratch` 细网格，在武器射程内按 `(dist², SimId)` 选最近敌人，写入本地 `order.target`、清零动量并停步转向，Combat 随后的攻击阶段正常结算。
+- 结果：`battle_10k` 200t 阵亡 `1,280→2,707`、`battle_100k` `7,732→16,541`（近身接敌显著恢复），`battle_10k` tick 0.585→0.682ms、`battle_100k` 4.404→5.705ms；workers 1/4 哈希一致 `battle_10k 0x6e29afb6f795c94d`、`battle_100k 0x01e3d05bcb3502a8`；`archer_duel_100k` 不受影响（`0xf7aa0cc6461e5113`）。
+- 测试：`craft-sim-ecs` **20 passed**（新增 AttackMove 对进不穿阵回归测试）；`craft-app --lib` 90 passed。

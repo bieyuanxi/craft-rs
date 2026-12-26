@@ -19,6 +19,7 @@ use crate::orders::{OrderMode, Stance};
 use crate::resources::{
     SimClock, SimDenseIndex, SimFlowPrefetch, SimIndex, SimNav, SimPool, SimSquads, StageTimings,
 };
+use crate::separation::{SEP_MAX_SPEED, SepScratch, sep_cell_span};
 
 /// 固定逻辑分片数，与物理 worker 数解耦；仅影响任务切分，不改变每单位结果。
 const MOVEMENT_SHARDS: usize = 64;
@@ -28,6 +29,8 @@ const DIRECT_NEAR: f32 = 4.0;
 const STUCK_AVOID_TICKS: u32 = 32;
 /// 卡死避让 TTL（约 10s @32Hz，与主线 UNREACHABLE_AVOID_TICKS 同口径）。
 const STUCK_AVOID_TTL_TICKS: u64 = 320;
+/// AttackMove 行军途中按单位错峰检查近身敌人的步长（tick）；错峰保证确定性并避免每 tick 全员查询。
+const LOCAL_ENGAGE_STRIDE: u64 = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) struct MoveCtx<'a> {
@@ -366,14 +369,134 @@ pub(crate) fn move_one(
     pose.yaw += diff.clamp(-max_turn, max_turn);
 }
 
+/// AttackMove 行军途中近身接敌：主线在行军时逐单位检测武器射程内敌人并停步开火/接战；
+/// ECS v3 的小队共享目标只覆盖队长附近目标，若只依赖共享目标会让大量队员穿过敌阵继续行军。
+/// 这里用上一 tick 的 Separation 细网格做确定性的错峰近身索敌，找到射程内最近敌人后把该单位
+/// `order.target` 覆盖为本地目标并停步，后续由 Combat 阶段正常攻击。
+#[allow(clippy::too_many_arguments)]
+fn engage_local_enemy_attack_move(
+    identities: &[SimIdentity],
+    healths: &[SimHealth],
+    dense: usize,
+    pose: &mut SimPose,
+    motion: &mut SimMotion,
+    order: &mut SimOrderState,
+    ctx: &MoveCtx<'_>,
+    sep: &SepScratch,
+    dt: f32,
+    tick: u64,
+) {
+    if healths.get(dense).is_none_or(|h| h.hp <= 0.0)
+        || order.order_mode != OrderMode::AttackMove
+        || order.stance != Stance::Aggressive
+        || matches!(order.state, UnitState::Routing | UnitState::Dead)
+    {
+        return;
+    }
+    let identity = &identities[dense];
+    let range = ctx.ranges[identity.kind.index()];
+    if !range.is_finite() || range <= 0.0 {
+        return;
+    }
+    let cur = Vec2::new(pose.pos.x, pose.pos.z);
+    if !cur.is_finite() {
+        return;
+    }
+    // 当前目标仍在射程内：已进入交战，保持停步（Combat 阶段接敌）。
+    if let Some(tid) = order.target
+        && let Some(td) = ctx.dense_index.get(tid)
+        && td < ctx.acquire.dense_alive.len()
+        && ctx.acquire.dense_alive[td] != 0
+        && ctx.acquire.dense_team[td] != identity.team.0
+    {
+        let tpos = ctx.acquire.dense_pos[td];
+        let dist = (tpos - cur).length();
+        if dist.is_finite() && dist <= range {
+            motion.momentum = Vec2::ZERO;
+            return;
+        }
+    }
+    if tick.wrapping_add(u64::from(identity.sim_id.0)) % LOCAL_ENGAGE_STRIDE != 0 {
+        return;
+    }
+    if sep.grid_tick == 0 || sep.cols == 0 || sep.rows == 0 {
+        return;
+    }
+    let margin = range + SEP_MAX_SPEED * dt.max(0.0) + 0.05;
+    let Some((x0, x1, z0, z1)) = sep_cell_span(
+        sep,
+        cur.x - margin,
+        cur.x + margin,
+        cur.y - margin,
+        cur.y + margin,
+    ) else {
+        return;
+    };
+    let max_range2 = range * range;
+    let cols = sep.cols;
+    let mut best: Option<(f32, u32, usize)> = None;
+    for cz in z0..=z1 {
+        for cx in x0..=x1 {
+            let mut raw = sep.heads[cz * cols + cx];
+            while raw != u32::MAX {
+                let cand = raw as usize;
+                raw = sep.next[cand];
+                if cand >= ctx.acquire.dense_alive.len()
+                    || ctx.acquire.dense_alive[cand] == 0
+                    || ctx.acquire.dense_team[cand] == identity.team.0
+                {
+                    continue;
+                }
+                let Some(cand_identity) = identities.get(cand) else {
+                    continue;
+                };
+                let cpos = ctx.acquire.dense_pos[cand];
+                let dx = cpos.x - cur.x;
+                let dz = cpos.y - cur.y;
+                let dist2 = dx * dx + dz * dz;
+                if !dist2.is_finite() || dist2 > max_range2 {
+                    continue;
+                }
+                let sim_id = cand_identity.sim_id.0;
+                let better = match best {
+                    None => true,
+                    Some((bd, bid, _)) => dist2 < bd || (dist2 == bd && sim_id < bid),
+                };
+                if better {
+                    best = Some((dist2, sim_id, cand));
+                }
+            }
+        }
+    }
+    if let Some((_, _, target_dense)) = best {
+        let target_id = identities[target_dense].sim_id;
+        order.target = Some(target_id);
+        motion.momentum = Vec2::ZERO;
+        motion.stuck_ticks = 0;
+        if let Some(tpos) = ctx.acquire.dense_pos.get(target_dense) {
+            let delta = *tpos - cur;
+            if delta.length_squared() > 1e-8 {
+                let desired = delta.x.atan2(delta.y);
+                let max_turn = TURN_RATE * dt;
+                pose.yaw += wrap_angle(desired - pose.yaw).clamp(-max_turn, max_turn);
+            }
+        }
+        if identity.kind.def().can_charge {
+            motion.charge = (motion.charge - dt / 0.7).max(0.0);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn move_range(
     identities: &[SimIdentity],
     healths: &[SimHealth],
+    base_dense: usize,
     poses: &mut [SimPose],
     motions: &mut [SimMotion],
-    orders: &[SimOrderState],
+    orders: &mut [SimOrderState],
     lods: &[SimLod],
+    sep: &SepScratch,
     grid: &NavGrid,
     flows: &[Option<FlowField>],
     ctx: &MoveCtx<'_>,
@@ -381,8 +504,9 @@ fn move_range(
     tick: u64,
     stuck_requests: &mut Vec<(u32, u32)>,
 ) {
-    for i in 0..identities.len() {
-        if healths[i].hp <= 0.0 || identities[i].kind == UnitKind::HorseArcher {
+    for i in 0..poses.len() {
+        let dense = base_dense + i;
+        if healths[dense].hp <= 0.0 || identities[dense].kind == UnitKind::HorseArcher {
             continue;
         }
         let lod = &lods[i];
@@ -392,7 +516,7 @@ fn move_range(
         }
         let dt = dt * stride as f32;
         move_one(
-            &identities[i],
+            &identities[dense],
             &mut poses[i],
             &mut motions[i],
             &orders[i],
@@ -401,12 +525,24 @@ fn move_range(
             ctx,
             dt,
         );
+        engage_local_enemy_attack_move(
+            identities,
+            healths,
+            dense,
+            &mut poses[i],
+            &mut motions[i],
+            &mut orders[i],
+            ctx,
+            sep,
+            dt,
+            tick,
+        );
         if motions[i].stuck_ticks >= STUCK_AVOID_TICKS {
             motions[i].stuck_ticks = 0;
             if !orders[i].manual_order
                 && let Some(target) = orders[i].target
             {
-                stuck_requests.push((identities[i].sim_id.0, target.0));
+                stuck_requests.push((identities[dense].sim_id.0, target.0));
             }
         }
     }
@@ -507,96 +643,121 @@ pub fn move_units(world: &mut World) {
             world.resource_scope(|world, dense_index: Mut<SimDenseIndex>| {
                 world.resource_scope(|world, squads: Mut<SimSquads>| {
                     world.resource_scope(|world, pool: Mut<SimPool>| {
-                        let mut query = world.query_filtered::<(
-                            &SimIdentity,
-                            &SimHealth,
-                            &mut SimPose,
-                            &mut SimMotion,
-                            &SimOrderState,
-                            &SimLod,
-                        ), ()>();
-                        let Ok(iter) = query.contiguous_iter_mut(world) else {
-                            return;
-                        };
-                        for (identities, healths, mut poses, mut motions, orders, lods) in iter {
-                            let poses = poses.bypass_change_detection();
-                            let motions = motions.bypass_change_detection();
-                            let len = identities.len();
-                            if len == 0 {
-                                continue;
-                            }
-                            let ctx = MoveCtx {
-                                dense_index: &dense_index,
-                                acquire: &acquire,
-                                ranges: &ranges,
-                                squads: &squads,
+                        world.resource_scope(|world, sep: Mut<SepScratch>| {
+                            let mut query = world.query_filtered::<(
+                                &SimIdentity,
+                                &SimHealth,
+                                &mut SimPose,
+                                &mut SimMotion,
+                                &mut SimOrderState,
+                                &SimLod,
+                            ), ()>();
+                            let Ok(iter) = query.contiguous_iter_mut(world) else {
+                                return;
                             };
-                            if pool.workers <= 1 || len < 4096 {
-                                move_range(
-                                    identities,
-                                    healths,
-                                    poses,
-                                    motions,
-                                    orders,
-                                    lods,
-                                    &nav.grid,
-                                    &nav.flows,
-                                    &ctx,
-                                    dt,
-                                    tick,
-                                    &mut stuck_requests,
-                                );
-                                continue;
-                            }
-                            let chunk_size = len.div_ceil(MOVEMENT_SHARDS).max(1);
-                            let mut works: Vec<(usize, &mut [SimPose], &mut [SimMotion])> =
-                                Vec::new();
-                            let mut p_iter = poses.chunks_mut(chunk_size);
-                            let mut m_iter = motions.chunks_mut(chunk_size);
-                            let mut base = 0usize;
-                            while let (Some(p_chunk), Some(m_chunk)) =
-                                (p_iter.next(), m_iter.next())
+                            for (
+                                identities,
+                                healths,
+                                mut poses,
+                                mut motions,
+                                mut orders,
+                                lods,
+                            ) in iter
                             {
-                                let chunk_len = p_chunk.len();
-                                works.push((base, p_chunk, m_chunk));
-                                base += chunk_len;
-                            }
-                            let grid = &nav.grid;
-                            let flows = &nav.flows;
-                            let chunk_requests = pool.pool().scope(|scope| {
-                                for (base, p_chunk, m_chunk) in works {
-                                    let chunk_len = p_chunk.len();
-                                    let id_slice = &identities[base..base + chunk_len];
-                                    let order_slice = &orders[base..base + chunk_len];
-                                    let lod_slice = &lods[base..base + chunk_len];
-                                    let health_slice = &healths[base..base + chunk_len];
-                                    scope.spawn(async move {
-                                        let slice_len = id_slice.len();
-                                        debug_assert_eq!(p_chunk.len(), slice_len);
-                                        debug_assert_eq!(m_chunk.len(), slice_len);
-                                        let mut reqs = Vec::new();
-                                        move_range(
-                                            id_slice,
-                                            health_slice,
-                                            p_chunk,
-                                            m_chunk,
-                                            order_slice,
-                                            lod_slice,
-                                            grid,
-                                            flows,
-                                            &ctx,
-                                            dt,
-                                            tick,
-                                            &mut reqs,
-                                        );
-                                        reqs
-                                    });
+                                let poses = poses.bypass_change_detection();
+                                let motions = motions.bypass_change_detection();
+                                let orders = orders.bypass_change_detection();
+                                let len = identities.len();
+                                if len == 0 {
+                                    continue;
                                 }
-                            });
-                            for reqs in chunk_requests {
-                                stuck_requests.extend(reqs);
+                                let ctx = MoveCtx {
+                                    dense_index: &dense_index,
+                                    acquire: &acquire,
+                                    ranges: &ranges,
+                                    squads: &squads,
+                                };
+                                if pool.workers <= 1 || len < 4096 {
+                                    move_range(
+                                        identities,
+                                        healths,
+                                        0,
+                                        poses,
+                                        motions,
+                                        orders,
+                                        lods,
+                                        &sep,
+                                        &nav.grid,
+                                        &nav.flows,
+                                        &ctx,
+                                        dt,
+                                        tick,
+                                        &mut stuck_requests,
+                                    );
+                                    continue;
+                                }
+                                let chunk_size = len.div_ceil(MOVEMENT_SHARDS).max(1);
+                                let mut works: Vec<(
+                                    usize,
+                                    &mut [SimPose],
+                                    &mut [SimMotion],
+                                    &mut [SimOrderState],
+                                )> = Vec::new();
+                                let mut p_iter = poses.chunks_mut(chunk_size);
+                                let mut m_iter = motions.chunks_mut(chunk_size);
+                                let mut o_iter = orders.chunks_mut(chunk_size);
+                                let mut base = 0usize;
+                                while let (Some(p_chunk), Some(m_chunk), Some(o_chunk)) =
+                                    (p_iter.next(), m_iter.next(), o_iter.next())
+                                {
+                                    let chunk_len = p_chunk.len();
+                                    works.push((base, p_chunk, m_chunk, o_chunk));
+                                    base += chunk_len;
+                                }
+                                let grid = &nav.grid;
+                                let flows = &nav.flows;
+                                let sep_ref = &sep;
+                                let ranges_ref = &ranges;
+                                let chunk_requests = pool.pool().scope(|scope| {
+                                    for (base, p_chunk, m_chunk, o_chunk) in works {
+                                        let chunk_len = p_chunk.len();
+                                        let lod_slice = &lods[base..base + chunk_len];
+                                        scope.spawn(async move {
+                                            debug_assert_eq!(p_chunk.len(), chunk_len);
+                                            debug_assert_eq!(m_chunk.len(), chunk_len);
+                                            debug_assert_eq!(o_chunk.len(), chunk_len);
+                                            let mut reqs = Vec::new();
+                                            let chunk_ctx = MoveCtx {
+                                                dense_index: ctx.dense_index,
+                                                acquire: ctx.acquire,
+                                                ranges: ranges_ref,
+                                                squads: ctx.squads,
+                                            };
+                                            move_range(
+                                                identities,
+                                                healths,
+                                                base,
+                                                p_chunk,
+                                                m_chunk,
+                                                o_chunk,
+                                                lod_slice,
+                                                sep_ref,
+                                                grid,
+                                                flows,
+                                                &chunk_ctx,
+                                                dt,
+                                                tick,
+                                                &mut reqs,
+                                            );
+                                            reqs
+                                        });
+                                    }
+                                });
+                                for reqs in chunk_requests {
+                                    stuck_requests.extend(reqs);
+                                }
                             }
-                        }
+                        });
                     });
                 });
             });

@@ -845,6 +845,92 @@ mod tests {
         assert!(a.1 < 16, "200 tick 远程交战后应出现阵亡，alive={}", a.1);
     }
     #[test]
+    fn attack_move_units_stop_and_engage_instead_of_passing_through() {
+        use crate::scene::{
+            DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
+            StanceConfig,
+        };
+
+        let scene = SceneConfig {
+            name: "v3 attack move local engagement".into(),
+            seed: 41,
+            tick_hz: 32,
+            map: MapConfig {
+                seed: 41,
+                size_x: 64,
+                size_z: 64,
+                max_height: 24,
+                base_height: 10.0,
+                hill_amplitude: 0.0,
+            },
+            lod: LodConfig::default(),
+            deployments: vec![
+                DeploymentConfig {
+                    team: 0,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 4,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 20.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::AttackMove(20.0, 30.0),
+                    stance: StanceConfig::Aggressive,
+                },
+                DeploymentConfig {
+                    team: 1,
+                    kind: UnitKind::Swordsman,
+                    formation: FormationConfig::Line,
+                    count: 4,
+                    squads_x: 1,
+                    squads_z: 1,
+                    origin: (20.0, 24.0),
+                    stride: (0.0, 0.0),
+                    order: OrderConfig::AttackMove(20.0, 14.0),
+                    stance: StanceConfig::Aggressive,
+                },
+            ],
+        };
+        let run = |workers: usize| -> (u64, usize, f32, f32) {
+            let mut app = App::new();
+            app.add_plugins(EcsSimPlugin::new(workers));
+            setup_scene(app.world_mut(), &scene);
+            let world = app.world_mut();
+            for _ in 0..320 {
+                step_fixed_tick(world);
+            }
+            let hash = update_state_hash(world);
+            let snap = world.resource::<EcsSnapshotBuffer>();
+            let mut z0 = 0.0f32;
+            let mut n0 = 0usize;
+            let mut z1 = 0.0f32;
+            let mut n1 = 0usize;
+            for u in &snap.units {
+                if u.team == TeamId(0) {
+                    z0 += u.pos.z;
+                    n0 += 1;
+                } else if u.team == TeamId(1) {
+                    z1 += u.pos.z;
+                    n1 += 1;
+                }
+            }
+            let avg0 = if n0 > 0 { z0 / n0 as f32 } else { 0.0 };
+            let avg1 = if n1 > 0 { z1 / n1 as f32 } else { 0.0 };
+            (hash, snap.units.len(), avg0, avg1)
+        };
+        let a = run(1);
+        let b = run(4);
+        assert_eq!(a, b, "AttackMove 近身接敌结果与哈希应与 worker 数无关");
+        assert!(a.1 < 8, "两军在 AttackMove 途中应停下交战并出现阵亡, alive={}", a.1);
+        assert!(
+            a.2 < 24.0,
+            "team0 不应穿过敌阵继续行军: team0_avg_z={}, team1_avg_z={}",
+            a.2,
+            a.3
+        );
+    }
+
+    #[test]
     fn phase22_firepot_ignites_burning_and_is_worker_deterministic() {
         use crate::scene::{
             DeploymentConfig, FormationConfig, LodConfig, MapConfig, OrderConfig, SceneConfig,
