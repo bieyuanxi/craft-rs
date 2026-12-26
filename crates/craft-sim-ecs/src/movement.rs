@@ -29,8 +29,6 @@ const DIRECT_NEAR: f32 = 4.0;
 const STUCK_AVOID_TICKS: u32 = 32;
 /// 卡死避让 TTL（约 10s @32Hz，与主线 UNREACHABLE_AVOID_TICKS 同口径）。
 const STUCK_AVOID_TTL_TICKS: u64 = 320;
-/// AttackMove 行军途中按单位错峰检查近身敌人的步长（tick）；错峰保证确定性并避免每 tick 全员查询。
-const LOCAL_ENGAGE_STRIDE: u64 = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) struct MoveCtx<'a> {
@@ -416,9 +414,9 @@ fn engage_local_enemy_attack_move(
             return;
         }
     }
-    if tick.wrapping_add(u64::from(identity.sim_id.0)) % LOCAL_ENGAGE_STRIDE != 0 {
-        return;
-    }
+    // LOD 降频已在 move_range 外层按 SimLod.stride 跳过非活跃 tick；这里不再叠加
+    // 与 SimId 相关的模运算，否则会与 stride 相位错位导致部分单位永远不触发近身接敌。
+    let _ = tick;
     if sep.grid_tick == 0 || sep.cols == 0 || sep.rows == 0 {
         return;
     }

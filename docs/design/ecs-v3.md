@@ -523,3 +523,12 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - 修复：新增 `engage_local_enemy_attack_move`：`OrderMode::AttackMove + Stance::Aggressive` 存活单位每 4 tick 错峰查询上一 tick `SepScratch` 细网格，在武器射程内按 `(dist², SimId)` 选最近敌人，写入本地 `order.target`、清零动量并停步转向，Combat 随后的攻击阶段正常结算。
 - 结果：`battle_10k` 200t 阵亡 `1,280→2,707`、`battle_100k` `7,732→16,541`（近身接敌显著恢复），`battle_10k` tick 0.585→0.682ms、`battle_100k` 4.404→5.705ms；workers 1/4 哈希一致 `battle_10k 0x6e29afb6f795c94d`、`battle_100k 0x01e3d05bcb3502a8`；`archer_duel_100k` 不受影响（`0xf7aa0cc6461e5113`）。
 - 测试：`craft-sim-ecs` **20 passed**（新增 AttackMove 对进不穿阵回归测试）；`craft-app --lib` 90 passed。
+
+## 36. Phase 3.4：修复 LOD 相位吞掉 battle_100k AttackMove 近身接敌（2026-12-26）
+
+详细记录见 [`docs/perf/records/2026-12-26-ecs-v3-phase3-4.md`](../perf/records/2026-12-26-ecs-v3-phase3-4.md)。
+
+- 现象：`battle_100k` 中仍有大量单位穿过敌阵；`battle_10k` 的修复效果明显但 100k 不完整。
+- 根因：Phase 3.3 在近身接敌函数内叠加 `(tick + SimId) % 4 == 0` 错峰，而外层 `move_range` 已按 `SimLod.stride` 对 LOD 单位降频。`battle_100k` 多数单位被场景 LOD 配额置为 stride=4，只能在 `tick % 4 == phase` 的 tick 进入移动；再叠加 `(tick + SimId) % 4` 后约 75% 的 SimId 相位永远无法命中，导致近身接敌失效。
+- 修复：移除额外模条件，复用 LOD 已有的更新节流（LOD4 单位每 4 tick、LOD2 每 2 tick、LOD0 每 tick 查询）；回归测试强制 `l0_quota=0, l1_quota=0` 覆盖 stride=4。
+- 结果：`battle_100k` 200t 阵亡 `16,541→24,806`，两军平均 z 从 tick1 `111.7/136.4` 收敛到 tick200 `122.7/125.9` 停在接触面；`battle_10k` 阵亡 `2,707→2,897`；workers 1/4 哈希一致 `battle_100k 0x0c9dfc6718ee8fb6`、`battle_10k 0x8c6acc03990fa883`；`archer_duel_100k` 不变 `0xf7aa0cc6461e5113`；`craft-sim-ecs` 20 passed、`craft-app --lib` 90 passed。

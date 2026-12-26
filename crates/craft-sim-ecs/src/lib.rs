@@ -863,7 +863,11 @@ mod tests {
                 base_height: 10.0,
                 hill_amplitude: 0.0,
             },
-            lod: LodConfig::default(),
+            // 强制 LOD 降频（stride=4），覆盖 LOD 相位与近身接敌错峰叠加场景。
+            lod: LodConfig {
+                l0_quota: 0,
+                l1_quota: 0,
+            },
             deployments: vec![
                 DeploymentConfig {
                     team: 0,
