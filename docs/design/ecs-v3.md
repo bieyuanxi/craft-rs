@@ -504,3 +504,12 @@ Bevy ECS 的合理价值不是“自动变快”，而是把以下模式变成�
 - **性能（headless 200t workers=4）**：`archer_duel_100k` projectile `1.07→0.10ms`（p95 `2.87→0.35ms`），tick 中位 `4.06→3.64ms`；在飞箭矢峰值 87,292 / 均值 24,175 通过 bench `peak_arrows`/`avg_arrows`/`arrows_*` 显式暴露；`archer_duel_10k`/`higharc_duel_10k`/`battle_100k` 的 projectile 阶段降至 `0.016–0.018ms`。
 - **边界**：这是行为有意变更的架构切换（箭矢改为开火解析弹道 + 命中 tick 落点邻近再分配，非逐箭连续碰撞），与 v1/v3 旧结果不等价；是否继续校准或接受新语义、默认后端切换与 Go/No-Go 另行评审。
 - **验证**：`craft-sim-ecs` 19 passed；`craft-app --lib` 90 passed（含真实 wgpu compute 箭矢 LOD0/1/2 与 CPU 打包逐实例 parity 测试）；GUI opt-in compute/gpu/cpu 路径烟雾无崩溃。
+
+## 34. Phase 3.2：修复 ECS 移动状态不同步导致剑士动画消失（2026-12-26）
+
+详细记录见 [`docs/perf/records/2026-12-26-ecs-v3-phase3-2.md`](../perf/records/2026-12-26-ecs-v3-phase3-2.md)。
+
+- 现象：battle 场景中剑士（及行军单位）行走/肢体摆动动画消失，单位像在滑行。
+- 根因：ECS v3 `move_units` 只更新 `SimPose/SimMotion`，从未像主线 `movement` 那样每 tick 写回 `SimOrderState.state = Moving/Idle`。AI 在 tick32 左右下发小队指令时把状态写为 `Idle`，之后即使单位继续移动，渲染层 `moving_flag` 仍为 false，`apply_walk_limbs` 不执行；攻击动画则由 `attack_elapsed` 驱动，因此仅体现为行走/肢体动画丢失。
+- 修复：新增 `movement::refresh_movement_states` 并在 `SimSet::Movement` 末尾执行：`momentum` 非零写 `Moving`，否则 `Idle`，保留 `Routing/Dead`；不改变热表布局与战斗行为。修复后 `battle_10k` ECS 剑士 Moving 计数恢复至与 v1 同量级（约 5,000 人），攻击动画计数保持。
+- 结果：战斗存活/阵亡与修复前一致，场景快照哈希更新：`battle_10k 0xa5df0e0ea9e861e8`、`archer_duel_100k 0xf7aa0cc6461e5113`，workers 1/4 一致；`craft-sim-ecs` 19 passed、`craft-app --lib` 90 passed。

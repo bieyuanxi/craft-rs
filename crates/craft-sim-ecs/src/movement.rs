@@ -412,6 +412,31 @@ fn move_range(
     }
 }
 
+/// 将本 tick 实际位移同步为 `UnitState::Moving/Idle`（保留 Routing/Dead），
+/// 供 GUI 投影/渲染层驱动行走肢体动画；主线移动阶段同样每 tick 维护该状态。
+pub fn refresh_movement_states(world: &mut World) {
+    let mut query = world.query_filtered::<(&SimHealth, &SimMotion, &mut SimOrderState), ()>();
+    let Ok(iter) = query.contiguous_iter_mut(world) else {
+        return;
+    };
+    for (healths, motions, mut orders) in iter {
+        let orders = orders.bypass_change_detection();
+        for i in 0..orders.len() {
+            if healths[i].hp <= 0.0 {
+                continue;
+            }
+            if matches!(orders[i].state, UnitState::Routing | UnitState::Dead) {
+                continue;
+            }
+            orders[i].state = if motions[i].momentum.length_squared() > 1e-8 {
+                UnitState::Moving
+            } else {
+                UnitState::Idle
+            };
+        }
+    }
+}
+
 /// Movement 前置：后台投机预取 + 按确定性 due_tick 每 tick 安装最多 1 张到期流场。
 /// 后台完成时序不影响结果与哈希：未就绪时同步计算等价的 `FlowField`。
 pub fn prepare_flow_fields(world: &mut World) {

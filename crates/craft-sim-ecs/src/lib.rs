@@ -143,6 +143,7 @@ impl Plugin for EcsSimPlugin {
                 movement::prepare_flow_fields,
                 skirmish::update_skirmishers,
                 movement::move_units,
+                movement::refresh_movement_states,
             )
                 .chain()
                 .in_set(SimSet::Movement),
